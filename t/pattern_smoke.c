@@ -1,0 +1,228 @@
+#include "apps/pattern/pattern.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(condition)                                                        \
+    do {                                                                        \
+        if (!(condition)) {                                                     \
+            fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);       \
+            exit(EXIT_FAILURE);                                                 \
+        }                                                                       \
+    } while (0)
+
+enum { TEST_TICKS = 60 };
+
+typedef struct {
+    uint64_t video[TEST_TICKS];
+    uint64_t audio[TEST_TICKS];
+} pattern_checksums;
+
+typedef struct {
+    vt_config config;
+    pattern_checksums *checksums;
+    uint64_t frame_count;
+    uint64_t sample_count;
+    uint64_t video_pts_ns;
+    uint64_t audio_pts_ns;
+    uint16_t seat_one_pixel;
+    uint16_t seat_two_pixel;
+    uint16_t flash_pixel;
+    uint16_t key_pixel;
+    uint16_t pointer_pixel;
+    int16_t first_sample;
+    uint64_t echoed_sequences[2];
+} pattern_capture;
+
+static uint64_t checksum(const void *buffer, size_t size)
+{
+    const unsigned char *bytes = buffer;
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (size_t index = 0; index < size; index++) {
+        hash = (hash ^ bytes[index]) * UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+static void capture_video(void *context, uint64_t generation, const vt_video *frame)
+{
+    CHECK(generation == 1);
+    pattern_capture *capture = context;
+    CHECK(frame->index == capture->frame_count++);
+    CHECK(frame->index < TEST_TICKS);
+    CHECK(frame->width == capture->config.width);
+    CHECK(frame->height == capture->config.height);
+    CHECK(frame->pitch_bytes == frame->width * sizeof(*frame->pixels));
+    capture->video_pts_ns = frame->pts_ns;
+    capture->seat_one_pixel = frame->pixels[0];
+    capture->seat_two_pixel = frame->pixels[frame->width / 2];
+    capture->flash_pixel = frame->pixels[16 * frame->width];
+    capture->key_pixel = frame->pixels[32 * frame->width + 4];
+    capture->pointer_pixel = frame->pixels[100 * frame->width + frame->width - 1];
+    CHECK(frame->echo_count == 2);
+    for (size_t index = 0; index < frame->echo_count; index++) {
+        CHECK(frame->echoes[index].endpoint == index + 1);
+        capture->echoed_sequences[index] = frame->echoes[index].sequence;
+    }
+    capture->checksums->video[frame->index] =
+        checksum(frame->pixels, frame->height * frame->pitch_bytes);
+}
+
+static void capture_audio(void *context, uint64_t generation, const vt_audio *block)
+{
+    CHECK(generation == 1);
+    pattern_capture *capture = context;
+    CHECK(block->first_sample == capture->sample_count);
+    CHECK(block->frame_count == 800);
+    CHECK(block->samples[0] == block->samples[1]);
+    uint64_t tick = block->first_sample / block->frame_count;
+    CHECK(tick < TEST_TICKS);
+    capture->checksums->audio[tick] =
+        checksum(block->samples, block->frame_count * 2 * sizeof(*block->samples));
+    capture->sample_count += block->frame_count;
+    capture->audio_pts_ns = block->pts_ns;
+    capture->first_sample = block->samples[0];
+}
+
+static void pad_input(vt_app *app, uint32_t seat, uint32_t endpoint, uint64_t sequence)
+{
+    vt_pattern_ops.input(app, &(vt_input){
+        .seat = seat, .endpoint = endpoint, .device = VT_DEVICE_GAMEPAD,
+        .sequence = sequence, .state.pad_buttons = 1,
+    });
+}
+
+static void keyboard_input(vt_app *app, bool pressed, uint64_t sequence)
+{
+    vt_pattern_ops.input(app, &(vt_input){
+        .seat = 1, .endpoint = 1, .device = VT_DEVICE_KEYBOARD,
+        .sequence = sequence, .state.key = {.code = 1, .pressed = pressed},
+    });
+}
+
+static void check_pattern(vt_config config, uint64_t start_ns, pattern_checksums *checksums)
+{
+    pattern_capture capture = {.config = config, .checksums = checksums};
+    const vt_outputs outputs = {&capture, capture_video, capture_audio, 1};
+    const vt_app_ops_v1 *ops = &vt_pattern_ops;
+    vt_app *app;
+    vt_manifest manifest;
+    uint64_t next_wake_ns;
+    bool dual_pad = config.layout == VT_LAYOUT_DUAL_PAD;
+
+    CHECK(ops->version == VT_APP_VERSION);
+    CHECK(ops->open(&config, &outputs, &app) == 0);
+    CHECK(ops->describe(app, &manifest) == 0);
+    CHECK(manifest.width == config.width && manifest.height == config.height);
+    CHECK(manifest.ticks_per_second == 60 && manifest.audio_rate == 48000);
+    CHECK(manifest.endpoint_count == 2);
+    CHECK(manifest.endpoints[0].seat == 1 && manifest.endpoints[0].endpoint == 1);
+    CHECK(manifest.endpoints[1].endpoint == 2);
+
+    if (dual_pad) {
+        CHECK(manifest.endpoints[0].device == VT_DEVICE_GAMEPAD);
+        CHECK(manifest.endpoints[1].device == VT_DEVICE_GAMEPAD);
+        CHECK(manifest.endpoints[1].seat == 2);
+        pad_input(app, 1, 1, 1);
+        pad_input(app, 2, 1, 2); /* wrong seat for endpoint 1 */
+    } else {
+        CHECK(manifest.endpoints[0].device == VT_DEVICE_KEYBOARD);
+        CHECK(manifest.endpoints[1].device == VT_DEVICE_POINTER);
+        CHECK(manifest.endpoints[1].seat == 1);
+        keyboard_input(app, true, 1);
+        pad_input(app, 1, 1, 2); /* wrong device for endpoint 1 */
+        ops->input(app, &(vt_input){
+            .seat = 1, .endpoint = 2, .device = VT_DEVICE_POINTER,
+            .sequence = 3, .state.pointer = {INT32_MAX, 100, 1},
+        });
+    }
+    CHECK(ops->step(app, start_ns, &next_wake_ns) == 0);
+    CHECK(capture.frame_count == 1 && capture.sample_count == 800);
+    CHECK(capture.video_pts_ns == start_ns && capture.audio_pts_ns == start_ns);
+    CHECK(capture.flash_pixel == 0xffff && capture.first_sample != 0);
+    CHECK(capture.echoed_sequences[0] == 1);
+    if (dual_pad) {
+        CHECK(capture.echoed_sequences[1] == 0);
+        CHECK(capture.seat_one_pixel == 0x07e0 && capture.seat_two_pixel == 0);
+        ops->reset_seat(app, 1);
+        pad_input(app, 2, 2, 3);
+    } else {
+        CHECK(capture.echoed_sequences[1] == 3);
+        CHECK(capture.key_pixel == 0x07e0 && capture.pointer_pixel == 0xf800);
+        keyboard_input(app, false, 4);
+    }
+
+    CHECK(ops->step(app, next_wake_ns - 1, &next_wake_ns) == 0);
+    CHECK(capture.frame_count == 1 && capture.sample_count == 800);
+    for (uint64_t tick = 1; tick < TEST_TICKS; tick++) {
+        if (!dual_pad && tick == 2) {
+            keyboard_input(app, true, 5);
+            ops->reset_seat(app, 1); /* clear both endpoints in the same seat */
+        }
+        CHECK(ops->step(app, next_wake_ns, &next_wake_ns) == 0);
+        CHECK(capture.video_pts_ns == start_ns + tick * 1000000000 / 60);
+        CHECK(capture.audio_pts_ns == capture.video_pts_ns);
+        CHECK(capture.flash_pixel != 0xffff && capture.first_sample == 0);
+        if (dual_pad) {
+            CHECK(capture.echoed_sequences[0] == 0 && capture.echoed_sequences[1] == 3);
+            CHECK(capture.seat_one_pixel == 0 && capture.seat_two_pixel == 0x07e0);
+        } else if (tick == 1) {
+            CHECK(capture.echoed_sequences[0] == 4 && capture.echoed_sequences[1] == 3);
+            CHECK(capture.key_pixel == 0 && capture.pointer_pixel == 0xf800);
+        } else {
+            CHECK(capture.echoed_sequences[0] == 0 && capture.echoed_sequences[1] == 0);
+            CHECK(capture.key_pixel == 0 && capture.pointer_pixel != 0xf800);
+        }
+    }
+    CHECK(next_wake_ns == start_ns + 1000000000);
+    CHECK(capture.frame_count == 60 && capture.sample_count == 48000);
+
+    ops->close(app);
+}
+
+static void check_replay(vt_config config)
+{
+    pattern_checksums first, second;
+    check_pattern(config, 1000000000, &first);
+    check_pattern(config, 8000000000, &second);
+    CHECK(memcmp(first.video, second.video, sizeof(first.video)) == 0);
+    CHECK(memcmp(first.audio, second.audio, sizeof(first.audio)) == 0);
+}
+
+static void check_invalid_and_clamp(void)
+{
+    const vt_outputs empty = {0};
+    vt_app *app = (vt_app *)&empty;
+    CHECK(vt_pattern_ops.open(&(vt_config){320, 224, VT_LAYOUT_DUAL_PAD}, &empty, &app) != 0);
+    CHECK(app == NULL);
+    app = (vt_app *)&empty;
+    CHECK(vt_pattern_ops.open(&(vt_config){256, 224, (vt_layout)99}, &empty, &app) != 0);
+    CHECK(app == NULL);
+
+    pattern_checksums checksums;
+    vt_config config = {256, 224, VT_LAYOUT_KEYBOARD_POINTER};
+    pattern_capture capture = {.config = config, .checksums = &checksums};
+    const vt_outputs outputs = {&capture, capture_video, capture_audio, 1};
+    uint64_t next_wake_ns;
+
+    CHECK(vt_pattern_ops.open(&config, &outputs, &app) == 0);
+    vt_pattern_ops.input(app, &(vt_input){
+        .seat = 1, .endpoint = 2, .device = VT_DEVICE_POINTER,
+        .sequence = 1, .state.pointer = {INT32_MIN, INT32_MIN, 0},
+    });
+    CHECK(vt_pattern_ops.step(app, 0, &next_wake_ns) == 0);
+    CHECK(capture.seat_one_pixel == 0xffe0);
+    vt_pattern_ops.close(app);
+}
+
+int main(void)
+{
+    check_invalid_and_clamp();
+    check_replay((vt_config){256, 224, VT_LAYOUT_DUAL_PAD});
+    check_replay((vt_config){640, 360, VT_LAYOUT_DUAL_PAD});
+    check_replay((vt_config){256, 224, VT_LAYOUT_KEYBOARD_POINTER});
+    check_replay((vt_config){640, 360, VT_LAYOUT_KEYBOARD_POINTER});
+    puts("Native pattern replay passed for both layouts at 256 x 224 and 640 x 360.");
+    return EXIT_SUCCESS;
+}
