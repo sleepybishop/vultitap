@@ -3,6 +3,7 @@
 #include "ipc/codec.h"
 #include "media/codecs.h"
 
+#include <arpa/inet.h>
 #include <inttypes.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -162,6 +163,10 @@ struct vt_net_host {
   unsigned predictive_fps, video_fps, h264_bitrate_kbps;
   bool codec_pending;
   bool loss_tolerant;
+  bool multicast_enabled;
+  char multicast_group[64];
+  uint16_t multicast_port;
+  char multicast_interface[64];
   participant peers[QLINQ_MAX_CONNECTIONS];
   input_lease input_leases[VT_MAX_ENDPOINTS];
   uint64_t published_revision;
@@ -303,6 +308,18 @@ static vt_net_host *open_host(qlinq_context_t *context,
   qlinq_endpoint_config_t transport = *config;
   if (host->loss_tolerant) {
     transport.congestion_control = QLINQ_CC_BBR;
+  }
+  if (transport.group_delivery.enabled) {
+    host->multicast_enabled = true;
+    if (transport.group_delivery.group_address) {
+      snprintf(host->multicast_group, sizeof(host->multicast_group), "%s",
+               transport.group_delivery.group_address);
+    }
+    host->multicast_port = transport.group_delivery.port;
+    if (transport.group_delivery.interface_address) {
+      snprintf(host->multicast_interface, sizeof(host->multicast_interface),
+               "%s", transport.group_delivery.interface_address);
+    }
   }
   host->listener = invites ? qlinq_listen_with_admission(context, &transport,
                                                          admit_member, invites)
@@ -1019,6 +1036,79 @@ void vt_net_host_get_info(const vt_net_host *host, vt_net_host_info *info) {
     info->bitrate_mbps = host->measured_bps / 1000000.0;
   }
   build_roster(host, &info->roster, &info->online_count);
+  vt_net_host_get_delivery_stats(host, &info->delivery);
+}
+
+bool vt_net_valid_ip_address(const char *address) {
+  if (!address || !*address) {
+    return false;
+  }
+  struct in_addr v4;
+  struct in6_addr v6;
+  return inet_pton(AF_INET, address, &v4) == 1 ||
+         inet_pton(AF_INET6, address, &v6) == 1;
+}
+
+bool vt_net_valid_multicast_address(const char *address) {
+  if (!address || !*address) {
+    return false;
+  }
+  struct in_addr v4;
+  if (inet_pton(AF_INET, address, &v4) == 1) {
+    uint32_t host_order = ntohl(v4.s_addr);
+    return (host_order & 0xF0000000U) == 0xE0000000U;
+  }
+  struct in6_addr v6;
+  if (inet_pton(AF_INET6, address, &v6) == 1) {
+    return v6.s6_addr[0] == 0xFFU;
+  }
+  return false;
+}
+
+bool vt_net_delivery_stats_snapshot(qlinq_endpoint_t *endpoint,
+                                    vt_net_delivery_stats *out) {
+  if (!out) {
+    return false;
+  }
+  qlinq_endpoint_stats_t stats = {0};
+  if (!endpoint || !qlinq_endpoint_get_stats(endpoint, &stats)) {
+    return false;
+  }
+  out->group_packets_sent = stats.group_packets_sent;
+  out->group_native_packets_sent = stats.group_native_packets_sent;
+  out->group_packets_received = stats.group_packets_received;
+  out->group_fallbacks = stats.group_fallbacks;
+  out->group_rekeys = stats.group_rekeys;
+  out->active_group_flows = stats.active_group_flows;
+  out->active_group_members = stats.active_group_members;
+  out->active_connections = stats.active_connections;
+  out->udp_packets_sent = stats.udp_packets_sent;
+  out->udp_bytes_sent = stats.udp_bytes_sent;
+  out->proactive_source_bytes_sent = stats.proactive_source_bytes_sent;
+  out->proactive_parity_bytes_sent = stats.proactive_parity_bytes_sent;
+  out->publish_expired_before_wire = stats.publish_expired_before_wire;
+  out->fec_objects_recovered = stats.fec_objects_recovered;
+  out->fec_objects_decoded = stats.fec_objects_decoded;
+  out->fec_objects_lost = stats.fec_objects_lost;
+  return true;
+}
+
+bool vt_net_host_get_delivery_stats(const vt_net_host *host,
+                                    vt_net_delivery_stats *out) {
+  if (!out) {
+    return false;
+  }
+  *out = (vt_net_delivery_stats){0};
+  if (!host || !host->listener) {
+    return false;
+  }
+  out->multicast_enabled = host->multicast_enabled;
+  snprintf(out->group_address, sizeof(out->group_address), "%s",
+           host->multicast_group);
+  out->group_port = host->multicast_port;
+  snprintf(out->interface_address, sizeof(out->interface_address), "%s",
+           host->multicast_interface);
+  return vt_net_delivery_stats_snapshot(host->listener, out);
 }
 
 static bool can_play(const vt_net_host *host, uint32_t peer_id) {
@@ -1785,7 +1875,13 @@ static void trace_video(const vt_net_host *host, const encoded_video *frame,
           ",\"audio_backpressure\":%" PRIu64
           ",\"qlinq_expired_before_wire\":%" PRIu64
           ",\"qlinq_proactive_source_bytes\":%" PRIu64
-          ",\"qlinq_proactive_parity_bytes\":%" PRIu64 "}\n",
+          ",\"qlinq_proactive_parity_bytes\":%" PRIu64
+          ",\"qlinq_group_packets_sent\":%" PRIu64
+          ",\"qlinq_group_native_packets_sent\":%" PRIu64
+          ",\"qlinq_group_fallbacks\":%" PRIu64
+          ",\"qlinq_group_rekeys\":%" PRIu64 ",\"qlinq_active_group_flows\":%zu"
+          ",\"qlinq_active_group_members\":%zu"
+          ",\"qlinq_udp_bytes_sent\":%" PRIu64 "}\n",
           frame->generation, frame->frame, sequence, frame->captured_ns,
           frame->queued_ns, frame->encode_start_ns, frame->encode_end_ns,
           vt_ipc_now(), frame->raw_size,
@@ -1800,7 +1896,10 @@ static void trace_video(const vt_net_host *host, const encoded_video *frame,
           host->audio_payload_bytes, host->audio_backpressure,
           transport.publish_expired_before_wire,
           transport.proactive_source_bytes_sent,
-          transport.proactive_parity_bytes_sent);
+          transport.proactive_parity_bytes_sent, transport.group_packets_sent,
+          transport.group_native_packets_sent, transport.group_fallbacks,
+          transport.group_rekeys, transport.active_group_flows,
+          transport.active_group_members, transport.udp_bytes_sent);
 }
 
 static void note_media_tx(vt_net_host *host, size_t bytes, bool is_video,

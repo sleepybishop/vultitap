@@ -56,11 +56,35 @@ typedef struct {
 } vt_net_roster;
 
 typedef struct {
+  bool multicast_enabled;
+  char group_address[64];
+  uint16_t group_port;
+  char interface_address[64];
+  uint64_t group_packets_sent;
+  uint64_t group_native_packets_sent;
+  uint64_t group_packets_received;
+  uint64_t group_fallbacks;
+  uint64_t group_rekeys;
+  size_t active_group_flows;
+  size_t active_group_members;
+  size_t active_connections;
+  uint64_t udp_packets_sent;
+  uint64_t udp_bytes_sent;
+  uint64_t proactive_source_bytes_sent;
+  uint64_t proactive_parity_bytes_sent;
+  uint64_t publish_expired_before_wire;
+  uint64_t fec_objects_recovered;
+  uint64_t fec_objects_decoded;
+  uint64_t fec_objects_lost;
+} vt_net_delivery_stats;
+
+typedef struct {
   char codec[16];
   unsigned video_fps_cap;
   double video_fps, bitrate_mbps;
   size_t online_count;
   vt_net_roster roster;
+  vt_net_delivery_stats delivery;
 } vt_net_host_info;
 
 typedef enum { VT_NET_CLAIM = 1, VT_NET_RELEASE = 3 } vt_net_operation;
@@ -107,6 +131,12 @@ bool vt_net_host_release_member_seat(vt_net_host *, uint32_t member_id);
 bool vt_net_host_set_nickname(vt_net_host *, uint32_t member_id,
                               const char *nickname);
 void vt_net_host_get_info(const vt_net_host *, vt_net_host_info *);
+bool vt_net_host_get_delivery_stats(const vt_net_host *,
+                                    vt_net_delivery_stats *);
+bool vt_net_delivery_stats_snapshot(qlinq_endpoint_t *,
+                                    vt_net_delivery_stats *);
+bool vt_net_valid_ip_address(const char *address);
+bool vt_net_valid_multicast_address(const char *address);
 void vt_net_host_close(vt_net_host *);
 void vt_net_host_event(vt_net_host *, const qlinq_event_t *);
 /* apply due seat deadlines and return the next monotonic wake time */

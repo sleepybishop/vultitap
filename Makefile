@@ -50,7 +50,7 @@ $(BUILD_DIR):
 	mkdir -p -- $@
 
 QLINQ_DIR ?= deps/qlinq
-QLINQ_LIB ?= $(QLINQ_DIR)/libqlinq_unicast.a
+QLINQ_LIB ?= $(QLINQ_DIR)/libqlinq.a
 QLINQ_LDLIBS ?= -lpthread -lrt -ldl -lm -lssl -lcrypto
 ZSTD_LDLIBS ?= -lzstd
 CODEC_PACKAGES = libavcodec libavutil libswscale libswresample opus
@@ -108,10 +108,20 @@ check-client-codecs: $(QLINQ_CLIENT) $(QLINQ_HOST) $(PATTERN_HELPER)
 	python3 t/client_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) --codecs
 
 INVITE_PROBE = $(BUILD_DIR)/invite-probe
+MULTICAST_TEST = $(BUILD_DIR)/multicast-test
 
-.PHONY: check-invite
+.PHONY: check-invite check-multicast check-multicast-client
 check-invite: $(QLINQ_CLIENT) $(QLINQ_HOST) $(INVITE_PROBE)
 	python3 t/invite_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) $(INVITE_PROBE)
 
+check-multicast: $(MULTICAST_TEST) $(QLINQ_HOST) $(PATTERN_HELPER)
+	sh t/multicast_test.sh $(MULTICAST_TEST) $(QLINQ_HOST)
+
+check-multicast-client: $(QLINQ_HOST) $(QLINQ_CLIENT) $(PATTERN_HELPER)
+	python3 t/multicast_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT)
+
 $(INVITE_PROBE): t/invite_probe.c $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+
+$(MULTICAST_TEST): t/multicast_test.c $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)

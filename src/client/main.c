@@ -129,7 +129,8 @@ typedef struct {
   uint64_t hello_retry_at;
   uint64_t reconnect_since_ns, last_ui_tick_ns;
   uint32_t seat;
-  bool observe, follow, mute, compact_video, pixel_art;
+  bool observe, follow, mute, compact_video, pixel_art, multicast;
+  char multicast_interface[64];
   bool from_launch, in_launch, launch_settings, return_to_launch;
   bool cli_mute_override, cli_pixel_override;
   char launch_error[160];
@@ -320,6 +321,17 @@ static bool observe_frame(client *viewer, const vt_video *frame,
   if (viewer->sample_file) {
     printf(",\"image\":");
     json_string(viewer->sample_file);
+  }
+  if (viewer->multicast) {
+    vt_net_delivery_stats dstats = {0};
+    vt_net_delivery_stats_snapshot(viewer->endpoint, &dstats);
+    const char *mode = dstats.group_packets_received > 0 ? "native"
+                       : dstats.group_fallbacks > 0      ? "fallback"
+                                                         : "unicast";
+    printf(",\"delivery\":\"%s\",\"group_packets_received\":%" PRIu64
+           ",\"group_fallbacks\":%" PRIu64 ",\"active_group_flows\":%zu",
+           mode, dstats.group_packets_received, dstats.group_fallbacks,
+           dstats.active_group_flows);
   }
   puts("}");
   return true;
@@ -732,6 +744,12 @@ static bool start_invite_session(client *viewer, const vt_invite *invite) {
               .shared_secret_size = sizeof(authorization),
           },
   };
+  if (viewer->multicast) {
+    config.group_delivery.enabled = true;
+    if (viewer->multicast_interface[0]) {
+      config.group_delivery.interface_address = viewer->multicast_interface;
+    }
+  }
   bool ok = connect_qlinq(viewer, &config);
   explicit_bzero(authorization, sizeof(authorization));
   if (!ok) {
@@ -1752,29 +1770,36 @@ static void trace_presentation(const client *viewer,
     return;
   }
   vt_frame_worker_stats worker = vt_frame_worker_get_stats(viewer->decoder);
-  fprintf(viewer->trace,
-          "{\"event\":\"video_rx\",\"generation\":%" PRIu64
-          ",\"frame\":%" PRIu64 ",\"sequence\":%" PRIu64
-          ",\"arrival_ns\":%" PRIu64 ",\"decode_start_ns\":%" PRIu64
-          ",\"decode_end_ns\":%" PRIu64 ",\"present_ns\":%" PRIu64
-          ",\"payload_bytes\":%zu"
-          ",\"codec\":\"%s\",\"keyframe\":%s"
-          ",\"observer\":%s,\"video_received\":%" PRIu64
-          ",\"video_sequence_missing\":%" PRIu64
-          ",\"decoder_input_replaced\":%" PRIu64
-          ",\"decoder_output_replaced\":%" PRIu64 ",\"audio_blocks\":%" PRIu64
-          ",\"audio_missing_samples\":%" PRIu64
-          ",\"audio_queue_clears\":%" PRIu64 "}\n",
-          viewer->state.generation, timing->frame, timing->sequence,
-          timing->arrival_ns, timing->decode_start_ns, timing->decode_end_ns,
-          vt_ipc_now(), timing->payload_bytes,
-          timing->codec_mode == VT_VIDEO_ZMBV  ? "zmbv"
-          : timing->codec_mode != VT_VIDEO_RAW ? "h264"
-                                               : "rgb565",
-          timing->keyframe ? "true" : "false",
-          viewer->observe ? "true" : "false", viewer->video_received,
-          viewer->video_missing, worker.input_replaced, worker.output_replaced,
-          viewer->blocks, viewer->audio_missing_samples, viewer->audio_clears);
+  vt_net_delivery_stats dstats = {0};
+  vt_net_delivery_stats_snapshot(viewer->endpoint, &dstats);
+  fprintf(
+      viewer->trace,
+      "{\"event\":\"video_rx\",\"generation\":%" PRIu64 ",\"frame\":%" PRIu64
+      ",\"sequence\":%" PRIu64 ",\"arrival_ns\":%" PRIu64
+      ",\"decode_start_ns\":%" PRIu64 ",\"decode_end_ns\":%" PRIu64
+      ",\"present_ns\":%" PRIu64 ",\"payload_bytes\":%zu"
+      ",\"codec\":\"%s\",\"keyframe\":%s"
+      ",\"observer\":%s,\"video_received\":%" PRIu64
+      ",\"video_sequence_missing\":%" PRIu64
+      ",\"decoder_input_replaced\":%" PRIu64
+      ",\"decoder_output_replaced\":%" PRIu64 ",\"audio_blocks\":%" PRIu64
+      ",\"audio_missing_samples\":%" PRIu64 ",\"audio_queue_clears\":%" PRIu64
+      ",\"qlinq_group_packets_received\":%" PRIu64
+      ",\"qlinq_group_fallbacks\":%" PRIu64 ",\"qlinq_active_group_flows\":%zu"
+      ",\"qlinq_fec_objects_decoded\":%" PRIu64
+      ",\"qlinq_fec_objects_lost\":%" PRIu64 "}\n",
+      viewer->state.generation, timing->frame, timing->sequence,
+      timing->arrival_ns, timing->decode_start_ns, timing->decode_end_ns,
+      vt_ipc_now(), timing->payload_bytes,
+      timing->codec_mode == VT_VIDEO_ZMBV  ? "zmbv"
+      : timing->codec_mode != VT_VIDEO_RAW ? "h264"
+                                           : "rgb565",
+      timing->keyframe ? "true" : "false", viewer->observe ? "true" : "false",
+      viewer->video_received, viewer->video_missing, worker.input_replaced,
+      worker.output_replaced, viewer->blocks, viewer->audio_missing_samples,
+      viewer->audio_clears, dstats.group_packets_received,
+      dstats.group_fallbacks, dstats.active_group_flows,
+      dstats.fec_objects_decoded, dstats.fec_objects_lost);
 }
 
 static bool present_decoded_video(client *viewer) {
@@ -2648,6 +2673,18 @@ static bool paint_overlay(client *viewer) {
                               uses_opus(viewer) ? "Opus" : "PCM");
     SDL_RenderDebugTextFormat(r, 54, 228, "Audio clears  %" PRIu64,
                               viewer->audio_clears);
+    vt_net_delivery_stats dstats = {0};
+    vt_net_delivery_stats_snapshot(viewer->endpoint, &dstats);
+    const char *delivery = !viewer->multicast                  ? "Unicast"
+                           : dstats.group_packets_received > 0 ? "Native SSM"
+                           : dstats.group_fallbacks > 0 ? "Fallback (unicast)"
+                                                        : "Multicast pending";
+    SDL_RenderDebugTextFormat(r, 54, 246, "Delivery      %s", delivery);
+    if (viewer->multicast) {
+      SDL_RenderDebugTextFormat(
+          r, 54, 264, "Group rx/fb   %" PRIu64 " / %" PRIu64,
+          dstats.group_packets_received, dstats.group_fallbacks);
+    }
     SDL_SetRenderDrawColor(r, 160, 170, 185, 255);
     SDL_RenderDebugText(r, 50, 290, "Esc / B to return");
   }
@@ -3046,6 +3083,22 @@ int main(int argc, char **argv) {
   uint32_t seat = invite.seat_hint;
   bool mute = false, observe = false, follow = false, pixel_art = false;
   bool cli_mute = false, cli_pixel = false;
+  const char *multicast_env = getenv("VULTITAP_MULTICAST");
+  const char *multicast_iface = getenv("VULTITAP_MULTICAST_INTERFACE");
+  bool multicast = false;
+  if (multicast_env && *multicast_env) {
+    if (!strcmp(multicast_env, "1")) {
+      multicast = true;
+    } else if (strcmp(multicast_env, "0") != 0) {
+      fputs("VULTITAP_MULTICAST must be 0 or 1.\n", stderr);
+      goto usage;
+    }
+  }
+  if (multicast_iface && *multicast_iface) {
+    multicast = true;
+  } else {
+    multicast_iface = NULL;
+  }
   unsigned long sample_hz = 0;
   const char *sample_file = NULL;
   const char *cli_name = NULL;
@@ -3054,6 +3107,11 @@ int main(int argc, char **argv) {
       observe = true;
     } else if (!strcmp(argv[i], "--follow")) {
       follow = true;
+    } else if (!strcmp(argv[i], "--multicast")) {
+      multicast = true;
+    } else if (!strcmp(argv[i], "--multicast-interface") && i + 1 < argc) {
+      multicast = true;
+      multicast_iface = argv[++i];
     } else if (!strcmp(argv[i], "--pixel-art")) {
       pixel_art = cli_pixel = true;
     } else if (!strcmp(argv[i], "--sample-file") && i + 1 < argc) {
@@ -3085,6 +3143,21 @@ int main(int argc, char **argv) {
   if ((observe && (!invited || seat || pixel_art)) ||
       (!observe && (sample_file || sample_hz))) {
     goto usage;
+  }
+  if (multicast_iface && !vt_net_valid_ip_address(multicast_iface)) {
+    fprintf(stderr, "Invalid multicast interface address: %s\n",
+            multicast_iface);
+    goto usage;
+  }
+  if (multicast) {
+    config.group_delivery.enabled = true;
+    if (multicast_iface) {
+      config.group_delivery.interface_address = multicast_iface;
+    } else if (bind_address && *bind_address &&
+               strcmp(bind_address, "0.0.0.0") != 0 &&
+               strcmp(bind_address, "::") != 0) {
+      config.group_delivery.interface_address = bind_address;
+    }
   }
   if (pixel_art && (!SDL_VERSION_ATLEAST(3, 4, 0) ||
                     SDL_GetVersion() < SDL_VERSIONNUM(3, 4, 0))) {
@@ -3120,6 +3193,16 @@ int main(int argc, char **argv) {
   viewer->mute = mute;
   viewer->follow = follow;
   viewer->pixel_art = pixel_art;
+  viewer->multicast = multicast;
+  if (multicast_iface) {
+    snprintf(viewer->multicast_interface, sizeof(viewer->multicast_interface),
+             "%s", multicast_iface);
+  } else if (multicast && bind_address && *bind_address &&
+             strcmp(bind_address, "0.0.0.0") != 0 &&
+             strcmp(bind_address, "::") != 0) {
+    snprintf(viewer->multicast_interface, sizeof(viewer->multicast_interface),
+             "%s", bind_address);
+  }
   viewer->cli_mute_override = cli_mute;
   viewer->cli_pixel_override = cli_pixel;
   viewer->from_launch = launch_screen;
@@ -3206,13 +3289,13 @@ usage:
   explicit_bzero(&invite, sizeof(invite));
   fprintf(stderr,
           "usage: %s [VT1-... | <file.vti> | --invite-file <path>] [--name "
-          "<nick>] [--seat 1|2] [--mute] [--follow] [--pixel-art] [--frames "
-          "N]\n"
-          "observer: use a watch invite with --observe [--sample-hz N] "
-          "[--sample-file PATH]\n"
+          "<nick>] [--seat 1|2] [--mute] [--follow] [--multicast] "
+          "[--multicast-interface <ip>] [--pixel-art] [--frames N]\n"
+          "observer: use a watch invite with --observe [--multicast] "
+          "[--multicast-interface <ip>] [--sample-hz N] [--sample-file PATH]\n"
           "legacy: set VULTITAP_SESSION_SECRET and run %s <IPv4 host> <port> "
-          "<cert> <key>"
-          " <trust> [--name <nick>] [--seat 1|2] [--mute] [--pixel-art] "
+          "<cert> <key> <trust> [--name <nick>] [--seat 1|2] [--mute] "
+          "[--multicast] [--multicast-interface <ip>] [--pixel-art] "
           "[--frames N]\n",
           argv[0], argv[0]);
   return EXIT_FAILURE;

@@ -263,6 +263,29 @@ static bool run_command(runtime *host, char *line) {
              !strtok(NULL, space)) {
     select_app(session, argument);
 #ifdef VT_WITH_QLINQ
+  } else if (host->network && strcmp(command, "stats") == 0 && !argument) {
+    vt_net_delivery_stats stats;
+    if (vt_net_host_get_delivery_stats(host->network, &stats)) {
+      printf("{\"multicast\":%s,\"group\":\"%s\",\"port\":%u,\"interface\":"
+             "\"%s\",\"group_packets_sent\":%" PRIu64
+             ",\"group_native_packets_sent\":%" PRIu64
+             ",\"group_fallbacks\":%" PRIu64 ",\"group_rekeys\":%" PRIu64
+             ",\"active_group_flows\":%zu,\"active_group_members\":%zu"
+             ",\"active_connections\":%zu,\"udp_packets_sent\":%" PRIu64
+             ",\"udp_bytes_sent\":%" PRIu64
+             ",\"proactive_source_bytes_sent\":%" PRIu64
+             ",\"proactive_parity_bytes_sent\":%" PRIu64
+             ",\"publish_expired_before_wire\":%" PRIu64 "}\n",
+             stats.multicast_enabled ? "true" : "false", stats.group_address,
+             (unsigned)stats.group_port, stats.interface_address,
+             stats.group_packets_sent, stats.group_native_packets_sent,
+             stats.group_fallbacks, stats.group_rekeys,
+             stats.active_group_flows, stats.active_group_members,
+             stats.active_connections, stats.udp_packets_sent,
+             stats.udp_bytes_sent, stats.proactive_source_bytes_sent,
+             stats.proactive_parity_bytes_sent,
+             stats.publish_expired_before_wire);
+    }
   } else if (host->network && strcmp(command, "video-fps") == 0 && argument &&
              !strtok(NULL, space)) {
     set_video_fps(host->network, argument);
@@ -352,7 +375,7 @@ static bool run_command(runtime *host, char *line) {
 #ifdef VT_WITH_QLINQ
     if (host->invites.profile.port) {
       fputs("commands: list, select <id>, save-state <path>, load-state "
-            "<path>, video-fps <0-120>, "
+            "<path>, video-fps <0-120>, stats, "
             "release-seat <seat>, nickname <id> <name>, invites, invite "
             "watch|player <app-or-> <file> [seat], "
             "revoke-invite <file>, revoke-invite-id <id>, members, "
@@ -362,7 +385,7 @@ static bool run_command(runtime *host, char *line) {
     }
     if (host->network) {
       fputs("commands: list, select <id>, save-state <path>, load-state "
-            "<path>, video-fps <0-120>, "
+            "<path>, video-fps <0-120>, stats, "
             "release-seat <seat>, nickname <id> <name>, stop\n",
             stderr);
       return true;
@@ -622,6 +645,19 @@ int main(int argc, char *argv[]) {
 #ifdef VT_WITH_QLINQ
   bool no_tui = false;
   const char *display_address = NULL;
+  const char *multicast_group = getenv("VULTITAP_MULTICAST_GROUP");
+  const char *multicast_port_env = getenv("VULTITAP_MULTICAST_PORT");
+  const char *multicast_iface = getenv("VULTITAP_MULTICAST_INTERFACE");
+  if (multicast_group && !*multicast_group) {
+    multicast_group = NULL;
+  }
+  if (multicast_port_env && !*multicast_port_env) {
+    multicast_port_env = NULL;
+  }
+  if (multicast_iface && !*multicast_iface) {
+    multicast_iface = NULL;
+  }
+  const char *multicast_port_str = multicast_port_env;
   if (invite_mode) {
     display_address = host.invites.profile.address;
   } else if (config.port) {
@@ -644,6 +680,18 @@ int main(int argc, char *argv[]) {
       } else if (strcmp(argv[argument], "--no-tui") == 0 && !no_tui) {
         no_tui = true;
         argument++;
+      } else if (strcmp(argv[argument], "--multicast-group") == 0 &&
+                 argument + 1 < argc) {
+        multicast_group = argv[argument + 1];
+        argument += 2;
+      } else if (strcmp(argv[argument], "--multicast-port") == 0 &&
+                 argument + 1 < argc) {
+        multicast_port_str = argv[argument + 1];
+        argument += 2;
+      } else if (strcmp(argv[argument], "--multicast-interface") == 0 &&
+                 argument + 1 < argc) {
+        multicast_iface = argv[argument + 1];
+        argument += 2;
 #endif
       } else {
         break;
@@ -653,13 +701,62 @@ int main(int argc, char *argv[]) {
   if (help || argument != argc) {
 #ifdef VT_WITH_QLINQ
     fputs("usage: vultitap-host-qlinq [--listen|--listen-invites <port> <cert> "
-          "<key> <trust>] [--no-tui] [--select <id>]\n",
+          "<key> <trust>] [--multicast-group <ip>] [--multicast-port <port>] "
+          "[--multicast-interface <ip>] [--no-tui] [--select <id>]\n",
           help ? stdout : stderr);
 #else
     fputs("usage: vultitap-host [--select <id>]\n", help ? stdout : stderr);
 #endif
     return help ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+#ifdef VT_WITH_QLINQ
+  if (multicast_group) {
+    if (!config.port) {
+      fputs("--multicast-group requires --listen or --listen-invites\n",
+            stderr);
+      return EXIT_FAILURE;
+    }
+    if (!vt_net_valid_multicast_address(multicast_group)) {
+      fprintf(stderr, "invalid multicast group address: %s\n", multicast_group);
+      return EXIT_FAILURE;
+    }
+    unsigned long mport = 0;
+    if (multicast_port_str) {
+      char *mend;
+      mport = strtoul(multicast_port_str, &mend, 10);
+      if (mend == multicast_port_str || *mend || !mport || mport > UINT16_MAX) {
+        fprintf(stderr, "invalid multicast port: %s\n", multicast_port_str);
+        return EXIT_FAILURE;
+      }
+    } else if (config.port < UINT16_MAX) {
+      mport = (unsigned long)config.port + 1;
+    } else {
+      fputs("specify --multicast-port when listener port is 65535\n", stderr);
+      return EXIT_FAILURE;
+    }
+    if (mport == config.port) {
+      fputs("multicast port must differ from the listener port\n", stderr);
+      return EXIT_FAILURE;
+    }
+    const char *miface =
+        multicast_iface ? multicast_iface : config.bind_addresses[0];
+    if (!vt_net_valid_ip_address(miface)) {
+      fprintf(stderr, "invalid multicast interface address: %s\n", miface);
+      return EXIT_FAILURE;
+    }
+    config.group_delivery = (qlinq_group_delivery_config_t){
+        .enabled = true,
+        .group_address = multicast_group,
+        .port = (uint16_t)mport,
+        .interface_address = miface,
+    };
+  } else if (multicast_port_str || multicast_iface) {
+    fputs("--multicast-port and --multicast-interface require "
+          "--multicast-group\n",
+          stderr);
+    return EXIT_FAILURE;
+  }
+#endif
   if (!install_signals()) {
     perror("sigaction");
     return EXIT_FAILURE;

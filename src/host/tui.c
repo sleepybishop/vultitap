@@ -809,6 +809,20 @@ static void draw_main(const vt_host_tui *tui, screen_buf *sb, uint64_t now_ns) {
               "%.2f Mbps\r\n",
               info.codec, info.video_fps, info.bitrate_mbps);
   }
+  if (info.delivery.multicast_enabled) {
+    sb_printf(sb,
+              " \033[2mDelivery\033[0m        SSM %s:%u \xc2\xb7 %zu native "
+              "members \xc2\xb7 %" PRIu64 " pkts",
+              info.delivery.group_address, (unsigned)info.delivery.group_port,
+              info.delivery.active_group_members,
+              info.delivery.group_native_packets_sent);
+    if (info.delivery.group_fallbacks || info.delivery.group_rekeys) {
+      sb_printf(sb,
+                " \033[2m(%" PRIu64 " fallbacks, %" PRIu64 " rekeys)\033[0m",
+                info.delivery.group_fallbacks, info.delivery.group_rekeys);
+    }
+    sb_append(sb, "\r\n");
+  }
 
   sb_append(sb, "\r\n \033[1mPARTICIPANTS\033[0m\r\n");
   sb_rule(sb, width);
