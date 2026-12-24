@@ -1,0 +1,57 @@
+name: ci
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:latest
+    steps:
+      - name: Install build and test dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            gcc make git pkgconf-pkg-config curl python3 openssl openssl-devel \
+            libzstd-devel SDL3-devel opus-devel \
+            libavcodec-free-devel libavutil-free-devel \
+            libswscale-free-devel libswresample-free-devel \
+            libasan libubsan clang-tools-extra
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Check formatting
+        run: |
+          make indent
+          git diff --exit-code src/ t/
+
+      - name: Build qlinq
+        run: make -C deps/qlinq WITH_FLEXICAST=1 CODEC_TARGET=portable libqlinq.a
+
+      - name: Fetch libretro header
+        run: |
+          mkdir -p /tmp/libretro-include
+          curl -fsSL https://raw.githubusercontent.com/libretro/libretro-common/master/include/libretro.h \
+            -o /tmp/libretro-include/libretro.h
+
+      - name: Build all targets including SNES and SDL3 client
+        run: |
+          make all qlinq client LIBRETRO_INCLUDE=/tmp/libretro-include
+
+      - name: Run standard test suites
+        run: |
+          make check
+          make check-qlinq
+          make check-client
+          make check-invite
+          make check-multicast
+
+      - name: Run sanitizer test suites
+        run: |
+          make SANITIZE=1 BUILD_DIR=build-san check check-qlinq check-multicast
+          rm -rf build-san

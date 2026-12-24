@@ -139,7 +139,7 @@ enum { VIDEO_RECORD_MAX = VT_IPC_HEADER + VT_NET_VIDEO_PAYLOAD_MAX };
 typedef struct {
   uint64_t generation, queued_ns, capture_floor;
   bool raw, compact, predictive;
-  unsigned fps;
+  unsigned fps, bitrate_kbps;
   vt_video video;
   uint16_t pixels[VT_VIDEO_PIXELS];
 } video_job;
@@ -2102,7 +2102,7 @@ static bool encode_predictive(vt_net_host *host, const video_job *job,
                atomic_exchange(&host->force_key, false);
   size_t length = vt_predictive_encode(
       &host->predictive_encoder, host->codec_mode, video, job->fps,
-      host->h264_bitrate_kbps, force, frame->predictive + metadata + 1,
+      job->bitrate_kbps, force, frame->predictive + metadata + 1,
       sizeof(frame->predictive) - metadata - 1, &key);
   if (!length) {
     if (force) {
@@ -2299,13 +2299,13 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
   job->raw = raw;
   job->compact = compact;
   job->predictive = predictive;
-  job->fps = vt_session_status(host->session).manifest->ticks_per_second;
-  if (!job->fps) {
-    job->fps = 60;
-  }
+  const vt_manifest *manifest = vt_session_status(host->session).manifest;
+  job->fps =
+      manifest && manifest->ticks_per_second ? manifest->ticks_per_second : 60;
   if (host->video_fps && host->video_fps < job->fps) {
     job->fps = host->video_fps;
   }
+  job->bitrate_kbps = host->h264_bitrate_kbps;
   job->video = *video;
   memcpy(job->pixels, video->pixels, video->pitch_bytes * video->height);
   job->video.pixels = job->pixels;
