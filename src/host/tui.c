@@ -875,10 +875,10 @@ static void draw_main(const vt_host_tui *tui, screen_buf *sb, uint64_t now_ns) {
             tui->config.invite_mode ? "VT1 invites" : "shared secret");
   if (info.video_fps_cap) {
     sb_printf(sb,
-              " \033[2mStreaming\033[0m       %s \xc2\xb7 %.0f FPS (cap %u) "
+              " \033[2mStreaming\033[0m       %s \xc2\xb7 %.0f FPS (cap %u%s) "
               "\xc2\xb7 %.2f Mbps\r\n",
               info.codec, info.video_fps, info.video_fps_cap,
-              info.bitrate_mbps);
+              info.adapt_level ? ", adapted" : "", info.bitrate_mbps);
   } else {
     sb_printf(sb,
               " \033[2mStreaming\033[0m       %s \xc2\xb7 %.0f FPS \xc2\xb7 "
@@ -906,21 +906,38 @@ static void draw_main(const vt_host_tui *tui, screen_buf *sb, uint64_t now_ns) {
     sb_append(sb, "   \033[2mNo participants yet. Press [I] to create an "
                   "invitation.\033[0m\r\n");
   } else {
+    if (width >= 70) {
+      sb_append(sb, "   \033[2mRole        Name          RTT    FPS  Frz  "
+                    "Audio  Quality\033[0m\r\n");
+    }
     for (size_t i = 0; i < info.roster.count; i++) {
       const vt_net_participant *p = &info.roster.entries[i];
-      char role[16], name[VT_INVITE_NICK_SIZE], rtt[16];
+      char role[16], name[VT_INVITE_NICK_SIZE], rtt[16], fps[12], frz[12];
       format_role(p, role);
       format_name(p, name);
       if (p->rtt_ms >= 0) {
         snprintf(rtt, sizeof(rtt), "%" PRId32 "ms", p->rtt_ms);
       } else {
-        strcpy(rtt, "\xe2\x80\x94");
+        strcpy(rtt, "-");
       }
-      const char *status = !p->online ? "\033[2mOffline  \033[0m"
-                           : p->seat  ? "\033[32m\xe2\x97\x8f Playing\033[0m"
-                                      : "\033[36mWatching \033[0m";
-      sb_printf(sb, "   %-12s  %-16.16s  %s   %6s\r\n", role, name, status,
-                rtt);
+      if (width >= 70 && p->online && p->has_quality) {
+        snprintf(fps, sizeof(fps), "%3.0f", (double)p->fps_tenths / 10.0);
+        snprintf(frz, sizeof(frz), "%3u", (unsigned)p->freeze_count);
+        const char *audio =
+            p->audio_gaps ? "\033[33mGaps \033[0m" : "\033[32mOK   \033[0m";
+        const char *q = vt_net_quality_label(p);
+        const char *qcolor = !strcmp(q, "Poor")   ? "\033[31m"
+                             : !strcmp(q, "Fair") ? "\033[33m"
+                                                  : "\033[32m";
+        sb_printf(sb, "   %-10s  %-12.12s %5s  %4s  %3s  %s  %s%-9s\033[0m\r\n",
+                  role, name, rtt, fps, frz, audio, qcolor, q);
+      } else {
+        const char *status = !p->online ? "\033[2mOffline  \033[0m"
+                             : p->seat  ? "\033[32m\xe2\x97\x8f Playing\033[0m"
+                                        : "\033[36mWatching \033[0m";
+        sb_printf(sb, "   %-12s  %-16.16s  %s   %6s\r\n", role, name, status,
+                  rtt);
+      }
     }
   }
 

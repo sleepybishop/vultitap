@@ -301,30 +301,53 @@ static bool run_command(runtime *host, char *line) {
     select_app(session, argument);
 #ifdef VT_WITH_QLINQ
   } else if (host->network && strcmp(command, "stats") == 0 && !argument) {
-    vt_net_delivery_stats stats;
-    if (vt_net_host_get_delivery_stats(host->network, &stats)) {
-      printf("{\"multicast\":%s,\"group\":",
-             stats.multicast_enabled ? "true" : "false");
-      print_json_string(stats.group_address);
-      printf(",\"port\":%u,\"interface\":", (unsigned)stats.group_port);
-      print_json_string(stats.interface_address);
-      printf(",\"group_packets_sent\":%" PRIu64
-             ",\"group_native_packets_sent\":%" PRIu64
-             ",\"group_fallbacks\":%" PRIu64 ",\"group_rekeys\":%" PRIu64
-             ",\"active_group_flows\":%zu,\"active_group_members\":%zu"
-             ",\"active_connections\":%zu,\"udp_packets_sent\":%" PRIu64
-             ",\"udp_bytes_sent\":%" PRIu64
-             ",\"proactive_source_bytes_sent\":%" PRIu64
-             ",\"proactive_parity_bytes_sent\":%" PRIu64
-             ",\"publish_expired_before_wire\":%" PRIu64 "}\n",
-             stats.group_packets_sent, stats.group_native_packets_sent,
-             stats.group_fallbacks, stats.group_rekeys,
-             stats.active_group_flows, stats.active_group_members,
-             stats.active_connections, stats.udp_packets_sent,
-             stats.udp_bytes_sent, stats.proactive_source_bytes_sent,
-             stats.proactive_parity_bytes_sent,
-             stats.publish_expired_before_wire);
+    vt_net_host_info info;
+    vt_net_host_get_info(host->network, &info);
+    const vt_net_delivery_stats *stats = &info.delivery;
+    printf("{\"multicast\":%s,\"group\":",
+           stats->multicast_enabled ? "true" : "false");
+    print_json_string(stats->group_address);
+    printf(",\"port\":%u,\"interface\":", (unsigned)stats->group_port);
+    print_json_string(stats->interface_address);
+    printf(",\"group_packets_sent\":%" PRIu64
+           ",\"group_native_packets_sent\":%" PRIu64
+           ",\"group_fallbacks\":%" PRIu64 ",\"group_rekeys\":%" PRIu64
+           ",\"active_group_flows\":%zu,\"active_group_members\":%zu"
+           ",\"active_connections\":%zu,\"udp_packets_sent\":%" PRIu64
+           ",\"udp_bytes_sent\":%" PRIu64
+           ",\"proactive_source_bytes_sent\":%" PRIu64
+           ",\"proactive_parity_bytes_sent\":%" PRIu64
+           ",\"publish_expired_before_wire\":%" PRIu64
+           ",\"adapt_enabled\":%s,\"adapt_level\":%u"
+           ",\"adapt_step_downs\":%" PRIu64 ",\"adapt_recoveries\":%" PRIu64
+           ",\"video_fps_cap\":%u}\n",
+           stats->group_packets_sent, stats->group_native_packets_sent,
+           stats->group_fallbacks, stats->group_rekeys,
+           stats->active_group_flows, stats->active_group_members,
+           stats->active_connections, stats->udp_packets_sent,
+           stats->udp_bytes_sent, stats->proactive_source_bytes_sent,
+           stats->proactive_parity_bytes_sent,
+           stats->publish_expired_before_wire,
+           info.adapt_enabled ? "true" : "false", info.adapt_level,
+           info.adapt_step_downs, info.adapt_recoveries, info.video_fps_cap);
+  } else if (host->network && strcmp(command, "participants") == 0 &&
+             !argument) {
+    vt_net_host_info info;
+    vt_net_host_get_info(host->network, &info);
+    for (size_t i = 0; i < info.roster.count; i++) {
+      const vt_net_participant *p = &info.roster.entries[i];
+      printf("{\"member_id\":%" PRIu32 ",\"online\":%s,\"seat\":%u,\"name\":",
+             p->member_id, p->online ? "true" : "false", (unsigned)p->seat);
+      print_json_string(p->nickname);
+      printf(",\"rtt_ms\":%" PRId32 ",\"has_quality\":%s,\"fps\":%.1f"
+             ",\"max_freeze_ms\":%u,\"freezes\":%u,\"audio_gaps\":%u"
+             ",\"video_dropped\":%u,\"quality\":\"%s\"}\n",
+             p->rtt_ms, p->has_quality ? "true" : "false",
+             (double)p->fps_tenths / 10.0, (unsigned)p->max_freeze_ms,
+             (unsigned)p->freeze_count, (unsigned)p->audio_gaps,
+             (unsigned)p->video_dropped, vt_net_quality_label(p));
     }
+    puts("end participants");
   } else if (host->network && strcmp(command, "video-fps") == 0 && argument &&
              !strtok(NULL, space)) {
     set_video_fps(host->network, argument);
@@ -414,7 +437,7 @@ static bool run_command(runtime *host, char *line) {
 #ifdef VT_WITH_QLINQ
     if (host->invites.profile.port) {
       fputs("commands: list, select <id>, save-state <path>, load-state "
-            "<path>, video-fps <0-120>, stats, "
+            "<path>, video-fps <0-120>, stats, participants, "
             "release-seat <seat>, nickname <id> <name>, invites, invite "
             "watch|player <app-or-> <file> [seat], "
             "revoke-invite <file>, revoke-invite-id <id>, members, "
@@ -424,7 +447,7 @@ static bool run_command(runtime *host, char *line) {
     }
     if (host->network) {
       fputs("commands: list, select <id>, save-state <path>, load-state "
-            "<path>, video-fps <0-120>, stats, "
+            "<path>, video-fps <0-120>, stats, participants, "
             "release-seat <seat>, nickname <id> <name>, stop\n",
             stderr);
       return true;

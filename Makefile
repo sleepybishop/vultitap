@@ -73,21 +73,37 @@ endif
 
 QLINQ_LOOPBACK = $(BUILD_DIR)/qlinq-loopback
 CLIENT_UI_TEST = $(BUILD_DIR)/client-ui-test
-CLIENT_SOURCES = src/client/prefs.c src/client/ui_state.c
-CLIENT_HEADERS = src/client/pad_latch.h src/client/prefs.h src/client/ui_state.h
+CLIENT_RUNTIME_TEST = $(BUILD_DIR)/client-runtime-test
+NETWORK_BENCH = $(BUILD_DIR)/network-bench
+CLIENT_UI_SOURCES = src/client/prefs.c src/client/ui_state.c
+CLIENT_UI_HEADERS = src/client/pad_latch.h src/client/prefs.h src/client/ui_state.h
+CLIENT_RUNTIME_SOURCES = src/client/runtime.c src/client/ui_state.c
+CLIENT_RUNTIME_HEADERS = src/client/runtime.h src/client/pad_latch.h src/client/ui_state.h
+CLIENT_SOURCES = src/client/runtime.c $(CLIENT_UI_SOURCES)
+CLIENT_HEADERS = src/client/runtime.h $(CLIENT_UI_HEADERS)
 QLINQ_HOST = $(BUILD_DIR)/vultitap-host-qlinq
 QLINQ_SOURCES = src/fabric/qlinq_session.c src/fabric/invite.c src/fabric/frame_worker.c src/media/codecs.c
 QLINQ_HEADERS = src/fabric/qlinq_session.h src/fabric/invite.h src/fabric/frame_worker.h src/media/codecs.h $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/repair_policy.h $(QLINQ_DIR)/src/common/qlinq_scheduler.h
 
-.PHONY: qlinq check-qlinq
+.PHONY: qlinq check-qlinq check-network
 qlinq: $(QLINQ_HOST) $(QLINQ_LOOPBACK) $(PATTERN_HELPER)
 
-check-qlinq: qlinq $(IPC_TEST) $(CLIENT_UI_TEST) $(PATTERN_HELPER)
+check-qlinq: qlinq $(IPC_TEST) $(CLIENT_UI_TEST) $(CLIENT_RUNTIME_TEST) $(PATTERN_HELPER)
 	$(CLIENT_UI_TEST)
+	sh t/client_runtime_test.sh $(CLIENT_RUNTIME_TEST)
 	sh t/qlinq_loopback.sh $(QLINQ_LOOPBACK) $(IPC_TEST)
 
-$(CLIENT_UI_TEST): t/client_ui_test.c $(CLIENT_SOURCES) $(CLIENT_HEADERS) $(QLINQ_HEADERS) $(SESSION_HEADERS) | $(BUILD_DIR)
+check-network: $(NETWORK_BENCH)
+	sh t/network_bench.sh $(NETWORK_BENCH)
+
+$(CLIENT_UI_TEST): t/client_ui_test.c $(CLIENT_UI_SOURCES) $(CLIENT_UI_HEADERS) $(QLINQ_HEADERS) $(SESSION_HEADERS) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+$(CLIENT_RUNTIME_TEST): t/client_runtime_test.c $(CLIENT_RUNTIME_SOURCES) $(CLIENT_RUNTIME_HEADERS) $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+
+$(NETWORK_BENCH): t/network_bench.c $(CLIENT_RUNTIME_SOURCES) $(CLIENT_RUNTIME_HEADERS) $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(QLINQ_HOST): src/host/main.c src/host/tui.c src/host/tui.h $(SNES_SOURCES) $(SNES_HEADERS) $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)
 	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) -DVT_WITH_QLINQ $(SNES_CPPFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)

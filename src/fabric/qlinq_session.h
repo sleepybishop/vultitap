@@ -28,8 +28,28 @@ enum {
   VT_NET_REQUEST_SIZE = 40,
   VT_NET_INPUT_SIZE = 56,
   VT_NET_DECISION_SIZE = 44,
-  VT_NET_WELCOME_SIZE = 17
+  VT_NET_WELCOME_SIZE = 17,
+  VT_NET_REPORT_SIZE = 32
 };
+
+typedef enum {
+  VT_NET_DELIVERY_UNICAST = 0,
+  VT_NET_DELIVERY_NATIVE_SSM = 1,
+  VT_NET_DELIVERY_FALLBACK = 2
+} vt_net_delivery_mode;
+
+typedef struct {
+  uint64_t participant;
+  uint16_t fps_tenths;
+  uint16_t max_freeze_ms;
+  uint16_t freeze_count;
+  uint16_t audio_gaps;
+  uint16_t input_latency_ms;
+  uint16_t rtt_ms;
+  uint16_t video_dropped;
+  uint16_t decode_backlog;
+  uint8_t delivery_mode;
+} vt_net_quality_report;
 
 typedef struct {
   uint64_t participant;
@@ -47,6 +67,15 @@ typedef struct {
   uint8_t seat;
   bool online, player, observer;
   int32_t rtt_ms;
+  bool has_quality;
+  uint16_t fps_tenths;
+  uint16_t max_freeze_ms;
+  uint16_t freeze_count;
+  uint16_t audio_gaps;
+  uint16_t input_latency_ms;
+  uint16_t video_dropped;
+  uint16_t decode_backlog;
+  uint8_t delivery_mode;
   char nickname[VT_INVITE_NICK_SIZE];
 } vt_net_participant;
 
@@ -82,6 +111,10 @@ typedef struct {
   char codec[16];
   unsigned video_fps_cap;
   double video_fps, bitrate_mbps;
+  bool adapt_enabled;
+  unsigned adapt_level;
+  uint64_t adapt_step_downs;
+  uint64_t adapt_recoveries;
   size_t online_count;
   vt_net_roster roster;
   vt_net_delivery_stats delivery;
@@ -147,8 +180,10 @@ int vt_net_host_publish(vt_net_host *);
 /* the caller owns the optional JSONL trace file */
 void vt_net_host_set_trace(vt_net_host *, FILE *);
 void vt_net_host_set_video_fps(vt_net_host *, unsigned fps);
+void vt_net_host_set_adapt(vt_net_host *, bool enabled);
 void vt_net_host_checkpoint_loaded(vt_net_host *, uint64_t floor_ns);
 bool vt_net_host_video_pending(vt_net_host *);
+const char *vt_net_quality_label(const vt_net_participant *);
 
 void vt_net_encode_request(uint8_t[VT_NET_REQUEST_SIZE],
                            const vt_net_request *);
@@ -163,6 +198,8 @@ vt_net_send_desktop_state(qlinq_stream_t *, const vt_grant *, uint64_t sequence,
 qlinq_send_result_t vt_net_send_hello(qlinq_stream_t *, uint64_t sequence,
                                       uint64_t participant, bool observer,
                                       const char *nickname);
+qlinq_send_result_t vt_net_send_report(qlinq_stream_t *, uint64_t sequence,
+                                       const vt_net_quality_report *);
 bool vt_net_decode_decision(const qlinq_record_t *, vt_net_decision *);
 bool vt_net_decode_welcome(const qlinq_record_t *, vt_net_welcome *);
 bool vt_net_decode_roster(const qlinq_record_t *, vt_net_roster *);

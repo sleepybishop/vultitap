@@ -26,6 +26,7 @@ enum {
   ROSTER = 13,
   WELCOME = 14,
   PROTECTED_AUDIO = 15,
+  REPORT = 16,
   DESKTOP_SIZE = 32 + VT_NET_KEY_BYTES + 2,
   VIDEO_ZSTD_KIND = 0x8001,
   STATE_PREFIX = 21 + 8 * VT_MAX_ENDPOINTS,
@@ -116,9 +117,12 @@ typedef struct {
   bool welcome_pending;
   bool observer;
   bool client_nick_set;
+  bool has_quality;
   uint64_t last_hello_ns;
   uint64_t last_dup_request_ns;
   uint64_t last_key_request_ns;
+  uint64_t quality_at_ns;
+  vt_net_quality_report quality;
   char nickname[VT_INVITE_NICK_SIZE];
   vt_net_decision decision;
 } participant;
@@ -164,9 +168,19 @@ struct vt_net_host {
       predictive_output_replaced, last_predictive_key;
   uint64_t opus_generation, opus_sequence, last_key_request;
   uint64_t capture_floor, predictive_capture_floor;
-  unsigned predictive_fps, video_fps, h264_bitrate_kbps;
+  unsigned predictive_fps, video_fps, base_video_fps, h264_bitrate_kbps,
+      base_h264_bitrate_kbps;
   bool codec_pending;
+  bool protected_audio_pending;
   bool loss_tolerant;
+  bool audio_fec;
+  bool adapt_enabled;
+  unsigned adapt_level;
+  unsigned adapt_bad_streak;
+  unsigned adapt_good_streak;
+  uint64_t adapt_eval_at_ns;
+  uint64_t adapt_step_downs;
+  uint64_t adapt_recoveries;
   bool multicast_enabled;
   char multicast_group[64];
   uint16_t multicast_port;
@@ -256,20 +270,70 @@ static vt_net_host *open_host(qlinq_context_t *context,
       return NULL;
     }
   }
-#ifdef VT_WITH_CODECS
-  if (host->loss_tolerant && codecs) {
-    fputs("VULTITAP_LOSS_TOLERANT=1 requires Zstd video (VULTITAP_CODECS=0).\n",
+  bool audio_fec = host->loss_tolerant;
+  const char *audio_fec_env = getenv("VULTITAP_AUDIO_FEC");
+  if (audio_fec_env && *audio_fec_env) {
+    if (!strcmp(audio_fec_env, "1")) {
+      audio_fec = true;
+    } else if (!strcmp(audio_fec_env, "0")) {
+      audio_fec = false;
+    } else {
+      fputs("VULTITAP_AUDIO_FEC must be 0 or 1.\n", stderr);
+      free(host);
+      return NULL;
+    }
+  }
+#ifndef VT_WITH_CODECS
+  if (audio_fec) {
+    fputs("Protected Opus audio (VULTITAP_LOSS_TOLERANT / VULTITAP_AUDIO_FEC) "
+          "requires a build with Opus.\n",
           stderr);
     free(host);
     return NULL;
   }
-#else
-  if (host->loss_tolerant) {
-    fputs("VULTITAP_LOSS_TOLERANT=1 requires a build with Opus.\n", stderr);
-    free(host);
-    return NULL;
-  }
 #endif
+  host->audio_fec = audio_fec;
+  unsigned long video_parity_pct = VIDEO_PARITY_PERCENT;
+  bool explicit_video_parity = false;
+  const char *parity_env = getenv("VULTITAP_VIDEO_PARITY");
+  if (parity_env && *parity_env) {
+    if (!parse_range(parity_env, 0, 50, &video_parity_pct)) {
+      fputs("VULTITAP_VIDEO_PARITY must be an integer from 0 to 50.\n", stderr);
+      free(host);
+      return NULL;
+    }
+    explicit_video_parity = true;
+  }
+  qlinq_congestion_control_t cc_override =
+      host->loss_tolerant ? QLINQ_CC_BBR : QLINQ_CC_DEFAULT;
+  bool has_cc_override = host->loss_tolerant;
+  const char *cc_env = getenv("VULTITAP_CC");
+  if (cc_env && *cc_env) {
+    has_cc_override = true;
+    if (!strcmp(cc_env, "default")) {
+      cc_override = QLINQ_CC_DEFAULT;
+    } else if (!strcmp(cc_env, "reno")) {
+      cc_override = QLINQ_CC_RENO;
+    } else if (!strcmp(cc_env, "cubic")) {
+      cc_override = QLINQ_CC_CUBIC;
+    } else if (!strcmp(cc_env, "bbr")) {
+      cc_override = QLINQ_CC_BBR;
+    } else {
+      fputs("VULTITAP_CC must be default, reno, cubic, or bbr.\n", stderr);
+      free(host);
+      return NULL;
+    }
+  }
+  const char *adapt_env = getenv("VULTITAP_ADAPT");
+  if (adapt_env && *adapt_env) {
+    if (!strcmp(adapt_env, "1")) {
+      host->adapt_enabled = true;
+    } else if (strcmp(adapt_env, "0") != 0) {
+      fputs("VULTITAP_ADAPT must be 0 or 1.\n", stderr);
+      free(host);
+      return NULL;
+    }
+  }
   host->h264_bitrate_kbps = host->codec_mode == VT_VIDEO_H264_444 ? 1000 : 500;
   const char *bitrate = getenv("VULTITAP_H264_BITRATE_KBPS");
   if (codecs && host->codec_mode != VT_VIDEO_ZMBV && bitrate && *bitrate) {
@@ -283,6 +347,7 @@ static vt_net_host *open_host(qlinq_context_t *context,
     }
     host->h264_bitrate_kbps = (unsigned)kbps;
   }
+  host->base_h264_bitrate_kbps = host->h264_bitrate_kbps;
   if (codecs && !vt_predictive_available(host->codec_mode)) {
     fputs(host->codec_mode == VT_VIDEO_ZMBV
               ? "VULTITAP_CODECS=zmbv requires an FFmpeg ZMBV encoder and "
@@ -297,7 +362,8 @@ static vt_net_host *open_host(qlinq_context_t *context,
     return NULL;
   }
   atomic_init(&host->force_key, false);
-  host->codec_pending = codecs || host->loss_tolerant;
+  host->codec_pending = codecs;
+  host->protected_audio_pending = host->audio_fec;
   host->session = session;
   host->state_pending = true;
   host->invites = invites;
@@ -310,10 +376,12 @@ static vt_net_host *open_host(qlinq_context_t *context,
     return NULL;
   }
   qlinq_endpoint_config_t transport = *config;
-  if (host->loss_tolerant) {
-    transport.congestion_control = QLINQ_CC_BBR;
-    transport.pacing = QLINQ_PACING_DEFAULT;
-    transport.experimental_cuback = false;
+  if (has_cc_override) {
+    transport.congestion_control = cc_override;
+    if (cc_override == QLINQ_CC_BBR) {
+      transport.pacing = QLINQ_PACING_DEFAULT;
+      transport.experimental_cuback = false;
+    }
   }
   if (transport.group_delivery.enabled) {
     host->multicast_enabled = true;
@@ -337,39 +405,52 @@ static vt_net_host *open_host(qlinq_context_t *context,
     host->events = qlinq_subscribe(host->listener, &vt_net_events_stream);
     qlinq_stream_config_t video = vt_net_video_stream;
     qlinq_stream_config_t compact = vt_net_compact_video_stream;
-    if (host->loss_tolerant) {
-      video.repair_policy = (qlinq_repair_policy_t){
-          .present = QLINQ_REPAIR_MIN_INITIAL,
-          .min_initial_parity_symbols = LOSS_TOLERANT_MIN_PARITY};
-      compact.repair_policy = video.repair_policy;
+    qlinq_repair_policy_t vpolicy = {0};
+    if (explicit_video_parity) {
+      vpolicy.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA;
+      vpolicy.max_initial_extra_percent = (uint16_t)video_parity_pct;
+      if (host->loss_tolerant) {
+        vpolicy.present |= QLINQ_REPAIR_MIN_INITIAL;
+        vpolicy.min_initial_parity_symbols = LOSS_TOLERANT_MIN_PARITY;
+      }
+      video.repair_policy = compact.repair_policy = vpolicy;
+    } else if (host->loss_tolerant) {
+      vpolicy.present = QLINQ_REPAIR_MIN_INITIAL;
+      vpolicy.min_initial_parity_symbols = LOSS_TOLERANT_MIN_PARITY;
+      video.repair_policy = compact.repair_policy = vpolicy;
     }
     host->video = qlinq_publish(host->listener, &video);
     host->compact_video = qlinq_publish(host->listener, &compact);
     host->audio = qlinq_publish(host->listener, &vt_net_audio_stream);
     if (codecs) {
-      host->predictive =
-          qlinq_publish(host->listener, host->codec_mode == VT_VIDEO_ZMBV
-                                            ? &vt_net_zmbv_stream
-                                            : &vt_net_h264_stream);
+      qlinq_stream_config_t pred = host->codec_mode == VT_VIDEO_ZMBV
+                                       ? vt_net_zmbv_stream
+                                       : vt_net_h264_stream;
+      if (vpolicy.present) {
+        pred.repair_policy = vpolicy;
+      }
+      host->predictive = qlinq_publish(host->listener, &pred);
     }
-    if (codecs || host->loss_tolerant) {
+    if (codecs || host->audio_fec) {
       host->opus = qlinq_publish(
-          host->listener, host->loss_tolerant ? &vt_net_protected_audio_stream
-                                              : &vt_net_opus_stream);
+          host->listener, host->audio_fec ? &vt_net_protected_audio_stream
+                                          : &vt_net_opus_stream);
     }
   }
   if (!host->state || !host->request || !host->pad || !host->events ||
       !host->video || !host->compact_video || !host->audio ||
       (codecs && !host->predictive) ||
-      ((codecs || host->loss_tolerant) && !host->opus)) {
+      ((codecs || host->audio_fec) && !host->opus)) {
     vt_net_host_close(host);
     return NULL;
   }
   if (host->codec_mode == VT_VIDEO_ZMBV) {
-    fputs("ZMBV lossless video enabled\n", stderr);
+    fprintf(stderr, "ZMBV lossless video enabled%s\n",
+            host->audio_fec ? " (protected Opus FEC)" : "");
   } else if (codecs) {
-    fprintf(stderr, "H.264 video target: %u kbps\n", host->h264_bitrate_kbps);
-  } else if (host->loss_tolerant) {
+    fprintf(stderr, "H.264 video target: %u kbps%s\n", host->h264_bitrate_kbps,
+            host->audio_fec ? " (protected Opus FEC)" : "");
+  } else if (host->audio_fec) {
     fputs("Loss-tolerant Zstd and Opus enabled (fixed-rate FEC, BBR)\n",
           stderr);
   }
@@ -569,6 +650,56 @@ qlinq_send_result_t vt_net_send_hello(qlinq_stream_t *stream, uint64_t sequence,
       .size = 14 + name_len,
   };
   return qlinq_stream_send(stream, &record);
+}
+
+qlinq_send_result_t vt_net_send_report(qlinq_stream_t *stream,
+                                       uint64_t sequence,
+                                       const vt_net_quality_report *report) {
+  if (!stream || !report || !report->participant) {
+    return QLINQ_SEND_INVALID;
+  }
+  uint8_t bytes[VT_NET_REPORT_SIZE] = {0};
+  vt_put16(bytes, VERSION);
+  vt_put16(bytes + 2, REPORT);
+  vt_put64(bytes + 4, report->participant);
+  vt_put16(bytes + 12, report->fps_tenths);
+  vt_put16(bytes + 14, report->max_freeze_ms);
+  vt_put16(bytes + 16, report->freeze_count);
+  vt_put16(bytes + 18, report->audio_gaps);
+  vt_put16(bytes + 20, report->input_latency_ms);
+  vt_put16(bytes + 22, report->rtt_ms);
+  vt_put16(bytes + 24, report->video_dropped);
+  vt_put16(bytes + 26, report->decode_backlog);
+  bytes[28] = report->delivery_mode <= VT_NET_DELIVERY_FALLBACK
+                  ? report->delivery_mode
+                  : VT_NET_DELIVERY_UNICAST;
+  qlinq_record_t record = {
+      .sequence = sequence,
+      .data = bytes,
+      .size = sizeof(bytes),
+  };
+  return qlinq_stream_send(stream, &record);
+}
+
+const char *vt_net_quality_label(const vt_net_participant *p) {
+  if (!p || !p->online || !p->has_quality) {
+    return "-";
+  }
+  if (p->max_freeze_ms >= 150 || p->audio_gaps >= 3 ||
+      (p->fps_tenths > 0 && p->fps_tenths < 350) ||
+      (p->rtt_ms >= 0 && p->rtt_ms >= 150)) {
+    return "Poor";
+  }
+  if (p->max_freeze_ms >= 75 || p->audio_gaps > 0 ||
+      (p->fps_tenths > 0 && p->fps_tenths < 500) ||
+      (p->rtt_ms >= 0 && p->rtt_ms >= 80)) {
+    return "Fair";
+  }
+  if (p->max_freeze_ms >= 35 || (p->rtt_ms >= 0 && p->rtt_ms >= 35) ||
+      p->video_dropped > 0) {
+    return "Good";
+  }
+  return "Excellent";
 }
 
 bool vt_net_decode_roster(const qlinq_record_t *record, vt_net_roster *roster) {
@@ -981,10 +1112,31 @@ static uint8_t peer_seat(const vt_net_host *host, uint32_t peer_id) {
   return 0;
 }
 
+static void copy_peer_quality(vt_net_participant *entry,
+                              const participant *peer, uint64_t now_ns) {
+  if (!peer->has_quality ||
+      now_ns - peer->quality_at_ns > UINT64_C(5000000000)) {
+    return;
+  }
+  entry->has_quality = true;
+  entry->fps_tenths = peer->quality.fps_tenths;
+  entry->max_freeze_ms = peer->quality.max_freeze_ms;
+  entry->freeze_count = peer->quality.freeze_count;
+  entry->audio_gaps = peer->quality.audio_gaps;
+  entry->input_latency_ms = peer->quality.input_latency_ms;
+  entry->video_dropped = peer->quality.video_dropped;
+  entry->decode_backlog = peer->quality.decode_backlog;
+  entry->delivery_mode = peer->quality.delivery_mode;
+  if (peer->quality.rtt_ms != UINT16_MAX) {
+    entry->rtt_ms = (int32_t)peer->quality.rtt_ms;
+  }
+}
+
 static void build_roster(const vt_net_host *host, vt_net_roster *roster,
                          size_t *online_out) {
   *roster = (vt_net_roster){0};
   size_t online = 0;
+  uint64_t now_ns = vt_ipc_now();
   qlinq_path_info_t path = {0};
   bool have_path = host->listener &&
                    qlinq_endpoint_get_path(host->listener, 0, &path) &&
@@ -1003,6 +1155,7 @@ static void build_roster(const vt_net_host *host, vt_net_roster *roster,
       entry->player = member->player;
       entry->seat = peer_seat(host, member->peer_id);
       entry->rtt_ms = -1;
+      entry->input_latency_ms = UINT16_MAX;
       strcpy(entry->nickname, member->nickname);
       if (member->peer_id) {
         online++;
@@ -1012,6 +1165,7 @@ static void build_roster(const vt_net_host *host, vt_net_roster *roster,
             if (!entry->nickname[0] && host->peers[p].nickname[0]) {
               strcpy(entry->nickname, host->peers[p].nickname);
             }
+            copy_peer_quality(entry, &host->peers[p], now_ns);
             break;
           }
         }
@@ -1035,12 +1189,14 @@ static void build_roster(const vt_net_host *host, vt_net_roster *roster,
       entry->observer = peer->observer;
       entry->seat = peer_seat(host, peer->peer_id);
       entry->rtt_ms = -1;
+      entry->input_latency_ms = UINT16_MAX;
       strcpy(entry->nickname, peer->nickname);
+      copy_peer_quality(entry, peer, now_ns);
     }
   }
   if (have_path && online == 1) {
     for (size_t i = 0; i < roster->count; i++) {
-      if (roster->entries[i].online) {
+      if (roster->entries[i].online && roster->entries[i].rtt_ms < 0) {
         roster->entries[i].rtt_ms = (int32_t)path.smoothed_rtt_ms;
         break;
       }
@@ -1068,6 +1224,10 @@ void vt_net_host_get_info(const vt_net_host *host, vt_net_host_info *info) {
   }
   snprintf(info->codec, sizeof(info->codec), "%s", codec);
   info->video_fps_cap = host->video_fps;
+  info->adapt_enabled = host->adapt_enabled;
+  info->adapt_level = host->adapt_level;
+  info->adapt_step_downs = host->adapt_step_downs;
+  info->adapt_recoveries = host->adapt_recoveries;
   uint64_t now = vt_ipc_now();
   if (host->rate_window_start_ns &&
       now - host->rate_window_start_ns < UINT64_C(2000000000)) {
@@ -1390,9 +1550,134 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
   }
 }
 
+static void apply_adaptation_level(vt_net_host *host) {
+  static const unsigned fps_tiers[] = {0, 30, 20};
+  static const unsigned bitrate_pct[] = {100, 75, 50};
+  unsigned lvl = host->adapt_level <= 2 ? host->adapt_level : 2;
+  unsigned target_fps = host->base_video_fps;
+  if (fps_tiers[lvl] && (!target_fps || fps_tiers[lvl] < target_fps)) {
+    target_fps = fps_tiers[lvl];
+  }
+  host->video_fps = target_fps;
+  host->video_interval = target_fps ? UINT64_C(1000000000) / target_fps : 0;
+  host->video_due = 0;
+  if (host->base_h264_bitrate_kbps) {
+    unsigned kbps = (host->base_h264_bitrate_kbps * bitrate_pct[lvl]) / 100;
+    if (kbps < 200) {
+      kbps = 200;
+    }
+    host->h264_bitrate_kbps = kbps;
+  }
+}
+
+static void evaluate_adaptation(vt_net_host *host, uint64_t now_ns) {
+  if (!host->adapt_enabled ||
+      (host->adapt_eval_at_ns &&
+       now_ns - host->adapt_eval_at_ns < UINT64_C(900000000))) {
+    return;
+  }
+  host->adapt_eval_at_ns = now_ns;
+  vt_session_view view = vt_session_status(host->session);
+  unsigned nominal_fps = view.manifest && view.manifest->ticks_per_second
+                             ? view.manifest->ticks_per_second
+                             : 60;
+  if (host->video_fps && host->video_fps < nominal_fps) {
+    nominal_fps = host->video_fps;
+  }
+  unsigned frame_ms = nominal_fps ? (1000 / nominal_fps) : 17;
+  unsigned degraded_freeze_ms = frame_ms * 4;
+  if (degraded_freeze_ms < 120) {
+    degraded_freeze_ms = 120;
+  }
+  unsigned healthy_freeze_ms = frame_ms + 30;
+  if (healthy_freeze_ms < 45) {
+    healthy_freeze_ms = 45;
+  }
+  size_t reporting_players = 0;
+  bool any_degraded = false;
+  bool all_healthy = true;
+  for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
+    const participant *peer = &host->peers[i];
+    if (!peer->peer_id || peer->observer || !peer->has_quality ||
+        now_ns - peer->quality_at_ns > UINT64_C(3000000000)) {
+      continue;
+    }
+    if (!membership_can_play(host, peer->peer_id)) {
+      continue;
+    }
+    reporting_players++;
+    const vt_net_quality_report *q = &peer->quality;
+    if (q->max_freeze_ms >= degraded_freeze_ms || q->audio_gaps >= 2 ||
+        (q->fps_tenths > 0 && q->fps_tenths < nominal_fps * 7)) {
+      any_degraded = true;
+      all_healthy = false;
+    } else if (q->max_freeze_ms >= healthy_freeze_ms || q->audio_gaps > 0 ||
+               q->video_dropped > 0) {
+      all_healthy = false;
+    }
+  }
+  if (!reporting_players) {
+    return;
+  }
+  if (any_degraded) {
+    host->adapt_bad_streak++;
+    host->adapt_good_streak = 0;
+    if (host->adapt_bad_streak >= 3 && host->adapt_level < 2) {
+      host->adapt_level++;
+      host->adapt_step_downs++;
+      host->adapt_bad_streak = 0;
+      apply_adaptation_level(host);
+    }
+  } else if (all_healthy) {
+    host->adapt_good_streak++;
+    host->adapt_bad_streak = 0;
+    if (host->adapt_good_streak >= 5 && host->adapt_level > 0) {
+      host->adapt_level--;
+      host->adapt_recoveries++;
+      host->adapt_good_streak = 0;
+      apply_adaptation_level(host);
+    }
+  } else {
+    host->adapt_bad_streak = 0;
+    host->adapt_good_streak = 0;
+  }
+}
+
 static void handle_request(vt_net_host *host, const qlinq_event_t *event,
                            uint64_t now_ns) {
   const uint8_t *bytes = event->record.data;
+  if (bytes && event->record.size == VT_NET_REPORT_SIZE &&
+      vt_get16(bytes) == VERSION && vt_get16(bytes + 2) == REPORT) {
+    participant *peer = find_peer(host, event->peer_id);
+    uint64_t pid = vt_get64(bytes + 4);
+    if (!peer || !pid || (peer->participant && peer->participant != pid) ||
+        (peer->quality_at_ns &&
+         now_ns - peer->quality_at_ns < UINT64_C(250000000))) {
+      return;
+    }
+    if (host->invites &&
+        !vt_invites_bind_participant(host->invites, event->peer_id, pid)) {
+      return;
+    }
+    peer->quality = (vt_net_quality_report){
+        .participant = pid,
+        .fps_tenths = vt_get16(bytes + 12),
+        .max_freeze_ms = vt_get16(bytes + 14),
+        .freeze_count = vt_get16(bytes + 16),
+        .audio_gaps = vt_get16(bytes + 18),
+        .input_latency_ms = vt_get16(bytes + 20),
+        .rtt_ms = vt_get16(bytes + 22),
+        .video_dropped = vt_get16(bytes + 24),
+        .decode_backlog = vt_get16(bytes + 26),
+        .delivery_mode = bytes[28] <= VT_NET_DELIVERY_FALLBACK
+                             ? bytes[28]
+                             : VT_NET_DELIVERY_UNICAST,
+    };
+    peer->has_quality = true;
+    peer->quality_at_ns = now_ns;
+    evaluate_adaptation(host, now_ns);
+    return;
+  }
   if (bytes && event->record.size >= 14 && vt_get16(bytes) == VERSION &&
       vt_get16(bytes + 2) == HELLO) {
     participant *peer = find_peer(host, event->peer_id);
@@ -1580,7 +1865,8 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event) {
              event->stream == host->state) {
     host->state_pending = true;
     host->compact_pending = true;
-    host->codec_pending = host->opus != NULL;
+    host->codec_pending = host->codec_mode != VT_VIDEO_RAW;
+    host->protected_audio_pending = host->audio_fec;
     host->roster_pending = true;
     participant *peer = find_peer(host, event->peer_id);
     if (peer && peer->participant) {
@@ -1883,9 +2169,29 @@ void vt_net_host_set_trace(vt_net_host *host, FILE *trace) {
 }
 
 void vt_net_host_set_video_fps(vt_net_host *host, unsigned fps) {
-  host->video_fps = fps;
-  host->video_interval = fps ? UINT64_C(1000000000) / fps : 0;
-  host->video_due = 0;
+  if (!host) {
+    return;
+  }
+  host->base_video_fps = fps;
+  if (host->adapt_enabled && host->adapt_level) {
+    apply_adaptation_level(host);
+  } else {
+    host->video_fps = fps;
+    host->video_interval = fps ? UINT64_C(1000000000) / fps : 0;
+    host->video_due = 0;
+  }
+}
+
+void vt_net_host_set_adapt(vt_net_host *host, bool enabled) {
+  if (!host) {
+    return;
+  }
+  host->adapt_enabled = enabled;
+  if (!enabled) {
+    host->adapt_level = 0;
+    host->adapt_bad_streak = host->adapt_good_streak = 0;
+    apply_adaptation_level(host);
+  }
 }
 
 void vt_net_host_checkpoint_loaded(vt_net_host *host, uint64_t floor_ns) {
@@ -2209,7 +2515,7 @@ static bool publish_opus(void *context, uint64_t first_sample,
       .data = bytes,
       .size = VT_IPC_HEADER + 8 + length,
   };
-  if (host->loss_tolerant) {
+  if (host->audio_fec) {
     record.deadline_mode = QLINQ_DEADLINE_FINITE;
     record.deadline_budget_us = QLINQ_DEADLINE_MS(85);
   }
@@ -2235,8 +2541,7 @@ int vt_net_host_publish(vt_net_host *host) {
   if (host->codec_pending) {
     uint8_t bytes[4];
     vt_put16(bytes, VERSION);
-    vt_put16(bytes + 2, host->loss_tolerant                 ? PROTECTED_AUDIO
-                        : host->codec_mode == VT_VIDEO_ZMBV ? CODEC_MEDIA_ZMBV
+    vt_put16(bytes + 2, host->codec_mode == VT_VIDEO_ZMBV ? CODEC_MEDIA_ZMBV
                         : host->codec_mode == VT_VIDEO_H264_444
                             ? CODEC_MEDIA_444
                             : CODEC_MEDIA);
@@ -2245,6 +2550,16 @@ int vt_net_host_publish(vt_net_host *host) {
       return -1;
     }
     host->codec_pending = !sent;
+  }
+  if (host->protected_audio_pending) {
+    uint8_t bytes[4];
+    vt_put16(bytes, VERSION);
+    vt_put16(bytes + 2, PROTECTED_AUDIO);
+    int sent = send_control(host, bytes, sizeof(bytes), view.generation);
+    if (sent < 0) {
+      return -1;
+    }
+    host->protected_audio_pending = !sent;
   }
   if (host->compact_pending) {
     uint8_t bytes[4];

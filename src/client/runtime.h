@@ -1,0 +1,172 @@
+#ifndef VULTITAP_CLIENT_RUNTIME_H
+#define VULTITAP_CLIENT_RUNTIME_H
+
+#include "client/pad_latch.h"
+#include "client/ui_state.h"
+#include "fabric/frame_worker.h"
+#include "fabric/invite.h"
+#include "fabric/qlinq_session.h"
+#include "media/codecs.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+enum {
+  VT_CLIENT_INPUT_QUEUE = 64,
+  VT_CLIENT_PROTECTED_AUDIO_QUEUE = 16,
+  VT_CLIENT_PROTECTED_AUDIO_WAIT_MS = 30,
+  VT_CLIENT_PREDICTIVE_QUEUE = 8,
+};
+
+#define VT_CLIENT_REPORT_INTERVAL_NS UINT64_C(1000000000)
+
+typedef struct {
+  uint64_t frame;
+  uint64_t sequence;
+  uint64_t arrival_ns;
+  uint64_t decode_start_ns;
+  uint64_t decode_end_ns;
+  size_t payload_bytes;
+  vt_video_codec codec_mode;
+  bool keyframe;
+} vt_client_video_timing;
+
+typedef struct {
+  void *opaque;
+  void (*on_connected)(void *opaque, bool reconnected);
+  void (*on_reconnecting)(void *opaque);
+  /* return true if caller handles disconnect (e.g. return to launch) */
+  bool (*on_disconnected)(void *opaque, const char *friendly,
+                          const char *detail);
+  /* called when app manifest changes or app becomes wanted/unwanted */
+  bool (*on_playback_refresh)(void *opaque, bool wants_app, bool reconnecting);
+  void (*on_state)(void *opaque, const vt_net_state *state, bool app_changed);
+  void (*on_roster)(void *opaque, const vt_net_roster *prev, bool have_prev,
+                    const vt_net_roster *next);
+  void (*on_toast)(void *opaque, vt_toast_level level, const char *text);
+  void (*on_seat_claimed)(void *opaque, const vt_grant *grant);
+  bool (*on_video_frame)(void *opaque, const vt_video *frame,
+                         const vt_client_video_timing *timing);
+  bool (*on_audio_prepare)(void *opaque);
+  bool (*on_audio_block)(void *opaque, const vt_audio *block,
+                         uint32_t sample_rate, bool opus, bool protected_audio,
+                         bool concealed, uint64_t missing_samples,
+                         size_t wire_bytes);
+  void (*on_audio_reset)(void *opaque);
+  void (*on_input_latency)(void *opaque, uint64_t input_sequence,
+                           uint64_t frame_index, bool changed,
+                           double latency_ms);
+  void (*on_dirty)(void *opaque);
+} vt_client_callbacks;
+
+typedef struct {
+  bool observe;
+  bool follow;
+  bool mute;
+  bool multicast;
+  uint32_t seat;
+  char nickname[VT_INVITE_NICK_SIZE];
+  char bind_address[64];
+  char multicast_interface[64];
+  vt_client_callbacks callbacks;
+} vt_client_config;
+
+typedef struct vt_client_priv vt_client_priv;
+
+typedef struct {
+  qlinq_context_t *context;
+  qlinq_endpoint_t *endpoint;
+  qlinq_stream_t *requests, *pad_stream, *events_stream;
+  qlinq_stream_t *video_stream, *audio_stream;
+
+  vt_net_state state;
+  vt_net_roster roster;
+  vt_grant grant;
+  vt_client_perf perf;
+  vt_client_video_timing presentation;
+  vt_net_quality_report last_report;
+
+  char target_app[VT_INVITE_APP_SIZE];
+  char remote_host[64];
+  char bind_address[64];
+  char multicast_interface[64];
+  char nickname[VT_INVITE_NICK_SIZE];
+  uint16_t remote_port;
+
+  uint64_t id;
+  uint32_t member_id;
+  uint32_t seat;
+  vt_video_codec codec_mode;
+
+  bool observe, follow, mute, multicast;
+  bool invited, joined, ready, reconnecting;
+  bool can_play, have_welcome, want_any_seat;
+  bool have_state, have_roster, have_video, have_latency;
+  bool compact_video, protected_audio;
+  bool focused, paused, release;
+
+  uint64_t reconnect_since_ns;
+  uint64_t video_index, video_record_sequence;
+  uint64_t frames, blocks;
+  uint64_t video_received, video_missing;
+  uint64_t audio_missing_samples, audio_gaps;
+  uint32_t freeze_count, max_freeze_ms;
+  uint64_t reports_sent;
+  double latency_ms;
+
+  vt_client_callbacks callbacks;
+  vt_client_priv *priv;
+} vt_client_runtime;
+
+vt_client_runtime *vt_client_create(const vt_client_config *config);
+void vt_client_destroy(vt_client_runtime *rt);
+
+bool vt_client_connect_invite(vt_client_runtime *rt, const vt_invite *invite,
+                              char *err, size_t err_cap);
+bool vt_client_connect_config(vt_client_runtime *rt,
+                              const qlinq_endpoint_config_t *config,
+                              const char *target_app, bool invited,
+                              uint32_t seat, bool want_any_seat, char *err,
+                              size_t err_cap);
+void vt_client_disconnect(vt_client_runtime *rt);
+
+/* service QLINQ, inputs, decoded media, requests and 1 hz quality reports */
+bool vt_client_step(vt_client_runtime *rt, int service_timeout_ms);
+
+void vt_client_set_focused(vt_client_runtime *rt, bool focused);
+void vt_client_set_paused(vt_client_runtime *rt, bool paused);
+bool vt_client_set_mute(vt_client_runtime *rt, bool mute);
+void vt_client_set_nickname(vt_client_runtime *rt, const char *nickname);
+void vt_client_set_trace(vt_client_runtime *rt, FILE *trace);
+void vt_client_set_report_interval(vt_client_runtime *rt, uint64_t interval_ns);
+
+void vt_client_request_seat(vt_client_runtime *rt, uint32_t seat);
+void vt_client_request_any_seat(vt_client_runtime *rt);
+void vt_client_release_seat(vt_client_runtime *rt);
+void vt_client_suspend_seat(vt_client_runtime *rt);
+
+void vt_client_set_pad_held(vt_client_runtime *rt, uint16_t held_mask);
+void vt_client_latch_pad_bits(vt_client_runtime *rt, uint16_t pressed_bits);
+void vt_client_queue_key(vt_client_runtime *rt, uint8_t scancode, bool down);
+void vt_client_queue_pointer(vt_client_runtime *rt, int32_t dx, int32_t dy,
+                             uint16_t buttons);
+void vt_client_neutralize_input(vt_client_runtime *rt);
+
+bool vt_client_wants_app(const vt_client_runtime *rt);
+bool vt_client_uses_predictive(const vt_client_runtime *rt);
+bool vt_client_uses_opus(const vt_client_runtime *rt);
+const char *vt_client_codec_label(const vt_client_runtime *rt);
+const char *vt_client_video_stream_name(const vt_client_runtime *rt);
+const vt_endpoint *vt_client_input_endpoint(const vt_client_runtime *rt,
+                                            vt_device_type device);
+bool vt_client_seat_exists(const vt_net_state *state, uint32_t seat);
+uint64_t vt_client_seat_lease(const vt_net_state *state, uint32_t seat);
+bool vt_client_get_delivery_stats(const vt_client_runtime *rt,
+                                  vt_net_delivery_stats *out);
+int32_t vt_client_get_rtt_ms(const vt_client_runtime *rt);
+vt_frame_worker_stats vt_client_get_decoder_stats(const vt_client_runtime *rt);
+bool vt_client_has_pending_predictive(const vt_client_runtime *rt);
+
+#endif
