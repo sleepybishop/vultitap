@@ -12,7 +12,7 @@
         }                                                                       \
     } while (0)
 
-enum { TEST_TICKS = 60 };
+enum { TEST_TICKS = 61 };
 
 typedef struct {
     uint64_t video[TEST_TICKS];
@@ -34,6 +34,7 @@ typedef struct {
     uint16_t input_lights[2];
     uint16_t joypad_status[2];
     uint64_t clock_digits;
+    uint8_t fps_digit[2];
     int16_t first_sample;
     uint64_t echoed_sequences[2];
 } pattern_capture;
@@ -66,6 +67,16 @@ static void capture_video(void *context, uint64_t generation, const vt_video *fr
     uint32_t scale = frame->width / 256;
     uint32_t panel_top = frame->height - 93 * scale - 12;
     uint32_t card_width = (frame->width - 24 * scale) / 2;
+    const uint16_t *fps_top = frame->pixels + (size_t)(panel_top + 8 * scale) * frame->width;
+    /* top row of the first glyph for a two-digit or one-digit FPS value */
+    for (uint32_t i = 0; i < 2; i++) {
+        uint8_t bits = 0;
+        uint32_t x = frame->width - (63 - i * 6) * scale;
+        for (uint32_t col = 0; col < 5; col++) {
+            bits = (uint8_t)((bits << 1) | (fps_top[x + col * scale] == 0x9df3));
+        }
+        capture->fps_digit[i] = bits;
+    }
     size_t lights = (size_t)(panel_top + 47 * scale) * frame->width;
     capture->input_lights[0] = frame->pixels[lights + 13 * scale];
     capture->input_lights[1] = frame->pixels[lights + 21 * scale + card_width];
@@ -175,6 +186,7 @@ static void check_pattern(vt_config config, uint64_t start_ns, pattern_checksums
     CHECK(capture.flash_pixel == 0xffff && capture.first_sample != 0);
     CHECK(capture.echoed_sequences[0] == 1 && capture.input_lights[0] == 0x07ec);
     uint64_t previous_clock = capture.clock_digits;
+    CHECK(capture.fps_digit[0] == 0); /* warm-up dashes */
     if (dual_pad) {
         CHECK(capture.echoed_sequences[1] == 0 && capture.input_lights[1] == 0x39c7);
         CHECK(capture.seat_one_pixel == 0x07e0 && capture.seat_two_pixel == 0);
@@ -197,7 +209,8 @@ static void check_pattern(vt_config config, uint64_t start_ns, pattern_checksums
         CHECK(ops->step(app, next_wake_ns, &next_wake_ns) == 0);
         CHECK(capture.video_pts_ns == start_ns + tick * 1000000000 / 60);
         CHECK(capture.audio_pts_ns == capture.video_pts_ns);
-        CHECK(capture.flash_pixel != 0xffff && capture.first_sample == 0);
+        bool flash = tick % 60 == 0;
+        CHECK((capture.flash_pixel == 0xffff) == flash && (capture.first_sample != 0) == flash);
         CHECK(capture.clock_digits != previous_clock);
         previous_clock = capture.clock_digits;
         if (dual_pad) {
@@ -216,8 +229,9 @@ static void check_pattern(vt_config config, uint64_t start_ns, pattern_checksums
             CHECK(capture.input_lights[0] == 0x39c7 && capture.input_lights[1] == 0x39c7);
         }
     }
-    CHECK(next_wake_ns == start_ns + 1000000000);
-    CHECK(capture.frame_count == 60 && capture.sample_count == 48000);
+    CHECK(next_wake_ns == start_ns + (uint64_t)TEST_TICKS * 1000000000 / 60);
+    CHECK(capture.frame_count == TEST_TICKS && capture.sample_count == TEST_TICKS * 800);
+    CHECK(capture.fps_digit[0] == 14); /* leading 6 in 60.0 FPS */
 
     ops->close(app);
 }
@@ -258,9 +272,26 @@ static void check_invalid_and_clamp(void)
     vt_pattern_ops.close(app);
 }
 
+static void check_stalled_fps(void)
+{
+    pattern_checksums checksums;
+    vt_config config = {.width = 256, .height = 224, .manual_clock = true};
+    pattern_capture capture = {.config = config, .checksums = &checksums};
+    const vt_outputs outputs = {&capture, capture_video, NULL, 1};
+    vt_app *app;
+    uint64_t next;
+
+    CHECK(vt_pattern_ops.open(&config, &outputs, &app) == 0);
+    CHECK(vt_pattern_ops.step(app, 0, &next) == 0);
+    CHECK(vt_pattern_ops.step(app, 1000000000, &next) == 0);
+    CHECK(capture.fps_digit[0] == 0 && capture.fps_digit[1] == 4); /* 1.0 FPS */
+    vt_pattern_ops.close(app);
+}
+
 int main(void)
 {
     check_invalid_and_clamp();
+    check_stalled_fps();
     check_replay((vt_config){.width = 256, .height = 224, .layout = VT_LAYOUT_DUAL_PAD});
     check_replay((vt_config){.width = 640, .height = 360, .layout = VT_LAYOUT_DUAL_PAD});
     check_replay((vt_config){.width = 256, .height = 224, .layout = VT_LAYOUT_KEYBOARD_POINTER});

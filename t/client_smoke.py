@@ -1,0 +1,58 @@
+"""Run the SDL3 client against the actual QLINQ host with dummy A/V devices."""
+
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+
+
+def main(host_binary, client_binary):
+    with tempfile.TemporaryDirectory(prefix="vultitap-client-") as directory:
+        cert = str(Path(directory) / "test.crt")
+        key = str(Path(directory) / "test.key")
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+             "-subj", "/CN=Vultitap loopback", "-addext", "subjectAltName=IP:127.0.0.1",
+             "-keyout", key, "-out", cert],
+            check=True, capture_output=True,
+        )
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = str(probe.getsockname()[1])
+        env = dict(
+            os.environ, VULTITAP_SESSION_SECRET="vultitap-client-test",
+            VULTITAP_BIND_ADDRESS="127.0.0.1",
+            SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy",
+        )
+        with subprocess.Popen(
+            [host_binary, "--listen", port, cert, key, cert, "--select", "pattern-uds"],
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as host:
+            client_error = None
+            try:
+                ready = host.stdout.readline()
+                if not ready.startswith("running pattern-uds"):
+                    raise RuntimeError(f"host did not start pattern-uds: {ready!r}")
+                result = subprocess.run(
+                    [client_binary, "127.0.0.1", port, cert, key, cert, "--frames", "12"],
+                    env=env, capture_output=True, text=True, timeout=15,
+                )
+                if result.returncode:
+                    raise RuntimeError(result.stdout + result.stderr)
+                print(result.stdout, end="")
+            except BaseException as exc:
+                client_error = exc
+                raise
+            finally:
+                try:
+                    output, errors = host.communicate("stop\n", timeout=5)
+                except BrokenPipeError:
+                    output, errors = host.communicate(timeout=5)
+                if host.returncode and client_error is None:
+                    raise RuntimeError(output + errors)
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

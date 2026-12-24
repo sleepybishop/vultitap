@@ -36,6 +36,10 @@ struct vt_app {
     uint64_t tick;
     uint64_t next_wake_ns;
     uint64_t start_ns;
+    uint64_t fps_window_ns;
+    uint64_t fps_window_tick;
+    unsigned fps_tenths;
+    bool have_fps;
     bool manual_clock;
     bool started;
     uint64_t camera_lease;
@@ -281,6 +285,7 @@ static const uint8_t glyphs[128][7] = {
     ['W'] = {17, 17, 17, 21, 21, 27, 17}, ['X'] = {17, 17, 10, 4, 10, 17, 17},
     ['Y'] = {17, 17, 10, 4, 4, 4, 4}, ['Z'] = {31, 1, 2, 4, 8, 16, 31},
     [':'] = {0, 4, 4, 0, 4, 4, 0}, ['.'] = {0, 0, 0, 0, 0, 4, 4},
+    ['-'] = {0, 0, 0, 14, 0, 0, 0},
     ['#'] = {10, 10, 31, 10, 31, 10, 10},
 };
 
@@ -332,6 +337,17 @@ static void paint_clock(vt_app *app, uint64_t pts_ns, uint32_t y, uint32_t scale
              (unsigned)(ms / 1000 % 60), (unsigned)(ms % 1000));
     paint_centered(app, y, scale, 0x9df3, label);
     paint_centered(app, y + 11 * scale, 2 * scale, 0xffff, clock);
+}
+
+static void paint_fps(vt_app *app, uint32_t y, uint32_t scale)
+{
+    char fps[24] = "--.- FPS";
+    if (app->have_fps) {
+        snprintf(fps, sizeof(fps), "%u.%u FPS", app->fps_tenths / 10, app->fps_tenths % 10);
+    }
+    uint32_t text_width = (6 * (uint32_t)strlen(fps) - 1) * scale;
+    uint32_t x = app->manifest.width - 16 * scale - text_width;
+    paint_text(app, x, y, scale, 0x9df3, fps);
 }
 
 static void paint_joypad(vt_app *app, uint32_t x, uint32_t y, uint32_t scale,
@@ -403,6 +419,7 @@ static void paint_overlay(vt_app *app, uint64_t pts_ns, uint32_t panel_top, uint
 
     paint_rect(app, margin, panel_top, width - 2 * margin, 82 * scale, 0x0842);
     paint_clock(app, pts_ns, panel_top + 8 * scale, scale);
+    paint_fps(app, panel_top + 8 * scale, scale);
     paint_input(app, 0, margin, panel_top + 42 * scale, scale, card_width);
     paint_input(app, 1, 2 * margin + card_width, panel_top + 42 * scale, scale, card_width);
 }
@@ -484,11 +501,28 @@ static void emit_audio(vt_app *app, uint64_t pts_ns, bool flash)
     app->outputs.audio(app->outputs.context, app->outputs.generation, &block);
 }
 
+static void measure_fps(vt_app *app, uint64_t now_ns)
+{
+    if (now_ns <= app->fps_window_ns) {
+        return;
+    }
+    uint64_t span_ns = now_ns - app->fps_window_ns;
+    if (span_ns >= UINT64_C(1000000000)) {
+        /* count produced frames over monotonic time, including producer stalls */
+        double tenths = (double)(app->tick - app->fps_window_tick) * 10000000000.0 / (double)span_ns;
+        app->fps_tenths = tenths >= 9999.0 ? 9999 : (unsigned)(tenths + 0.5);
+        app->fps_window_ns = now_ns;
+        app->fps_window_tick = app->tick;
+        app->have_fps = true;
+    }
+}
+
 static int pattern_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns)
 {
     if (!app->started) {
         app->next_wake_ns = now_ns;
         app->start_ns = now_ns;
+        app->fps_window_ns = now_ns;
         app->started = true;
     }
 
@@ -500,6 +534,7 @@ static int pattern_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns)
         }
         bool flash = app->tick % TICKS_PER_SECOND == 0;
         if (app->outputs.video) {
+            measure_fps(app, now_ns);
             emit_video(app, app->next_wake_ns, flash);
         }
         if (app->outputs.audio) {

@@ -63,3 +63,17 @@ $(QLINQ_HOST): src/host/main.c $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEA
 
 $(QLINQ_LOOPBACK): t/qlinq_loopback.c $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(IPC_TEST) $(PATTERN_HELPER)
 	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(LDLIBS)
+
+SDL_CFLAGS ?= $(shell pkg-config --cflags sdl3)
+SDL_LIBS ?= $(shell pkg-config --libs sdl3)
+QLINQ_CLIENT = $(BUILD_DIR)/vultitap-client
+
+.PHONY: client
+client: $(QLINQ_CLIENT)
+
+$(QLINQ_CLIENT): src/client/main.c $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(SDL_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(SDL_LIBS) $(LDLIBS)
+
+.PHONY: check-client
+check-client: $(QLINQ_CLIENT) $(QLINQ_HOST) $(PATTERN_HELPER)
+	python3 t/client_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT)

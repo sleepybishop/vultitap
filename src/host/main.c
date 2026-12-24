@@ -211,8 +211,9 @@ int main(int argc, char *argv[])
             fputs("set VULTITAP_SESSION_SECRET and use a listen port from 1 to 65535\n", stderr);
             return EXIT_FAILURE;
         }
+        const char *bind_address = getenv("VULTITAP_BIND_ADDRESS");
         config = (qlinq_endpoint_config_t){
-            .bind_addresses = {"127.0.0.1"}, .bind_address_count = 1, .port = (uint16_t)port,
+            .bind_addresses = {bind_address && *bind_address ? bind_address : "127.0.0.1"}, .bind_address_count = 1, .port = (uint16_t)port,
             .security = {.certificate_file = argv[3], .private_key_file = argv[4],
                          .trust_store_file = argv[5], .verify_peer = true,
                          .shared_secret = secret, .shared_secret_size = strlen(secret)},
