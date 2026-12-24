@@ -63,3 +63,61 @@ bool vt_router_input(vt_router *router, uint64_t owner, const vt_grant *grant,
     }
     return false;
 }
+
+static vt_seat *find_media(vt_router *router, vt_media_endpoint endpoint)
+{
+    if (endpoint == VT_MEDIA_CAMERA && router->manifest.camera) {
+        return &router->media[0];
+    }
+    if (endpoint == VT_MEDIA_MICROPHONE && router->manifest.microphone) {
+        return &router->media[1];
+    }
+    return NULL;
+}
+
+static vt_seat *authorized_media(vt_router *router, uint64_t owner, const vt_media_grant *grant)
+{
+    if (!owner || !router->generation || !grant->lease || grant->generation != router->generation) {
+        return NULL;
+    }
+    vt_seat *media = find_media(router, grant->endpoint);
+    return media && media->owner == owner && media->lease == grant->lease ? media : NULL;
+}
+
+bool vt_router_claim_media(vt_router *router, uint64_t owner, vt_media_endpoint endpoint,
+                           vt_media_grant *grant)
+{
+    vt_seat *media = find_media(router, endpoint);
+    if (!media || !owner || !router->generation || media->owner || router->next_lease == UINT64_MAX) {
+        return false;
+    }
+    *media = (vt_seat){owner, ++router->next_lease};
+    *grant = (vt_media_grant){router->generation, media->lease, endpoint};
+    return true;
+}
+
+bool vt_router_release_media(vt_router *router, uint64_t owner, const vt_media_grant *grant)
+{
+    vt_seat *media = authorized_media(router, owner, grant);
+    if (!media) {
+        return false;
+    }
+    *media = (vt_seat){0};
+    return true;
+}
+
+bool vt_router_media(vt_router *router, uint64_t owner, const vt_media_grant *grant,
+                     const vt_media_input *input)
+{
+    if (input->endpoint != grant->endpoint || !authorized_media(router, owner, grant)) {
+        return false;
+    }
+    if (input->endpoint == VT_MEDIA_CAMERA) {
+        const vt_video *video = &input->data.video;
+        return video->pixels && video->width == router->manifest.width &&
+               video->height == router->manifest.height && video->pitch_bytes == 2 * video->width &&
+               video->echo_count == 0;
+    }
+    const vt_audio *audio = &input->data.audio;
+    return audio->samples && audio->frame_count && audio->frame_count <= VT_AUDIO_FRAMES;
+}

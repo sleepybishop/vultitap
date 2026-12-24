@@ -3,8 +3,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { VIDEO_PIXELS = 1024 * 1024 / 2, AUDIO_FRAMES = 2048 };
-
 struct vt_session {
     const vt_catalog_entry *catalog;
     size_t catalog_count;
@@ -16,13 +14,13 @@ struct vt_session {
     bool audio_pending;
     vt_video video;
     vt_audio audio;
-    uint16_t pixels[VIDEO_PIXELS];
-    int16_t samples[AUDIO_FRAMES * 2];
+    uint16_t pixels[VT_VIDEO_PIXELS];
+    int16_t samples[VT_AUDIO_FRAMES * 2];
 };
 
 static bool valid_dimensions(uint32_t width, uint32_t height)
 {
-    return width != 0 && height != 0 && width <= VIDEO_PIXELS / height;
+    return width != 0 && height != 0 && width <= VT_VIDEO_PIXELS / height;
 }
 
 static bool valid_manifest(const vt_manifest *manifest)
@@ -67,7 +65,7 @@ static void queue_audio(void *context, uint64_t generation, const vt_audio *bloc
 {
     vt_session *session = context;
     if (!session->entry || generation != session->router.generation || !block ||
-        !block->samples || block->frame_count == 0 || block->frame_count > AUDIO_FRAMES) {
+        !block->samples || block->frame_count == 0 || block->frame_count > VT_AUDIO_FRAMES) {
         return;
     }
     memcpy(session->samples, block->samples, block->frame_count * 2 * sizeof(*block->samples));
@@ -101,6 +99,12 @@ static void retire_app(vt_session *session, uint64_t generation)
         }
     }
     ops->close(app);
+}
+
+static void fail_app(vt_session *session)
+{
+    uint64_t generation = session->router.generation;
+    retire_app(session, generation + (generation < UINT64_MAX));
 }
 
 vt_session *vt_session_create(const vt_catalog_entry *catalog, size_t count)
@@ -164,7 +168,8 @@ vt_select_result vt_session_select(vt_session *session, const char *id)
         return VT_SELECT_FAILED;
     }
     vt_manifest manifest = {0};
-    if (ops->describe(app, &manifest) != 0 || !valid_manifest(&manifest)) {
+    if (ops->describe(app, &manifest) != 0 || !valid_manifest(&manifest) ||
+        ((manifest.camera || manifest.microphone) && (!ops->bind_media || !ops->media))) {
         ops->close(app);
         return VT_SELECT_FAILED;
     }
@@ -181,8 +186,7 @@ int vt_session_step(vt_session *session, uint64_t now_ns, uint64_t *next_wake_ns
     if (!session->entry || session->entry->ops->step(session->app, now_ns, next_wake_ns) == 0) {
         return 0;
     }
-    uint64_t generation = session->router.generation;
-    retire_app(session, generation + (generation < UINT64_MAX));
+    fail_app(session);
     *next_wake_ns = UINT64_MAX;
     return -1;
 }
@@ -197,7 +201,10 @@ bool vt_session_release(vt_session *session, uint64_t owner, const vt_grant *gra
     if (!vt_router_release(&session->router, owner, grant)) {
         return false;
     }
-    session->entry->ops->reset_seat(session->app, grant->seat);
+    if (session->entry->ops->reset_seat(session->app, grant->seat) != 0) {
+        fail_app(session);
+        return false;
+    }
     return true;
 }
 
@@ -207,8 +214,69 @@ bool vt_session_input(vt_session *session, uint64_t owner, const vt_grant *grant
     if (!vt_router_input(&session->router, owner, grant, input)) {
         return false;
     }
-    session->entry->ops->input(session->app, input);
+    if (!session->entry->ops->input(session->app, input)) {
+        fail_app(session);
+        return false;
+    }
     return true;
+}
+
+bool vt_session_claim_media(vt_session *session, uint64_t owner, vt_media_endpoint endpoint,
+                            vt_media_grant *grant)
+{
+    if (!vt_router_claim_media(&session->router, owner, endpoint, grant)) {
+        return false;
+    }
+    if (session->entry->ops->bind_media(session->app, endpoint, grant->lease) != 0) {
+        fail_app(session);
+        return false;
+    }
+    return true;
+}
+
+bool vt_session_release_media(vt_session *session, uint64_t owner, const vt_media_grant *grant)
+{
+    if (!vt_router_release_media(&session->router, owner, grant)) {
+        return false;
+    }
+    if (session->entry->ops->bind_media(session->app, grant->endpoint, 0) != 0) {
+        fail_app(session);
+        return false;
+    }
+    return true;
+}
+
+bool vt_session_media(vt_session *session, uint64_t owner, const vt_media_grant *grant,
+                      const vt_media_input *input)
+{
+    return vt_router_media(&session->router, owner, grant, input) &&
+           session->entry->ops->media(session->app, grant->lease, input);
+}
+
+void vt_session_disconnect(vt_session *session, uint64_t owner)
+{
+    if (!owner) {
+        return;
+    }
+    vt_router *router = &session->router;
+    for (size_t index = 0; index < router->manifest.endpoint_count; index++) {
+        if (router->seats[index].owner == owner) {
+            vt_grant grant = {router->generation, router->seats[index].lease,
+                              router->manifest.endpoints[index].seat};
+            if (!vt_session_release(session, owner, &grant)) {
+                return;
+            }
+        }
+    }
+    for (size_t index = 0; index < 2; index++) {
+        if (router->media[index].owner == owner) {
+            vt_media_grant grant = {router->generation, router->media[index].lease,
+                                    index == 0 ? VT_MEDIA_CAMERA : VT_MEDIA_MICROPHONE};
+            if (!vt_session_release_media(session, owner, &grant)) {
+                return;
+            }
+        }
+    }
 }
 
 const vt_video *vt_session_take_video(vt_session *session, uint64_t *generation)

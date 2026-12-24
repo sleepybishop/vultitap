@@ -7,12 +7,18 @@ output=$(printf 'list\nselect missing\nlist\nselect keyboard-pointer\nlist\nstop
 expected='running dual-pad (generation 1)
 dual-pad (active)
 keyboard-pointer
+pattern-uds
+keyboard-pointer-uds
 unknown app: missing
 dual-pad (active)
 keyboard-pointer
+pattern-uds
+keyboard-pointer-uds
 running keyboard-pointer (generation 2)
 dual-pad
-keyboard-pointer (active)'
+keyboard-pointer (active)
+pattern-uds
+keyboard-pointer-uds'
 
 if [ "$output" != "$expected" ]; then
     printf 'Unexpected host output:\n%s\n' "$output" >&2
@@ -39,13 +45,25 @@ long_line=$(awk 'BEGIN { for (i = 0; i < 300; i++) printf "a"; printf "\n" }')
 idle_out=$(printf 'list\n%s\nselect dual-pad\nlist\nstop\n' "$long_line" | "$host" 2>&1)
 idle_expected='dual-pad
 keyboard-pointer
+pattern-uds
+keyboard-pointer-uds
 invalid command line
 running dual-pad (generation 1)
 dual-pad (active)
-keyboard-pointer'
+keyboard-pointer
+pattern-uds
+keyboard-pointer-uds'
 
 if [ "$idle_out" != "$idle_expected" ]; then
     printf 'Unexpected idle host output:\n%s\n' "$idle_out" >&2
+    exit 1
+fi
+uds_out=$(printf 'select pattern-uds\nselect keyboard-pointer-uds\nselect dual-pad\nstop\n' | "$host")
+uds_expected='running pattern-uds (generation 1)
+running keyboard-pointer-uds (generation 2)
+running dual-pad (generation 3)'
+if [ "$uds_out" != "$uds_expected" ]; then
+    printf 'Unexpected UDS host output:\n%s\n' "$uds_out" >&2
     exit 1
 fi
 printf 'Local host CLI passed.\n'

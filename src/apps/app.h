@@ -7,7 +7,7 @@
 
 typedef struct vt_app vt_app;
 
-enum { VT_APP_VERSION = 1, VT_MAX_ENDPOINTS = 2 };
+enum { VT_APP_VERSION = 1, VT_MAX_ENDPOINTS = 2, VT_VIDEO_PIXELS = 524288, VT_AUDIO_FRAMES = 2048 };
 
 typedef enum {
     VT_LAYOUT_DUAL_PAD,
@@ -18,6 +18,8 @@ typedef struct {
     uint32_t width;
     uint32_t height;
     vt_layout layout;
+    const char *helper_path; /* NULL uses the sibling vultitap-pattern executable */
+    bool manual_clock;      /* deterministic replay for a UDS app */
 } vt_config;
 
 typedef enum {
@@ -32,6 +34,11 @@ typedef struct {
     vt_device_type device;
 } vt_endpoint;
 
+typedef enum {
+    VT_MEDIA_CAMERA = 1,
+    VT_MEDIA_MICROPHONE = 2,
+} vt_media_endpoint;
+
 /* initial profile has one tightly defined video and audio stream */
 typedef struct {
     uint32_t width;
@@ -40,6 +47,8 @@ typedef struct {
     uint32_t audio_rate;
     size_t endpoint_count;
     vt_endpoint endpoints[VT_MAX_ENDPOINTS];
+    bool camera;     /* packed RGB565 at the declared width and height */
+    bool microphone; /* stereo PCM16 at the declared audio rate */
 } vt_manifest;
 
 typedef struct {
@@ -85,6 +94,14 @@ typedef struct {
     uint64_t pts_ns;
 } vt_audio;
 
+typedef struct {
+    vt_media_endpoint endpoint;
+    union {
+        vt_video video;
+        vt_audio audio;
+    } data;
+} vt_media_input;
+
 /* pass sink generation back unchanged; sinks copy any retained buffers */
 typedef struct {
     void *context;
@@ -94,14 +111,17 @@ typedef struct {
 } vt_outputs;
 
 /* calls run on the app thread using a monotonic clock in nanoseconds;
- * open, describe and step return zero on success; a failed open releases
+ * open, describe, reset_seat and step return zero on success; a failed open releases
  * acquired resources; the host authorizes input before calling input */
 typedef struct {
     uint32_t version;
     int (*open)(const vt_config *, const vt_outputs *, vt_app **);
     int (*describe)(vt_app *, vt_manifest *);
-    void (*input)(vt_app *, const vt_input *);
-    void (*reset_seat)(vt_app *, uint32_t seat);
+    bool (*input)(vt_app *, const vt_input *);
+    int (*reset_seat)(vt_app *, uint32_t seat);
+    /* lease zero revokes the endpoint and clears retained input */
+    int (*bind_media)(vt_app *, vt_media_endpoint, uint64_t lease);
+    bool (*media)(vt_app *, uint64_t lease, const vt_media_input *);
     int (*step)(vt_app *, uint64_t now_ns, uint64_t *next_wake_ns);
     void (*close)(vt_app *);
 } vt_app_ops_v1;

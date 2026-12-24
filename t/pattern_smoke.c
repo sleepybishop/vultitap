@@ -194,14 +194,14 @@ static void check_invalid_and_clamp(void)
 {
     const vt_outputs empty = {0};
     vt_app *app = (vt_app *)&empty;
-    CHECK(vt_pattern_ops.open(&(vt_config){320, 224, VT_LAYOUT_DUAL_PAD}, &empty, &app) != 0);
+    CHECK(vt_pattern_ops.open(&(vt_config){.width = 320, .height = 224, .layout = VT_LAYOUT_DUAL_PAD}, &empty, &app) != 0);
     CHECK(app == NULL);
     app = (vt_app *)&empty;
-    CHECK(vt_pattern_ops.open(&(vt_config){256, 224, (vt_layout)99}, &empty, &app) != 0);
+    CHECK(vt_pattern_ops.open(&(vt_config){.width = 256, .height = 224, .layout = (vt_layout)99}, &empty, &app) != 0);
     CHECK(app == NULL);
 
     pattern_checksums checksums;
-    vt_config config = {256, 224, VT_LAYOUT_KEYBOARD_POINTER};
+    vt_config config = {.width = 256, .height = 224, .layout = VT_LAYOUT_KEYBOARD_POINTER};
     pattern_capture capture = {.config = config, .checksums = &checksums};
     const vt_outputs outputs = {&capture, capture_video, capture_audio, 1};
     uint64_t next_wake_ns;
@@ -219,10 +219,10 @@ static void check_invalid_and_clamp(void)
 int main(void)
 {
     check_invalid_and_clamp();
-    check_replay((vt_config){256, 224, VT_LAYOUT_DUAL_PAD});
-    check_replay((vt_config){640, 360, VT_LAYOUT_DUAL_PAD});
-    check_replay((vt_config){256, 224, VT_LAYOUT_KEYBOARD_POINTER});
-    check_replay((vt_config){640, 360, VT_LAYOUT_KEYBOARD_POINTER});
+    check_replay((vt_config){.width = 256, .height = 224, .layout = VT_LAYOUT_DUAL_PAD});
+    check_replay((vt_config){.width = 640, .height = 360, .layout = VT_LAYOUT_DUAL_PAD});
+    check_replay((vt_config){.width = 256, .height = 224, .layout = VT_LAYOUT_KEYBOARD_POINTER});
+    check_replay((vt_config){.width = 640, .height = 360, .layout = VT_LAYOUT_KEYBOARD_POINTER});
     puts("Native pattern replay passed for both layouts at 256 x 224 and 640 x 360.");
     return EXIT_SUCCESS;
 }

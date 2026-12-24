@@ -35,6 +35,12 @@ bool vt_session_claim(vt_session *, uint64_t owner, uint32_t seat, vt_grant *);
 bool vt_session_release(vt_session *, uint64_t owner, const vt_grant *);
 bool vt_session_input(vt_session *, uint64_t owner, const vt_grant *, const vt_input *);
 
+/* claim is the participant opt-in; media data is borrowed for the call */
+bool vt_session_claim_media(vt_session *, uint64_t owner, vt_media_endpoint, vt_media_grant *);
+bool vt_session_release_media(vt_session *, uint64_t owner, const vt_media_grant *);
+bool vt_session_media(vt_session *, uint64_t owner, const vt_media_grant *, const vt_media_input *);
+void vt_session_disconnect(vt_session *, uint64_t owner);
+
 /* take latest queued item; views are borrowed until the next session mutation */
 const vt_video *vt_session_take_video(vt_session *, uint64_t *generation);
 const vt_audio *vt_session_take_audio(vt_session *, uint64_t *generation);

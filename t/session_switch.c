@@ -56,21 +56,21 @@ static void bad_describe_close(vt_app *app)
     vt_pattern_ops.close(app);
 }
 
-static void record_input(vt_app *app, const vt_input *input)
+static bool record_input(vt_app *app, const vt_input *input)
 {
     if (input->seat == 1 && input->device == VT_DEVICE_GAMEPAD) {
         old_button_held = input->state.pad_buttons != 0;
     }
-    vt_pattern_ops.input(app, input);
+    return vt_pattern_ops.input(app, input);
 }
 
-static void record_reset(vt_app *app, uint32_t seat)
+static int record_reset(vt_app *app, uint32_t seat)
 {
     if (seat == 1 && old_button_held) {
         reset_held_button = true;
         old_button_held = false;
     }
-    vt_pattern_ops.reset_seat(app, seat);
+    return vt_pattern_ops.reset_seat(app, seat);
 }
 
 static void record_close(vt_app *app)
@@ -118,12 +118,12 @@ int main(void)
 
     vt_session_destroy(NULL);
 
-    CHECK(vt_builtin_catalog_count == 2);
+    CHECK(vt_builtin_catalog_count >= 2);
     vt_catalog_entry catalog[] = {
         vt_builtin_catalog[0], vt_builtin_catalog[1],
-        {"invalid", &vt_pattern_ops, {0, 224, VT_LAYOUT_DUAL_PAD}},
-        {"failed-open", &vt_pattern_ops, {320, 224, VT_LAYOUT_DUAL_PAD}},
-        {"failed-describe", &broken_describe, {256, 224, VT_LAYOUT_DUAL_PAD}},
+        {"invalid", &vt_pattern_ops, {.width = 0, .height = 224, .layout = VT_LAYOUT_DUAL_PAD}},
+        {"failed-open", &vt_pattern_ops, {.width = 320, .height = 224, .layout = VT_LAYOUT_DUAL_PAD}},
+        {"failed-describe", &broken_describe, {.width = 256, .height = 224, .layout = VT_LAYOUT_DUAL_PAD}},
     };
     catalog[0].ops = &tracked;
     vt_session *session = vt_session_create(catalog, sizeof(catalog) / sizeof(*catalog));

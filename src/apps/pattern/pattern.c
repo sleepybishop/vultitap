@@ -28,6 +28,12 @@ struct vt_app {
     uint64_t tick;
     uint64_t next_wake_ns;
     bool started;
+    uint64_t camera_lease;
+    uint64_t microphone_lease;
+    bool camera_ready;
+    bool microphone_ready;
+    uint16_t camera_pixel;
+    int16_t microphone_samples[2];
 };
 
 static int pattern_open(const vt_config *config, const vt_outputs *outputs,
@@ -58,6 +64,8 @@ static int pattern_open(const vt_config *config, const vt_outputs *outputs,
         .ticks_per_second = TICKS_PER_SECOND,
         .audio_rate = AUDIO_RATE,
         .endpoint_count = 2,
+        .camera = true,
+        .microphone = true,
         .endpoints = {{1, 1, VT_DEVICE_GAMEPAD}, {2, 2, VT_DEVICE_GAMEPAD}},
     };
     if (config->layout == VT_LAYOUT_KEYBOARD_POINTER) {
@@ -87,16 +95,16 @@ static uint32_t move_pointer(uint32_t position, int32_t delta, uint32_t limit)
     return (uint32_t)next;
 }
 
-static void pattern_input(vt_app *app, const vt_input *input)
+static bool pattern_input(vt_app *app, const vt_input *input)
 {
     if (input->endpoint == 0 || input->endpoint > app->manifest.endpoint_count ||
         input->sequence == 0) {
-        return;
+        return false;
     }
     size_t index = input->endpoint - 1;
     const vt_endpoint *endpoint = &app->manifest.endpoints[index];
     if (input->seat != endpoint->seat || input->device != endpoint->device) {
-        return;
+        return false;
     }
 
     switch (input->device) {
@@ -116,9 +124,10 @@ static void pattern_input(vt_app *app, const vt_input *input)
         break;
     }
     app->input_sequences[index] = input->sequence;
+    return true;
 }
 
-static void pattern_reset_seat(vt_app *app, uint32_t seat)
+static int pattern_reset_seat(vt_app *app, uint32_t seat)
 {
     for (size_t index = 0; index < app->manifest.endpoint_count; index++) {
         const vt_endpoint *endpoint = &app->manifest.endpoints[index];
@@ -138,6 +147,47 @@ static void pattern_reset_seat(vt_app *app, uint32_t seat)
             break;
         }
     }
+    return 0;
+}
+
+static int pattern_bind_media(vt_app *app, vt_media_endpoint endpoint, uint64_t lease)
+{
+    switch (endpoint) {
+    case VT_MEDIA_CAMERA:
+        app->camera_lease = lease;
+        app->camera_ready = false;
+        return 0;
+    case VT_MEDIA_MICROPHONE:
+        app->microphone_lease = lease;
+        app->microphone_ready = false;
+        return 0;
+    }
+    return -1;
+}
+
+static bool pattern_media(vt_app *app, uint64_t lease, const vt_media_input *media)
+{
+    if (lease == 0) {
+        return false;
+    }
+    switch (media->endpoint) {
+    case VT_MEDIA_CAMERA:
+        if (lease != app->camera_lease) {
+            return false;
+        }
+        app->camera_pixel = media->data.video.pixels[0];
+        app->camera_ready = true;
+        return true;
+    case VT_MEDIA_MICROPHONE:
+        if (lease != app->microphone_lease) {
+            return false;
+        }
+        memcpy(app->microphone_samples, media->data.audio.samples,
+               sizeof(app->microphone_samples));
+        app->microphone_ready = true;
+        return true;
+    }
+    return false;
 }
 
 static void paint_rect(vt_app *app, uint32_t x, uint32_t y, uint32_t width,
@@ -190,6 +240,10 @@ static void emit_video(vt_app *app, uint64_t pts_ns, bool flash)
         paint_rect(app, bit * 4, height - 4, 4, 4, color);
     }
 
+    if (app->camera_ready) {
+        app->pixels[(size_t)width * height - 1] = app->camera_pixel;
+        app->camera_ready = false;
+    }
     vt_video frame = {
         .pixels = app->pixels,
         .width = width,
@@ -217,6 +271,10 @@ static void emit_audio(vt_app *app, uint64_t pts_ns, bool flash)
         }
     }
 
+    if (app->microphone_ready) {
+        memcpy(samples, app->microphone_samples, sizeof(app->microphone_samples));
+        app->microphone_ready = false;
+    }
     vt_audio block = {samples, SAMPLES_PER_TICK, app->tick * SAMPLES_PER_TICK, pts_ns};
     app->outputs.audio(app->outputs.context, app->outputs.generation, &block);
 }
@@ -261,6 +319,8 @@ const vt_app_ops_v1 vt_pattern_ops = {
     .describe = pattern_describe,
     .input = pattern_input,
     .reset_seat = pattern_reset_seat,
+    .bind_media = pattern_bind_media,
+    .media = pattern_media,
     .step = pattern_step,
     .close = pattern_close,
 };
