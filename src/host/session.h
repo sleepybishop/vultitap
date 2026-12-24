@@ -19,7 +19,8 @@ typedef enum {
 } vt_select_result;
 
 typedef struct {
-    uint64_t generation;
+    uint64_t generation, revision;
+    uint64_t leases[VT_MAX_ENDPOINTS]; /* zero for endpoints on a free seat */
     const char *app_id;
     const vt_manifest *manifest;
 } vt_session_view;
@@ -33,6 +34,7 @@ vt_select_result vt_session_select(vt_session *, const char *id);
 int vt_session_step(vt_session *, uint64_t now_ns, uint64_t *next_wake_ns);
 
 bool vt_session_claim(vt_session *, uint64_t owner, uint32_t seat, vt_grant *);
+bool vt_session_neutralize(vt_session *, uint64_t owner, const vt_grant *);
 bool vt_session_release(vt_session *, uint64_t owner, const vt_grant *);
 bool vt_session_input(vt_session *, uint64_t owner, const vt_grant *, const vt_input *);
 

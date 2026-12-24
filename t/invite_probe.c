@@ -29,7 +29,7 @@ static void expired(const char *trust, const char *path)
 typedef struct {
     qlinq_context_t *context;
     qlinq_endpoint_t *peer;
-    qlinq_stream_t *requests;
+    qlinq_stream_t *requests, *pad;
 } connection;
 
 static connection connect_probe(const qlinq_endpoint_config_t *config)
@@ -39,7 +39,8 @@ static connection connect_probe(const qlinq_endpoint_config_t *config)
     conn.peer = qlinq_connect(conn.context, config);
     CHECK(conn.peer);
     conn.requests = qlinq_publish(conn.peer, &vt_net_request_stream);
-    CHECK(conn.requests && qlinq_subscribe(conn.peer, &vt_net_state_stream) &&
+    conn.pad = qlinq_publish(conn.peer, &vt_net_pad_stream);
+    CHECK(conn.requests && conn.pad && qlinq_subscribe(conn.peer, &vt_net_state_stream) &&
           qlinq_subscribe(conn.peer, &vt_net_video_stream) &&
           qlinq_subscribe(conn.peer, &vt_net_audio_stream));
     return conn;
@@ -110,16 +111,9 @@ static vt_grant play_seat_two(connection conn, vt_grant old_grant)
                 } else if (vt_net_decode_decision(&event.record, &decision) &&
                            decision.participant == 1001 && decision.id == request.id) {
                     CHECK(decision.accepted && decision.grant.seat == 2 && decision.grant.lease);
-                    if (request.operation == VT_NET_CLAIM) {
-                        grant = decision.grant;
-                        CHECK(grant.lease != old_grant.lease);
-                        request = (vt_net_request){
-                            .operation = VT_NET_INPUT, .id = 2, .grant = grant,
-                            .input = {.seat = 2, .endpoint = 2, .device = VT_DEVICE_GAMEPAD,
-                                      .sequence = 1, .state.pad_buttons = 1},
-                        };
-                        next_send = 0;
-                    }
+                    grant = decision.grant;
+                    CHECK(grant.lease != old_grant.lease);
+                    next_send = 0;
                 } else if (event.content_type == QLINQ_CONTENT_VIDEO &&
                            vt_net_media_current(&state, &event)) {
                     CHECK(event.record.size >= VT_IPC_HEADER + 52 + 256 * 2);
@@ -127,14 +121,21 @@ static vt_grant play_seat_two(connection conn, vt_grant old_grant)
                     CHECK(vt_get32(video + 40) == 2);
                     uint64_t echo = vt_get64(video + 44);
                     neutral |= echo == 0;
-                    saw_echo |= grant.lease && echo == 1 && vt_get16(video + 52 + 256) == 0x07e0;
+                    saw_echo |= grant.lease && echo && vt_get16(video + 52 + 256) == 0x07e0;
                 }
             }
             qlinq_event_release(&event);
         }
         if (catalog && neutral && vt_ipc_now() >= next_send) {
-            request.grant.generation = state.generation;
-            send_request(conn, ++transport_sequence, request);
+            if (grant.lease) {
+                vt_input input = {.seat = 2, .endpoint = 2, .device = VT_DEVICE_GAMEPAD,
+                                  .sequence = ++transport_sequence, .state.pad_buttons = 1};
+                qlinq_send_result_t sent = vt_net_send_input(conn.pad, &grant, &input);
+                CHECK(sent != QLINQ_SEND_FAILED && sent != QLINQ_SEND_INVALID);
+            } else {
+                request.grant.generation = state.generation;
+                send_request(conn, ++transport_sequence, request);
+            }
             next_send = vt_ipc_now() + 50000000;
         }
     }

@@ -15,6 +15,26 @@
 
 enum { INPUT_QUEUE = 64, AUDIO_QUEUE_MS = 100 };
 
+static const struct {
+    SDL_GamepadButton button;
+    SDL_Scancode key;
+} pad_bindings[] = {
+    {SDL_GAMEPAD_BUTTON_SOUTH, SDL_SCANCODE_Z},
+    {SDL_GAMEPAD_BUTTON_EAST, SDL_SCANCODE_X},
+    {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_SCANCODE_C},
+    {SDL_GAMEPAD_BUTTON_WEST, SDL_SCANCODE_A},
+    {SDL_GAMEPAD_BUTTON_NORTH, SDL_SCANCODE_S},
+    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_SCANCODE_D},
+    {SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_SCANCODE_UP},
+    {SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_SCANCODE_DOWN},
+    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_SCANCODE_LEFT},
+    {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_SCANCODE_RIGHT},
+    {SDL_GAMEPAD_BUTTON_START, SDL_SCANCODE_RETURN},
+    {SDL_GAMEPAD_BUTTON_BACK, SDL_SCANCODE_RSHIFT},
+};
+
+enum { PAD_BUTTONS = sizeof(pad_bindings) / sizeof(*pad_bindings) };
+
 typedef struct {
     SDL_Window *window;
     SDL_Renderer *renderer;
@@ -23,7 +43,7 @@ typedef struct {
     SDL_Gamepad *pad;
     qlinq_context_t *context;
     qlinq_endpoint_t *endpoint;
-    qlinq_stream_t *requests;
+    qlinq_stream_t *requests, *pad_stream, *events_stream;
     qlinq_stream_t *video_stream, *audio_stream;
     vt_net_state state;
     vt_net_catalog catalog;
@@ -32,17 +52,18 @@ typedef struct {
     vt_grant grant;
     vt_net_request pending;
     uint64_t id, request_id, send_id, sequence;
-    uint64_t retry_at, expires_at, claim_at, connect_deadline;
+    uint64_t retry_at, claim_at, connect_deadline, frame_deadline, pad_at;
     uint64_t video_index, frames, blocks;
     uint64_t echo[VT_MAX_ENDPOINTS];
     struct { uint64_t sequence, queued_ns; } samples[INPUT_QUEUE];
     double latency_ms;
     bool have_latency, have_video, new_frame, have_state, dirty, ready, focused, release;
-    bool invited, show_catalog, catalog_announced;
+    bool invited, joined, show_catalog, catalog_announced;
     uint32_t seat;
     vt_input inputs[INPUT_QUEUE];
     size_t head, count;
-    uint16_t pad_mask, pointer_buttons;
+    uint64_t pad_release_at[PAD_BUTTONS];
+    uint16_t pad_mask, pad_pressed, pointer_buttons;
     uint16_t pixels[VT_VIDEO_PIXELS];
     int16_t pcm[VT_AUDIO_FRAMES * 2];
 } client;
@@ -147,27 +168,42 @@ static void queue_input(client *viewer, vt_input input)
     viewer->samples[slot].queued_ns = vt_ipc_now();
 }
 
-static uint16_t gamepad_mask(SDL_Gamepad *pad)
+static uint16_t gamepad_mask(const client *viewer, uint64_t now)
 {
-    static const SDL_GamepadButton buttons[] = {
-        SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,
-        SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_NORTH, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,
-        SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT,
-        SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_BACK,
-    };
-    static const SDL_Scancode keys[] = {
-        SDL_SCANCODE_Z, SDL_SCANCODE_X, SDL_SCANCODE_C, SDL_SCANCODE_A, SDL_SCANCODE_S,
-        SDL_SCANCODE_D, SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT,
-        SDL_SCANCODE_RETURN, SDL_SCANCODE_RSHIFT,
-    };
     const bool *keyboard = SDL_GetKeyboardState(NULL);
-    uint16_t mask = 0;
-    for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++) {
-        if (keyboard[keys[i]] || (pad && SDL_GetGamepadButton(pad, buttons[i]))) {
-            mask = (uint16_t)(mask | (1u << i));
+    uint16_t mask = viewer->pad_pressed;
+    for (size_t i = 0; i < PAD_BUTTONS; i++) {
+        if (keyboard[pad_bindings[i].key] ||
+            (viewer->pad && SDL_GetGamepadButton(viewer->pad, pad_bindings[i].button)) ||
+            now < viewer->pad_release_at[i]) {
+            mask |= (uint16_t)(1u << i);
         }
     }
     return mask;
+}
+
+static void latch_pad_press(client *viewer, SDL_Scancode key, SDL_GamepadButton button)
+{
+    if (!viewer->focused || !viewer->grant.lease || viewer->release) {
+        return;
+    }
+    for (size_t i = 0; i < PAD_BUTTONS; i++) {
+        if (pad_bindings[i].key == key || pad_bindings[i].button == button) {
+            viewer->pad_pressed |= (uint16_t)(1u << i);
+            break;
+        }
+    }
+}
+
+static void clear_grant(client *viewer)
+{
+    viewer->grant = (vt_grant){0};
+    viewer->release = false;
+    viewer->count = 0;
+    viewer->pointer_buttons = 0;
+    viewer->pad_at = 0;
+    viewer->pad_mask = viewer->pad_pressed = 0;
+    memset(viewer->pad_release_at, 0, sizeof(viewer->pad_release_at));
 }
 
 static int32_t pointer_delta(float delta)
@@ -200,6 +236,11 @@ static bool local_events(client *viewer, bool *quit)
         case SDL_EVENT_GAMEPAD_ADDED:
             if (!viewer->pad) {
                 viewer->pad = SDL_OpenGamepad(event.gdevice.which);
+            }
+            break;
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+            if (viewer->pad && SDL_GetGamepadID(viewer->pad) == event.gbutton.which) {
+                latch_pad_press(viewer, SDL_SCANCODE_UNKNOWN, (SDL_GamepadButton)event.gbutton.button);
             }
             break;
         case SDL_EVENT_GAMEPAD_REMOVED:
@@ -258,6 +299,9 @@ static bool local_events(client *viewer, bool *quit)
                 viewer->dirty = true;
                 break;
             }
+            if (event.key.down && !event.key.repeat) {
+                latch_pad_press(viewer, event.key.scancode, SDL_GAMEPAD_BUTTON_INVALID);
+            }
             if (!event.key.repeat && (unsigned)event.key.scancode <= UINT8_MAX) {
                 queue_input(viewer, (vt_input){.device = VT_DEVICE_KEYBOARD,
                     .state.key = {(uint8_t)event.key.scancode, event.key.down}});
@@ -290,13 +334,6 @@ static bool local_events(client *viewer, bool *quit)
             break;
         }
     }
-    if (viewer->focused && viewer->grant.lease && input_endpoint(viewer, VT_DEVICE_GAMEPAD)) {
-        uint16_t mask = gamepad_mask(viewer->pad);
-        if (mask != viewer->pad_mask) {
-            viewer->pad_mask = mask;
-            queue_input(viewer, (vt_input){.device = VT_DEVICE_GAMEPAD, .state.pad_buttons = mask});
-        }
-    }
     return true;
 }
 
@@ -306,7 +343,16 @@ static void begin_request(client *viewer, vt_net_request request, uint64_t now)
     request.participant = viewer->id;
     viewer->pending = request;
     viewer->retry_at = now;
-    viewer->expires_at = now + UINT64_C(3000000000);
+}
+
+static uint64_t seat_lease(const vt_net_state *state, uint32_t seat)
+{
+    for (size_t i = 0; i < state->manifest.endpoint_count; i++) {
+        if (state->manifest.endpoints[i].seat == seat) {
+            return state->leases[i];
+        }
+    }
+    return 0;
 }
 
 static bool service_requests(client *viewer)
@@ -320,24 +366,15 @@ static bool service_requests(client *viewer)
             begin_request(viewer, (vt_net_request){.operation = VT_NET_RELEASE,
                                                  .grant = viewer->grant}, now);
         } else if (!viewer->grant.lease && viewer->focused && viewer->seat &&
-                   wants_app(viewer) && now >= viewer->claim_at) {
+                   wants_app(viewer) && !seat_lease(&viewer->state, viewer->seat) &&
+                   now >= viewer->claim_at) {
             viewer->release = false;
             begin_request(viewer, (vt_net_request){.operation = VT_NET_CLAIM,
                 .grant = {.generation = viewer->state.generation, .seat = viewer->seat}}, now);
-        } else if (!viewer->release && viewer->grant.lease && viewer->count) {
-            vt_input input = viewer->inputs[viewer->head];
-            viewer->head = (viewer->head + 1) % INPUT_QUEUE;
-            viewer->count--;
-            begin_request(viewer, (vt_net_request){.operation = VT_NET_INPUT,
-                                                 .grant = viewer->grant, .input = input}, now);
         }
     }
     if (!viewer->pending.id) {
         return true;
-    }
-    if (now >= viewer->expires_at) {
-        fputs("Vultitap request timed out.\n", stderr);
-        return false;
     }
     if (now >= viewer->retry_at) {
         uint8_t bytes[VT_NET_REQUEST_SIZE];
@@ -345,11 +382,67 @@ static bool service_requests(client *viewer)
         qlinq_record_t record = {.sequence = ++viewer->send_id, .data = bytes, .size = sizeof(bytes)};
         qlinq_send_result_t result = qlinq_stream_send(viewer->requests, &record);
         if (result == QLINQ_SEND_INVALID || result == QLINQ_SEND_FAILED) {
-            fputs("Could not send Vultitap input or seat request.\n", stderr);
+            fputs("Could not send Vultitap seat request.\n", stderr);
             return false;
         }
         viewer->retry_at = now + (result == QLINQ_SEND_WOULD_BLOCK ||
                                  result == QLINQ_SEND_NO_SUBSCRIBERS ? 20000000 : 250000000);
+    }
+    return true;
+}
+
+static bool service_input(client *viewer)
+{
+    if (!viewer->ready || !viewer->grant.lease || viewer->release || !viewer->focused) {
+        return true;
+    }
+    const vt_endpoint *endpoint = input_endpoint(viewer, VT_DEVICE_GAMEPAD);
+    uint64_t now = vt_ipc_now();
+    uint16_t mask = endpoint ? gamepad_mask(viewer, now) : 0;
+    bool changed = endpoint && (!viewer->pad_at || mask != viewer->pad_mask || viewer->pad_pressed);
+    if (changed || now >= viewer->pad_at) {
+        uint64_t sequence = ++viewer->sequence;
+        qlinq_send_result_t result;
+        if (endpoint) {
+            vt_input input = {
+                .device = VT_DEVICE_GAMEPAD, .seat = endpoint->seat, .endpoint = endpoint->endpoint,
+                .sequence = sequence, .state.pad_buttons = mask,
+            };
+            result = vt_net_send_input(viewer->pad_stream, &viewer->grant, &input);
+        } else {
+            result = vt_net_send_refresh(viewer->pad_stream, &viewer->grant, sequence);
+        }
+        if (result == QLINQ_SEND_FAILED || result == QLINQ_SEND_INVALID) {
+            return false;
+        }
+        if (result != QLINQ_SEND_WOULD_BLOCK && result != QLINQ_SEND_NO_SUBSCRIBERS) {
+            if (changed) {
+                size_t slot = sequence % INPUT_QUEUE;
+                viewer->samples[slot].sequence = sequence;
+                viewer->samples[slot].queued_ns = now;
+                uint16_t pressed = (uint16_t)((mask & ~viewer->pad_mask) | viewer->pad_pressed);
+                for (size_t i = 0; i < PAD_BUTTONS; i++) {
+                    if (pressed & (1u << i)) {
+                        viewer->pad_release_at[i] = now + VT_NET_INPUT_INTERVAL_NS;
+                    }
+                }
+                viewer->pad_pressed = 0;
+            }
+            viewer->pad_mask = mask;
+            viewer->pad_at = now + VT_NET_INPUT_INTERVAL_NS;
+        }
+    }
+    while (viewer->count) {
+        qlinq_send_result_t result = vt_net_send_input(viewer->events_stream, &viewer->grant,
+                                                      &viewer->inputs[viewer->head]);
+        if (result == QLINQ_SEND_WOULD_BLOCK || result == QLINQ_SEND_NO_SUBSCRIBERS) {
+            break;
+        }
+        if (result == QLINQ_SEND_FAILED || result == QLINQ_SEND_INVALID) {
+            return false;
+        }
+        viewer->head = (viewer->head + 1) % INPUT_QUEUE;
+        viewer->count--;
     }
     return true;
 }
@@ -361,21 +454,20 @@ static void apply_decision(client *viewer, const vt_net_decision *decision)
         return;
     }
     if (viewer->pending.operation == VT_NET_CLAIM) {
-        if (decision->accepted && decision->grant.generation == viewer->state.generation) {
+        if (decision->accepted && decision->grant.generation == viewer->state.generation &&
+            decision->grant.lease == seat_lease(&viewer->state, decision->grant.seat)) {
             viewer->grant = decision->grant;
             if (viewer->seat != viewer->grant.seat || !wants_app(viewer)) {
                 viewer->release = true;
             }
-            viewer->pad_mask = 0;
+            viewer->pad_at = 0;
             printf("Claimed seat %u in generation %" PRIu64 "\n",
                    viewer->grant.seat, viewer->grant.generation);
         } else {
             viewer->claim_at = vt_ipc_now() + UINT64_C(750000000);
         }
-    } else if (viewer->pending.operation == VT_NET_RELEASE || !decision->accepted) {
-        viewer->grant = (vt_grant){0};
-        viewer->release = false;
-        viewer->count = 0;
+    } else if (viewer->pending.operation == VT_NET_RELEASE) {
+        clear_grant(viewer);
     }
     viewer->pending.id = 0;
     viewer->dirty = true;
@@ -383,15 +475,30 @@ static void apply_decision(client *viewer, const vt_net_decision *decision)
 
 static bool apply_state(client *viewer, const vt_net_state *state)
 {
-    if (viewer->have_state && state->generation <= viewer->state.generation) {
-        return true;
+    if (viewer->have_state) {
+        if (state->revision <= viewer->state.revision || state->generation < viewer->state.generation) {
+            return true;
+        }
+        if (state->generation == viewer->state.generation) {
+            if (seat_lease(&viewer->state, viewer->seat) && !seat_lease(state, viewer->seat)) {
+                viewer->claim_at = 0;
+            }
+            if (viewer->grant.lease &&
+                viewer->grant.lease != seat_lease(state, viewer->grant.seat)) {
+                clear_grant(viewer);
+                if (viewer->pending.operation == VT_NET_RELEASE) {
+                    viewer->pending.id = 0;
+                }
+            }
+            viewer->state = *state;
+            viewer->dirty = true;
+            return true;
+        }
     }
     viewer->state = *state;
     viewer->have_state = true;
-    viewer->pointer_buttons = 0;
-    viewer->grant = (vt_grant){0};
+    clear_grant(viewer);
     viewer->pending.id = 0;
-    viewer->count = 0;
     viewer->claim_at = 0;
     return refresh_playback(viewer);
 }
@@ -449,19 +556,24 @@ static bool receive_media(client *viewer, const qlinq_event_t *event, bool mute)
 static bool receive(client *viewer, const qlinq_event_t *event, bool mute)
 {
     if (event->type == QLINQ_EVENT_PEER_READY) {
-        viewer->ready = true;
+        viewer->ready = viewer->joined = viewer->dirty = true;
         puts("QLINQ connected");
     } else if (event->type == QLINQ_EVENT_PEER_DISCONNECTED && viewer->invited &&
-               viewer->ready && (!event->disconnect.reason ||
+               viewer->joined && (!event->disconnect.reason ||
                                  (strcmp(event->disconnect.reason, "membership removed") &&
                                   strcmp(event->disconnect.reason, "membership reattached")))) {
-        viewer->ready = false;
-        viewer->connect_deadline = vt_ipc_now() + UINT64_C(15000000000);
-        if (!apply_state(viewer, &(vt_net_state){.generation = viewer->state.generation + 1})) {
-            return false;
+        if (viewer->ready) {
+            viewer->ready = viewer->have_state = false;
+            viewer->connect_deadline = vt_ipc_now() + UINT64_C(15000000000);
+            if (viewer->frame_deadline && viewer->frame_deadline < viewer->connect_deadline) {
+                viewer->frame_deadline = viewer->connect_deadline;
+            }
+            if (!apply_state(viewer, &(vt_net_state){0})) {
+                return false;
+            }
+            viewer->have_state = false;
+            puts("QLINQ reconnecting");
         }
-        viewer->have_state = false;
-        puts("QLINQ reconnecting");
     } else if (event->type == QLINQ_EVENT_PEER_REJECTED || event->type == QLINQ_EVENT_PEER_DISCONNECTED ||
                event->type == QLINQ_EVENT_ERROR) {
         fprintf(stderr, "QLINQ connection ended%s%s\n",
@@ -549,17 +661,41 @@ static bool present(client *viewer)
             viewer->samples[slot].sequence = 0;
         }
     }
-    char title[144];
+    char title[192];
     const char *app = viewer->show_catalog ? "Session apps" : wants_app(viewer) ? viewer->state.app_id
                     : viewer->target_app[0] ? viewer->target_app : "Waiting for app";
-    char mode[32] = "Spectator";
+    char mode[80] = "Spectator";
     if (!viewer->ready) {
         strcpy(mode, "Connecting");
     } else if (!viewer->show_catalog && !wants_app(viewer)) {
         strcpy(mode, "Waiting for app (F1: catalog)");
     } else if (viewer->seat) {
         snprintf(mode, sizeof(mode), "Seat %u%s", viewer->seat,
-                 viewer->grant.lease ? "" : " (watching)");
+                 viewer->grant.lease ? "" :
+                 seat_lease(&viewer->state, viewer->seat) ? " (occupied)" : " (available)");
+    } else if (viewer->state.manifest.endpoint_count) {
+        size_t used = strlen(mode);
+        bool listed = false;
+        for (size_t i = 0; i < viewer->state.manifest.endpoint_count; i++) {
+            uint32_t seat = viewer->state.manifest.endpoints[i].seat;
+            size_t j = 0;
+            while (j < i && viewer->state.manifest.endpoints[j].seat != seat) {
+                j++;
+            }
+            if (j == i && !(viewer->state.occupied_endpoints & (UINT32_C(1) << i)) &&
+                used < sizeof(mode)) {
+                int written = snprintf(mode + used, sizeof(mode) - used,
+                                       "%s%u", listed ? ", " : " | Free seats ", seat);
+                if (written > 0) {
+                    used += (size_t)written < sizeof(mode) - used ? (size_t)written
+                                                                  : sizeof(mode) - used - 1;
+                }
+                listed = true;
+            }
+        }
+        if (!listed && used < sizeof(mode)) {
+            snprintf(mode + used, sizeof(mode) - used, " | No free seats");
+        }
     }
     if (viewer->have_latency) {
         snprintf(title, sizeof(title), "Vultitap | %s | %s | input to frame %.1f ms",
@@ -576,6 +712,7 @@ static bool run(client *viewer, uint64_t frame_limit, bool mute)
 {
     uint64_t deadline = vt_ipc_now() + UINT64_C(10000000000);
     viewer->connect_deadline = deadline;
+    viewer->frame_deadline = frame_limit ? deadline : 0;
     while (!stop_requested) {
         bool quit = false;
         if (!local_events(viewer, &quit)) {
@@ -585,6 +722,10 @@ static bool run(client *viewer, uint64_t frame_limit, bool mute)
             return frame_limit == 0;
         }
 
+        if (!service_input(viewer)) {
+            fputs("Could not publish Vultitap input.\n", stderr);
+            return false;
+        }
         if (qlinq_service(viewer->context, 4) < QLINQ_STATUS_OK) {
             if (stop_requested) {
                 break;
@@ -614,7 +755,7 @@ static bool run(client *viewer, uint64_t frame_limit, bool mute)
             return true;
         }
         if ((!viewer->ready && vt_ipc_now() >= viewer->connect_deadline) ||
-            (frame_limit && vt_ipc_now() >= deadline)) {
+            (frame_limit && vt_ipc_now() >= viewer->frame_deadline)) {
             fputs("Timed out waiting for QLINQ playback.\n", stderr);
             return false;
         }
@@ -630,7 +771,10 @@ static bool connect_qlinq(client *viewer, const qlinq_endpoint_config_t *config)
         return false;
     }
     viewer->requests = qlinq_publish(viewer->endpoint, &vt_net_request_stream);
-    return viewer->requests && qlinq_subscribe(viewer->endpoint, &vt_net_state_stream);
+    viewer->pad_stream = qlinq_publish(viewer->endpoint, &vt_net_pad_stream);
+    viewer->events_stream = qlinq_publish(viewer->endpoint, &vt_net_events_stream);
+    return viewer->requests && viewer->pad_stream && viewer->events_stream &&
+           qlinq_subscribe(viewer->endpoint, &vt_net_state_stream);
 }
 
 static bool fill_random(uint8_t *bytes, size_t size)

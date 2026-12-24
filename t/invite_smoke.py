@@ -8,10 +8,72 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 
 
 def run(args, env):
     return subprocess.run(args, env=env, capture_output=True, text=True, timeout=16)
+
+
+def check_network_reconnect(client_binary, invite, healthy_invite, port, env):
+    """Drop both UDP directions until the same client begins reconnecting."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as front, \
+         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as back:
+        front.bind(("127.0.0.1", 0))
+        back.connect(("127.0.0.1", int(port)))
+        encoded = invite.read_text().strip()[4:]
+        data = bytearray(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+        data[:2] = front.getsockname()[1].to_bytes(2, "big")
+        token = "VT1-" + base64.urlsafe_b64encode(data).decode().rstrip("=")
+        blocked, finished, media_seen = (threading.Event() for _ in range(3))
+
+        def forward():
+            client = None
+            received = 0
+            while not finished.is_set():
+                readable, _, _ = select.select([front, back], [], [], 0.05)
+                for incoming in readable:
+                    payload, address = incoming.recvfrom(65535)
+                    if incoming is front:
+                        client = address
+                        if not blocked.is_set():
+                            back.send(payload)
+                    elif client and not blocked.is_set():
+                        front.sendto(payload, client)
+                        received += len(payload)
+                        if received >= 128 * 1024:
+                            media_seen.set()
+
+        relay = threading.Thread(target=forward)
+        relay.start()
+        try:
+            with subprocess.Popen(
+                ["stdbuf", "-oL", client_binary, token, "--mute", "--frames", "120"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ) as client:
+                try:
+                    assert select.select([client.stdout], [], [], 5)[0], "client never connected"
+                    assert client.stdout.readline().strip() == "QLINQ connected"
+                    assert media_seen.wait(timeout=3), "client never started receiving media"
+                    blocked.set()
+                    healthy = subprocess.run(
+                        [client_binary, "--invite-file", str(healthy_invite), "--mute", "--frames", "90"],
+                        env=env, capture_output=True, text=True, timeout=4,
+                    )
+                    assert healthy.returncode == 0, healthy.stdout + healthy.stderr
+                    assert "Presented 90 frames" in healthy.stdout
+                    assert select.select([client.stdout], [], [], 8)[0], "client never detected the outage"
+                    assert client.stdout.readline().strip() == "QLINQ reconnecting"
+                    blocked.clear()
+                    out, err = client.communicate(timeout=12)
+                    assert client.returncode == 0, out + err
+                    assert "QLINQ connected" in out and "Presented 120 frames" in out, out + err
+                finally:
+                    if client.poll() is None:
+                        client.kill()
+        finally:
+            finished.set()
+            relay.join()
 
 
 def run_test(host_binary, client_binary, probe):
@@ -82,6 +144,10 @@ def run_test(host_binary, client_binary, probe):
                 assert "Presented 12 frames and received" in result.stdout
                 print(result.stdout, end="")
                 subprocess.run([probe, "reject", str(invite_file)], env=env, check=True, timeout=10)
+
+                check_network_reconnect(
+                    client_binary, issue("network-reconnect.vti"), issue("healthy-viewer.vti"), port, env,
+                )
 
                 revoked = issue("revoked.vti")
                 host.stdin.write(f"revoke-invite {revoked}\n")

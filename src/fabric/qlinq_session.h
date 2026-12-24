@@ -7,15 +7,16 @@
 
 #define VT_NET_APP_ID_MAX 63
 
-enum { VT_NET_REQUEST_SIZE = 72, VT_NET_DECISION_SIZE = 44, VT_NET_CATALOG_MAX = 16 };
+#define VT_NET_INPUT_INTERVAL_NS UINT64_C(25000000)
 
-typedef enum { VT_NET_CLAIM = 1, VT_NET_INPUT, VT_NET_RELEASE } vt_net_operation;
+enum { VT_NET_REQUEST_SIZE = 40, VT_NET_INPUT_SIZE = 56, VT_NET_DECISION_SIZE = 44, VT_NET_CATALOG_MAX = 16 };
+
+typedef enum { VT_NET_CLAIM = 1, VT_NET_RELEASE = 3 } vt_net_operation;
 
 typedef struct {
     vt_net_operation operation;
     uint64_t participant, id;
     vt_grant grant;
-    vt_input input;
 } vt_net_request;
 
 typedef struct {
@@ -25,7 +26,9 @@ typedef struct {
 } vt_net_decision;
 
 typedef struct {
-    uint64_t generation;
+    uint64_t generation, revision;
+    uint32_t occupied_endpoints;
+    uint64_t leases[VT_MAX_ENDPOINTS];
     char app_id[VT_NET_APP_ID_MAX + 1];
     vt_manifest manifest;
 } vt_net_state;
@@ -38,6 +41,7 @@ typedef struct {
 typedef struct vt_net_host vt_net_host;
 
 extern const qlinq_stream_config_t vt_net_state_stream, vt_net_request_stream;
+extern const qlinq_stream_config_t vt_net_pad_stream, vt_net_events_stream;
 extern const qlinq_stream_config_t vt_net_video_stream, vt_net_audio_stream;
 
 /* QLINQ context and app session are borrowed and must outlive the host */
@@ -48,9 +52,13 @@ vt_net_host *vt_net_host_open_invites(qlinq_context_t *, const qlinq_endpoint_co
 bool vt_net_host_remove_member(vt_net_host *, uint32_t member_id);
 void vt_net_host_close(vt_net_host *);
 void vt_net_host_event(vt_net_host *, const qlinq_event_t *);
+/* apply due seat deadlines and return the next monotonic wake time */
+uint64_t vt_net_host_expire_inputs(vt_net_host *, uint64_t now_ns);
 int vt_net_host_publish(vt_net_host *);
 
 void vt_net_encode_request(uint8_t [VT_NET_REQUEST_SIZE], const vt_net_request *);
+qlinq_send_result_t vt_net_send_input(qlinq_stream_t *, const vt_grant *, const vt_input *);
+qlinq_send_result_t vt_net_send_refresh(qlinq_stream_t *, const vt_grant *, uint64_t sequence);
 bool vt_net_decode_decision(const qlinq_record_t *, vt_net_decision *);
 bool vt_net_decode_catalog(const qlinq_record_t *, vt_net_catalog *);
 bool vt_net_decode_state(const qlinq_record_t *, vt_net_state *);

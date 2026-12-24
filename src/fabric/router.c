@@ -32,6 +32,11 @@ bool vt_router_claim(vt_router *router, uint64_t owner, uint32_t id, vt_grant *g
     return true;
 }
 
+bool vt_router_owns_seat(vt_router *router, uint64_t owner, const vt_grant *grant)
+{
+    return authorized_seat(router, owner, grant) != NULL;
+}
+
 bool vt_router_release(vt_router *router, uint64_t owner, const vt_grant *grant)
 {
     vt_seat *seat = authorized_seat(router, owner, grant);

@@ -31,6 +31,7 @@ typedef struct {
 } vt_router;
 
 bool vt_router_claim(vt_router *, uint64_t owner, uint32_t seat, vt_grant *);
+bool vt_router_owns_seat(vt_router *, uint64_t owner, const vt_grant *);
 bool vt_router_release(vt_router *, uint64_t owner, const vt_grant *);
 bool vt_router_input(vt_router *, uint64_t owner, const vt_grant *, const vt_input *);
 

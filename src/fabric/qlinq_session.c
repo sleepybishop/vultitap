@@ -4,13 +4,24 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { VERSION = 1, STATE = 1, DECISION = 2, CATALOG = 3, STATE_PREFIX = 13 };
+enum {
+    VERSION = 3, STATE = 1, DECISION = 2, CATALOG = 3, INPUT = 4, REFRESH = 5,
+    STATE_PREFIX = 21 + 8 * VT_MAX_ENDPOINTS, REFRESH_SIZE = 32,
+};
+static const uint64_t neutral_after_ns = UINT64_C(150000000);
+static const uint64_t revoke_after_ns = UINT64_C(2000000000);
 
 const qlinq_stream_config_t vt_net_state_stream = {
     .name = "session/state", .content_type = QLINQ_CONTENT_DATA, .delivery = QLINQ_DELIVERY_RELIABLE,
 };
 const qlinq_stream_config_t vt_net_request_stream = {
     .name = "session/request", .content_type = QLINQ_CONTENT_DATA, .delivery = QLINQ_DELIVERY_RELIABLE,
+};
+const qlinq_stream_config_t vt_net_pad_stream = {
+    .name = "input/state", .content_type = QLINQ_CONTENT_DATA, .delivery = QLINQ_DELIVERY_DATAGRAM,
+};
+const qlinq_stream_config_t vt_net_events_stream = {
+    .name = "input/events", .content_type = QLINQ_CONTENT_DATA, .delivery = QLINQ_DELIVERY_RELIABLE,
 };
 const qlinq_stream_config_t vt_net_video_stream = {
     .name = "video/main", .content_type = QLINQ_CONTENT_VIDEO, .delivery = QLINQ_DELIVERY_RELIABLE,
@@ -25,12 +36,19 @@ typedef struct {
     vt_net_decision decision;
 } participant;
 
+typedef struct {
+    vt_grant grant;
+    uint64_t owner, refreshed_at, refresh_sequence;
+    bool neutralized;
+} input_lease;
+
 struct vt_net_host {
     vt_session *session;
     qlinq_endpoint_t *listener;
-    qlinq_stream_t *state, *request, *video, *audio;
+    qlinq_stream_t *state, *request, *pad, *events, *video, *audio;
     participant peers[QLINQ_MAX_CONNECTIONS];
-    uint64_t published_generation;
+    input_lease input_leases[VT_MAX_ENDPOINTS];
+    uint64_t published_revision;
     uint64_t state_sequence, video_sequence, audio_sequence;
     bool state_pending;
     bool catalog_pending;
@@ -59,10 +77,12 @@ static vt_net_host *open_host(qlinq_context_t *context, const qlinq_endpoint_con
     if (host->listener) {
         host->state = qlinq_publish(host->listener, &vt_net_state_stream);
         host->request = qlinq_subscribe(host->listener, &vt_net_request_stream);
+        host->pad = qlinq_subscribe(host->listener, &vt_net_pad_stream);
+        host->events = qlinq_subscribe(host->listener, &vt_net_events_stream);
         host->video = qlinq_publish(host->listener, &vt_net_video_stream);
         host->audio = qlinq_publish(host->listener, &vt_net_audio_stream);
     }
-    if (!host->state || !host->request || !host->video || !host->audio) {
+    if (!host->state || !host->request || !host->pad || !host->events || !host->video || !host->audio) {
         vt_net_host_close(host);
         return NULL;
     }
@@ -120,9 +140,6 @@ void vt_net_encode_request(uint8_t bytes[VT_NET_REQUEST_SIZE], const vt_net_requ
     vt_put64(bytes + 4, request->participant);
     vt_put64(bytes + 12, request->id);
     put_grant(bytes + 20, &request->grant);
-    if (request->operation == VT_NET_INPUT) {
-        vt_ipc_encode_input(bytes + 40, &request->input);
-    }
 }
 
 static bool decode_request(const qlinq_record_t *record, vt_net_request *request)
@@ -141,12 +158,40 @@ static bool decode_request(const qlinq_record_t *record, vt_net_request *request
     switch (request->operation) {
     case VT_NET_CLAIM:
         return !request->grant.lease;
-    case VT_NET_INPUT:
-        return vt_ipc_decode_input(bytes + 40, &request->input);
     case VT_NET_RELEASE:
         return true;
     }
     return false;
+}
+
+qlinq_send_result_t vt_net_send_input(qlinq_stream_t *stream, const vt_grant *grant,
+                                      const vt_input *input)
+{
+    uint8_t bytes[VT_NET_INPUT_SIZE];
+    vt_put16(bytes, VERSION);
+    vt_put16(bytes + 2, INPUT);
+    put_grant(bytes + 4, grant);
+    vt_ipc_encode_input(bytes + 24, input);
+    qlinq_record_t record = {
+        .sequence = input->sequence, .group_id = grant->generation,
+        .data = bytes, .size = sizeof(bytes),
+    };
+    return qlinq_stream_send(stream, &record);
+}
+
+qlinq_send_result_t vt_net_send_refresh(qlinq_stream_t *stream, const vt_grant *grant,
+                                        uint64_t sequence)
+{
+    uint8_t bytes[REFRESH_SIZE];
+    vt_put16(bytes, VERSION);
+    vt_put16(bytes + 2, REFRESH);
+    put_grant(bytes + 4, grant);
+    vt_put64(bytes + 24, sequence);
+    qlinq_record_t record = {
+        .sequence = sequence, .group_id = grant->generation,
+        .data = bytes, .size = sizeof(bytes),
+    };
+    return qlinq_stream_send(stream, &record);
 }
 
 bool vt_net_decode_decision(const qlinq_record_t *record, vt_net_decision *decision)
@@ -203,16 +248,27 @@ bool vt_net_decode_state(const qlinq_record_t *record, vt_net_state *state)
         vt_get16(bytes + 2) != STATE) {
         return false;
     }
-    size_t length = bytes[12];
+    size_t length = bytes[20];
     if (length > VT_NET_APP_ID_MAX || length > record->size - STATE_PREFIX ||
         memchr(bytes + STATE_PREFIX, '\0', length)) {
         return false;
     }
-    *state = (vt_net_state){.generation = vt_get64(bytes + 4)};
+    *state = (vt_net_state){
+        .generation = vt_get64(bytes + 4), .revision = vt_get64(bytes + 12),
+    };
     memcpy(state->app_id, bytes + STATE_PREFIX, length);
     size_t offset = STATE_PREFIX + length;
-    return length ? vt_ipc_decode_manifest(bytes + offset, record->size - offset, &state->manifest)
-                  : record->size == offset;
+    if (length ? !vt_ipc_decode_manifest(bytes + offset, record->size - offset, &state->manifest)
+               : record->size != offset) {
+        return false;
+    }
+    for (size_t i = 0; i < state->manifest.endpoint_count; i++) {
+        state->leases[i] = vt_get64(bytes + 21 + i * 8);
+        if (state->leases[i]) {
+            state->occupied_endpoints |= UINT32_C(1) << i;
+        }
+    }
+    return true;
 }
 
 bool vt_net_media_current(const vt_net_state *state, const qlinq_event_t *event)
@@ -280,7 +336,120 @@ bool vt_net_host_remove_member(vt_net_host *host, uint32_t member_id)
     return true;
 }
 
-static void handle_request(vt_net_host *host, const qlinq_event_t *event)
+static bool can_play(const vt_net_host *host, uint32_t peer_id)
+{
+    const vt_membership *member = host->invites ? vt_invites_member(host->invites, peer_id) : NULL;
+    return !host->invites || (member && member->player);
+}
+
+static size_t seat_index(vt_session_view view, uint32_t seat)
+{
+    if (view.manifest) {
+        for (size_t i = 0; i < view.manifest->endpoint_count; i++) {
+            if (view.manifest->endpoints[i].seat == seat) {
+                return i;
+            }
+        }
+    }
+    return VT_MAX_ENDPOINTS;
+}
+
+uint64_t vt_net_host_expire_inputs(vt_net_host *host, uint64_t now_ns)
+{
+    uint64_t wake = UINT64_MAX;
+    for (size_t i = 0; i < VT_MAX_ENDPOINTS; i++) {
+        input_lease *lease = &host->input_leases[i];
+        if (!lease->owner) {
+            continue;
+        }
+        vt_session_view view = vt_session_status(host->session);
+        if (lease->grant.generation != view.generation || lease->grant.lease != view.leases[i]) {
+            *lease = (input_lease){0};
+            continue;
+        }
+
+        uint64_t revoke_at = lease->refreshed_at + revoke_after_ns;
+        uint64_t neutral_at = lease->refreshed_at + neutral_after_ns;
+        if (now_ns >= revoke_at) {
+            vt_session_release(host->session, lease->owner, &lease->grant);
+            *lease = (input_lease){0};
+        } else {
+            if (!lease->neutralized && now_ns >= neutral_at) {
+                if (!vt_session_neutralize(host->session, lease->owner, &lease->grant)) {
+                    *lease = (input_lease){0};
+                    continue;
+                }
+                lease->neutralized = true;
+            }
+            uint64_t deadline = lease->neutralized ? revoke_at : neutral_at;
+            if (deadline < wake) {
+                wake = deadline;
+            }
+        }
+    }
+    return wake;
+}
+
+static bool seat_has_pad(vt_session_view view, uint32_t seat)
+{
+    for (size_t i = 0; i < view.manifest->endpoint_count; i++) {
+        const vt_endpoint *endpoint = &view.manifest->endpoints[i];
+        if (endpoint->seat == seat && endpoint->device == VT_DEVICE_GAMEPAD) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void handle_input(vt_net_host *host, const qlinq_event_t *event, uint64_t now_ns)
+{
+    const uint8_t *bytes = event->record.data;
+    if (!find_peer(host, event->peer_id) || !can_play(host, event->peer_id) ||
+        !bytes || event->record.size < REFRESH_SIZE || vt_get16(bytes) != VERSION) {
+        return;
+    }
+    vt_grant grant = get_grant(bytes + 4);
+    vt_session_view view = vt_session_status(host->session);
+    size_t index = seat_index(view, grant.seat);
+    if (index == VT_MAX_ENDPOINTS || grant.generation != view.generation ||
+        !grant.lease || grant.lease != view.leases[index]) {
+        return;
+    }
+    input_lease *lease = &host->input_leases[index];
+    if (lease->owner != event->peer_id) {
+        return;
+    }
+
+    uint16_t kind = vt_get16(bytes + 2);
+    if (kind == REFRESH) {
+        if (event->stream == host->pad && event->record.size == REFRESH_SIZE &&
+            !seat_has_pad(view, grant.seat)) {
+            uint64_t sequence = vt_get64(bytes + 24);
+            if (sequence > lease->refresh_sequence) {
+                lease->refresh_sequence = sequence;
+                lease->refreshed_at = now_ns;
+                lease->neutralized = false;
+            }
+        }
+        return;
+    }
+
+    vt_input input;
+    if (kind != INPUT || event->record.size != VT_NET_INPUT_SIZE ||
+        !vt_ipc_decode_input(bytes + 24, &input)) {
+        return;
+    }
+    bool gamepad = input.device == VT_DEVICE_GAMEPAD;
+    if ((event->stream == host->pad) != gamepad || (lease->neutralized && !gamepad)) {
+        return;
+    }
+    if (vt_session_input(host->session, event->peer_id, &grant, &input) && gamepad) {
+        lease->refreshed_at = now_ns;
+        lease->neutralized = false;
+    }
+}
+
+static void handle_request(vt_net_host *host, const qlinq_event_t *event, uint64_t now_ns)
 {
     vt_net_request request;
     if (!decode_request(&event->record, &request)) {
@@ -304,18 +473,22 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event)
         }
     }
 
-    const vt_membership *member = host->invites ? vt_invites_member(host->invites, event->peer_id) : NULL;
-    bool player = !host->invites || (member && member->player);
+    bool player = can_play(host, event->peer_id);
     vt_grant grant = request.grant;
     bool accepted = false;
     switch (request.operation) {
-    case VT_NET_CLAIM:
-        accepted = player && grant.generation == vt_session_status(host->session).generation &&
+    case VT_NET_CLAIM: {
+        vt_session_view view = vt_session_status(host->session);
+        size_t index = seat_index(view, grant.seat);
+        accepted = player && index < VT_MAX_ENDPOINTS && grant.generation == view.generation &&
                    vt_session_claim(host->session, event->peer_id, grant.seat, &grant);
+        if (accepted) {
+            host->input_leases[index] = (input_lease){
+                .grant = grant, .owner = event->peer_id, .refreshed_at = now_ns,
+            };
+        }
         break;
-    case VT_NET_INPUT:
-        accepted = player && vt_session_input(host->session, event->peer_id, &grant, &request.input);
-        break;
+    }
     case VT_NET_RELEASE:
         accepted = player && vt_session_release(host->session, event->peer_id, &grant);
         break;
@@ -353,8 +526,14 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event)
     } else if (event->type == QLINQ_EVENT_SUBSCRIBER_JOINED && event->stream == host->state) {
         host->state_pending = true;
         host->catalog_pending = host->invites != NULL;
-    } else if (event->type == QLINQ_EVENT_RECORD && event->stream == host->request) {
-        handle_request(host, event);
+    } else if (event->type == QLINQ_EVENT_RECORD) {
+        uint64_t now_ns = vt_ipc_now();
+        vt_net_host_expire_inputs(host, now_ns);
+        if (event->stream == host->request) {
+            handle_request(host, event, now_ns);
+        } else if (event->stream == host->pad || event->stream == host->events) {
+            handle_input(host, event, now_ns);
+        }
     }
 }
 
@@ -388,7 +567,11 @@ static int publish_state(vt_net_host *host, vt_session_view view)
     vt_put16(bytes, VERSION);
     vt_put16(bytes + 2, STATE);
     vt_put64(bytes + 4, view.generation);
-    bytes[12] = (uint8_t)length;
+    vt_put64(bytes + 12, view.revision);
+    bytes[20] = (uint8_t)length;
+    for (size_t i = 0; i < VT_MAX_ENDPOINTS; i++) {
+        vt_put64(bytes + 21 + i * 8, view.leases[i]);
+    }
     size_t size = STATE_PREFIX + length;
     if (length) {
         memcpy(bytes + STATE_PREFIX, view.app_id, length);
@@ -450,7 +633,7 @@ static int send_media(vt_net_host *host, qlinq_stream_t *stream, uint64_t *seque
         .sequence = ++*sequence, .group_id = generation,
         .data = host->media.bytes, .size = host->media.length, .keyframe = true,
     };
-    qlinq_send_result_t result = qlinq_stream_send(stream, &record);
+    qlinq_send_result_t result = qlinq_stream_send_independent(stream, &record);
     /* media has no application backlog; the following tick supersedes it */
     return result == QLINQ_SEND_INVALID || result == QLINQ_SEND_FAILED ? -1 : 0;
 }
@@ -459,22 +642,27 @@ int vt_net_host_publish(vt_net_host *host)
 {
     close_displaced_peers(host);
     vt_session_view view = vt_session_status(host->session);
-    if (host->state_pending || host->published_generation != view.generation) {
+    if (host->state_pending || host->published_revision != view.revision) {
         int sent = publish_state(host, view);
-        if (sent <= 0) {
-            return sent;
+        if (sent < 0) {
+            return -1;
         }
-        host->published_generation = view.generation;
-        host->state_pending = false;
+        if (sent) {
+            host->published_revision = view.revision;
+            host->state_pending = false;
+        }
     }
     if (host->catalog_pending) {
         int sent = publish_catalog(host, view.generation);
-        if (sent <= 0) {
-            return sent;
+        if (sent < 0) {
+            return -1;
         }
-        host->catalog_pending = false;
+        if (sent) {
+            host->catalog_pending = false;
+        }
     }
-    if (publish_decisions(host, view.generation) < 0) {
+    if (!host->state_pending && host->published_revision == view.revision &&
+        publish_decisions(host, view.generation) < 0) {
         return -1;
     }
     uint64_t generation;

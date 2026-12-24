@@ -187,10 +187,20 @@ static int run(runtime *host)
     struct pollfd input = {.fd = STDIN_FILENO, .events = POLLIN};
 
     while (!stop_requested) {
+        uint64_t now_ns = monotonic_ns();
+#ifdef VT_WITH_QLINQ
+        uint64_t input_wake = host->network ? vt_net_host_expire_inputs(host->network, now_ns)
+                                            : UINT64_MAX;
+#endif
         uint64_t wake_ns;
-        if (vt_session_step(session, monotonic_ns(), &wake_ns) != 0) {
+        if (vt_session_step(session, now_ns, &wake_ns) != 0) {
             fputs("idle: app step failed\n", stderr);
         }
+#ifdef VT_WITH_QLINQ
+        if (input_wake < wake_ns) {
+            wake_ns = input_wake;
+        }
+#endif
         int timeout = poll_timeout(monotonic_ns(), wake_ns);
         int ready;
 #ifdef VT_WITH_QLINQ
@@ -305,6 +315,7 @@ int main(int argc, char *argv[])
             }
             /* guests verify the server; private admission authenticates guests */
             config.security.allow_insecure_peer = true;
+            config.idle_timeout_ms = 5000;
         } else {
             config.security.trust_store_file = argv[5];
             config.security.verify_peer = true;

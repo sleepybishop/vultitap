@@ -9,6 +9,7 @@ struct vt_session {
     const vt_catalog_entry *entry;
     vt_app *app;
     vt_router router;
+    uint64_t revision;
 
     bool video_pending;
     bool audio_pending;
@@ -83,6 +84,7 @@ static void retire_app(vt_session *session, uint64_t generation)
     session->entry = NULL;
     session->app = NULL;
     session->router = (vt_router){.generation = generation};
+    session->revision++;
     session->video_pending = false;
     session->audio_pending = false;
     if (!ops) {
@@ -128,11 +130,21 @@ void vt_session_destroy(vt_session *session)
 
 vt_session_view vt_session_status(const vt_session *session)
 {
-    if (!session->entry) {
-        return (vt_session_view){.generation = session->router.generation};
+    const vt_router *router = &session->router;
+    vt_session_view view = {.generation = router->generation, .revision = session->revision};
+    if (session->entry) {
+        view.app_id = session->entry->id;
+        view.manifest = &router->manifest;
+        for (size_t i = 0; i < router->manifest.endpoint_count; i++) {
+            uint32_t seat = router->manifest.endpoints[i].seat;
+            size_t first = 0;
+            while (router->manifest.endpoints[first].seat != seat) {
+                first++;
+            }
+            view.leases[i] = router->seats[first].lease;
+        }
     }
-    return (vt_session_view){session->router.generation, session->entry->id,
-                             &session->router.manifest};
+    return view;
 }
 
 const vt_catalog_entry *vt_session_catalog(const vt_session *session, size_t *count)
@@ -199,7 +211,25 @@ int vt_session_step(vt_session *session, uint64_t now_ns, uint64_t *next_wake_ns
 
 bool vt_session_claim(vt_session *session, uint64_t owner, uint32_t seat, vt_grant *grant)
 {
-    return vt_router_claim(&session->router, owner, seat, grant);
+    if (!vt_router_claim(&session->router, owner, seat, grant)) {
+        return false;
+    }
+    session->revision++;
+    return true;
+}
+
+static bool reset_input(vt_session *session, const vt_grant *grant)
+{
+    if (session->entry->ops->reset_seat(session->app, grant->seat) != 0) {
+        fail_app(session);
+        return false;
+    }
+    return true;
+}
+
+bool vt_session_neutralize(vt_session *session, uint64_t owner, const vt_grant *grant)
+{
+    return vt_router_owns_seat(&session->router, owner, grant) && reset_input(session, grant);
 }
 
 bool vt_session_release(vt_session *session, uint64_t owner, const vt_grant *grant)
@@ -207,11 +237,8 @@ bool vt_session_release(vt_session *session, uint64_t owner, const vt_grant *gra
     if (!vt_router_release(&session->router, owner, grant)) {
         return false;
     }
-    if (session->entry->ops->reset_seat(session->app, grant->seat) != 0) {
-        fail_app(session);
-        return false;
-    }
-    return true;
+    session->revision++;
+    return reset_input(session, grant);
 }
 
 bool vt_session_input(vt_session *session, uint64_t owner, const vt_grant *grant,

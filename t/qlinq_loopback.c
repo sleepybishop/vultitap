@@ -5,6 +5,7 @@
 #include "ipc/wire.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,14 +22,14 @@
 
 typedef struct {
     qlinq_endpoint_t *endpoint;
-    qlinq_stream_t *request;
+    qlinq_stream_t *request, *pad, *events;
     uint64_t id, next_request, send_sequence;
     uint32_t ready_peer;
     vt_net_state state;
     vt_net_decision decision;
     bool saw_video, saw_audio;
-    uint64_t echo;
-    uint16_t pixel;
+    uint64_t echo, pointer_echo, frames;
+    uint16_t pixel, right_pixel, seat_two_pixel;
     bool retain_old;
     qlinq_event_t retained_video, retained_audio;
 } client;
@@ -42,6 +43,9 @@ typedef struct {
     unsigned host_disconnects;
     bool expect_disconnect;
     uint64_t next_tick;
+    int relay_in, relay_out;
+    struct sockaddr_in relay_client;
+    bool drop_player;
 } loopback;
 
 static bool receive(client *viewer, qlinq_event_t *event)
@@ -57,7 +61,8 @@ static bool receive(client *viewer, qlinq_event_t *event)
             vt_net_state state;
             vt_net_decision decision;
             if (vt_net_decode_state(&event->record, &state)) {
-                CHECK(state.generation >= viewer->state.generation);
+                CHECK(state.generation >= viewer->state.generation &&
+                      state.revision >= viewer->state.revision);
                 if (state.generation != viewer->state.generation) {
                     viewer->saw_video = viewer->saw_audio = false;
                 }
@@ -77,7 +82,11 @@ static bool receive(client *viewer, qlinq_event_t *event)
                 CHECK(vt_get32(payload) == 256 && vt_get32(payload + 4) == 224);
                 CHECK(vt_get32(payload + 24) == 2 && vt_get32(payload + 28) == 1);
                 viewer->echo = vt_get64(payload + 32);
+                viewer->pointer_echo = vt_get64(payload + 44);
                 viewer->pixel = vt_get16(payload + 52);
+                viewer->right_pixel = vt_get16(payload + 52 + 9 * 8 * 2);
+                viewer->seat_two_pixel = vt_get16(payload + 52 + 16 * 8 * 2);
+                viewer->frames++;
                 viewer->saw_video = true;
                 retain = &viewer->retained_video;
             } else {
@@ -108,9 +117,54 @@ static uint16_t loopback_port(void)
     return ntohs(address.sin_port);
 }
 
+static uint16_t open_relay(loopback *test, uint16_t host_port)
+{
+    test->relay_in = socket(AF_INET, SOCK_DGRAM, 0);
+    test->relay_out = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(test->relay_in >= 0 && test->relay_out >= 0);
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t size = sizeof(address);
+    CHECK(bind(test->relay_in, (void *)&address, size) == 0);
+    CHECK(getsockname(test->relay_in, (void *)&address, &size) == 0);
+    uint16_t relay_port = ntohs(address.sin_port);
+    address.sin_port = htons(host_port);
+    CHECK(connect(test->relay_out, (void *)&address, size) == 0);
+    return relay_port;
+}
+
+static void forward_player(loopback *test)
+{
+    uint8_t data[2048];
+    for (;;) {
+        socklen_t size = sizeof(test->relay_client);
+        ssize_t length = recvfrom(test->relay_in, data, sizeof(data), MSG_DONTWAIT,
+                                  (void *)&test->relay_client, &size);
+        if (length < 0) {
+            CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+            break;
+        }
+        if (!test->drop_player) {
+            CHECK(send(test->relay_out, data, (size_t)length, 0) == length);
+        }
+    }
+    for (;;) {
+        ssize_t length = recv(test->relay_out, data, sizeof(data), MSG_DONTWAIT);
+        if (length < 0) {
+            CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+            break;
+        }
+        if (!test->drop_player) {
+            CHECK(sendto(test->relay_in, data, (size_t)length, 0, (void *)&test->relay_client,
+                         sizeof(test->relay_client)) == length);
+        }
+    }
+}
+
 static void pump(loopback *test)
 {
+    forward_player(test);
     CHECK(qlinq_service(test->context, 5) >= QLINQ_STATUS_OK);
+    forward_player(test);
     qlinq_event_t event;
     while (qlinq_next_event(test->context, &event)) {
         CHECK(event.type != QLINQ_EVENT_PEER_REJECTED && event.type != QLINQ_EVENT_ERROR);
@@ -133,6 +187,7 @@ static void pump(loopback *test)
             qlinq_event_release(&event);
         }
     }
+    vt_net_host_expire_inputs(test->host, vt_ipc_now());
     CHECK(vt_net_host_publish(test->host) == 0);
 }
 
@@ -175,6 +230,34 @@ static vt_net_decision request(loopback *test, client *sender, vt_net_request op
         pump(test);
     }
     return sender->decision;
+}
+
+static void send_pad(loopback *test, client *sender, vt_grant grant, vt_input input)
+{
+    uint64_t deadline = vt_ipc_now() + UINT64_C(3000000000);
+    for (;;) {
+        qlinq_send_result_t result = vt_net_send_input(sender->pad, &grant, &input);
+        CHECK(result != QLINQ_SEND_INVALID && result != QLINQ_SEND_FAILED);
+        if (result != QLINQ_SEND_WOULD_BLOCK && result != QLINQ_SEND_NO_SUBSCRIBERS) {
+            pump(test);
+            return;
+        }
+        CHECK(vt_ipc_now() < deadline);
+        pump(test);
+    }
+}
+
+static void wait_seats(loopback *test, uint64_t generation, uint64_t after, uint32_t occupied)
+{
+    uint64_t deadline = vt_ipc_now() + UINT64_C(3000000000);
+    for (size_t i = 0; i < 2; i++) {
+        while (test->clients[i].state.revision <= after ||
+               test->clients[i].state.occupied_endpoints != occupied) {
+            CHECK(vt_ipc_now() < deadline);
+            pump(test);
+        }
+        CHECK(test->clients[i].state.generation == generation);
+    }
 }
 
 static void wait_media_clients(loopback *test, size_t count, uint64_t echo, uint16_t pixel)
@@ -222,6 +305,84 @@ static void wait_media(loopback *test, uint64_t echo, uint16_t pixel)
     wait_media_clients(test, 2, echo, pixel);
 }
 
+static void check_player_outage(loopback *test)
+{
+    client *first = &test->clients[0], *second = &test->clients[1];
+    uint64_t generation = first->state.generation;
+    unsigned disconnects = test->host_disconnects;
+    vt_net_request claim = {.operation = VT_NET_CLAIM, .grant = {.generation = generation, .seat = 1}};
+    vt_net_decision first_grant = request(test, first, claim);
+    claim.grant.seat = 2;
+    vt_net_decision second_grant = request(test, second, claim);
+    CHECK(first_grant.accepted && second_grant.accepted);
+    wait_seats(test, generation, 0, 3);
+
+    vt_input right = {.seat = 1, .endpoint = 1, .device = VT_DEVICE_GAMEPAD,
+                      .sequence = 1, .state.pad_buttons = 1u << 9};
+    vt_input second_pad = {.seat = 2, .endpoint = 2, .device = VT_DEVICE_GAMEPAD,
+                           .sequence = 1, .state.pad_buttons = 1};
+    send_pad(test, first, first_grant.grant, right);
+    send_pad(test, second, second_grant.grant, second_pad);
+    uint64_t timeout = vt_ipc_now() + UINT64_C(1000000000);
+    while (second->echo != right.sequence || second->pointer_echo != second_pad.sequence) {
+        CHECK(vt_ipc_now() < timeout);
+        CHECK(vt_session_step(test->session, test->next_tick, &test->next_tick) == 0);
+        pump(test);
+    }
+    CHECK(second->right_pixel == 0x07e0 && second->seat_two_pixel == 0x07e0);
+    test->drop_player = true;
+    uint64_t blocked_at = vt_ipc_now();
+    uint64_t next_tick = blocked_at, last_frame_at = blocked_at;
+    uint64_t last_frame = second->frames, last_echo = second->pointer_echo;
+    uint64_t neutral_at = 0, released_at = 0;
+    while (vt_ipc_now() - blocked_at < UINT64_C(2250000000)) {
+        uint64_t now = vt_ipc_now();
+        CHECK(second->state.generation == generation &&
+              second->state.leases[1] == second_grant.grant.lease);
+        if (now >= next_tick) {
+            second_pad.sequence++;
+            send_pad(test, second, second_grant.grant, second_pad);
+            CHECK(vt_session_step(test->session, test->next_tick, &test->next_tick) == 0);
+            next_tick = now + UINT64_C(25000000);
+        }
+        pump(test);
+        if (second->frames != last_frame) {
+            CHECK(second->seat_two_pixel == 0x07e0 && second->pointer_echo >= last_echo);
+            last_frame = second->frames;
+            last_echo = second->pointer_echo;
+            last_frame_at = now;
+            if (!neutral_at && second->echo == 0) {
+                CHECK(second->right_pixel == 0 && second->state.leases[0] == first_grant.grant.lease);
+                neutral_at = now;
+            }
+        }
+        CHECK(now - last_frame_at < UINT64_C(200000000));
+        if (!released_at && !second->state.leases[0]) {
+            released_at = now;
+        }
+    }
+    CHECK(neutral_at && neutral_at - blocked_at >= UINT64_C(90000000));
+    CHECK(neutral_at - blocked_at < UINT64_C(280000000));
+    CHECK(released_at && released_at - blocked_at >= UINT64_C(1900000000));
+    CHECK(last_echo > 20 && test->host_disconnects == disconnects);
+    puts("Player 1 outage neutralized and released its seat while Player 2 kept playing.");
+}
+
+static void open_client(loopback *test, client *viewer, uint64_t id,
+                        const qlinq_endpoint_config_t *config)
+{
+    *viewer = (client){.id = id};
+    viewer->endpoint = qlinq_connect(test->context, config);
+    CHECK(viewer->endpoint);
+    viewer->request = qlinq_publish(viewer->endpoint, &vt_net_request_stream);
+    viewer->pad = qlinq_publish(viewer->endpoint, &vt_net_pad_stream);
+    viewer->events = qlinq_publish(viewer->endpoint, &vt_net_events_stream);
+    CHECK(viewer->request && viewer->pad && viewer->events &&
+          qlinq_subscribe(viewer->endpoint, &vt_net_state_stream) &&
+          qlinq_subscribe(viewer->endpoint, &vt_net_video_stream) &&
+          qlinq_subscribe(viewer->endpoint, &vt_net_audio_stream));
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 4);
@@ -237,27 +398,25 @@ int main(int argc, char **argv)
         vt_builtin_catalog[0],
         {"pattern-uds", &vt_uds_ops, {.width = 256, .height = 224, .manual_clock = true}},
         {"broken-helper", &vt_uds_ops, {.width = 256, .height = 224, .helper_path = argv[3]}},
+        vt_builtin_catalog[1],
     };
-    loopback test = {.context = qlinq_context_create(NULL), .session = vt_session_create(catalog, 3)};
+    loopback test = {
+        .context = qlinq_context_create(NULL),
+        .session = vt_session_create(catalog, sizeof(catalog) / sizeof(*catalog)),
+    };
     CHECK(test.context && test.session);
     CHECK(vt_session_select(test.session, "dual-pad") == VT_SELECT_OK);
     test.host = vt_net_host_open(test.context, &config, test.session);
     CHECK(test.host);
     config.remote_addresses[0] = "127.0.0.1";
     config.remote_address_count = 1;
-    for (size_t i = 0; i < 2; i++) {
-        client *viewer = &test.clients[i];
-        viewer->id = i + 1;
-        viewer->endpoint = qlinq_connect(test.context, &config);
-        CHECK(viewer->endpoint);
-        viewer->request = qlinq_publish(viewer->endpoint, &vt_net_request_stream);
-        CHECK(viewer->request && qlinq_subscribe(viewer->endpoint, &vt_net_state_stream) &&
-              qlinq_subscribe(viewer->endpoint, &vt_net_video_stream) &&
-              qlinq_subscribe(viewer->endpoint, &vt_net_audio_stream));
-    }
+    uint16_t relay_port = open_relay(&test, port);
+    config.port = relay_port;
+    open_client(&test, &test.clients[0], 1, &config);
+    config.port = port;
+    open_client(&test, &test.clients[1], 2, &config);
     client *player = &test.clients[0], *spectator = &test.clients[1];
     wait_state(&test, "dual-pad", 1);
-
     vt_net_request claim = {.operation = VT_NET_CLAIM, .grant = {.generation = 1, .seat = 1}};
     vt_net_decision granted = request(&test, player, claim);
     CHECK(granted.accepted && granted.grant.lease && granted.grant.generation == 1);
@@ -266,18 +425,20 @@ int main(int argc, char **argv)
     CHECK(retry.accepted && retry.grant.lease == granted.grant.lease);
     claim.id = 0;
     CHECK(!request(&test, spectator, claim).accepted); /* seat already occupied */
-    vt_net_request held = {
-        .operation = VT_NET_INPUT, .grant = granted.grant,
-        .input = {.seat = 1, .endpoint = 1, .device = VT_DEVICE_GAMEPAD,
-                  .sequence = 1, .state.pad_buttons = 1},
-    };
-    CHECK(!request(&test, spectator, held).accepted);
-    CHECK(request(&test, player, held).accepted);
+    vt_input held = {.seat = 1, .endpoint = 1, .device = VT_DEVICE_GAMEPAD,
+                     .sequence = 1, .state.pad_buttons = 1};
+    vt_grant input_grant = granted.grant;
+    wait_seats(&test, 1, 1, 1);
+    send_pad(&test, spectator, input_grant, held);
+    wait_media(&test, 0, 0);
+    send_pad(&test, player, input_grant, held);
     player->retain_old = true;
-    wait_media(&test, 1, 0x07e0);
+    wait_media(&test, held.sequence, 0x07e0);
 
     /* reject embedded NUL in app_id */
-    uint8_t bad_state[15] = {0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 'x'};
+    uint8_t bad_state[23 + 8 * VT_MAX_ENDPOINTS] = {
+        [1] = 3, [3] = 1, [11] = 1, [20] = 2, [22 + 8 * VT_MAX_ENDPOINTS] = 'x',
+    };
     vt_net_state parsed;
     CHECK(!vt_net_decode_state(&(qlinq_record_t){.data = bad_state, .size = sizeof(bad_state)},
                                &parsed));
@@ -292,18 +453,18 @@ int main(int argc, char **argv)
     qlinq_event_release(&player->retained_video);
     qlinq_event_release(&player->retained_audio);
     player->retain_old = false;
-    CHECK(!request(&test, player, held).accepted);
+    send_pad(&test, player, input_grant, held);
     wait_media(&test, 0, 0);
     claim.grant.generation = 2;
     granted = request(&test, player, claim);
     CHECK(granted.accepted && granted.grant.generation == 2);
-    held.grant = granted.grant;
-    CHECK(request(&test, player, held).accepted);
-    wait_media(&test, 1, 0x07e0);
+    input_grant = granted.grant;
+    send_pad(&test, player, input_grant, held);
+    wait_media(&test, held.sequence, 0x07e0);
 
     CHECK(vt_session_select(test.session, "dual-pad") == VT_SELECT_OK);
     wait_state(&test, "dual-pad", 3);
-    CHECK(!request(&test, player, held).accepted);
+    send_pad(&test, player, input_grant, held);
     wait_media(&test, 0, 0);
 
     CHECK(vt_session_select(test.session, "broken-helper") == VT_SELECT_OK);
@@ -322,22 +483,29 @@ int main(int argc, char **argv)
     claim.grant.generation = 6;
     granted = request(&test, player, claim);
     CHECK(granted.accepted && granted.grant.generation == 6);
-    held.grant = granted.grant;
-    held.input.sequence = 1;
-    CHECK(request(&test, player, held).accepted);
-    wait_media(&test, 1, 0x07e0);
+    input_grant = granted.grant;
+    held.sequence = 2;
+    send_pad(&test, player, input_grant, held);
+    vt_input released = held;
+    released.sequence++;
+    released.state.pad_buttons = 0;
+    send_pad(&test, player, input_grant, released);
+    send_pad(&test, player, input_grant, held); /* an older datagram must not re-press */
+    wait_media(&test, released.sequence, 0);
 
-    /* explicit release clears held input and allows the other participant to claim */
+    /* release updates both viewers while media stays on generation 6 */
+    uint64_t occupied_revision = player->state.revision;
     CHECK(request(&test, player, (vt_net_request){
         .operation = VT_NET_RELEASE, .grant = granted.grant,
     }).accepted);
+    wait_seats(&test, 6, occupied_revision, 0);
     wait_media(&test, 0, 0);
     granted = request(&test, spectator, claim);
     CHECK(granted.accepted && granted.grant.generation == 6);
-    held.grant = granted.grant;
-    held.input.sequence = 1;
-    CHECK(request(&test, spectator, held).accepted);
-    wait_media(&test, 1, 0x07e0);
+    input_grant = granted.grant;
+    held.sequence = released.sequence + 1;
+    send_pad(&test, spectator, input_grant, held);
+    wait_media(&test, held.sequence, 0x07e0);
 
     /* disconnecting with a held button clears the seat while the other client stays connected */
     test.expect_disconnect = true;
@@ -352,9 +520,43 @@ int main(int argc, char **argv)
     wait_media_clients(&test, 1, 0, 0);
     CHECK(request(&test, player, claim).accepted);
 
+    CHECK(vt_session_select(test.session, "keyboard-pointer") == VT_SELECT_OK);
+    deadline = vt_ipc_now() + UINT64_C(3000000000);
+    while (player->state.generation != 7) {
+        CHECK(vt_ipc_now() < deadline);
+        pump(&test);
+    }
+    claim.grant.generation = 7;
+    granted = request(&test, player, claim);
+    CHECK(granted.accepted);
+    vt_input key = {.seat = 1, .endpoint = 1, .device = VT_DEVICE_KEYBOARD,
+                    .sequence = 10, .state.key = {4, true}};
+    vt_input pointer = {.seat = 1, .endpoint = 2, .device = VT_DEVICE_POINTER,
+                        .sequence = 11, .state.pointer = {3, -2, 1}};
+    CHECK(vt_net_send_input(player->events, &granted.grant, &key) == QLINQ_SEND_SENT);
+    CHECK(vt_net_send_input(player->events, &granted.grant, &pointer) == QLINQ_SEND_SENT);
+    key.sequence = 12;
+    key.state.key.pressed = false;
+    CHECK(vt_net_send_input(player->events, &granted.grant, &key) == QLINQ_SEND_SENT);
+    pointer.sequence = 13;
+    pointer.state.pointer.buttons = 0;
+    CHECK(vt_net_send_input(player->events, &granted.grant, &pointer) == QLINQ_SEND_SENT);
+    while (player->echo != key.sequence || player->pointer_echo != pointer.sequence) {
+        CHECK(vt_ipc_now() < deadline);
+        CHECK(vt_session_step(test.session, test.next_tick, &test.next_tick) == 0);
+        pump(&test);
+    }
+
+    CHECK(vt_session_select(test.session, "dual-pad") == VT_SELECT_OK);
+    open_client(&test, spectator, 2, &config);
+    wait_state(&test, "dual-pad", 8);
+    test.expect_disconnect = false;
+    check_player_outage(&test);
+
     vt_net_host_close(test.host);
     qlinq_context_destroy(test.context);
     vt_session_destroy(test.session);
+    CHECK(close(test.relay_in) == 0 && close(test.relay_out) == 0);
     puts("Authenticated QLINQ loopback kept both participants connected through switches and helper failure.");
     return 0;
 }
