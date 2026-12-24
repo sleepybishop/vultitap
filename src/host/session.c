@@ -135,6 +135,12 @@ vt_session_view vt_session_status(const vt_session *session)
                              &session->router.manifest};
 }
 
+const vt_catalog_entry *vt_session_catalog(const vt_session *session, size_t *count)
+{
+    *count = session->catalog_count;
+    return session->catalog;
+}
+
 vt_select_result vt_session_select(vt_session *session, const char *id)
 {
     if (!id) {

@@ -66,26 +66,30 @@ typedef struct {
 static uint64_t monotonic_ns(void);
 
 #ifdef VT_WITH_QLINQ
-static bool admit_invite(void *context, uint32_t peer_id, qlinq_bytes_t credential)
-{
-    (void)peer_id;
-    return vt_invites_redeem(context, credential.data, credential.size, monotonic_ns());
-}
-
 static void issue_invite(runtime *host, const char *role, const char *space)
 {
     const char *app = strtok(NULL, space);
     const char *path = strtok(NULL, space);
-    if (!role || strcmp(role, "watch") || !app || !path || strtok(NULL, space)) {
-        fputs("usage: invite watch <live-app> <new-file.vti>\n", stderr);
+    const char *hint = strtok(NULL, space);
+    bool player = role && !strcmp(role, "player");
+    uint8_t seat = hint && !strcmp(hint, "1") ? 1 : hint && !strcmp(hint, "2") ? 2 : 0;
+    if (!role || (!player && strcmp(role, "watch")) || !app || !path ||
+        (hint && (!player || !seat || strtok(NULL, space)))) {
+        fputs("usage: invite watch|player <app-or-> <new-file.vti> [player-seat]\n", stderr);
         return;
     }
-    const char *live = vt_session_status(host->session).app_id;
-    if (!live || strcmp(app, live) || !vt_invites_issue(&host->invites, app, path, monotonic_ns())) {
-        fputs("could not issue invite for the selected app or write a new file\n", stderr);
+    bool known = !strcmp(app, "-");
+    size_t count;
+    const vt_catalog_entry *entries = vt_session_catalog(host->session, &count);
+    for (size_t i = 0; i < count && !known; i++) {
+        known = entries[i].id && !strcmp(entries[i].id, app);
+    }
+    if (!known || !vt_invites_issue(&host->invites, !strcmp(app, "-") ? "" : app,
+                                    player, seat, path, monotonic_ns())) {
+        fputs("could not issue invite for the requested app or write a new file\n", stderr);
         return;
     }
-    printf("wrote watch invite to %s\n", path);
+    printf("wrote %s invite to %s\n", role, path);
 }
 #endif
 
@@ -116,13 +120,32 @@ static bool run_command(runtime *host, char *line)
         } else {
             fputs("invite is unavailable or no longer active\n", stderr);
         }
+    } else if (host->invites.profile.port && !strcmp(command, "members") && !argument) {
+        for (size_t i = 0; i < VT_MEMBERSHIP_CAPACITY; i++) {
+            const vt_membership *member = &host->invites.members[i];
+            if (member->id) {
+                printf("member %" PRIu32 " %s %s\n", member->id,
+                       member->player ? "player" : "watch", member->peer_id ? "online" : "offline");
+            }
+        }
+        puts("end members");
+    } else if (host->invites.profile.port && !strcmp(command, "remove-member") &&
+               argument && !strtok(NULL, space)) {
+        char *end;
+        unsigned long id = strtoul(argument, &end, 10);
+        if (argument[0] < '0' || argument[0] > '9' || *end || !id || id > UINT32_MAX ||
+            !vt_net_host_remove_member(host->network, (uint32_t)id)) {
+            fputs("member not found\n", stderr);
+        } else {
+            printf("removed member %lu\n", id);
+        }
 #endif
     } else if (strcmp(command, "stop") == 0 && !argument) {
         return false;
     } else {
 #ifdef VT_WITH_QLINQ
         if (host->invites.profile.port) {
-            fputs("commands: list, select <id>, invite watch <app> <file>, revoke-invite <file>, stop\n",
+            fputs("commands: list, select <id>, invite watch|player <app-or-> <file> [seat], revoke-invite <file>, members, remove-member <id>, stop\n",
                   stderr);
             return true;
         }
@@ -319,7 +342,7 @@ int main(int argc, char *argv[])
         host.context = qlinq_context_create(NULL);
         if (host.context) {
             host.network = invite_mode
-                ? vt_net_host_open_invites(host.context, &config, session, admit_invite, &host.invites)
+                ? vt_net_host_open_invites(host.context, &config, session, &host.invites)
                 : vt_net_host_open(host.context, &config, session);
         }
         if (!host.network) {

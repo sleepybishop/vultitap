@@ -1,5 +1,5 @@
 diff --git a/src/common/qlinq.c b/src/common/qlinq.c
-index 3fcdd3b0..ab9b88c7 100644
+index 3fcdd3b0..6cb17471 100644
 --- a/src/common/qlinq.c
 +++ b/src/common/qlinq.c
 @@ -87,6 +87,8 @@ struct qlinq_endpoint {
@@ -20,14 +20,14 @@ index 3fcdd3b0..ab9b88c7 100644
    bool writable_pending;
    bool in_scheduler_callback;
 @@ -141,7 +144,7 @@ _Static_assert(TRANSPORT_MAX_PATHS == QLINQ_MAX_PATHS,
- 
+
  static bool context_access(const qlinq_context_t *context) {
    return context && pthread_equal(context->owner_thread, pthread_self()) &&
 -         !context->in_log && !context->in_record_callback &&
 +         !context->in_log && !context->in_record_callback && !context->in_admission_callback &&
           !context->in_interface_callback && !context->in_scheduler_callback;
  }
- 
+
 @@ -864,10 +867,26 @@ static void on_transport_event(void *user_data,
      break;
    case TRANSPORT_EVENT_AUTH: {
@@ -62,7 +62,7 @@ index 3fcdd3b0..ab9b88c7 100644
 @@ -1233,6 +1252,23 @@ qlinq_endpoint_t *qlinq_listen(qlinq_context_t *context,
    return open_endpoint(context, config, true);
  }
- 
+
 +qlinq_endpoint_t *qlinq_listen_with_admission(
 +    qlinq_context_t *context, const qlinq_endpoint_config_t *config,
 +    qlinq_admission_callback_t callback, void *user_data) {
@@ -83,8 +83,29 @@ index 3fcdd3b0..ab9b88c7 100644
  qlinq_endpoint_t *qlinq_connect(qlinq_context_t *context,
                                  const qlinq_endpoint_config_t *config) {
    return open_endpoint(context, config, false);
+@@ -1296,6 +1332,20 @@ qlinq_status_t qlinq_endpoint_shutdown(qlinq_endpoint_t *endpoint,
+   return QLINQ_STATUS_OK;
+ }
+
++qlinq_status_t qlinq_endpoint_disconnect_peer(qlinq_endpoint_t *endpoint,
++                                              uint32_t id, const char *reason) {
++  if (!endpoint_access(endpoint) || !endpoint->active || !endpoint->transport)
++    return QLINQ_STATUS_STATE;
++  for (qlinq_peer_state_t *peer = endpoint->peers; peer; peer = peer->next) {
++    if (peer->id == id && conn_is_open(peer->connection)) {
++      transport_close_conn_with_error(endpoint->transport, peer->connection, 0, reason);
++      endpoint->service_pending = true;
++      return QLINQ_STATUS_OK;
++    }
++  }
++  return QLINQ_STATUS_INVALID;
++}
++
+ bool qlinq_endpoint_is_drained(qlinq_endpoint_t *endpoint) {
+   if (!endpoint_access(endpoint))
+     return false;
 diff --git a/src/common/qlinq.h b/src/common/qlinq.h
-index 75333eb8..c5d7f523 100644
+index 75333eb8..aaa37393 100644
 --- a/src/common/qlinq.h
 +++ b/src/common/qlinq.h
 @@ -617,6 +617,17 @@ void qlinq_context_destroy(qlinq_context_t *context);
@@ -104,4 +125,15 @@ index 75333eb8..c5d7f523 100644
 +
  qlinq_endpoint_t *qlinq_connect(qlinq_context_t *context,
                                  const qlinq_endpoint_config_t *config);
- 
+
+@@ -700,6 +711,10 @@ qlinq_status_t qlinq_endpoint_flush(qlinq_endpoint_t *endpoint);
+ qlinq_status_t qlinq_endpoint_shutdown(qlinq_endpoint_t *endpoint,
+                                        const char *reason);
+ bool qlinq_endpoint_is_drained(qlinq_endpoint_t *endpoint);
++/* Stop one peer's delivery and begin closing its connection. Other peers and
++ * the listener stay active. Callers continue to service the context. */
++qlinq_status_t qlinq_endpoint_disconnect_peer(qlinq_endpoint_t *endpoint,
++                                              uint32_t peer_id, const char *reason);
+ /* Replaces the identity used for future handshakes. Existing sessions retain
+  * their current TLS state. Failure leaves the previous identity installed. */
+ qlinq_status_t qlinq_endpoint_reload_credentials(qlinq_endpoint_t *endpoint,

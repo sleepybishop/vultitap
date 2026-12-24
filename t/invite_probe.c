@@ -20,63 +20,173 @@ static void expired(const char *trust, const char *path)
     vt_invite invite;
     uint64_t now = UINT64_C(4500000000000);
     CHECK(vt_invites_init(&invites, "127.0.0.1", 12345, "127.0.0.1", trust));
-    CHECK(vt_invites_issue(&invites, "dual-pad", path, now));
+    CHECK(vt_invites_issue(&invites, "dual-pad", false, 0, path, now));
     CHECK(vt_invite_read(path, &invite));
-    CHECK(!vt_invites_redeem(&invites, invite.credential, sizeof(invite.credential),
+    CHECK(!vt_invites_admit(&invites, 1, invite.credential, sizeof(invite.credential),
                              now + UINT64_C(900000000000)));
 }
 
-int main(int argc, char **argv)
+typedef struct {
+    qlinq_context_t *context;
+    qlinq_endpoint_t *peer;
+    qlinq_stream_t *requests;
+} connection;
+
+static connection connect_probe(const qlinq_endpoint_config_t *config)
 {
-    if (argc == 4 && !strcmp(argv[1], "expiry")) {
-        expired(argv[2], argv[3]);
-        return EXIT_SUCCESS;
+    connection conn = {.context = qlinq_context_create(NULL)};
+    CHECK(conn.context);
+    conn.peer = qlinq_connect(conn.context, config);
+    CHECK(conn.peer);
+    conn.requests = qlinq_publish(conn.peer, &vt_net_request_stream);
+    CHECK(conn.requests && qlinq_subscribe(conn.peer, &vt_net_state_stream) &&
+          qlinq_subscribe(conn.peer, &vt_net_video_stream) &&
+          qlinq_subscribe(conn.peer, &vt_net_audio_stream));
+    return conn;
+}
+
+static void close_probe(connection conn)
+{
+    CHECK(qlinq_endpoint_shutdown(conn.peer, "test reconnect") == QLINQ_STATUS_OK);
+    uint64_t deadline = vt_ipc_now() + UINT64_C(3000000000);
+    while (!qlinq_endpoint_is_drained(conn.peer)) {
+        CHECK(vt_ipc_now() < deadline && qlinq_service(conn.context, 5) >= QLINQ_STATUS_OK);
+        qlinq_event_t event;
+        while (qlinq_next_event(conn.context, &event)) {
+            qlinq_event_release(&event);
+        }
     }
-    CHECK(argc == 3);
-    bool watch = !strcmp(argv[1], "watch");
-    CHECK(watch || !strcmp(argv[1], "reject"));
+    qlinq_context_destroy(conn.context);
+}
 
-    vt_invite invite;
-    CHECK(vt_invite_read(argv[2], &invite));
-    qlinq_endpoint_config_t config = {
-        .bind_addresses = {"127.0.0.1"}, .bind_address_count = 1,
-        .remote_addresses = {invite.address}, .remote_address_count = 1, .port = invite.port,
-        .security = {.trust_store_pem = {invite.trust, invite.trust_size}, .verify_peer = true,
-                     .tls_server_name = invite.tls_name,
-                     .shared_secret = invite.credential, .shared_secret_size = sizeof(invite.credential)},
-    };
-    qlinq_context_t *context = qlinq_context_create(NULL);
-    CHECK(context);
-    qlinq_endpoint_t *peer = qlinq_connect(context, &config);
-    CHECK(peer);
-    qlinq_stream_t *requests = qlinq_publish(peer, &vt_net_request_stream);
-    CHECK(requests && qlinq_subscribe(peer, &vt_net_state_stream) &&
-          qlinq_subscribe(peer, &vt_net_video_stream) && qlinq_subscribe(peer, &vt_net_audio_stream));
+static void send_request(connection conn, uint64_t sequence, vt_net_request request)
+{
+    uint8_t bytes[VT_NET_REQUEST_SIZE];
+    if (!request.participant) {
+        request.participant = 1001;
+    }
+    vt_net_encode_request(bytes, &request);
+    qlinq_record_t record = {.sequence = sequence, .data = bytes, .size = sizeof(bytes)};
+    qlinq_send_result_t sent = qlinq_stream_send(conn.requests, &record);
+    CHECK(sent != QLINQ_SEND_FAILED && sent != QLINQ_SEND_INVALID);
+}
 
+static vt_grant play_seat_two(connection conn, vt_grant old_grant)
+{
     vt_net_state state = {0};
+    vt_grant grant = {0};
+    bool ready = false, catalog = false, saw_echo = false, neutral = false;
+    uint64_t transport_sequence = 0, next_send = 0;
+    uint64_t deadline = vt_ipc_now() + UINT64_C(5000000000);
+    vt_net_request request = {.operation = VT_NET_CLAIM, .id = 1, .grant.seat = 2};
+    while (!saw_echo) {
+        if (vt_ipc_now() >= deadline) {
+            fprintf(stderr, "Seat 2 timeout: previous=%llu ready=%d catalog=%d app=%s neutral=%d lease=%llu sent=%llu\n",
+                    (unsigned long long)old_grant.lease, ready, catalog, state.app_id, neutral,
+                    (unsigned long long)grant.lease, (unsigned long long)transport_sequence);
+            exit(EXIT_FAILURE);
+        }
+        CHECK(qlinq_service(conn.context, 5) >= QLINQ_STATUS_OK);
+        qlinq_event_t event;
+        while (qlinq_next_event(conn.context, &event)) {
+            if (event.type == QLINQ_EVENT_PEER_REJECTED || event.type == QLINQ_EVENT_PEER_DISCONNECTED) {
+                fprintf(stderr, "Seat 2 disconnected (previous lease %llu): %s\n",
+                        (unsigned long long)old_grant.lease,
+                        event.disconnect.reason ? event.disconnect.reason : "authentication rejected");
+                exit(EXIT_FAILURE);
+            }
+            if (event.type == QLINQ_EVENT_PEER_READY) {
+                ready = true;
+            } else if (event.type == QLINQ_EVENT_RECORD) {
+                CHECK(ready);
+                vt_net_decision decision;
+                vt_net_catalog apps;
+                if (vt_net_decode_catalog(&event.record, &apps)) {
+                    for (size_t i = 0; i < apps.count; i++) {
+                        catalog |= !strcmp(apps.entries[i], "dual-pad");
+                    }
+                } else if (vt_net_decode_state(&event.record, &state)) {
+                    CHECK(!strcmp(state.app_id, "dual-pad"));
+                } else if (vt_net_decode_decision(&event.record, &decision) &&
+                           decision.participant == 1001 && decision.id == request.id) {
+                    CHECK(decision.accepted && decision.grant.seat == 2 && decision.grant.lease);
+                    if (request.operation == VT_NET_CLAIM) {
+                        grant = decision.grant;
+                        CHECK(grant.lease != old_grant.lease);
+                        request = (vt_net_request){
+                            .operation = VT_NET_INPUT, .id = 2, .grant = grant,
+                            .input = {.seat = 2, .endpoint = 2, .device = VT_DEVICE_GAMEPAD,
+                                      .sequence = 1, .state.pad_buttons = 1},
+                        };
+                        next_send = 0;
+                    }
+                } else if (event.content_type == QLINQ_CONTENT_VIDEO &&
+                           vt_net_media_current(&state, &event)) {
+                    CHECK(event.record.size >= VT_IPC_HEADER + 52 + 256 * 2);
+                    const uint8_t *video = (const uint8_t *)event.record.data + VT_IPC_HEADER;
+                    CHECK(vt_get32(video + 40) == 2);
+                    uint64_t echo = vt_get64(video + 44);
+                    neutral |= echo == 0;
+                    saw_echo |= grant.lease && echo == 1 && vt_get16(video + 52 + 256) == 0x07e0;
+                }
+            }
+            qlinq_event_release(&event);
+        }
+        if (catalog && neutral && vt_ipc_now() >= next_send) {
+            request.grant.generation = state.generation;
+            send_request(conn, ++transport_sequence, request);
+            next_send = vt_ipc_now() + 50000000;
+        }
+    }
+    return grant;
+}
+
+static void wait_removed(connection conn)
+{
+    uint64_t deadline = vt_ipc_now() + UINT64_C(10000000000);
+    for (;;) {
+        CHECK(vt_ipc_now() < deadline && qlinq_service(conn.context, 5) >= QLINQ_STATUS_OK);
+        qlinq_event_t event;
+        while (qlinq_next_event(conn.context, &event)) {
+            bool removed = event.type == QLINQ_EVENT_PEER_DISCONNECTED;
+            if (removed) {
+                CHECK(event.disconnect.remote && event.disconnect.was_ready);
+            }
+            qlinq_event_release(&event);
+            if (removed) {
+                return;
+            }
+        }
+    }
+}
+
+static void check_watch(connection conn, bool admitted, uint32_t seat)
+{
+    vt_net_state state = {0};
+    uint64_t participant = seat == 2 ? 1002 : 1001;
     uint64_t next_send = 0, transport_sequence = 0;
     bool ready = false, rejected = false, denied = false;
     uint64_t deadline = vt_ipc_now() + UINT64_C(5000000000);
     while (!denied && vt_ipc_now() < deadline) {
-        CHECK(qlinq_service(context, 5) >= QLINQ_STATUS_OK);
+        CHECK(qlinq_service(conn.context, 5) >= QLINQ_STATUS_OK);
         qlinq_event_t event;
-        while (qlinq_next_event(context, &event)) {
+        while (qlinq_next_event(conn.context, &event)) {
             if (event.type == QLINQ_EVENT_PEER_READY) {
-                CHECK(watch);
+                CHECK(admitted);
                 ready = true;
             } else if (event.type == QLINQ_EVENT_PEER_REJECTED ||
                        event.type == QLINQ_EVENT_PEER_DISCONNECTED) {
-                CHECK(!watch && !ready);
+                CHECK(!admitted && !ready);
                 rejected = true;
             } else if (event.type == QLINQ_EVENT_RECORD) {
-                CHECK(watch && ready); /* includes early subscriptions on the rejected path */
+                CHECK(admitted && ready); /* includes early subscriptions on the rejected path */
                 vt_net_decision decision;
-                if (vt_net_decode_state(&event.record, &state)) {
-                    CHECK(!strcmp(state.app_id, invite.app_id));
-                } else if (vt_net_decode_decision(&event.record, &decision) &&
-                           decision.participant == 1001 && decision.id == 1) {
+                if (vt_net_decode_decision(&event.record, &decision) &&
+                    decision.participant == participant && decision.id == 1) {
                     CHECK(!decision.accepted && !decision.grant.lease);
                     denied = true;
+                } else {
+                    vt_net_decode_state(&event.record, &state);
                 }
             }
             qlinq_event_release(&event);
@@ -89,18 +199,69 @@ int main(int argc, char **argv)
             }
         }
         if (!denied && state.generation && vt_ipc_now() >= next_send) {
-            uint8_t bytes[VT_NET_REQUEST_SIZE];
-            vt_net_encode_request(bytes, &(vt_net_request){
-                .operation = VT_NET_CLAIM, .participant = 1001, .id = 1,
-                .grant = {.generation = state.generation, .seat = 1},
+            send_request(conn, ++transport_sequence, (vt_net_request){
+                .operation = VT_NET_CLAIM, .participant = participant, .id = 1,
+                .grant = {.generation = state.generation, .seat = seat},
             });
-            qlinq_record_t record = {.sequence = ++transport_sequence, .data = bytes, .size = sizeof(bytes)};
-            qlinq_send_result_t sent = qlinq_stream_send(requests, &record);
-            CHECK(sent != QLINQ_SEND_FAILED && sent != QLINQ_SEND_INVALID);
             next_send = vt_ipc_now() + 50000000;
         }
     }
-    CHECK(watch ? denied : rejected);
-    qlinq_context_destroy(context);
+    CHECK(admitted ? denied : rejected);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 4 && !strcmp(argv[1], "expiry")) {
+        expired(argv[2], argv[3]);
+        return EXIT_SUCCESS;
+    }
+    CHECK(argc == 3);
+    bool demo = !strcmp(argv[1], "demo");
+    bool player = demo || !strcmp(argv[1], "player");
+    bool watch = !strcmp(argv[1], "watch");
+    bool busy = !strcmp(argv[1], "busy");
+    CHECK(player || watch || busy || !strcmp(argv[1], "reject"));
+
+    vt_invite invite;
+    CHECK(vt_invite_read(argv[2], &invite));
+    uint8_t authorization[VT_INVITE_AUTH_SIZE];
+    memcpy(authorization, invite.credential, VT_INVITE_KEY_SIZE);
+    /* unique per invite and constant across this probe's two connections */
+    for (size_t i = 0; i < VT_INVITE_KEY_SIZE; i++) {
+        authorization[VT_INVITE_KEY_SIZE + i] = (uint8_t)(invite.credential[i] ^ 0xff);
+    }
+    qlinq_endpoint_config_t config = {
+        .bind_addresses = {!strcmp(invite.address, "127.0.0.1") ? "127.0.0.1" : "0.0.0.0"},
+        .bind_address_count = 1,
+        .remote_addresses = {invite.address}, .remote_address_count = 1, .port = invite.port,
+        .security = {.trust_store_pem = {invite.trust, invite.trust_size}, .verify_peer = true,
+                     .tls_server_name = invite.tls_name,
+                     .shared_secret = authorization,
+                     .shared_secret_size = player ? sizeof(authorization) : VT_INVITE_KEY_SIZE},
+    };
+    connection conn = connect_probe(&config);
+    if (player) {
+        vt_grant first = play_seat_two(conn, (vt_grant){0});
+        close_probe(conn);
+        if (demo) {
+            puts("Seat 2 input echoed in the live video");
+            return EXIT_SUCCESS;
+        }
+        conn = connect_probe(&config);
+        play_seat_two(conn, first);
+        puts("Seat 2 input echoed after reconnect with a fresh grant");
+        fflush(stdout);
+        wait_removed(conn);
+        qlinq_context_destroy(conn.context);
+        conn = connect_probe(&config);
+        check_watch(conn, false, 0);
+    } else {
+        check_watch(conn, watch || busy, busy ? 2 : 1);
+        if (watch || busy) {
+            close_probe(conn);
+            return EXIT_SUCCESS;
+        }
+    }
+    qlinq_context_destroy(conn.context);
     return EXIT_SUCCESS;
 }

@@ -34,7 +34,7 @@ static bool valid_profile(const vt_invite *invite)
     return inet_pton(AF_INET, invite->address, &address) == 1 &&
            address.s_addr != htonl(INADDR_ANY) && invite->port &&
            invite->tls_name[0] && valid_label(invite->tls_name, strlen(invite->tls_name)) &&
-           valid_label(invite->app_id, strlen(invite->app_id)) &&
+           valid_label(invite->app_id, strlen(invite->app_id)) && invite->seat_hint <= 2 &&
            invite->trust_size && invite->trust_size <= sizeof(invite->trust);
 }
 
@@ -58,6 +58,9 @@ static size_t encode(const vt_invite *invite, char text[VT_INVITE_TEXT_SIZE])
     offset += app_size;
     memcpy(bytes + offset, invite->trust, invite->trust_size);
     offset += invite->trust_size;
+    if (invite->seat_hint) {
+        bytes[offset++] = invite->seat_hint;
+    }
 
     memcpy(text, "VT1-", 4);
     size_t length = 4 + (size_t)EVP_EncodeBlock((unsigned char *)text + 4, bytes, (int)offset);
@@ -83,9 +86,10 @@ static bool decode_fields(const uint8_t *data, size_t size, vt_invite *invite)
     }
     size_t host_size = data[2], name_size = data[3], app_size = data[4];
     size_t trust_size = vt_get16(data + 5);
+    size_t end = HEADER_SIZE + host_size + name_size + app_size + trust_size;
     if (host_size >= sizeof(invite->address) || name_size >= sizeof(invite->tls_name) ||
         app_size >= sizeof(invite->app_id) || trust_size > sizeof(invite->trust) ||
-        size != HEADER_SIZE + host_size + name_size + app_size + trust_size ||
+        (size != end && size != end + 1) ||
         memchr(data + HEADER_SIZE, 0, host_size + name_size + app_size)) {
         return false;
     }
@@ -100,6 +104,7 @@ static bool decode_fields(const uint8_t *data, size_t size, vt_invite *invite)
     offset += app_size;
     memcpy(invite->trust, data + offset, trust_size);
     invite->trust_size = trust_size;
+    invite->seat_hint = size == end + 1 ? data[end] : 0;
     return valid_profile(invite);
 }
 
@@ -219,9 +224,10 @@ static bool write_invite(const char *path, const char *text, size_t length)
     return true;
 }
 
-bool vt_invites_issue(vt_invites *invites, const char *app_id, const char *path, uint64_t now_ns)
+bool vt_invites_issue(vt_invites *invites, const char *app_id, bool player, uint8_t seat_hint,
+                      const char *path, uint64_t now_ns)
 {
-    if (strlen(app_id) >= VT_INVITE_APP_SIZE || !valid_label(app_id, strlen(app_id)) ||
+    if ((!player && seat_hint) || strlen(app_id) >= VT_INVITE_APP_SIZE || !valid_label(app_id, strlen(app_id)) ||
         now_ns > UINT64_MAX - invite_lifetime_ns) {
         return false;
     }
@@ -232,6 +238,7 @@ bool vt_invites_issue(vt_invites *invites, const char *app_id, const char *path,
         }
         vt_invite invite = invites->profile;
         strcpy(invite.app_id, app_id);
+        invite.seat_hint = seat_hint;
         if (!valid_profile(&invite) || RAND_bytes(invite.credential, VT_INVITE_KEY_SIZE) != 1) {
             OPENSSL_cleanse(&invite, sizeof(invite));
             return false;
@@ -242,6 +249,7 @@ bool vt_invites_issue(vt_invites *invites, const char *app_id, const char *path,
         if (ok) {
             memcpy(entry->credential, invite.credential, VT_INVITE_KEY_SIZE);
             entry->expires_ns = now_ns + invite_lifetime_ns;
+            entry->player = player;
         }
         OPENSSL_cleanse(text, sizeof(text));
         OPENSSL_cleanse(&invite, sizeof(invite));
@@ -250,16 +258,87 @@ bool vt_invites_issue(vt_invites *invites, const char *app_id, const char *path,
     return false;
 }
 
-bool vt_invites_redeem(vt_invites *invites, const uint8_t *credential, size_t size, uint64_t now_ns)
+static vt_invite_entry *find_invite(vt_invites *invites, const uint8_t *credential, uint64_t now_ns)
 {
-    if (!credential || size != VT_INVITE_KEY_SIZE) {
-        return false;
-    }
-    /* listener and verifier run on one owner thread */
     for (size_t i = 0; i < VT_INVITE_CAPACITY; i++) {
         vt_invite_entry *entry = &invites->entries[i];
-        if (entry->expires_ns > now_ns && !CRYPTO_memcmp(entry->credential, credential, size)) {
-            OPENSSL_cleanse(entry, sizeof(*entry));
+        if (entry->expires_ns > now_ns &&
+            !CRYPTO_memcmp(entry->credential, credential, VT_INVITE_KEY_SIZE)) {
+            return entry;
+        }
+    }
+    return NULL;
+}
+
+bool vt_invites_admit(vt_invites *invites, uint32_t peer_id, const uint8_t *credential,
+                     size_t size, uint64_t now_ns)
+{
+    if (!peer_id || !credential || (size != VT_INVITE_KEY_SIZE && size != VT_INVITE_AUTH_SIZE)) {
+        return false;
+    }
+    const uint8_t *resume = size == VT_INVITE_AUTH_SIZE ? credential + VT_INVITE_KEY_SIZE : NULL;
+    vt_membership *slot = NULL;
+    for (size_t i = 0; i < VT_MEMBERSHIP_CAPACITY; i++) {
+        vt_membership *member = &invites->members[i];
+        if (!member->id && !slot) {
+            slot = member;
+        }
+        if (member->id && member->can_reconnect && resume &&
+            !CRYPTO_memcmp(member->credential, resume, VT_INVITE_KEY_SIZE)) {
+            if (member->displaced_peer) {
+                return false;
+            }
+            member->displaced_peer = member->peer_id;
+            member->peer_id = peer_id;
+            return true;
+        }
+    }
+    vt_invite_entry *entry = find_invite(invites, credential, now_ns);
+    if (!entry || !slot || invites->next_member == UINT32_MAX) {
+        return false;
+    }
+    *slot = (vt_membership){
+        .id = ++invites->next_member, .peer_id = peer_id,
+        .player = entry->player, .can_reconnect = resume != NULL,
+    };
+    if (resume) {
+        memcpy(slot->credential, resume, VT_INVITE_KEY_SIZE);
+    }
+    OPENSSL_cleanse(entry, sizeof(*entry));
+    return true;
+}
+
+const vt_membership *vt_invites_member(const vt_invites *invites, uint32_t peer_id)
+{
+    for (size_t i = 0; peer_id && i < VT_MEMBERSHIP_CAPACITY; i++) {
+        if (invites->members[i].peer_id == peer_id) {
+            return &invites->members[i];
+        }
+    }
+    return NULL;
+}
+
+void vt_invites_detach(vt_invites *invites, uint32_t peer_id)
+{
+    for (size_t i = 0; peer_id && i < VT_MEMBERSHIP_CAPACITY; i++) {
+        vt_membership *member = &invites->members[i];
+        if (member->peer_id == peer_id) {
+            member->peer_id = 0;
+            if (!member->can_reconnect) {
+                OPENSSL_cleanse(member, sizeof(*member));
+            }
+            return;
+        }
+    }
+}
+
+bool vt_invites_remove(vt_invites *invites, uint32_t id, uint32_t *peer_id)
+{
+    for (size_t i = 0; id && i < VT_MEMBERSHIP_CAPACITY; i++) {
+        vt_membership *member = &invites->members[i];
+        if (member->id == id) {
+            *peer_id = member->peer_id;
+            OPENSSL_cleanse(member, sizeof(*member));
             return true;
         }
     }
@@ -272,9 +351,12 @@ bool vt_invites_revoke(vt_invites *invites, const char *path, uint64_t now_ns)
     if (!vt_invite_read(path, &invite)) {
         return false;
     }
-    bool removed = vt_invites_redeem(invites, invite.credential, sizeof(invite.credential), now_ns);
+    vt_invite_entry *entry = find_invite(invites, invite.credential, now_ns);
     OPENSSL_cleanse(&invite, sizeof(invite));
-    return removed;
+    if (entry) {
+        OPENSSL_cleanse(entry, sizeof(*entry));
+    }
+    return entry != NULL;
 }
 
 void vt_invites_clear(vt_invites *invites)

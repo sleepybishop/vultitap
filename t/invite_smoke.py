@@ -43,11 +43,12 @@ def run_test(host_binary, client_binary, probe):
                 assert readable, "invite host did not respond"
                 return host.stdout.readline()
 
-            def issue(name):
+            def issue(name, role="watch", app="dual-pad", seat=None):
                 invite_file = path / name
-                host.stdin.write(f"invite watch dual-pad {invite_file}\n")
+                hint = f" {seat}" if seat else ""
+                host.stdin.write(f"invite {role} {app} {invite_file}{hint}\n")
                 host.stdin.flush()
-                assert host_line() == f"wrote watch invite to {invite_file}\n"
+                assert host_line() == f"wrote {role} invite to {invite_file}\n"
                 assert invite_file.stat().st_mode & 0o777 == 0o600
                 return invite_file
 
@@ -101,6 +102,57 @@ def run_test(host_binary, client_binary, probe):
                     assert sorted((a.returncode, b.returncode)) == [0, 1], messages
                     assert sum("Presented 12 frames" in out for out, _ in messages) == 1
                     assert sum("authentication failed" in err for _, err in messages) == 1
+
+                menu = issue("catalog.vti", app="-")
+                spectator = issue("spectator.vti")
+                player = issue("player.vti", "player", seat=2)
+
+                def wait_line(process, expected):
+                    readable, _, _ = select.select([process.stdout], [], [], 12)
+                    assert readable, f"client did not report {expected}"
+                    assert process.stdout.readline().strip() == expected
+
+                def start_client(invite):
+                    return subprocess.Popen(
+                        ["stdbuf", "-oL", client_binary, "--invite-file", str(invite), "--mute"],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                    )
+
+                with start_client(menu) as menu_client:
+                    try:
+                        wait_line(menu_client, "QLINQ connected")
+                        # stdout can have buffered the next line in the same read.
+                        assert menu_client.stdout.readline().strip() == "App catalog opened"
+                    finally:
+                        menu_client.terminate()
+
+                with start_client(spectator) as watcher, subprocess.Popen(
+                    [probe, "player", str(player)], stdout=subprocess.PIPE, text=True, env=env,
+                ) as joined:
+                    try:
+                        wait_line(watcher, "QLINQ connected")
+                        wait_line(joined, "Seat 2 input echoed after reconnect with a fresh grant")
+                        busy = issue("busy.vti", "player", seat=2)
+                        subprocess.run([probe, "busy", str(busy)], env=env, check=True, timeout=10)
+                        host.stdin.write("members\n")
+                        host.stdin.flush()
+                        member_id = None
+                        line = host_line()
+                        while line.strip() != "end members":
+                            if line.endswith(" player online\n"):
+                                member_id = line.split()[1]
+                            line = host.stdout.readline()
+                            assert line
+                        assert member_id, "player membership is missing"
+                        host.stdin.write(f"remove-member {member_id}\n")
+                        host.stdin.flush()
+                        assert host_line() == f"removed member {member_id}\n"
+                        assert joined.wait(timeout=12) == 0
+                        assert watcher.poll() is None
+                    finally:
+                        watcher.terminate()
+                        if joined.poll() is None:
+                            joined.terminate()
             except BaseException as exc:
                 test_error = exc
                 raise
@@ -111,7 +163,7 @@ def run_test(host_binary, client_binary, probe):
                     out, err = host.communicate(timeout=5)
                 if host.returncode and test_error is None:
                     raise RuntimeError(out + err)
-    print("VT1 checks passed: TLS identity, single redemption, early-subscription gate, expiry, revocation and watch-only seats.")
+    print("VT1 checks passed: admission, catalog, Seat 2 input, busy seat, reconnect and member removal.")
 
 
 if __name__ == "__main__":

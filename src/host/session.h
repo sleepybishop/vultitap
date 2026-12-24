@@ -28,6 +28,7 @@ typedef struct {
 vt_session *vt_session_create(const vt_catalog_entry *catalog, size_t count);
 void vt_session_destroy(vt_session *);
 vt_session_view vt_session_status(const vt_session *);
+const vt_catalog_entry *vt_session_catalog(const vt_session *, size_t *count);
 vt_select_result vt_session_select(vt_session *, const char *id);
 int vt_session_step(vt_session *, uint64_t now_ns, uint64_t *next_wake_ns);
 

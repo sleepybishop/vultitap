@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { VERSION = 1, STATE = 1, DECISION = 2, STATE_PREFIX = 13 };
+enum { VERSION = 1, STATE = 1, DECISION = 2, CATALOG = 3, STATE_PREFIX = 13 };
 
 const qlinq_stream_config_t vt_net_state_stream = {
     .name = "session/state", .content_type = QLINQ_CONTENT_DATA, .delivery = QLINQ_DELIVERY_RELIABLE,
@@ -33,13 +33,18 @@ struct vt_net_host {
     uint64_t published_generation;
     uint64_t state_sequence, video_sequence, audio_sequence;
     bool state_pending;
-    bool watch_only;
+    bool catalog_pending;
+    vt_invites *invites;
     vt_ipc_tx media;
 };
 
+static bool admit_member(void *context, uint32_t peer_id, qlinq_bytes_t credential)
+{
+    return vt_invites_admit(context, peer_id, credential.data, credential.size, vt_ipc_now());
+}
+
 static vt_net_host *open_host(qlinq_context_t *context, const qlinq_endpoint_config_t *config,
-                              vt_session *session, qlinq_admission_callback_t admission,
-                              void *user_data)
+                              vt_session *session, vt_invites *invites)
 {
     vt_net_host *host = calloc(1, sizeof(*host));
     if (!host) {
@@ -47,9 +52,10 @@ static vt_net_host *open_host(qlinq_context_t *context, const qlinq_endpoint_con
     }
     host->session = session;
     host->state_pending = true;
-    host->watch_only = admission != NULL;
-    host->listener = admission ? qlinq_listen_with_admission(context, config, admission, user_data)
-                               : qlinq_listen(context, config);
+    host->invites = invites;
+    host->catalog_pending = invites != NULL;
+    host->listener = invites ? qlinq_listen_with_admission(context, config, admit_member, invites)
+                             : qlinq_listen(context, config);
     if (host->listener) {
         host->state = qlinq_publish(host->listener, &vt_net_state_stream);
         host->request = qlinq_subscribe(host->listener, &vt_net_request_stream);
@@ -66,14 +72,13 @@ static vt_net_host *open_host(qlinq_context_t *context, const qlinq_endpoint_con
 vt_net_host *vt_net_host_open(qlinq_context_t *context, const qlinq_endpoint_config_t *config,
                               vt_session *session)
 {
-    return open_host(context, config, session, NULL, NULL);
+    return open_host(context, config, session, NULL);
 }
 
 vt_net_host *vt_net_host_open_invites(qlinq_context_t *context, const qlinq_endpoint_config_t *config,
-                                     vt_session *session, qlinq_admission_callback_t admission,
-                                     void *user_data)
+                                     vt_session *session, vt_invites *invites)
 {
-    return admission ? open_host(context, config, session, admission, user_data) : NULL;
+    return invites ? open_host(context, config, session, invites) : NULL;
 }
 
 void vt_net_host_close(vt_net_host *host)
@@ -82,6 +87,9 @@ void vt_net_host_close(vt_net_host *host)
         if (host->listener) {
             for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
                 vt_session_disconnect(host->session, host->peers[i].peer_id);
+                if (host->invites) {
+                    vt_invites_detach(host->invites, host->peers[i].peer_id);
+                }
             }
             qlinq_endpoint_close(host->listener);
         }
@@ -155,6 +163,39 @@ bool vt_net_decode_decision(const qlinq_record_t *record, vt_net_decision *decis
     return true;
 }
 
+bool vt_net_decode_catalog(const qlinq_record_t *record, vt_net_catalog *catalog)
+{
+    const uint8_t *bytes = record->data;
+    if (!bytes || record->size < 5 || vt_get16(bytes) != VERSION ||
+        vt_get16(bytes + 2) != CATALOG || bytes[4] > VT_NET_CATALOG_MAX) {
+        return false;
+    }
+    vt_net_catalog decoded = {.count = bytes[4]};
+    size_t offset = 5;
+    for (size_t i = 0; i < decoded.count; i++) {
+        if (offset == record->size) {
+            return false;
+        }
+        size_t length = bytes[offset++];
+        if (!length || length > VT_NET_APP_ID_MAX || length > record->size - offset ||
+            memchr(bytes + offset, 0, length)) {
+            return false;
+        }
+        for (size_t j = 0; j < length; j++) {
+            if (bytes[offset + j] < 32 || bytes[offset + j] > 126) {
+                return false;
+            }
+        }
+        memcpy(decoded.entries[i], bytes + offset, length);
+        offset += length;
+    }
+    if (offset != record->size) {
+        return false;
+    }
+    *catalog = decoded;
+    return true;
+}
+
 bool vt_net_decode_state(const qlinq_record_t *record, vt_net_state *state)
 {
     const uint8_t *bytes = record->data;
@@ -200,6 +241,45 @@ static participant *find_peer(vt_net_host *host, uint32_t id)
     return NULL;
 }
 
+static void close_peer(vt_net_host *host, uint32_t peer_id, const char *reason)
+{
+    if (peer_id) {
+        qlinq_endpoint_disconnect_peer(host->listener, peer_id, reason);
+        vt_session_disconnect(host->session, peer_id);
+        participant *peer = find_peer(host, peer_id);
+        if (peer) {
+            *peer = (participant){0};
+        }
+    }
+}
+
+static void close_displaced_peers(vt_net_host *host)
+{
+    if (host->invites) {
+        for (size_t i = 0; i < VT_MEMBERSHIP_CAPACITY; i++) {
+            vt_membership *member = &host->invites->members[i];
+            if (member->displaced_peer) {
+                close_peer(host, member->displaced_peer, "membership reattached");
+                member->displaced_peer = 0;
+            }
+        }
+    }
+}
+
+bool vt_net_host_remove_member(vt_net_host *host, uint32_t member_id)
+{
+    if (!host || !host->invites) {
+        return false;
+    }
+    close_displaced_peers(host);
+    uint32_t peer_id;
+    if (!vt_invites_remove(host->invites, member_id, &peer_id)) {
+        return false;
+    }
+    close_peer(host, peer_id, "membership removed");
+    return true;
+}
+
 static void handle_request(vt_net_host *host, const qlinq_event_t *event)
 {
     vt_net_request request;
@@ -224,18 +304,20 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event)
         }
     }
 
+    const vt_membership *member = host->invites ? vt_invites_member(host->invites, event->peer_id) : NULL;
+    bool player = !host->invites || (member && member->player);
     vt_grant grant = request.grant;
     bool accepted = false;
     switch (request.operation) {
     case VT_NET_CLAIM:
-        accepted = !host->watch_only && grant.generation == vt_session_status(host->session).generation &&
+        accepted = player && grant.generation == vt_session_status(host->session).generation &&
                    vt_session_claim(host->session, event->peer_id, grant.seat, &grant);
         break;
     case VT_NET_INPUT:
-        accepted = !host->watch_only && vt_session_input(host->session, event->peer_id, &grant, &request.input);
+        accepted = player && vt_session_input(host->session, event->peer_id, &grant, &request.input);
         break;
     case VT_NET_RELEASE:
-        accepted = !host->watch_only && vt_session_release(host->session, event->peer_id, &grant);
+        accepted = player && vt_session_release(host->session, event->peer_id, &grant);
         break;
     }
     peer->decision = (vt_net_decision){
@@ -250,6 +332,7 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event)
         return;
     }
     if (event->type == QLINQ_EVENT_PEER_READY) {
+        close_displaced_peers(host);
         if (!find_peer(host, event->peer_id)) {
             for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
                 if (!host->peers[i].peer_id) {
@@ -259,6 +342,9 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event)
             }
         }
     } else if (event->type == QLINQ_EVENT_PEER_DISCONNECTED) {
+        if (host->invites) {
+            vt_invites_detach(host->invites, event->peer_id);
+        }
         participant *peer = find_peer(host, event->peer_id);
         if (peer) {
             vt_session_disconnect(host->session, event->peer_id);
@@ -266,6 +352,7 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event)
         }
     } else if (event->type == QLINQ_EVENT_SUBSCRIBER_JOINED && event->stream == host->state) {
         host->state_pending = true;
+        host->catalog_pending = host->invites != NULL;
     } else if (event->type == QLINQ_EVENT_RECORD && event->stream == host->request) {
         handle_request(host, event);
     }
@@ -310,6 +397,28 @@ static int publish_state(vt_net_host *host, vt_session_view view)
     return send_control(host, bytes, size, view.generation);
 }
 
+static int publish_catalog(vt_net_host *host, uint64_t generation)
+{
+    uint8_t bytes[5 + (1 + VT_NET_APP_ID_MAX) * VT_NET_CATALOG_MAX];
+    size_t count;
+    const vt_catalog_entry *entries = vt_session_catalog(host->session, &count);
+    vt_put16(bytes, VERSION);
+    vt_put16(bytes + 2, CATALOG);
+    bytes[4] = 0;
+    size_t size = 5;
+    for (size_t i = 0; i < count && bytes[4] < VT_NET_CATALOG_MAX; i++) {
+        const char *id = entries[i].id;
+        size_t length = id ? strlen(id) : 0;
+        if (length && length <= VT_NET_APP_ID_MAX) {
+            bytes[size++] = (uint8_t)length;
+            memcpy(bytes + size, id, length);
+            size += length;
+            bytes[4]++;
+        }
+    }
+    return send_control(host, bytes, size, generation);
+}
+
 static int publish_decisions(vt_net_host *host, uint64_t generation)
 {
     for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
@@ -348,6 +457,7 @@ static int send_media(vt_net_host *host, qlinq_stream_t *stream, uint64_t *seque
 
 int vt_net_host_publish(vt_net_host *host)
 {
+    close_displaced_peers(host);
     vt_session_view view = vt_session_status(host->session);
     if (host->state_pending || host->published_generation != view.generation) {
         int sent = publish_state(host, view);
@@ -356,6 +466,13 @@ int vt_net_host_publish(vt_net_host *host)
         }
         host->published_generation = view.generation;
         host->state_pending = false;
+    }
+    if (host->catalog_pending) {
+        int sent = publish_catalog(host, view.generation);
+        if (sent <= 0) {
+            return sent;
+        }
+        host->catalog_pending = false;
     }
     if (publish_decisions(host, view.generation) < 0) {
         return -1;
