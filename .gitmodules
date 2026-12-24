@@ -1,0 +1,3 @@
+[submodule "deps/qlinq"]
+	path = deps/qlinq
+	url = https://github.com/sleepybishop/qlinq
