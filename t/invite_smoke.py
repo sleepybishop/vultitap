@@ -25,11 +25,10 @@ def check_network_reconnect(client_binary, invite, healthy_invite, port, env):
         data = bytearray(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
         data[:2] = front.getsockname()[1].to_bytes(2, "big")
         token = "VT1-" + base64.urlsafe_b64encode(data).decode().rstrip("=")
-        blocked, finished, media_seen = (threading.Event() for _ in range(3))
+        blocked, finished = threading.Event(), threading.Event()
 
         def forward():
             client = None
-            received = 0
             while not finished.is_set():
                 readable, _, _ = select.select([front, back], [], [], 0.05)
                 for incoming in readable:
@@ -40,28 +39,25 @@ def check_network_reconnect(client_binary, invite, healthy_invite, port, env):
                             back.send(payload)
                     elif client and not blocked.is_set():
                         front.sendto(payload, client)
-                        received += len(payload)
-                        if received >= 128 * 1024:
-                            media_seen.set()
 
         relay = threading.Thread(target=forward)
         relay.start()
         try:
             with subprocess.Popen(
-                ["stdbuf", "-oL", client_binary, token, "--mute", "--frames", "120"],
+                ["stdbuf", "-oL", client_binary, token, "--mute", "--follow", "--frames", "120"],
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             ) as client:
                 try:
                     assert select.select([client.stdout], [], [], 5)[0], "client never connected"
                     assert client.stdout.readline().strip() == "QLINQ connected"
-                    assert media_seen.wait(timeout=3), "client never started receiving media"
+                    assert client.stdout.readline().strip() == "Playing dual-pad (generation 1)"
                     blocked.set()
                     healthy = subprocess.run(
                         [client_binary, "--invite-file", str(healthy_invite), "--mute", "--frames", "90"],
                         env=env, capture_output=True, text=True, timeout=4,
                     )
                     assert healthy.returncode == 0, healthy.stdout + healthy.stderr
-                    assert "Presented 90 frames" in healthy.stdout
+                    assert "Presented 90 frames and received 0 PCM blocks." in healthy.stdout
                     assert select.select([client.stdout], [], [], 8)[0], "client never detected the outage"
                     assert client.stdout.readline().strip() == "QLINQ reconnecting"
                     blocked.clear()

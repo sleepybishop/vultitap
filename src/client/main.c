@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
+#include <unistd.h>
 
 enum { INPUT_QUEUE = 64, AUDIO_QUEUE_MS = 100 };
 
@@ -60,10 +61,14 @@ typedef struct {
     bool have_latency, have_video, new_frame, have_state, dirty, ready, focused, release;
     bool invited, joined, show_catalog, catalog_announced;
     uint32_t seat;
+    bool observe, follow, mute, compact_video;
+    const char *sample_file;
+    uint64_t sample_interval, next_sample, played_generation;
     vt_input inputs[INPUT_QUEUE];
     size_t head, count;
     uint64_t pad_release_at[PAD_BUTTONS];
     uint16_t pad_mask, pad_pressed, pointer_buttons;
+    uint8_t video_scratch[VT_NET_VIDEO_PAYLOAD_MAX];
     uint16_t pixels[VT_VIDEO_PIXELS];
     int16_t pcm[VT_AUDIO_FRAMES * 2];
 } client;
@@ -82,9 +87,110 @@ static bool wants_app(const client *viewer)
            (!viewer->target_app[0] || !strcmp(viewer->target_app, viewer->state.app_id));
 }
 
+static void json_string(const char *value)
+{
+    putchar('"');
+    for (const unsigned char *c = (const unsigned char *)value; *c; c++) {
+        if (*c == '"' || *c == '\\') {
+            putchar('\\');
+        }
+        if (*c < 32 || *c > 126) {
+            printf("\\u%04x", *c);
+        } else {
+            putchar(*c);
+        }
+    }
+    putchar('"');
+}
+
+static bool save_sample(const char *path, const vt_video *frame)
+{
+    size_t size = strlen(path) + sizeof(".XXXXXX");
+    char *temp = malloc(size);
+    if (!temp) {
+        return false;
+    }
+    snprintf(temp, size, "%s.XXXXXX", path);
+    int fd = mkstemp(temp);
+    FILE *file = fd >= 0 ? fdopen(fd, "wb") : NULL;
+    bool ok = false;
+    if (file) {
+        fprintf(file, "P6\n%u %u\n255\n", frame->width, frame->height);
+        for (size_t i = 0; i < (size_t)frame->width * frame->height; i++) {
+            uint16_t pixel = frame->pixels[i];
+            fputc((pixel >> 11) * 255 / 31, file);
+            fputc(((pixel >> 5) & 63) * 255 / 63, file);
+            fputc((pixel & 31) * 255 / 31, file);
+        }
+        bool write_ok = !ferror(file);
+        ok = fclose(file) == 0 && write_ok && rename(temp, path) == 0;
+    } else if (fd >= 0) {
+        close(fd);
+    }
+    if (!ok && fd >= 0) {
+        unlink(temp);
+    }
+    free(temp);
+    return ok;
+}
+
+static void observe_state(const vt_net_state *state)
+{
+    printf("{\"v\":1,\"event\":\"state\",\"generation\":%" PRIu64
+           ",\"revision\":%" PRIu64 ",\"occupied\":%u,\"width\":%u,\"height\":%u,\"app\":",
+           state->generation, state->revision, state->occupied_endpoints,
+           state->manifest.width, state->manifest.height);
+    json_string(state->app_id);
+    puts("}");
+}
+
+static bool observe_frame(client *viewer, const vt_video *frame)
+{
+    if (viewer->have_video && frame->index > viewer->video_index + 1) {
+        printf("{\"v\":1,\"event\":\"gap\",\"generation\":%" PRIu64
+               ",\"after\":%" PRIu64 ",\"before\":%" PRIu64 "}\n",
+               viewer->state.generation, viewer->video_index, frame->index);
+    }
+    viewer->video_index = frame->index;
+    viewer->have_video = true;
+    viewer->frames++;
+    if (frame->pts_ns < viewer->next_sample) {
+        return true;
+    }
+    viewer->next_sample = frame->pts_ns + viewer->sample_interval;
+    if (viewer->sample_file && !save_sample(viewer->sample_file, frame)) {
+        perror("Write observer image");
+        return false;
+    }
+    printf("{\"v\":1,\"event\":\"frame\",\"generation\":%" PRIu64
+           ",\"frame\":%" PRIu64 ",\"pts_us\":%" PRIu64,
+           viewer->state.generation, frame->index, frame->pts_ns / 1000);
+    printf(",\"stream\":\"%s\",\"app\":",
+           viewer->compact_video ? vt_net_compact_video_stream.name : vt_net_video_stream.name);
+    json_string(viewer->state.app_id);
+    if (viewer->sample_file) {
+        printf(",\"image\":");
+        json_string(viewer->sample_file);
+    }
+    puts("}");
+    return true;
+}
+
+static bool subscribe_video(client *viewer)
+{
+    const qlinq_stream_config_t *config = viewer->compact_video ? &vt_net_compact_video_stream
+                                                               : &vt_net_video_stream;
+    viewer->video_stream = qlinq_subscribe(viewer->endpoint, config);
+    return viewer->video_stream != NULL;
+}
+
 static bool refresh_playback(client *viewer)
 {
     viewer->have_latency = viewer->have_video = viewer->new_frame = false;
+    if (viewer->observe) {
+        viewer->next_sample = 0;
+        return viewer->video_stream || subscribe_video(viewer);
+    }
     memset(viewer->echo, 0, sizeof(viewer->echo));
     if (viewer->texture) {
         SDL_DestroyTexture(viewer->texture);
@@ -107,10 +213,12 @@ static bool refresh_playback(client *viewer)
         return SDL_SetRenderLogicalPresentation(viewer->renderer, 768, 672,
                                                 SDL_LOGICAL_PRESENTATION_LETTERBOX);
     }
-    if (!viewer->video_stream) {
-        viewer->video_stream = qlinq_subscribe(viewer->endpoint, &vt_net_video_stream);
+    if (!viewer->video_stream && !subscribe_video(viewer)) {
+        return false;
+    }
+    if (!viewer->mute && !viewer->audio_stream) {
         viewer->audio_stream = qlinq_subscribe(viewer->endpoint, &vt_net_audio_stream);
-        if (!viewer->video_stream || !viewer->audio_stream) {
+        if (!viewer->audio_stream) {
             return false;
         }
     }
@@ -491,11 +599,17 @@ static bool apply_state(client *viewer, const vt_net_state *state)
                 }
             }
             viewer->state = *state;
+            if (viewer->observe) {
+                observe_state(state);
+            }
             viewer->dirty = true;
             return true;
         }
     }
     viewer->state = *state;
+    if (viewer->observe) {
+        observe_state(state);
+    }
     viewer->have_state = true;
     clear_grant(viewer);
     viewer->pending.id = 0;
@@ -503,21 +617,18 @@ static bool apply_state(client *viewer, const vt_net_state *state)
     return refresh_playback(viewer);
 }
 
-static bool receive_media(client *viewer, const qlinq_event_t *event, bool mute)
+static bool receive_media(client *viewer, const qlinq_event_t *event)
 {
-    const uint8_t *bytes = event->record.data;
-    vt_ipc_rx rx = {
-        .header = {.kind = (vt_ipc_kind)vt_get16(bytes + 6), .length = vt_get32(bytes)},
-        .payload = (uint8_t *)bytes + VT_IPC_HEADER,
-    };
-    if (rx.header.kind == VT_IPC_VIDEO) {
+    if (event->content_type == QLINQ_CONTENT_VIDEO) {
         vt_video frame;
-        if (rx.header.length < 28 || !vt_ipc_decode_video(&rx, &viewer->state.manifest,
-                                                         viewer->pixels, &frame)) {
+        if (!vt_net_decode_video(&viewer->state, event, viewer->video_scratch, viewer->pixels, &frame)) {
             return false;
         }
         if (viewer->have_video && frame.index <= viewer->video_index) {
             return true;
+        }
+        if (viewer->observe) {
+            return observe_frame(viewer, &frame);
         }
         viewer->video_index = frame.index;
         viewer->have_video = viewer->new_frame = viewer->dirty = true;
@@ -526,14 +637,16 @@ static bool receive_media(client *viewer, const qlinq_event_t *event, bool mute)
         }
         return SDL_UpdateTexture(viewer->texture, NULL, frame.pixels, (int)frame.pitch_bytes);
     }
+    const uint8_t *bytes = event->record.data;
+    vt_ipc_rx rx = {
+        .header = {.kind = VT_IPC_AUDIO, .length = vt_get32(bytes)},
+        .payload = (uint8_t *)bytes + VT_IPC_HEADER,
+    };
     vt_audio block;
     if (rx.header.length < 20 || !vt_ipc_decode_audio(&rx, viewer->pcm, &block)) {
         return false;
     }
     viewer->blocks++;
-    if (mute) {
-        return true;
-    }
     uint32_t audio_rate = viewer->state.manifest.audio_rate;
     if (!audio_rate || audio_rate > 192000) {
         return false;
@@ -553,11 +666,11 @@ static bool receive_media(client *viewer, const qlinq_event_t *event, bool mute)
     return SDL_PutAudioStreamData(viewer->audio, block.samples, (int)(block.frame_count * 4));
 }
 
-static bool receive(client *viewer, const qlinq_event_t *event, bool mute)
+static bool receive(client *viewer, const qlinq_event_t *event)
 {
     if (event->type == QLINQ_EVENT_PEER_READY) {
         viewer->ready = viewer->joined = viewer->dirty = true;
-        puts("QLINQ connected");
+        puts(viewer->observe ? "{\"v\":1,\"event\":\"connected\"}" : "QLINQ connected");
     } else if (event->type == QLINQ_EVENT_PEER_DISCONNECTED && viewer->invited &&
                viewer->joined && (!event->disconnect.reason ||
                                  (strcmp(event->disconnect.reason, "membership removed") &&
@@ -572,7 +685,7 @@ static bool receive(client *viewer, const qlinq_event_t *event, bool mute)
                 return false;
             }
             viewer->have_state = false;
-            puts("QLINQ reconnecting");
+            puts(viewer->observe ? "{\"v\":1,\"event\":\"reconnecting\"}" : "QLINQ reconnecting");
         }
     } else if (event->type == QLINQ_EVENT_PEER_REJECTED || event->type == QLINQ_EVENT_PEER_DISCONNECTED ||
                event->type == QLINQ_EVENT_ERROR) {
@@ -583,6 +696,16 @@ static bool receive(client *viewer, const qlinq_event_t *event, bool mute)
         if (event->content_type == QLINQ_CONTENT_DATA) {
             vt_net_state state;
             vt_net_decision decision;
+            if (vt_net_advertises_compact_video(&event->record)) {
+                if (!viewer->compact_video) {
+                    viewer->compact_video = true;
+                    if (viewer->video_stream) {
+                        qlinq_stream_close(viewer->video_stream);
+                        return subscribe_video(viewer);
+                    }
+                }
+                return true;
+            }
             if (vt_net_decode_state(&event->record, &state)) {
                 return apply_state(viewer, &state);
             }
@@ -598,8 +721,9 @@ static bool receive(client *viewer, const qlinq_event_t *event, bool mute)
                     puts("App catalog opened");
                 }
             }
-        } else if (wants_app(viewer) && vt_net_media_current(&viewer->state, event)) {
-            return receive_media(viewer, event, mute);
+        } else if ((event->stream == viewer->video_stream || event->stream == viewer->audio_stream) &&
+                   wants_app(viewer) && vt_net_media_current(&viewer->state, event)) {
+            return receive_media(viewer, event);
         }
     }
     return true;
@@ -648,6 +772,12 @@ static bool present(client *viewer)
     if (viewer->new_frame) {
         viewer->frames++;
         viewer->new_frame = false;
+        if (viewer->follow && viewer->played_generation != viewer->state.generation) {
+            viewer->played_generation = viewer->state.generation;
+            printf("Playing %s (generation %" PRIu64 ")\n", viewer->state.app_id,
+                   viewer->state.generation);
+            fflush(stdout);
+        }
     }
     for (size_t i = 0; i < viewer->state.manifest.endpoint_count && viewer->grant.lease; i++) {
         if (viewer->state.manifest.endpoints[i].seat != viewer->grant.seat) {
@@ -708,14 +838,14 @@ static bool present(client *viewer)
     return true;
 }
 
-static bool run(client *viewer, uint64_t frame_limit, bool mute)
+static bool run(client *viewer, uint64_t frame_limit)
 {
     uint64_t deadline = vt_ipc_now() + UINT64_C(10000000000);
     viewer->connect_deadline = deadline;
     viewer->frame_deadline = frame_limit ? deadline : 0;
     while (!stop_requested) {
         bool quit = false;
-        if (!local_events(viewer, &quit)) {
+        if (!viewer->observe && !local_events(viewer, &quit)) {
             return false;
         }
         if (quit) {
@@ -735,23 +865,27 @@ static bool run(client *viewer, uint64_t frame_limit, bool mute)
         }
         qlinq_event_t event;
         while (qlinq_next_event(viewer->context, &event)) {
-            bool ok = receive(viewer, &event, mute);
+            bool ok = receive(viewer, &event);
             qlinq_event_release(&event);
             if (!ok) {
                 return false;
             }
         }
-        bool relative = viewer->focused && viewer->grant.lease && !viewer->release &&
-                        input_endpoint(viewer, VT_DEVICE_POINTER);
-        if (relative != SDL_GetWindowRelativeMouseMode(viewer->window)) {
-            SDL_SetWindowRelativeMouseMode(viewer->window, relative);
+        if (!viewer->observe) {
+            bool relative = viewer->focused && viewer->grant.lease && !viewer->release &&
+                            input_endpoint(viewer, VT_DEVICE_POINTER);
+            if (relative != SDL_GetWindowRelativeMouseMode(viewer->window)) {
+                SDL_SetWindowRelativeMouseMode(viewer->window, relative);
+            }
+            if (!service_requests(viewer) || (viewer->dirty && !present(viewer))) {
+                return false;
+            }
         }
-        if (!service_requests(viewer) || (viewer->dirty && !present(viewer))) {
-            return false;
-        }
-        if (frame_limit && viewer->frames >= frame_limit && viewer->blocks) {
-            printf("Presented %" PRIu64 " frames and received %" PRIu64 " PCM blocks.\n",
-                   viewer->frames, viewer->blocks);
+        if (frame_limit && viewer->frames >= frame_limit && (viewer->observe || viewer->mute || viewer->blocks)) {
+            if (!viewer->observe) {
+                printf("Presented %" PRIu64 " frames and received %" PRIu64 " PCM blocks.\n",
+                       viewer->frames, viewer->blocks);
+            }
             return true;
         }
         if ((!viewer->ready && vt_ipc_now() >= viewer->connect_deadline) ||
@@ -769,6 +903,9 @@ static bool connect_qlinq(client *viewer, const qlinq_endpoint_config_t *config)
     if (!viewer->context ||
         !(viewer->endpoint = qlinq_connect(viewer->context, config))) {
         return false;
+    }
+    if (viewer->observe) {
+        return qlinq_subscribe(viewer->endpoint, &vt_net_state_stream) != NULL;
     }
     viewer->requests = qlinq_publish(viewer->endpoint, &vt_net_request_stream);
     viewer->pad_stream = qlinq_publish(viewer->endpoint, &vt_net_pad_stream);
@@ -867,9 +1004,22 @@ int main(int argc, char **argv)
 
     uint64_t frame_limit = 0;
     uint32_t seat = invite.seat_hint;
-    bool mute = false;
+    bool mute = false, observe = false, follow = false;
+    unsigned long sample_hz = 0;
+    const char *sample_file = NULL;
     for (int i = options; i < argc; i++) {
-        if (!strcmp(argv[i], "--mute")) {
+        if (!strcmp(argv[i], "--observe")) {
+            observe = true;
+        } else if (!strcmp(argv[i], "--follow")) {
+            follow = true;
+        } else if (!strcmp(argv[i], "--sample-file") && i + 1 < argc) {
+            sample_file = argv[++i];
+        } else if (!strcmp(argv[i], "--sample-hz") && i + 1 < argc) {
+            sample_hz = number(argv[++i]);
+            if (!sample_hz || sample_hz > 60) {
+                goto usage;
+            }
+        } else if (!strcmp(argv[i], "--mute")) {
             mute = true;
         } else if (!strcmp(argv[i], "--seat") && i + 1 < argc) {
             unsigned long choice = number(argv[++i]);
@@ -886,6 +1036,9 @@ int main(int argc, char **argv)
             goto usage;
         }
     }
+    if ((observe && (!invited || seat)) || (!observe && (sample_file || sample_hz))) {
+        goto usage;
+    }
     client *viewer = calloc(1, sizeof(*viewer));
     if (!viewer) {
         explicit_bzero(authorization, sizeof(authorization));
@@ -894,26 +1047,36 @@ int main(int argc, char **argv)
     }
     viewer->seat = seat;
     viewer->invited = invited;
-    viewer->show_catalog = invited && !invite.app_id[0];
-    memcpy(viewer->target_app, invite.app_id, sizeof(viewer->target_app));
+    viewer->observe = observe;
+    viewer->mute = mute;
+    viewer->follow = follow;
+    viewer->sample_file = sample_file;
+    viewer->sample_interval = UINT64_C(1000000000) / (sample_hz ? sample_hz : 2);
+    viewer->show_catalog = invited && !invite.app_id[0] && !follow && !observe;
+    if (!follow && !observe) {
+        memcpy(viewer->target_app, invite.app_id, sizeof(viewer->target_app));
+    }
+    if (observe) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+    }
     struct sigaction action = {.sa_handler = stop_client};
     bool ok = sigemptyset(&action.sa_mask) == 0 &&
               sigaction(SIGINT, &action, NULL) == 0 && sigaction(SIGTERM, &action, NULL) == 0 &&
               random_id(&viewer->id) &&
-              SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | (mute ? 0 : SDL_INIT_AUDIO)) &&
+              (observe || (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | (mute ? 0 : SDL_INIT_AUDIO)) &&
               SDL_CreateWindowAndRenderer("Vultitap", 768, 672, SDL_WINDOW_RESIZABLE,
-                                         &viewer->window, &viewer->renderer);
+                                         &viewer->window, &viewer->renderer)));
     if (ok) {
-        viewer->focused = (SDL_GetWindowFlags(viewer->window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+        viewer->focused = !observe && (SDL_GetWindowFlags(viewer->window) & SDL_WINDOW_INPUT_FOCUS) != 0;
         ok = connect_qlinq(viewer, &config);
     }
     explicit_bzero(authorization, sizeof(authorization));
     explicit_bzero(&invite, sizeof(invite));
     if (ok) {
-        ok = run(viewer, frame_limit, mute);
+        ok = run(viewer, frame_limit);
     }
     if (!ok) {
-        const char *detail = SDL_GetError();
+        const char *detail = viewer->observe ? "" : SDL_GetError();
         fprintf(stderr, "Vultitap client stopped%s%s\n", *detail ? ": " : "", detail);
     }
     if (viewer->endpoint && viewer->ready &&
@@ -938,17 +1101,20 @@ int main(int argc, char **argv)
     if (viewer->audio) {
         SDL_DestroyAudioStream(viewer->audio);
     }
-    SDL_DestroyTexture(viewer->texture);
-    SDL_DestroyRenderer(viewer->renderer);
-    SDL_DestroyWindow(viewer->window);
-    SDL_Quit();
+    if (!observe) {
+        SDL_DestroyTexture(viewer->texture);
+        SDL_DestroyRenderer(viewer->renderer);
+        SDL_DestroyWindow(viewer->window);
+        SDL_Quit();
+    }
     free(viewer);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 
 usage:
     explicit_bzero(authorization, sizeof(authorization));
     explicit_bzero(&invite, sizeof(invite));
-    fprintf(stderr, "usage: %s VT1-... | --invite-file <path> [--seat 1|2] [--mute] [--frames N]\n"
+    fprintf(stderr, "usage: %s VT1-... | --invite-file <path> [--seat 1|2] [--mute] [--follow] [--frames N]\n"
+                    "observer: use a watch invite with --observe [--sample-hz N] [--sample-file PATH]\n"
                     "legacy: set VULTITAP_SESSION_SECRET and run %s <IPv4 host> <port> <cert> <key>"
                     " <trust> [--seat 1|2] [--mute] [--frames N]\n", argv[0], argv[0]);
     return EXIT_FAILURE;

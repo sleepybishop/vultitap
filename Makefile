@@ -47,6 +47,13 @@ $(BUILD_DIR):
 QLINQ_DIR ?= ../qlinq
 QLINQ_LIB ?= $(QLINQ_DIR)/libqlinq_unicast.a
 QLINQ_LDLIBS ?= -lpthread -lrt -ldl -lm -lssl -lcrypto
+ZSTD_LDLIBS ?= -lzstd
+ifneq ($(LIBRETRO_INCLUDE),)
+SNES_SOURCES = src/apps/snes/snes.c
+SNES_HEADERS = $(LIBRETRO_INCLUDE)/libretro.h
+SNES_CPPFLAGS = -DVT_WITH_SNES -isystem $(LIBRETRO_INCLUDE)
+endif
+
 QLINQ_LOOPBACK = $(BUILD_DIR)/qlinq-loopback
 QLINQ_HOST = $(BUILD_DIR)/vultitap-host-qlinq
 QLINQ_SOURCES = src/fabric/qlinq_session.c src/fabric/invite.c
@@ -58,11 +65,11 @@ qlinq: $(QLINQ_HOST) $(QLINQ_LOOPBACK) $(PATTERN_HELPER)
 check-qlinq: qlinq $(IPC_TEST)
 	sh t/qlinq_loopback.sh $(QLINQ_LOOPBACK) $(IPC_TEST)
 
-$(QLINQ_HOST): src/host/main.c $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)
-	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common -DVT_WITH_QLINQ $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(LDLIBS)
+$(QLINQ_HOST): src/host/main.c $(SNES_SOURCES) $(SNES_HEADERS) $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common -DVT_WITH_QLINQ $(SNES_CPPFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(LDLIBS)
 
 $(QLINQ_LOOPBACK): t/qlinq_loopback.c $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(IPC_TEST) $(PATTERN_HELPER)
-	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(LDLIBS)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(LDLIBS)
 
 SDL_CFLAGS ?= $(shell pkg-config --cflags sdl3)
 SDL_LIBS ?= $(shell pkg-config --libs sdl3)
@@ -72,7 +79,7 @@ QLINQ_CLIENT = $(BUILD_DIR)/vultitap-client
 client: $(QLINQ_CLIENT)
 
 $(QLINQ_CLIENT): src/client/main.c $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(SDL_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(SDL_LIBS) $(LDLIBS)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(SDL_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(SDL_LIBS) $(LDLIBS)
 
 .PHONY: check-client
 check-client: $(QLINQ_CLIENT) $(QLINQ_HOST) $(PATTERN_HELPER)
@@ -85,4 +92,4 @@ check-invite: $(QLINQ_CLIENT) $(QLINQ_HOST) $(INVITE_PROBE)
 	python3 t/invite_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) $(INVITE_PROBE)
 
 $(INVITE_PROBE): t/invite_probe.c $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(LDLIBS)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(LDLIBS)

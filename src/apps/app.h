@@ -19,6 +19,7 @@ typedef struct {
     uint32_t height;
     vt_layout layout;
     const char *helper_path; /* NULL uses the sibling vultitap-pattern executable */
+    const char *core_path, *rom_path, *state_path; /* native libretro app */
     bool manual_clock;      /* deterministic replay instead of live UTC */
 } vt_config;
 

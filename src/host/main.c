@@ -104,8 +104,10 @@ static bool run_command(runtime *host, char *line)
     }
     if (strcmp(command, "list") == 0 && !argument) {
         const char *active = vt_session_status(session).app_id;
-        for (size_t index = 0; index < vt_builtin_catalog_count; index++) {
-            const char *id = vt_builtin_catalog[index].id;
+        size_t count;
+        const vt_catalog_entry *catalog = vt_session_catalog(session, &count);
+        for (size_t index = 0; index < count; index++) {
+            const char *id = catalog[index].id;
             printf("%s%s\n", id, active && strcmp(id, active) == 0 ? " (active)" : "");
         }
     } else if (strcmp(command, "select") == 0 && argument && !strtok(NULL, space)) {
@@ -341,7 +343,35 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
-    vt_session *session = vt_session_create(vt_builtin_catalog, vt_builtin_catalog_count);
+    const vt_catalog_entry *entries = vt_builtin_catalog;
+    size_t count = vt_builtin_catalog_count;
+#ifdef VT_WITH_SNES
+    extern const vt_app_ops_v1 vt_snes_ops;
+    vt_catalog_entry catalog[16];
+    const char *ids[] = {"snes", "snes-2", "snes-3"};
+    if (count + sizeof(ids) / sizeof(*ids) > sizeof(catalog) / sizeof(*catalog)) {
+        return EXIT_FAILURE;
+    }
+    memcpy(catalog, entries, count * sizeof(*entries));
+    entries = catalog;
+    const char *core = getenv("VULTITAP_SNES_CORE");
+    const char *roms[] = {
+        getenv("VULTITAP_SNES_ROM"), getenv("VULTITAP_SNES_ROM_2"), getenv("VULTITAP_SNES_ROM_3"),
+    };
+    const char *states[] = {
+        getenv("VULTITAP_SNES_STATE"), getenv("VULTITAP_SNES_STATE_2"), getenv("VULTITAP_SNES_STATE_3"),
+    };
+    for (size_t i = 0; i < sizeof(roms) / sizeof(*roms); i++) {
+        if (core && *core && roms[i] && *roms[i]) {
+            catalog[count++] = (vt_catalog_entry){
+                .id = ids[i], .ops = &vt_snes_ops,
+                .config = {.width = 256, .height = 224, .core_path = core,
+                           .rom_path = roms[i], .state_path = states[i]},
+            };
+        }
+    }
+#endif
+    vt_session *session = vt_session_create(entries, count);
     if (!session) {
         fputs("could not allocate session\n", stderr);
         return EXIT_FAILURE;

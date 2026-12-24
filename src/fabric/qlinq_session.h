@@ -9,6 +9,8 @@
 
 #define VT_NET_INPUT_INTERVAL_NS UINT64_C(25000000)
 
+enum { VT_NET_VIDEO_PAYLOAD_MAX = 28 + 12 * VT_MAX_ENDPOINTS + 2 * VT_VIDEO_PIXELS };
+
 enum { VT_NET_REQUEST_SIZE = 40, VT_NET_INPUT_SIZE = 56, VT_NET_DECISION_SIZE = 44, VT_NET_CATALOG_MAX = 16 };
 
 typedef enum { VT_NET_CLAIM = 1, VT_NET_RELEASE = 3 } vt_net_operation;
@@ -42,7 +44,8 @@ typedef struct vt_net_host vt_net_host;
 
 extern const qlinq_stream_config_t vt_net_state_stream, vt_net_request_stream;
 extern const qlinq_stream_config_t vt_net_pad_stream, vt_net_events_stream;
-extern const qlinq_stream_config_t vt_net_video_stream, vt_net_audio_stream;
+extern const qlinq_stream_config_t vt_net_video_stream, vt_net_compact_video_stream;
+extern const qlinq_stream_config_t vt_net_audio_stream;
 
 /* QLINQ context and app session are borrowed and must outlive the host */
 vt_net_host *vt_net_host_open(qlinq_context_t *, const qlinq_endpoint_config_t *, vt_session *);
@@ -61,8 +64,11 @@ qlinq_send_result_t vt_net_send_input(qlinq_stream_t *, const vt_grant *, const 
 qlinq_send_result_t vt_net_send_refresh(qlinq_stream_t *, const vt_grant *, uint64_t sequence);
 bool vt_net_decode_decision(const qlinq_record_t *, vt_net_decision *);
 bool vt_net_decode_catalog(const qlinq_record_t *, vt_net_catalog *);
+bool vt_net_advertises_compact_video(const qlinq_record_t *);
 bool vt_net_decode_state(const qlinq_record_t *, vt_net_state *);
 /* participant displays media only after it has the matching app snapshot */
 bool vt_net_media_current(const vt_net_state *, const qlinq_event_t *);
+bool vt_net_decode_video(const vt_net_state *, const qlinq_event_t *,
+                         uint8_t scratch[VT_NET_VIDEO_PAYLOAD_MAX], uint16_t *, vt_video *);
 
 #endif

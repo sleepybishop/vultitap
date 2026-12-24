@@ -60,6 +60,9 @@ static bool receive(client *viewer, qlinq_event_t *event)
         if (event->content_type == QLINQ_CONTENT_DATA) {
             vt_net_state state;
             vt_net_decision decision;
+            if (vt_net_advertises_compact_video(&event->record)) {
+                return false;
+            }
             if (vt_net_decode_state(&event->record, &state)) {
                 CHECK(state.generation >= viewer->state.generation &&
                       state.revision >= viewer->state.revision);
