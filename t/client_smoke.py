@@ -1,5 +1,6 @@
 """Run the SDL3 client against the actual QLINQ host with dummy A/V devices."""
 
+import json
 import os
 from pathlib import Path
 import socket
@@ -8,7 +9,7 @@ import sys
 import tempfile
 
 
-def main(host_binary, client_binary):
+def main(host_binary, client_binary, mode=None):
     with tempfile.TemporaryDirectory(prefix="vultitap-client-") as directory:
         cert = str(Path(directory) / "test.crt")
         key = str(Path(directory) / "test.key")
@@ -26,6 +27,9 @@ def main(host_binary, client_binary):
             VULTITAP_BIND_ADDRESS="127.0.0.1",
             SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy",
         )
+        codecs = mode == "--codecs"
+        env["VULTITAP_CODECS"] = "1" if codecs else "0"
+        trace = Path(directory) / "client.jsonl"
         with subprocess.Popen(
             [host_binary, "--listen", port, cert, key, cert, "--select", "pattern-uds"],
             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -37,10 +41,17 @@ def main(host_binary, client_binary):
                     raise RuntimeError(f"host did not start pattern-uds: {ready!r}")
                 result = subprocess.run(
                     [client_binary, "127.0.0.1", port, cert, key, cert, "--frames", "12"],
-                    env=env, capture_output=True, text=True, timeout=15,
+                    env=dict(env, VULTITAP_TRACE_FILE=str(trace)),
+                    capture_output=True, text=True, timeout=15,
                 )
                 if result.returncode:
                     raise RuntimeError(result.stdout + result.stderr)
+                if codecs:
+                    assert "Opus blocks" in result.stdout
+                    video = [row for line in trace.read_text().splitlines()
+                             if (row := json.loads(line))["event"] == "video_rx"]
+                    assert len(video) == 12 and all(row["codec"] == "h264" for row in video)
+                    assert video[0]["keyframe"], video[0]
                 print(result.stdout, end="")
             except BaseException as exc:
                 client_error = exc

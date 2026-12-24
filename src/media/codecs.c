@@ -1,0 +1,384 @@
+#include "media/codecs.h"
+
+bool vt_h264_dimensions_supported(uint32_t width, uint32_t height)
+{
+    return width >= 16 && height >= 16 && width <= 4096 && height <= 4096 &&
+           width <= VT_VIDEO_PIXELS / height && !(width % 2 || height % 2);
+}
+
+#ifdef VT_WITH_CODECS
+#include <libavcodec/avcodec.h>
+#include <libavutil/opt.h>
+#include <libswresample/swresample.h>
+#include <libswscale/swscale.h>
+#include <opus.h>
+
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct vt_h264 {
+    AVCodecContext *context;
+    AVFrame *frame;
+    AVPacket *packet;
+    struct SwsContext *scale;
+    int64_t pts;
+};
+
+static const AVCodec *h264_decoder(void)
+{
+    const AVCodec *native = avcodec_find_decoder_by_name("h264");
+    return native ? native : avcodec_find_decoder_by_name("libopenh264");
+}
+
+static const AVCodec *h264_encoder(void)
+{
+    const AVCodec *openh264 = avcodec_find_encoder_by_name("libopenh264");
+    return openh264 ? openh264 : avcodec_find_encoder_by_name("libx264");
+}
+
+bool vt_h264_available(void)
+{
+    return h264_encoder() && h264_decoder();
+}
+
+bool vt_h264_can_decode(void)
+{
+    return h264_decoder() != NULL;
+}
+
+void vt_h264_close(vt_h264 **slot)
+{
+    if (!slot) {
+        return;
+    }
+    vt_h264 *codec = *slot;
+    if (codec) {
+        sws_freeContext(codec->scale);
+        av_packet_free(&codec->packet);
+        av_frame_free(&codec->frame);
+        avcodec_free_context(&codec->context);
+        free(codec);
+        *slot = NULL;
+    }
+}
+
+static vt_h264 *open_h264(const AVCodec *implementation, unsigned width, unsigned height,
+                          unsigned fps)
+{
+    if (!implementation || !width || !height || width > VT_VIDEO_PIXELS / height) {
+        return NULL;
+    }
+    vt_h264 *codec = calloc(1, sizeof(*codec));
+    if (!codec) {
+        return NULL;
+    }
+    codec->context = avcodec_alloc_context3(implementation);
+    codec->frame = av_frame_alloc();
+    codec->packet = av_packet_alloc();
+    AVCodecContext *ctx = codec->context;
+    if (!ctx || !codec->frame || !codec->packet) {
+        goto fail;
+    }
+    ctx->thread_count = 1;
+    ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    ctx->max_pixels = VT_VIDEO_PIXELS;
+    if (fps) {
+        ctx->width = (int)width;
+        ctx->height = (int)height;
+        ctx->pix_fmt = AV_PIX_FMT_YUV420P;
+        ctx->time_base = (AVRational){1, (int)fps};
+        ctx->framerate = (AVRational){(int)fps, 1};
+        ctx->bit_rate = 500000;
+        ctx->rc_max_rate = 600000;
+        ctx->gop_size = (int)((fps + 3) / 4);
+        ctx->max_b_frames = 0;
+        if (strcmp(implementation->name, "libx264") == 0) {
+            ctx->rc_buffer_size = 100000;
+            if (av_opt_set(ctx->priv_data, "preset", "veryfast", 0) < 0 ||
+                av_opt_set(ctx->priv_data, "tune", "zerolatency", 0) < 0 ||
+                av_opt_set(ctx->priv_data, "profile", "baseline", 0) < 0 ||
+                av_opt_set(ctx->priv_data, "x264-params", "repeat-headers=1:scenecut=0", 0) < 0 ||
+                av_opt_set_int(ctx->priv_data, "forced-idr", 1, 0) < 0) {
+                goto fail;
+            }
+        } else {
+            if (av_opt_set(ctx->priv_data, "profile", "constrained_baseline", 0) < 0 ||
+                av_opt_set_int(ctx->priv_data, "allow_skip_frames", 0, 0) < 0) {
+                goto fail;
+            }
+        }
+        codec->frame->format = ctx->pix_fmt;
+        codec->frame->width = ctx->width;
+        codec->frame->height = ctx->height;
+        codec->scale = sws_getContext(ctx->width, ctx->height, AV_PIX_FMT_RGB565,
+                                      ctx->width, ctx->height, ctx->pix_fmt, SWS_BILINEAR,
+                                      NULL, NULL, NULL);
+        if (!codec->scale || av_frame_get_buffer(codec->frame, 0) < 0) {
+            goto fail;
+        }
+    } else {
+        ctx->err_recognition = AV_EF_EXPLODE;
+    }
+    if (avcodec_open2(ctx, implementation, NULL) == 0) {
+        return codec;
+    }
+fail:
+    vt_h264_close(&codec);
+    return NULL;
+}
+
+size_t vt_h264_encode(vt_h264 **slot, const vt_video *frame, unsigned fps, bool force_key,
+                      uint8_t *bytes, size_t capacity, bool *key)
+{
+    if (!slot || !frame || !frame->pixels || !bytes || !key || !fps || fps > (unsigned)INT_MAX - 3 ||
+        !vt_h264_dimensions_supported(frame->width, frame->height)) {
+        return 0;
+    }
+    if (*slot && ((*slot)->context->width != (int)frame->width ||
+                  (*slot)->context->height != (int)frame->height ||
+                  (*slot)->context->framerate.num != (int)fps)) {
+        vt_h264_close(slot);
+    }
+    if (!*slot) {
+        *slot = open_h264(h264_encoder(), frame->width, frame->height, fps);
+    }
+    vt_h264 *codec = *slot;
+    if (!codec || av_frame_make_writable(codec->frame) < 0) {
+        return 0;
+    }
+    const uint8_t *source[4] = {(const uint8_t *)frame->pixels};
+    int stride[4] = {(int)frame->pitch_bytes};
+    AVFrame *picture = codec->frame;
+    if (sws_scale(codec->scale, source, stride, 0, (int)frame->height,
+                  picture->data, picture->linesize) != (int)frame->height) {
+        return 0;
+    }
+    picture->pts = codec->pts++;
+    picture->pict_type = force_key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    if (avcodec_send_frame(codec->context, picture) < 0 ||
+        avcodec_receive_packet(codec->context, codec->packet) < 0) {
+        return 0;
+    }
+    size_t size = codec->packet->size > 0 ? (size_t)codec->packet->size : 0;
+    if (size && size <= capacity) {
+        memcpy(bytes, codec->packet->data, size);
+        *key = (codec->packet->flags & AV_PKT_FLAG_KEY) != 0;
+    } else {
+        size = 0;
+    }
+    av_packet_unref(codec->packet);
+    return size;
+}
+
+bool vt_h264_decode(vt_h264 **slot, uint32_t width, uint32_t height,
+                    const uint8_t *bytes, size_t size, uint16_t *pixels)
+{
+    if (!slot || !bytes || !pixels || !size || size > INT_MAX) {
+        return false;
+    }
+    if (!*slot) {
+        *slot = open_h264(h264_decoder(), width, height, 0);
+    }
+    vt_h264 *codec = *slot;
+    if (!codec || av_new_packet(codec->packet, (int)size) < 0) {
+        return false;
+    }
+    memcpy(codec->packet->data, bytes, size);
+    int result = avcodec_send_packet(codec->context, codec->packet);
+    av_packet_unref(codec->packet);
+    AVFrame *picture = codec->frame;
+    if (result < 0 || avcodec_receive_frame(codec->context, picture) < 0 ||
+        picture->width != (int)width || picture->height != (int)height ||
+        (picture->flags & AV_FRAME_FLAG_CORRUPT)) {
+        return false;
+    }
+    codec->scale = sws_getCachedContext(codec->scale, picture->width, picture->height,
+        picture->format, picture->width, picture->height, AV_PIX_FMT_RGB565,
+        SWS_BILINEAR | SWS_ACCURATE_RND, NULL, NULL, NULL);
+    uint8_t *target[4] = {(uint8_t *)pixels};
+    int stride[4] = {(int)(width * 2)};
+    return codec->scale && sws_scale(codec->scale, (const uint8_t *const *)picture->data,
+                                    picture->linesize, 0, (int)height, target, stride) == (int)height;
+}
+
+struct vt_opus {
+    OpusEncoder *encoder;
+    OpusDecoder *decoder;
+    SwrContext *resample;
+    uint64_t next_input, next_output;
+    unsigned rate;
+    size_t pending;
+    int16_t samples[VT_OPUS_SAMPLES * 2];
+};
+
+void vt_opus_close(vt_opus **slot)
+{
+    if (!slot) {
+        return;
+    }
+    vt_opus *codec = *slot;
+    if (codec) {
+        if (codec->encoder) {
+            opus_encoder_destroy(codec->encoder);
+        }
+        if (codec->decoder) {
+            opus_decoder_destroy(codec->decoder);
+        }
+        swr_free(&codec->resample);
+        free(codec);
+        *slot = NULL;
+    }
+}
+
+static vt_opus *open_opus_encoder(unsigned rate, uint64_t first_sample)
+{
+    if (rate < 8000 || rate > 192000) {
+        return NULL;
+    }
+    vt_opus *codec = calloc(1, sizeof(*codec));
+    if (!codec) {
+        return NULL;
+    }
+    AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+    codec->encoder = opus_encoder_create(VT_OPUS_RATE, 2, OPUS_APPLICATION_RESTRICTED_LOWDELAY, NULL);
+    if (!codec->encoder ||
+        opus_encoder_ctl(codec->encoder, OPUS_SET_BITRATE(64000)) != OPUS_OK ||
+        opus_encoder_ctl(codec->encoder, OPUS_SET_VBR_CONSTRAINT(1)) != OPUS_OK ||
+        swr_alloc_set_opts2(&codec->resample, &stereo, AV_SAMPLE_FMT_S16, VT_OPUS_RATE,
+                            &stereo, AV_SAMPLE_FMT_S16, (int)rate, 0, NULL) < 0 ||
+        swr_init(codec->resample) < 0) {
+        vt_opus_close(&codec);
+        return NULL;
+    }
+    codec->rate = rate;
+    codec->next_output = (first_sample / rate) * VT_OPUS_RATE +
+                         (first_sample % rate) * VT_OPUS_RATE / rate;
+    return codec;
+}
+
+bool vt_opus_encode(vt_opus **slot, unsigned rate, const vt_audio *audio,
+                    vt_opus_packet send, void *context)
+{
+    if (*slot && ((*slot)->rate != rate || (*slot)->next_input != audio->first_sample)) {
+        vt_opus_close(slot);
+    }
+    if (!*slot) {
+        *slot = open_opus_encoder(rate, audio->first_sample);
+    }
+    vt_opus *codec = *slot;
+    if (!codec) {
+        return false;
+    }
+    codec->next_input = audio->first_sample + audio->frame_count;
+    const uint8_t *source[] = {(const uint8_t *)audio->samples};
+    int input_count = (int)audio->frame_count;
+    for (;;) {
+        int capacity = VT_OPUS_SAMPLES - (int)codec->pending;
+        uint8_t *target[] = {(uint8_t *)(codec->samples + codec->pending * 2)};
+        /* a non-NULL input with zero samples drains available output without flushing the filter */
+        int count = swr_convert(codec->resample, target, capacity, source, input_count);
+        if (count < 0) {
+            return false;
+        }
+        input_count = 0;
+        codec->pending += (size_t)count;
+        if (codec->pending < VT_OPUS_SAMPLES) {
+            return true;
+        }
+        uint8_t bytes[VT_OPUS_PACKET_MAX];
+        int size = opus_encode(codec->encoder, codec->samples, VT_OPUS_SAMPLES, bytes, sizeof(bytes));
+        if (size <= 0 || !send(context, codec->next_output, bytes, (size_t)size)) {
+            return false;
+        }
+        codec->pending = 0;
+        codec->next_output += VT_OPUS_SAMPLES;
+    }
+}
+
+bool vt_opus_decode(vt_opus **slot, const uint8_t *bytes, size_t length, int16_t *pcm)
+{
+    if (!slot || !pcm || length > VT_OPUS_PACKET_MAX || (!bytes && length != 0)) {
+        return false;
+    }
+    if (!*slot) {
+        vt_opus *codec = calloc(1, sizeof(*codec));
+        if (!codec) {
+            return false;
+        }
+        codec->decoder = opus_decoder_create(VT_OPUS_RATE, 2, NULL);
+        if (!codec->decoder) {
+            free(codec);
+            return false;
+        }
+        *slot = codec;
+    }
+    return opus_decode((*slot)->decoder, bytes, (opus_int32)length, pcm, VT_OPUS_SAMPLES, 0) ==
+           VT_OPUS_SAMPLES;
+}
+#else
+bool vt_h264_available(void)
+{
+    return false;
+}
+
+bool vt_h264_can_decode(void)
+{
+    return false;
+}
+
+void vt_h264_close(vt_h264 **codec)
+{
+    (void)codec;
+}
+
+size_t vt_h264_encode(vt_h264 **codec, const vt_video *frame, unsigned fps, bool force_key,
+                      uint8_t *bytes, size_t capacity, bool *key)
+{
+    (void)codec;
+    (void)frame;
+    (void)fps;
+    (void)force_key;
+    (void)bytes;
+    (void)capacity;
+    (void)key;
+    return 0;
+}
+
+bool vt_h264_decode(vt_h264 **codec, uint32_t width, uint32_t height, const uint8_t *bytes,
+                    size_t size, uint16_t *pixels)
+{
+    (void)codec;
+    (void)width;
+    (void)height;
+    (void)bytes;
+    (void)size;
+    (void)pixels;
+    return false;
+}
+
+void vt_opus_close(vt_opus **codec)
+{
+    (void)codec;
+}
+
+bool vt_opus_encode(vt_opus **codec, unsigned rate, const vt_audio *audio,
+                    vt_opus_packet send, void *context)
+{
+    (void)codec;
+    (void)rate;
+    (void)audio;
+    (void)send;
+    (void)context;
+    return false;
+}
+
+bool vt_opus_decode(vt_opus **codec, const uint8_t *bytes, size_t length, int16_t *pcm)
+{
+    (void)codec;
+    (void)bytes;
+    (void)length;
+    (void)pcm;
+    return false;
+}
+#endif

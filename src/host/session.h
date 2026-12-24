@@ -25,9 +25,17 @@ typedef struct {
     const vt_manifest *manifest;
 } vt_session_view;
 
-/* catalog outlives session; calls and output sinks run on one thread */
+typedef struct {
+    uint64_t steps, step_ns, late_ns_max, video_replaced, audio_dropped, input_dropped;
+} vt_app_thread_stats;
+
+/* catalog outlives the session; the caller owns routing and media consumption */
 vt_session *vt_session_create(const vt_catalog_entry *catalog, size_t count);
 void vt_session_destroy(vt_session *);
+/* enable before selecting an app; the caller owns the nonblocking eventfd */
+void vt_session_use_app_thread(vt_session *, int wake_fd);
+vt_app_thread_stats vt_session_app_stats(const vt_session *);
+bool vt_session_audio_pending(const vt_session *);
 vt_session_view vt_session_status(const vt_session *);
 const vt_catalog_entry *vt_session_catalog(const vt_session *, size_t *count);
 vt_select_result vt_session_select(vt_session *, const char *id);

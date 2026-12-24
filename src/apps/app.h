@@ -84,6 +84,7 @@ typedef struct {
     size_t pitch_bytes;
     uint64_t index;
     uint64_t pts_ns;
+    uint64_t captured_ns; /* host handoff timestamp, never serialized */
     size_t echo_count;
     vt_input_echo echoes[VT_MAX_ENDPOINTS];
 } vt_video;

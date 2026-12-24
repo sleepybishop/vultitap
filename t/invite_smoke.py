@@ -1,6 +1,7 @@
 """Exercise the VT1 listener with real QLINQ peers and the SDL spectator."""
 
 import base64
+import json
 import os
 import select
 from pathlib import Path
@@ -13,6 +14,27 @@ import threading
 
 def run(args, env):
     return subprocess.run(args, env=env, capture_output=True, text=True, timeout=16)
+
+
+def check_media_traces(host_path, client_path):
+    def frames(path, event):
+        return {(row["generation"], row["sequence"]): row
+                for line in path.read_text().splitlines()
+                if (row := json.loads(line))["event"] == event}
+
+    host = frames(host_path, "video_tx")
+    client = frames(client_path, "video_rx")
+    assert len(client) == 14
+    for key, rx in client.items():
+        tx = host[key]
+        assert tx["frame"] == rx["frame"]
+        assert 0 < tx["capture_ns"] <= tx["queued_ns"] <= tx["encode_start_ns"]
+        assert tx["encode_start_ns"] <= tx["encode_end_ns"] <= tx["publish_ns"]
+        assert 0 < rx["arrival_ns"] <= rx["decode_start_ns"] <= rx["decode_end_ns"] <= rx["present_ns"]
+        assert tx["compact_bytes"] > 0 and rx["payload_bytes"] > 0
+        assert tx["app_steps"] >= 1 and tx["app_step_ns"] > 0
+        assert rx["observer"] and rx["video_sequence_missing"] == 0
+    print("Matched 14 observer frames to host capture and encode timings.")
 
 
 def check_network_reconnect(client_binary, invite, healthy_invite, port, env):
@@ -88,13 +110,16 @@ def run_test(host_binary, client_binary, probe):
             port = str(socket_probe.getsockname()[1])
         env = dict(os.environ, VULTITAP_BIND_ADDRESS="127.0.0.1",
                    SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy")
-        for variable in ("VULTITAP_SESSION_SECRET", "VULTITAP_TLS_SERVER_NAME", "VULTITAP_INVITE_ADDRESS"):
+        for variable in ("VULTITAP_SESSION_SECRET", "VULTITAP_TLS_SERVER_NAME",
+                         "VULTITAP_INVITE_ADDRESS", "VULTITAP_CODECS", "VULTITAP_VIDEO_FPS"):
             env.pop(variable, None)
 
         subprocess.run([probe, "expiry", cert, str(path / "expired.vti")], env=env, check=True)
+        host_trace, client_trace = path / "host-trace.jsonl", path / "observer-trace.jsonl"
         with subprocess.Popen(
             [host_binary, "--listen-invites", port, cert, key, cert, "--select", "dual-pad"],
-            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=dict(env, VULTITAP_TRACE_FILE=str(host_trace)),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         ) as host:
             def host_line():
                 readable, _, _ = select.select([host.stdout], [], [], 5)
@@ -140,6 +165,27 @@ def run_test(host_binary, client_binary, probe):
                 assert "Presented 12 frames and received" in result.stdout
                 print(result.stdout, end="")
                 subprocess.run([probe, "reject", str(invite_file)], env=env, check=True, timeout=10)
+
+                host.stdin.write("video-fps 10\n")
+                host.stdin.flush()
+                assert host_line() == "Video rate cap: 10 FPS (0 uses the app rate)\n"
+                capped = run([client_binary, "--invite-file", str(issue("capped.vti")),
+                              "--observe", "--sample-hz", "60", "--frames", "14"],
+                             dict(env, VULTITAP_TRACE_FILE=str(client_trace)))
+                assert capped.returncode == 0, capped.stdout + capped.stderr
+                frames = [event for line in capped.stdout.splitlines()
+                          if (event := json.loads(line))["event"] == "frame"]
+                assert len(frames) == 14 and frames[-1]["stream"] == "video/compact", frames
+                first, last = frames[1], frames[-1]
+                elapsed = (last["pts_us"] - first["pts_us"]) / 1_000_000
+                video_fps = (len(frames) - 2) / elapsed
+                app_fps = (last["frame"] - first["frame"]) / elapsed
+                assert 8 <= video_fps <= 12 and 55 <= app_fps <= 65, (video_fps, app_fps)
+                assert not any('"event":"gap"' in line for line in capped.stdout.splitlines())
+                print(f"Capped video: {video_fps:.1f} FPS published; app still {app_fps:.1f} FPS.")
+                host.stdin.write("video-fps 0\n")
+                host.stdin.flush()
+                assert host_line() == "Video rate cap: 0 FPS (0 uses the app rate)\n"
 
                 check_network_reconnect(
                     client_binary, issue("network-reconnect.vti"), issue("healthy-viewer.vti"), port, env,
@@ -225,6 +271,7 @@ def run_test(host_binary, client_binary, probe):
                     out, err = host.communicate(timeout=5)
                 if host.returncode and test_error is None:
                     raise RuntimeError(out + err)
+        check_media_traces(host_trace, client_trace)
     print("VT1 checks passed: admission, catalog, Seat 2 input, busy seat, reconnect and member removal.")
 
 

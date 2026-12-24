@@ -1,8 +1,10 @@
 #define _GNU_SOURCE
 
 #include "fabric/invite.h"
+#include "fabric/frame_worker.h"
 #include "fabric/qlinq_session.h"
 #include "ipc/codec.h"
+#include "media/codecs.h"
 
 #include <SDL3/SDL.h>
 #include <errno.h>
@@ -14,7 +16,7 @@
 #include <sys/random.h>
 #include <unistd.h>
 
-enum { INPUT_QUEUE = 64, AUDIO_QUEUE_MS = 100 };
+enum { INPUT_QUEUE = 64, AUDIO_QUEUE_MS = 100, H264_QUEUE = 8 };
 
 static const struct {
     SDL_GamepadButton button;
@@ -37,6 +39,34 @@ static const struct {
 enum { PAD_BUTTONS = sizeof(pad_bindings) / sizeof(*pad_bindings) };
 
 typedef struct {
+    vt_net_state state;
+    uint64_t epoch, sequence, arrival_ns;
+    size_t length;
+    uint8_t bytes[VT_IPC_HEADER + VT_NET_VIDEO_PAYLOAD_MAX];
+} video_record;
+
+typedef struct {
+    vt_net_state state;
+    uint64_t epoch, sequence, arrival_ns;
+    size_t length;
+    uint8_t *bytes;
+} queued_h264;
+
+typedef struct {
+    uint64_t frame, sequence, arrival_ns, decode_start_ns, decode_end_ns;
+    size_t payload_bytes;
+    bool h264, keyframe;
+} video_timing;
+
+typedef struct {
+    uint64_t epoch;
+    video_timing timing;
+    bool waiting_for_keyframe;
+    vt_video frame;
+    uint16_t pixels[VT_VIDEO_PIXELS];
+} decoded_video;
+
+typedef struct {
     SDL_Window *window;
     SDL_Renderer *renderer;
     SDL_Texture *texture;
@@ -54,22 +84,32 @@ typedef struct {
     vt_net_request pending;
     uint64_t id, request_id, send_id, sequence;
     uint64_t retry_at, claim_at, connect_deadline, frame_deadline, pad_at;
-    uint64_t video_index, frames, blocks;
+    uint64_t video_index, video_epoch, video_record_sequence, frames, blocks;
+    uint64_t last_received_sequence, video_missing, video_received;
+    uint64_t next_audio_sample, audio_missing_samples, audio_clears;
+    bool have_audio_sample;
+    FILE *trace;
+    video_timing presentation;
     uint64_t echo[VT_MAX_ENDPOINTS];
-    struct { uint64_t sequence, queued_ns; } samples[INPUT_QUEUE];
+    struct { uint64_t sequence, queued_ns; bool changed; } samples[INPUT_QUEUE];
     double latency_ms;
     bool have_latency, have_video, new_frame, have_state, dirty, ready, focused, release;
     bool invited, joined, show_catalog, catalog_announced;
     uint32_t seat;
-    bool observe, follow, mute, compact_video;
+    bool observe, follow, mute, compact_video, pixel_art, codecs;
+    uint64_t last_key_request, h264_epoch, h264_last_decoded;
+    vt_h264 *h264_decoder;
+    vt_opus *opus_decoder;
     const char *sample_file;
     uint64_t sample_interval, next_sample, played_generation;
     vt_input inputs[INPUT_QUEUE];
     size_t head, count;
     uint64_t pad_release_at[PAD_BUTTONS];
     uint16_t pad_mask, pad_pressed, pointer_buttons;
+    vt_frame_worker *decoder;
+    queued_h264 h264_queue[H264_QUEUE];
+    size_t h264_head, h264_count;
     uint8_t video_scratch[VT_NET_VIDEO_PAYLOAD_MAX];
-    uint16_t pixels[VT_VIDEO_PIXELS];
     int16_t pcm[VT_AUDIO_FRAMES * 2];
 } client;
 
@@ -79,6 +119,18 @@ static void stop_client(int signal_number)
 {
     (void)signal_number;
     stop_requested = 1;
+}
+
+static bool uses_h264(const client *viewer)
+{
+    const vt_manifest *manifest = &viewer->state.manifest;
+    return viewer->codecs && vt_h264_dimensions_supported(manifest->width, manifest->height);
+}
+
+static bool uses_opus(const client *viewer)
+{
+    unsigned rate = viewer->state.manifest.audio_rate;
+    return viewer->codecs && rate >= 8000 && rate <= 192000;
 }
 
 static bool wants_app(const client *viewer)
@@ -144,14 +196,15 @@ static void observe_state(const vt_net_state *state)
     puts("}");
 }
 
-static bool observe_frame(client *viewer, const vt_video *frame)
+static bool observe_frame(client *viewer, const vt_video *frame, uint64_t sequence)
 {
-    if (viewer->have_video && frame->index > viewer->video_index + 1) {
+    if (viewer->have_video && sequence > viewer->video_record_sequence + 1) {
         printf("{\"v\":1,\"event\":\"gap\",\"generation\":%" PRIu64
                ",\"after\":%" PRIu64 ",\"before\":%" PRIu64 "}\n",
                viewer->state.generation, viewer->video_index, frame->index);
     }
     viewer->video_index = frame->index;
+    viewer->video_record_sequence = sequence;
     viewer->have_video = true;
     viewer->frames++;
     if (frame->pts_ns < viewer->next_sample) {
@@ -166,6 +219,7 @@ static bool observe_frame(client *viewer, const vt_video *frame)
            ",\"frame\":%" PRIu64 ",\"pts_us\":%" PRIu64,
            viewer->state.generation, frame->index, frame->pts_ns / 1000);
     printf(",\"stream\":\"%s\",\"app\":",
+           uses_h264(viewer) ? vt_net_h264_stream.name :
            viewer->compact_video ? vt_net_compact_video_stream.name : vt_net_video_stream.name);
     json_string(viewer->state.app_id);
     if (viewer->sample_file) {
@@ -178,15 +232,53 @@ static bool observe_frame(client *viewer, const vt_video *frame)
 
 static bool subscribe_video(client *viewer)
 {
-    const qlinq_stream_config_t *config = viewer->compact_video ? &vt_net_compact_video_stream
-                                                               : &vt_net_video_stream;
+    const qlinq_stream_config_t *config = uses_h264(viewer) ? &vt_net_h264_stream :
+        viewer->compact_video ? &vt_net_compact_video_stream : &vt_net_video_stream;
     viewer->video_stream = qlinq_subscribe(viewer->endpoint, config);
     return viewer->video_stream != NULL;
+}
+
+static bool apply_texture_scale(client *viewer)
+{
+    SDL_ScaleMode mode = SDL_SCALEMODE_NEAREST;
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+    if (viewer->pixel_art) {
+        mode = SDL_SCALEMODE_PIXELART;
+    }
+#endif
+    if (!SDL_SetTextureScaleMode(viewer->texture, mode)) {
+        return false;
+    }
+    if (viewer->pixel_art) {
+        SDL_ScaleMode actual;
+        if (!SDL_GetTextureScaleMode(viewer->texture, &actual) || actual != mode) {
+            return SDL_SetError("The renderer did not accept PixelArt scaling");
+        }
+        printf("SDL PixelArt scaling enabled (%s)\n", SDL_GetRendererName(viewer->renderer));
+        fflush(stdout);
+    }
+    return true;
+}
+
+static void clear_h264_queue(client *viewer)
+{
+    for (size_t i = 0; i < viewer->h264_count; i++) {
+        size_t slot = (viewer->h264_head + i) % H264_QUEUE;
+        free(viewer->h264_queue[slot].bytes);
+        viewer->h264_queue[slot].bytes = NULL;
+    }
+    viewer->h264_head = viewer->h264_count = 0;
 }
 
 static bool refresh_playback(client *viewer)
 {
     viewer->have_latency = viewer->have_video = viewer->new_frame = false;
+    viewer->video_epoch++;
+    clear_h264_queue(viewer);
+    viewer->last_received_sequence = 0;
+    viewer->have_audio_sample = false;
+    viewer->last_key_request = 0;
+    vt_opus_close(&viewer->opus_decoder);
     if (viewer->observe) {
         viewer->next_sample = 0;
         return viewer->video_stream || subscribe_video(viewer);
@@ -217,7 +309,8 @@ static bool refresh_playback(client *viewer)
         return false;
     }
     if (!viewer->mute && !viewer->audio_stream) {
-        viewer->audio_stream = qlinq_subscribe(viewer->endpoint, &vt_net_audio_stream);
+        const qlinq_stream_config_t *config = uses_opus(viewer) ? &vt_net_opus_stream : &vt_net_audio_stream;
+        viewer->audio_stream = qlinq_subscribe(viewer->endpoint, config);
         if (!viewer->audio_stream) {
             return false;
         }
@@ -229,7 +322,7 @@ static bool refresh_playback(client *viewer)
     }
     viewer->texture = SDL_CreateTexture(viewer->renderer, SDL_PIXELFORMAT_RGB565,
                         SDL_TEXTUREACCESS_STREAMING, (int)manifest->width, (int)manifest->height);
-    return viewer->texture && SDL_SetTextureScaleMode(viewer->texture, SDL_SCALEMODE_NEAREST);
+    return viewer->texture && apply_texture_scale(viewer);
 }
 
 static const vt_endpoint *input_endpoint(const client *viewer, vt_device_type device)
@@ -274,6 +367,7 @@ static void queue_input(client *viewer, vt_input input)
     slot = input.sequence % INPUT_QUEUE;
     viewer->samples[slot].sequence = input.sequence;
     viewer->samples[slot].queued_ns = vt_ipc_now();
+    viewer->samples[slot].changed = true;
 }
 
 static uint16_t gamepad_mask(const client *viewer, uint64_t now)
@@ -363,6 +457,21 @@ static bool local_events(client *viewer, bool *quit)
                 *quit = true;
                 return true;
             }
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+            if (event.key.scancode == SDL_SCANCODE_F4 && SDL_GetVersion() >= SDL_VERSIONNUM(3, 4, 0)) {
+                if (event.key.down && !event.key.repeat) {
+                    bool previous = viewer->pixel_art;
+                    viewer->pixel_art = !previous;
+                    if (viewer->texture && !apply_texture_scale(viewer)) {
+                        fprintf(stderr, "Could not toggle PixelArt scaling: %s\n", SDL_GetError());
+                        viewer->pixel_art = previous;
+                        SDL_ClearError();
+                    }
+                    viewer->dirty = true;
+                }
+                break;
+            }
+#endif
             if (viewer->invited && event.key.scancode >= SDL_SCANCODE_F1 &&
                 event.key.scancode <= SDL_SCANCODE_F3) {
                 if (event.key.down && !event.key.repeat) {
@@ -524,10 +633,13 @@ static bool service_input(client *viewer)
             return false;
         }
         if (result != QLINQ_SEND_WOULD_BLOCK && result != QLINQ_SEND_NO_SUBSCRIBERS) {
-            if (changed) {
+            if (endpoint && (changed || viewer->trace)) {
                 size_t slot = sequence % INPUT_QUEUE;
                 viewer->samples[slot].sequence = sequence;
                 viewer->samples[slot].queued_ns = now;
+                viewer->samples[slot].changed = changed;
+            }
+            if (changed) {
                 uint16_t pressed = (uint16_t)((mask & ~viewer->pad_mask) | viewer->pad_pressed);
                 for (size_t i = 0; i < PAD_BUTTONS; i++) {
                     if (pressed & (1u << i)) {
@@ -606,7 +718,17 @@ static bool apply_state(client *viewer, const vt_net_state *state)
             return true;
         }
     }
+    bool was_h264 = uses_h264(viewer);
+    bool was_opus = uses_opus(viewer);
     viewer->state = *state;
+    if (viewer->video_stream && was_h264 != uses_h264(viewer)) {
+        qlinq_stream_close(viewer->video_stream);
+        viewer->video_stream = NULL;
+    }
+    if (viewer->audio_stream && was_opus != uses_opus(viewer)) {
+        qlinq_stream_close(viewer->audio_stream);
+        viewer->audio_stream = NULL;
+    }
     if (viewer->observe) {
         observe_state(state);
     }
@@ -617,37 +739,239 @@ static bool apply_state(client *viewer, const vt_net_state *state)
     return refresh_playback(viewer);
 }
 
+static bool decode_h264(client *viewer, const video_record *record, decoded_video *decoded)
+{
+    const uint8_t *payload;
+    size_t length;
+    bool key;
+    if (!vt_net_h264_payload(&record->state, record->bytes, record->length,
+                             &decoded->frame, &payload, &length, &key)) {
+        return false;
+    }
+    if (viewer->h264_epoch != record->epoch ||
+        (viewer->h264_last_decoded && record->sequence != viewer->h264_last_decoded + 1)) {
+        vt_h264_close(&viewer->h264_decoder);
+        viewer->h264_epoch = record->epoch;
+        viewer->h264_last_decoded = 0;
+    }
+    if ((key || viewer->h264_decoder) &&
+        vt_h264_decode(&viewer->h264_decoder, decoded->frame.width, decoded->frame.height,
+                       payload, length, decoded->pixels)) {
+        viewer->h264_last_decoded = record->sequence;
+        decoded->frame.pixels = decoded->pixels;
+        decoded->timing.keyframe = key;
+        return true;
+    }
+    vt_h264_close(&viewer->h264_decoder);
+    viewer->h264_last_decoded = 0;
+    decoded->waiting_for_keyframe = true;
+    return true;
+}
+
+static bool decode_video(void *opaque, const void *input, void *output)
+{
+    client *viewer = opaque;
+    const video_record *record = input;
+    decoded_video *decoded = output;
+    decoded->epoch = record->epoch;
+    decoded->waiting_for_keyframe = false;
+    decoded->timing = (video_timing){
+        .sequence = record->sequence, .arrival_ns = record->arrival_ns,
+        .decode_start_ns = vt_ipc_now(), .payload_bytes = record->length,
+        .h264 = vt_get16(record->bytes + 6) == VT_NET_H264_KIND,
+    };
+    qlinq_event_t event = {
+        .type = QLINQ_EVENT_RECORD, .content_type = QLINQ_CONTENT_VIDEO,
+        .record = {.data = record->bytes, .size = record->length},
+    };
+    bool ok = decoded->timing.h264 ? decode_h264(viewer, record, decoded) :
+        vt_net_decode_video(&record->state, &event, viewer->video_scratch, decoded->pixels, &decoded->frame);
+    decoded->timing.decode_end_ns = vt_ipc_now();
+    if (ok && !decoded->waiting_for_keyframe) {
+        decoded->timing.frame = decoded->frame.index;
+    }
+    return ok;
+}
+
+static void trace_presentation(const client *viewer, const video_timing *timing)
+{
+    if (!viewer->trace) {
+        return;
+    }
+    vt_frame_worker_stats worker = vt_frame_worker_get_stats(viewer->decoder);
+    fprintf(viewer->trace,
+            "{\"event\":\"video_rx\",\"generation\":%" PRIu64 ",\"frame\":%" PRIu64
+            ",\"sequence\":%" PRIu64 ",\"arrival_ns\":%" PRIu64 ",\"decode_start_ns\":%" PRIu64
+            ",\"decode_end_ns\":%" PRIu64 ",\"present_ns\":%" PRIu64 ",\"payload_bytes\":%zu"
+            ",\"codec\":\"%s\",\"keyframe\":%s"
+            ",\"observer\":%s,\"video_received\":%" PRIu64 ",\"video_sequence_missing\":%" PRIu64
+            ",\"decoder_input_replaced\":%" PRIu64 ",\"decoder_output_replaced\":%" PRIu64
+            ",\"audio_blocks\":%" PRIu64 ",\"audio_missing_samples\":%" PRIu64
+            ",\"audio_queue_clears\":%" PRIu64 "}\n",
+            viewer->state.generation, timing->frame, timing->sequence, timing->arrival_ns,
+            timing->decode_start_ns, timing->decode_end_ns, vt_ipc_now(), timing->payload_bytes,
+            timing->h264 ? "h264" : "rgb565", timing->keyframe ? "true" : "false",
+            viewer->observe ? "true" : "false", viewer->video_received, viewer->video_missing,
+            worker.input_replaced, worker.output_replaced,
+            viewer->blocks, viewer->audio_missing_samples, viewer->audio_clears);
+}
+
+static bool present_decoded_video(client *viewer)
+{
+    bool ok;
+    const decoded_video *decoded = vt_frame_worker_take(viewer->decoder, &ok);
+    if (!decoded || decoded->epoch != viewer->video_epoch) {
+        return true;
+    }
+    if (!ok) {
+        return false;
+    }
+    if (decoded->waiting_for_keyframe) {
+        uint64_t now = vt_ipc_now();
+        if (viewer->requests && (!viewer->last_key_request || now - viewer->last_key_request >= 100000000)) {
+            viewer->last_key_request = now;
+            vt_net_request_keyframe(viewer->requests, ++viewer->send_id, viewer->state.generation);
+            if (viewer->trace) {
+                fprintf(viewer->trace, "{\"event\":\"keyframe_request\",\"at_ns\":%" PRIu64
+                        ",\"sequence\":%" PRIu64 "}\n", now, decoded->timing.sequence);
+            }
+        }
+        return true;
+    }
+    const vt_video *frame = &decoded->frame;
+    if (viewer->have_video && frame->index <= viewer->video_index) {
+        return true;
+    }
+    if (viewer->observe) {
+        trace_presentation(viewer, &decoded->timing);
+        return observe_frame(viewer, frame, decoded->timing.sequence);
+    }
+    viewer->video_index = frame->index;
+    viewer->presentation = decoded->timing;
+    viewer->have_video = viewer->new_frame = viewer->dirty = true;
+    for (size_t i = 0; i < frame->echo_count; i++) {
+        viewer->echo[i] = frame->echoes[i].sequence;
+    }
+    return SDL_UpdateTexture(viewer->texture, NULL, frame->pixels, (int)frame->pitch_bytes);
+}
+
+static void submit_video(client *viewer, const vt_net_state *state, uint64_t epoch,
+                         uint64_t sequence, uint64_t arrival_ns,
+                         const uint8_t *bytes, size_t length)
+{
+    video_record *record = vt_frame_worker_input(viewer->decoder);
+    record->state = *state;
+    record->epoch = epoch;
+    record->sequence = sequence;
+    record->arrival_ns = arrival_ns;
+    record->length = length;
+    memcpy(record->bytes, bytes, length);
+    vt_frame_worker_submit(viewer->decoder);
+}
+
+static void pump_h264_queue(client *viewer)
+{
+    while (viewer->h264_count && !vt_frame_worker_input_pending(viewer->decoder)) {
+        queued_h264 *item = &viewer->h264_queue[viewer->h264_head];
+        viewer->h264_head = (viewer->h264_head + 1) % H264_QUEUE;
+        viewer->h264_count--;
+        if (item->epoch == viewer->video_epoch) {
+            submit_video(viewer, &item->state, item->epoch, item->sequence,
+                         item->arrival_ns, item->bytes, item->length);
+        }
+        free(item->bytes);
+        item->bytes = NULL;
+    }
+}
+
 static bool receive_media(client *viewer, const qlinq_event_t *event)
 {
     if (event->content_type == QLINQ_CONTENT_VIDEO) {
-        vt_video frame;
-        if (!vt_net_decode_video(&viewer->state, event, viewer->video_scratch, viewer->pixels, &frame)) {
+        if (event->record.size > sizeof(((video_record *)0)->bytes)) {
             return false;
         }
-        if (viewer->have_video && frame.index <= viewer->video_index) {
+        uint64_t sequence = event->record.sequence;
+        if (sequence <= viewer->last_received_sequence) {
             return true;
         }
-        if (viewer->observe) {
-            return observe_frame(viewer, &frame);
+        if (viewer->last_received_sequence && sequence > viewer->last_received_sequence + 1) {
+            viewer->video_missing += sequence - viewer->last_received_sequence - 1;
         }
-        viewer->video_index = frame.index;
-        viewer->have_video = viewer->new_frame = viewer->dirty = true;
-        for (size_t i = 0; i < frame.echo_count; i++) {
-            viewer->echo[i] = frame.echoes[i].sequence;
+        viewer->last_received_sequence = sequence;
+        viewer->video_received++;
+        uint64_t arrival = vt_ipc_now();
+        const uint8_t *bytes = event->record.data;
+        if (vt_get16(bytes + 6) == VT_NET_H264_KIND) {
+            pump_h264_queue(viewer);
+            if (!viewer->h264_count && !vt_frame_worker_input_pending(viewer->decoder)) {
+                submit_video(viewer, &viewer->state, viewer->video_epoch, sequence,
+                             arrival, bytes, event->record.size);
+                return true;
+            }
+            vt_video probe;
+            const uint8_t *payload;
+            size_t payload_length;
+            bool key = false;
+            bool is_key = vt_net_h264_payload(&viewer->state, bytes, event->record.size,
+                                              &probe, &payload, &payload_length, &key) && key;
+            if (is_key) {
+                clear_h264_queue(viewer);
+                submit_video(viewer, &viewer->state, viewer->video_epoch, sequence,
+                             arrival, bytes, event->record.size);
+                return true;
+            }
+            if (viewer->h264_count == H264_QUEUE) {
+                clear_h264_queue(viewer);
+            }
+            uint8_t *copy = malloc(event->record.size);
+            if (!copy) {
+                return false;
+            }
+            memcpy(copy, bytes, event->record.size);
+            size_t slot = (viewer->h264_head + viewer->h264_count++) % H264_QUEUE;
+            viewer->h264_queue[slot] = (queued_h264){
+                .state = viewer->state, .epoch = viewer->video_epoch, .sequence = sequence,
+                .arrival_ns = arrival, .length = event->record.size, .bytes = copy,
+            };
+            return true;
         }
-        return SDL_UpdateTexture(viewer->texture, NULL, frame.pixels, (int)frame.pitch_bytes);
+        submit_video(viewer, &viewer->state, viewer->video_epoch, sequence,
+                     arrival, bytes, event->record.size);
+        return true;
     }
     const uint8_t *bytes = event->record.data;
-    vt_ipc_rx rx = {
-        .header = {.kind = VT_IPC_AUDIO, .length = vt_get32(bytes)},
-        .payload = (uint8_t *)bytes + VT_IPC_HEADER,
-    };
+    bool opus = vt_get16(bytes + 6) == VT_NET_OPUS_KIND;
     vt_audio block;
-    if (rx.header.length < 20 || !vt_ipc_decode_audio(&rx, viewer->pcm, &block)) {
-        return false;
+    uint64_t missing = 0;
+    if (opus) {
+        size_t metadata = VT_IPC_HEADER + 8;
+        if (event->record.size <= metadata || event->record.size > metadata + VT_OPUS_PACKET_MAX) {
+            return false;
+        }
+        uint64_t first = vt_get64(bytes + VT_IPC_HEADER);
+        if (viewer->have_audio_sample && first < viewer->next_audio_sample) {
+            return true;
+        }
+        if (viewer->have_audio_sample) {
+            missing = first - viewer->next_audio_sample;
+        }
+        if (missing > 3 * VT_OPUS_SAMPLES || missing % VT_OPUS_SAMPLES) {
+            vt_opus_close(&viewer->opus_decoder);
+        }
+        block = (vt_audio){.samples = viewer->pcm, .frame_count = VT_OPUS_SAMPLES, .first_sample = first};
+    } else {
+        vt_ipc_rx rx = {
+            .header = {.kind = VT_IPC_AUDIO, .length = vt_get32(bytes)},
+            .payload = (uint8_t *)bytes + VT_IPC_HEADER,
+        };
+        if (rx.header.length < 20 || !vt_ipc_decode_audio(&rx, viewer->pcm, &block)) {
+            return false;
+        }
+        if (viewer->have_audio_sample && block.first_sample > viewer->next_audio_sample) {
+            missing = block.first_sample - viewer->next_audio_sample;
+        }
     }
-    viewer->blocks++;
-    uint32_t audio_rate = viewer->state.manifest.audio_rate;
+    uint32_t audio_rate = opus ? VT_OPUS_RATE : viewer->state.manifest.audio_rate;
     if (!audio_rate || audio_rate > 192000) {
         return false;
     }
@@ -661,8 +985,27 @@ static bool receive_media(client *viewer, const qlinq_event_t *event)
     int queued = SDL_GetAudioStreamQueued(viewer->audio);
     uint64_t max_queued = (uint64_t)audio_rate * 4 * AUDIO_QUEUE_MS / 1000;
     if (queued > 0 && (uint64_t)queued > max_queued) {
+        viewer->audio_clears++;
         SDL_ClearAudioStream(viewer->audio);
     }
+    if (opus) {
+        if (missing && missing <= 3 * VT_OPUS_SAMPLES && missing % VT_OPUS_SAMPLES == 0) {
+            for (uint64_t skipped = 0; skipped < missing; skipped += VT_OPUS_SAMPLES) {
+                if (!vt_opus_decode(&viewer->opus_decoder, NULL, 0, viewer->pcm) ||
+                    !SDL_PutAudioStreamData(viewer->audio, viewer->pcm, VT_OPUS_SAMPLES * 4)) {
+                    return false;
+                }
+            }
+        }
+        if (!vt_opus_decode(&viewer->opus_decoder, bytes + VT_IPC_HEADER + 8,
+                            event->record.size - VT_IPC_HEADER - 8, viewer->pcm)) {
+            return false;
+        }
+    }
+    viewer->blocks++;
+    viewer->audio_missing_samples += missing;
+    viewer->have_audio_sample = true;
+    viewer->next_audio_sample = block.first_sample + block.frame_count;
     return SDL_PutAudioStreamData(viewer->audio, block.samples, (int)(block.frame_count * 4));
 }
 
@@ -696,11 +1039,30 @@ static bool receive(client *viewer, const qlinq_event_t *event)
         if (event->content_type == QLINQ_CONTENT_DATA) {
             vt_net_state state;
             vt_net_decision decision;
+            if (vt_net_advertises_codecs(&event->record)) {
+                if (!viewer->codecs && vt_h264_can_decode()) {
+                    viewer->codecs = true;
+                    if (viewer->video_stream) {
+                        qlinq_stream_close(viewer->video_stream);
+                        viewer->video_stream = NULL;
+                    }
+                    if (viewer->audio_stream) {
+                        qlinq_stream_close(viewer->audio_stream);
+                        viewer->audio_stream = NULL;
+                    }
+                    if (viewer->have_state) {
+                        return refresh_playback(viewer);
+                    }
+                }
+                return true;
+            }
             if (vt_net_advertises_compact_video(&event->record)) {
                 if (!viewer->compact_video) {
                     viewer->compact_video = true;
-                    if (viewer->video_stream) {
+                    if (viewer->video_stream && !uses_h264(viewer)) {
                         qlinq_stream_close(viewer->video_stream);
+                        viewer->video_epoch++;
+                        viewer->last_received_sequence = 0;
                         return subscribe_video(viewer);
                     }
                 }
@@ -770,6 +1132,7 @@ static bool present(client *viewer)
         return false;
     }
     if (viewer->new_frame) {
+        trace_presentation(viewer, &viewer->presentation);
         viewer->frames++;
         viewer->new_frame = false;
         if (viewer->follow && viewer->played_generation != viewer->state.generation) {
@@ -786,9 +1149,20 @@ static bool present(client *viewer)
         uint64_t echo = viewer->echo[i];
         size_t slot = echo % INPUT_QUEUE;
         if (echo && viewer->samples[slot].sequence == echo) {
-            viewer->latency_ms = (vt_ipc_now() - viewer->samples[slot].queued_ns) / 1000000.0;
-            viewer->have_latency = true;
+            double elapsed = (vt_ipc_now() - viewer->samples[slot].queued_ns) / 1000000.0;
+            bool changed = viewer->samples[slot].changed;
+            if (changed) {
+                viewer->latency_ms = elapsed;
+                viewer->have_latency = true;
+            }
             viewer->samples[slot].sequence = 0;
+            if (viewer->trace) {
+                fprintf(viewer->trace, "{\"event\":\"input_to_frame\",\"generation\":%" PRIu64
+                        ",\"input_sequence\":%" PRIu64 ",\"frame\":%" PRIu64
+                        ",\"changed\":%s,\"latency_ms\":%.3f}\n",
+                        viewer->state.generation, echo, viewer->presentation.frame,
+                        changed ? "true" : "false", elapsed);
+            }
         }
     }
     char title[192];
@@ -827,11 +1201,12 @@ static bool present(client *viewer)
             snprintf(mode + used, sizeof(mode) - used, " | No free seats");
         }
     }
+    const char *scaling = viewer->pixel_art ? " | PixelArt" : "";
     if (viewer->have_latency) {
-        snprintf(title, sizeof(title), "Vultitap | %s | %s | input to frame %.1f ms",
-                 app, mode, viewer->latency_ms);
+        snprintf(title, sizeof(title), "Vultitap | %s | %s%s | input to frame %.1f ms",
+                 app, mode, scaling, viewer->latency_ms);
     } else {
-        snprintf(title, sizeof(title), "Vultitap | %s | %s", app, mode);
+        snprintf(title, sizeof(title), "Vultitap | %s | %s%s", app, mode, scaling);
     }
     SDL_SetWindowTitle(viewer->window, title);
     viewer->dirty = false;
@@ -856,7 +1231,7 @@ static bool run(client *viewer, uint64_t frame_limit)
             fputs("Could not publish Vultitap input.\n", stderr);
             return false;
         }
-        if (qlinq_service(viewer->context, 4) < QLINQ_STATUS_OK) {
+        if (qlinq_service(viewer->context, viewer->h264_count ? 1 : 4) < QLINQ_STATUS_OK) {
             if (stop_requested) {
                 break;
             }
@@ -871,6 +1246,11 @@ static bool run(client *viewer, uint64_t frame_limit)
                 return false;
             }
         }
+        pump_h264_queue(viewer);
+        if (!present_decoded_video(viewer)) {
+            return false;
+        }
+        pump_h264_queue(viewer);
         if (!viewer->observe) {
             bool relative = viewer->focused && viewer->grant.lease && !viewer->release &&
                             input_endpoint(viewer, VT_DEVICE_POINTER);
@@ -883,8 +1263,8 @@ static bool run(client *viewer, uint64_t frame_limit)
         }
         if (frame_limit && viewer->frames >= frame_limit && (viewer->observe || viewer->mute || viewer->blocks)) {
             if (!viewer->observe) {
-                printf("Presented %" PRIu64 " frames and received %" PRIu64 " PCM blocks.\n",
-                       viewer->frames, viewer->blocks);
+                printf("Presented %" PRIu64 " frames and received %" PRIu64 " %s blocks.\n",
+                       viewer->frames, viewer->blocks, uses_opus(viewer) ? "Opus" : "PCM");
             }
             return true;
         }
@@ -904,10 +1284,10 @@ static bool connect_qlinq(client *viewer, const qlinq_endpoint_config_t *config)
         !(viewer->endpoint = qlinq_connect(viewer->context, config))) {
         return false;
     }
-    if (viewer->observe) {
-        return qlinq_subscribe(viewer->endpoint, &vt_net_state_stream) != NULL;
-    }
     viewer->requests = qlinq_publish(viewer->endpoint, &vt_net_request_stream);
+    if (viewer->observe) {
+        return viewer->requests && qlinq_subscribe(viewer->endpoint, &vt_net_state_stream) != NULL;
+    }
     viewer->pad_stream = qlinq_publish(viewer->endpoint, &vt_net_pad_stream);
     viewer->events_stream = qlinq_publish(viewer->endpoint, &vt_net_events_stream);
     return viewer->requests && viewer->pad_stream && viewer->events_stream &&
@@ -1004,7 +1384,7 @@ int main(int argc, char **argv)
 
     uint64_t frame_limit = 0;
     uint32_t seat = invite.seat_hint;
-    bool mute = false, observe = false, follow = false;
+    bool mute = false, observe = false, follow = false, pixel_art = false;
     unsigned long sample_hz = 0;
     const char *sample_file = NULL;
     for (int i = options; i < argc; i++) {
@@ -1012,6 +1392,8 @@ int main(int argc, char **argv)
             observe = true;
         } else if (!strcmp(argv[i], "--follow")) {
             follow = true;
+        } else if (!strcmp(argv[i], "--pixel-art")) {
+            pixel_art = true;
         } else if (!strcmp(argv[i], "--sample-file") && i + 1 < argc) {
             sample_file = argv[++i];
         } else if (!strcmp(argv[i], "--sample-hz") && i + 1 < argc) {
@@ -1036,7 +1418,11 @@ int main(int argc, char **argv)
             goto usage;
         }
     }
-    if ((observe && (!invited || seat)) || (!observe && (sample_file || sample_hz))) {
+    if ((observe && (!invited || seat || pixel_art)) || (!observe && (sample_file || sample_hz))) {
+        goto usage;
+    }
+    if (pixel_art && (!SDL_VERSION_ATLEAST(3, 4, 0) || SDL_GetVersion() < SDL_VERSIONNUM(3, 4, 0))) {
+        fputs("PixelArt scaling requires SDL 3.4 or newer.\n", stderr);
         goto usage;
     }
     client *viewer = calloc(1, sizeof(*viewer));
@@ -1050,6 +1436,7 @@ int main(int argc, char **argv)
     viewer->observe = observe;
     viewer->mute = mute;
     viewer->follow = follow;
+    viewer->pixel_art = pixel_art;
     viewer->sample_file = sample_file;
     viewer->sample_interval = UINT64_C(1000000000) / (sample_hz ? sample_hz : 2);
     viewer->show_catalog = invited && !invite.app_id[0] && !follow && !observe;
@@ -1072,8 +1459,18 @@ int main(int argc, char **argv)
     }
     explicit_bzero(authorization, sizeof(authorization));
     explicit_bzero(&invite, sizeof(invite));
+    const char *trace = getenv("VULTITAP_TRACE_FILE");
+    if (ok && trace && *trace) {
+        viewer->trace = fopen(trace, "w");
+        if (!viewer->trace) {
+            perror(trace);
+            ok = false;
+        }
+    }
     if (ok) {
-        ok = run(viewer, frame_limit);
+        viewer->decoder = vt_frame_worker_open(sizeof(video_record), sizeof(decoded_video),
+                                               decode_video, viewer);
+        ok = viewer->decoder && run(viewer, frame_limit);
     }
     if (!ok) {
         const char *detail = viewer->observe ? "" : SDL_GetError();
@@ -1095,6 +1492,13 @@ int main(int argc, char **argv)
     if (viewer->context) {
         qlinq_context_destroy(viewer->context);
     }
+    vt_frame_worker_close(viewer->decoder);
+    clear_h264_queue(viewer);
+    vt_h264_close(&viewer->h264_decoder);
+    vt_opus_close(&viewer->opus_decoder);
+    if (viewer->trace) {
+        fclose(viewer->trace);
+    }
     if (viewer->pad) {
         SDL_CloseGamepad(viewer->pad);
     }
@@ -1113,9 +1517,9 @@ int main(int argc, char **argv)
 usage:
     explicit_bzero(authorization, sizeof(authorization));
     explicit_bzero(&invite, sizeof(invite));
-    fprintf(stderr, "usage: %s VT1-... | --invite-file <path> [--seat 1|2] [--mute] [--follow] [--frames N]\n"
+    fprintf(stderr, "usage: %s VT1-... | --invite-file <path> [--seat 1|2] [--mute] [--follow] [--pixel-art] [--frames N]\n"
                     "observer: use a watch invite with --observe [--sample-hz N] [--sample-file PATH]\n"
                     "legacy: set VULTITAP_SESSION_SECRET and run %s <IPv4 host> <port> <cert> <key>"
-                    " <trust> [--seat 1|2] [--mute] [--frames N]\n", argv[0], argv[0]);
+                    " <trust> [--seat 1|2] [--mute] [--pixel-art] [--frames N]\n", argv[0], argv[0]);
     return EXIT_FAILURE;
 }

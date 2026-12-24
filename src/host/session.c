@@ -1,4 +1,6 @@
 #include "host/session.h"
+#include "host/app_runner.h"
+#include "ipc/wire.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -8,6 +10,8 @@ struct vt_session {
     size_t catalog_count;
     const vt_catalog_entry *entry;
     vt_app *app;
+    vt_app_runner *runner;
+    int app_wake_fd;
     vt_router router;
     uint64_t revision;
 
@@ -59,6 +63,7 @@ static void queue_video(void *context, uint64_t generation, const vt_video *fram
     memcpy(session->pixels, frame->pixels, frame->pitch_bytes * frame->height);
     session->video = *frame;
     session->video.pixels = session->pixels;
+    session->video.captured_ns = vt_ipc_now();
     session->video_pending = true;
 }
 
@@ -87,6 +92,11 @@ static void retire_app(vt_session *session, uint64_t generation)
     session->revision++;
     session->video_pending = false;
     session->audio_pending = false;
+    if (session->runner) {
+        vt_app_runner_close(session->runner);
+        session->runner = NULL;
+        return;
+    }
     if (!ops) {
         return;
     }
@@ -115,6 +125,7 @@ vt_session *vt_session_create(const vt_catalog_entry *catalog, size_t count)
     if (session) {
         session->catalog = catalog;
         session->catalog_count = count;
+        session->app_wake_fd = -1;
     }
     return session;
 }
@@ -126,6 +137,21 @@ void vt_session_destroy(vt_session *session)
     }
     retire_app(session, session->router.generation);
     free(session);
+}
+
+void vt_session_use_app_thread(vt_session *session, int wake_fd)
+{
+    session->app_wake_fd = wake_fd;
+}
+
+vt_app_thread_stats vt_session_app_stats(const vt_session *session)
+{
+    return session->runner ? vt_app_runner_get_stats(session->runner) : (vt_app_thread_stats){0};
+}
+
+bool vt_session_audio_pending(const vt_session *session)
+{
+    return session->runner ? vt_app_runner_audio_pending(session->runner) : session->audio_pending;
 }
 
 vt_session_view vt_session_status(const vt_session *session)
@@ -151,6 +177,13 @@ const vt_catalog_entry *vt_session_catalog(const vt_session *session, size_t *co
 {
     *count = session->catalog_count;
     return session->catalog;
+}
+
+static bool valid_entry_manifest(const vt_catalog_entry *entry, const vt_manifest *manifest)
+{
+    const vt_app_ops_v1 *ops = entry->ops;
+    return valid_manifest(manifest) &&
+           ((!manifest->camera && !manifest->microphone) || (ops->bind_media && ops->media));
 }
 
 vt_select_result vt_session_select(vt_session *session, const char *id)
@@ -180,20 +213,28 @@ vt_select_result vt_session_select(vt_session *session, const char *id)
     uint64_t generation = session->router.generation + 1;
     retire_app(session, generation);
 
-    const vt_outputs outputs = {session, queue_video, queue_audio, generation};
-    vt_app *app = NULL;
-    if (ops->open(&entry->config, &outputs, &app) != 0 || !app) {
-        return VT_SELECT_FAILED;
-    }
     vt_manifest manifest = {0};
-    if (ops->describe(app, &manifest) != 0 || !valid_manifest(&manifest) ||
-        ((manifest.camera || manifest.microphone) && (!ops->bind_media || !ops->media))) {
-        ops->close(app);
-        return VT_SELECT_FAILED;
+    if (session->app_wake_fd >= 0) {
+        session->runner = vt_app_runner_open(entry, generation, session->app_wake_fd,
+                                             valid_entry_manifest, &manifest);
+        if (!session->runner) {
+            return VT_SELECT_FAILED;
+        }
+    } else {
+        const vt_outputs outputs = {session, queue_video, queue_audio, generation};
+        if (ops->open(&entry->config, &outputs, &session->app) != 0 || !session->app) {
+            session->app = NULL;
+            return VT_SELECT_FAILED;
+        }
+        if (ops->describe(session->app, &manifest) != 0 ||
+            !valid_entry_manifest(entry, &manifest)) {
+            ops->close(session->app);
+            session->app = NULL;
+            return VT_SELECT_FAILED;
+        }
     }
 
     session->router.manifest = manifest;
-    session->app = app;
     session->entry = entry;
     return VT_SELECT_OK;
 }
@@ -201,7 +242,12 @@ vt_select_result vt_session_select(vt_session *session, const char *id)
 int vt_session_step(vt_session *session, uint64_t now_ns, uint64_t *next_wake_ns)
 {
     *next_wake_ns = UINT64_MAX;
-    if (!session->entry || session->entry->ops->step(session->app, now_ns, next_wake_ns) == 0) {
+    if (!session->entry) {
+        return 0;
+    }
+    bool ok = session->runner ? !vt_app_runner_failed(session->runner)
+                             : session->entry->ops->step(session->app, now_ns, next_wake_ns) == 0;
+    if (ok) {
         return 0;
     }
     fail_app(session);
@@ -220,7 +266,9 @@ bool vt_session_claim(vt_session *session, uint64_t owner, uint32_t seat, vt_gra
 
 static bool reset_input(vt_session *session, const vt_grant *grant)
 {
-    if (session->entry->ops->reset_seat(session->app, grant->seat) != 0) {
+    bool ok = session->runner ? vt_app_runner_reset(session->runner, grant->seat)
+                             : session->entry->ops->reset_seat(session->app, grant->seat) == 0;
+    if (!ok) {
         fail_app(session);
         return false;
     }
@@ -247,11 +295,24 @@ bool vt_session_input(vt_session *session, uint64_t owner, const vt_grant *grant
     if (!vt_router_input(&session->router, owner, grant, input)) {
         return false;
     }
+    if (session->runner) {
+        return vt_app_runner_input(session->runner, input);
+    }
     if (!session->entry->ops->input(session->app, input)) {
         fail_app(session);
         return false;
     }
     return true;
+}
+
+static bool bind_media(vt_session *session, vt_media_endpoint endpoint, uint64_t lease)
+{
+    bool ok = session->runner ? vt_app_runner_bind_media(session->runner, endpoint, lease)
+                             : session->entry->ops->bind_media(session->app, endpoint, lease) == 0;
+    if (!ok) {
+        fail_app(session);
+    }
+    return ok;
 }
 
 bool vt_session_claim_media(vt_session *session, uint64_t owner, vt_media_endpoint endpoint,
@@ -260,11 +321,7 @@ bool vt_session_claim_media(vt_session *session, uint64_t owner, vt_media_endpoi
     if (!vt_router_claim_media(&session->router, owner, endpoint, grant)) {
         return false;
     }
-    if (session->entry->ops->bind_media(session->app, endpoint, grant->lease) != 0) {
-        fail_app(session);
-        return false;
-    }
-    return true;
+    return bind_media(session, endpoint, grant->lease);
 }
 
 bool vt_session_release_media(vt_session *session, uint64_t owner, const vt_media_grant *grant)
@@ -272,18 +329,17 @@ bool vt_session_release_media(vt_session *session, uint64_t owner, const vt_medi
     if (!vt_router_release_media(&session->router, owner, grant)) {
         return false;
     }
-    if (session->entry->ops->bind_media(session->app, grant->endpoint, 0) != 0) {
-        fail_app(session);
-        return false;
-    }
-    return true;
+    return bind_media(session, grant->endpoint, 0);
 }
 
 bool vt_session_media(vt_session *session, uint64_t owner, const vt_media_grant *grant,
                       const vt_media_input *input)
 {
-    return vt_router_media(&session->router, owner, grant, input) &&
-           session->entry->ops->media(session->app, grant->lease, input);
+    if (!vt_router_media(&session->router, owner, grant, input)) {
+        return false;
+    }
+    return session->runner ? vt_app_runner_media(session->runner, grant->lease, input)
+                           : session->entry->ops->media(session->app, grant->lease, input);
 }
 
 void vt_session_disconnect(vt_session *session, uint64_t owner)
@@ -314,6 +370,10 @@ void vt_session_disconnect(vt_session *session, uint64_t owner)
 
 const vt_video *vt_session_take_video(vt_session *session, uint64_t *generation)
 {
+    if (session->runner) {
+        *generation = session->router.generation;
+        return vt_app_runner_take_video(session->runner);
+    }
     if (!session->video_pending) {
         return NULL;
     }
@@ -324,6 +384,10 @@ const vt_video *vt_session_take_video(vt_session *session, uint64_t *generation)
 
 const vt_audio *vt_session_take_audio(vt_session *session, uint64_t *generation)
 {
+    if (session->runner) {
+        *generation = session->router.generation;
+        return vt_app_runner_take_audio(session->runner);
+    }
     if (!session->audio_pending) {
         return NULL;
     }

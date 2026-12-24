@@ -5,6 +5,8 @@
 #ifdef VT_WITH_QLINQ
 #include "fabric/invite.h"
 #include "fabric/qlinq_session.h"
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #endif
 
 #include <errno.h>
@@ -60,12 +62,48 @@ typedef struct {
     qlinq_context_t *context;
     vt_net_host *network;
     vt_invites invites;
+    int app_wake_fd, poll_fd;
+    FILE *trace;
 #endif
 } runtime;
 
 static uint64_t monotonic_ns(void);
 
 #ifdef VT_WITH_QLINQ
+static bool open_app_notifications(runtime *host)
+{
+    host->app_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (host->app_wake_fd < 0) {
+        return false;
+    }
+    host->poll_fd = epoll_create1(EPOLL_CLOEXEC);
+    if (host->poll_fd >= 0) {
+        struct epoll_event app_event = {.events = EPOLLIN, .data.fd = host->app_wake_fd};
+        struct epoll_event input_event = {.events = EPOLLIN, .data.fd = STDIN_FILENO};
+        if (epoll_ctl(host->poll_fd, EPOLL_CTL_ADD, host->app_wake_fd, &app_event) != 0 ||
+            epoll_ctl(host->poll_fd, EPOLL_CTL_ADD, STDIN_FILENO, &input_event) != 0) {
+            /* a regular file on stdin cannot be registered with epoll */
+            close(host->poll_fd);
+            host->poll_fd = -1;
+        }
+    }
+    vt_session_use_app_thread(host->session, host->app_wake_fd);
+    return true;
+}
+
+static bool set_video_fps(vt_net_host *network, const char *value)
+{
+    char *end;
+    unsigned long fps = value ? strtoul(value, &end, 10) : 0;
+    if (!value || value[0] < '0' || value[0] > '9' || *end || fps > 120) {
+        fputs("Use video-fps followed by 0 for native video or a cap from 1 to 120.\n", stderr);
+        return false;
+    }
+    vt_net_host_set_video_fps(network, (unsigned)fps);
+    printf("Video rate cap: %lu FPS (0 uses the app rate)\n", fps);
+    return true;
+}
+
 static void issue_invite(runtime *host, const char *role, const char *space)
 {
     const char *app = strtok(NULL, space);
@@ -113,6 +151,9 @@ static bool run_command(runtime *host, char *line)
     } else if (strcmp(command, "select") == 0 && argument && !strtok(NULL, space)) {
         select_app(session, argument);
 #ifdef VT_WITH_QLINQ
+    } else if (host->network && strcmp(command, "video-fps") == 0 &&
+               argument && !strtok(NULL, space)) {
+        set_video_fps(host->network, argument);
     } else if (host->invites.profile.port && strcmp(command, "invite") == 0) {
         issue_invite(host, argument, space);
     } else if (host->invites.profile.port && strcmp(command, "revoke-invite") == 0 &&
@@ -147,8 +188,12 @@ static bool run_command(runtime *host, char *line)
     } else {
 #ifdef VT_WITH_QLINQ
         if (host->invites.profile.port) {
-            fputs("commands: list, select <id>, invite watch|player <app-or-> <file> [seat], revoke-invite <file>, members, remove-member <id>, stop\n",
+            fputs("commands: list, select <id>, video-fps <0-120>, invite watch|player <app-or-> <file> [seat], revoke-invite <file>, members, remove-member <id>, stop\n",
                   stderr);
+            return true;
+        }
+        if (host->network) {
+            fputs("commands: list, select <id>, video-fps <0-120>, stop\n", stderr);
             return true;
         }
 #endif
@@ -203,7 +248,6 @@ static int run(runtime *host)
             wake_ns = input_wake;
         }
 #endif
-        int timeout = poll_timeout(monotonic_ns(), wake_ns);
         int ready;
 #ifdef VT_WITH_QLINQ
         if (host->network) {
@@ -212,8 +256,16 @@ static int run(runtime *host)
                 fputs("QLINQ publish failed\n", stderr);
                 return EXIT_FAILURE;
             }
+            int timeout = poll_timeout(monotonic_ns(), wake_ns);
+            if (vt_session_audio_pending(session)) {
+                timeout = 0;
+            } else if ((host->poll_fd < 0 || vt_net_host_video_pending(host->network)) &&
+                       (timeout < 0 || timeout > 2)) {
+                timeout = 2;
+            }
+            int wake_fd = host->poll_fd >= 0 ? host->poll_fd : input.fd;
             qlinq_status_t service_status =
-                qlinq_service_fd(host->context, timeout, input.fd, POLLIN, &events);
+                qlinq_service_fd(host->context, timeout, wake_fd, POLLIN, &events);
             if (stop_requested) {
                 return EXIT_SUCCESS;
             }
@@ -226,11 +278,31 @@ static int run(runtime *host)
                 vt_net_host_event(host->network, &event);
                 qlinq_event_release(&event);
             }
-            ready = events != 0;
+            ready = 0;
+            if (host->poll_fd < 0) {
+                eventfd_t notifications;
+                eventfd_read(host->app_wake_fd, &notifications);
+                ready = events != 0;
+            } else if (events) {
+                struct epoll_event pending[2];
+                int count = epoll_wait(host->poll_fd, pending, 2, 0);
+                if (count < 0 && errno != EINTR) {
+                    perror("epoll_wait");
+                    return EXIT_FAILURE;
+                }
+                for (int i = 0; i < count; ++i) {
+                    if (pending[i].data.fd == STDIN_FILENO) {
+                        ready = 1;
+                    } else {
+                        eventfd_t notifications;
+                        eventfd_read(host->app_wake_fd, &notifications);
+                    }
+                }
+            }
         } else
 #endif
         {
-            ready = poll(&input, 1, timeout);
+            ready = poll(&input, 1, poll_timeout(monotonic_ns(), wake_ns));
         }
         if (stop_requested) {
             return EXIT_SUCCESS;
@@ -285,6 +357,7 @@ int main(int argc, char *argv[])
     int argument = 1;
     runtime host = {0};
 #ifdef VT_WITH_QLINQ
+    host.app_wake_fd = host.poll_fd = -1;
     qlinq_endpoint_config_t config = {0};
     bool invite_mode = argc >= 6 && strcmp(argv[argument], "--listen-invites") == 0;
     if (invite_mode || (argc >= 6 && strcmp(argv[argument], "--listen") == 0)) {
@@ -380,6 +453,10 @@ int main(int argc, char *argv[])
     int status = EXIT_FAILURE;
 #ifdef VT_WITH_QLINQ
     if (config.port) {
+        if (!open_app_notifications(&host)) {
+            perror("app wake notification");
+            goto done;
+        }
         host.context = qlinq_context_create(NULL);
         if (host.context) {
             host.network = invite_mode
@@ -390,6 +467,19 @@ int main(int argc, char *argv[])
             fputs("could not open QLINQ listener\n", stderr);
             goto done;
         }
+        const char *trace = getenv("VULTITAP_TRACE_FILE");
+        if (trace && *trace) {
+            host.trace = fopen(trace, "w");
+            if (!host.trace) {
+                perror(trace);
+                goto done;
+            }
+            vt_net_host_set_trace(host.network, host.trace);
+        }
+        const char *video_fps = getenv("VULTITAP_VIDEO_FPS");
+        if (video_fps && *video_fps && !set_video_fps(host.network, video_fps)) {
+            goto done;
+        }
     }
 #endif
     if (!startup || select_app(session, argv[argument + 1])) {
@@ -398,11 +488,22 @@ int main(int argc, char *argv[])
 #ifdef VT_WITH_QLINQ
 done:
     vt_net_host_close(host.network);
+    if (host.trace) {
+        fclose(host.trace);
+    }
     if (host.context) {
         qlinq_context_destroy(host.context);
     }
     vt_invites_clear(&host.invites);
 #endif
     vt_session_destroy(session);
+#ifdef VT_WITH_QLINQ
+    if (host.poll_fd >= 0) {
+        close(host.poll_fd);
+    }
+    if (host.app_wake_fd >= 0) {
+        close(host.app_wake_fd);
+    }
+#endif
     return status;
 }

@@ -1,13 +1,17 @@
 #include "fabric/qlinq_session.h"
+#include "fabric/frame_worker.h"
 #include "ipc/codec.h"
+#include "media/codecs.h"
 
+#include <inttypes.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <zstd.h>
 
 enum {
     VERSION = 3, STATE = 1, DECISION = 2, CATALOG = 3, INPUT = 4, REFRESH = 5,
-    COMPACT_VIDEO = 6, VIDEO_ZSTD_KIND = 0x8001,
+    COMPACT_VIDEO = 6, CODEC_MEDIA = 7, KEYFRAME_REQUEST = 8, VIDEO_ZSTD_KIND = 0x8001,
     STATE_PREFIX = 21 + 8 * VT_MAX_ENDPOINTS, REFRESH_SIZE = 32,
 };
 static const uint64_t neutral_after_ns = UINT64_C(150000000);
@@ -35,6 +39,13 @@ const qlinq_stream_config_t vt_net_audio_stream = {
     .name = "audio/main", .content_type = QLINQ_CONTENT_AUDIO, .delivery = QLINQ_DELIVERY_RELIABLE,
 };
 
+const qlinq_stream_config_t vt_net_h264_stream = {
+    .name = "video/h264", .content_type = QLINQ_CONTENT_VIDEO, .delivery = QLINQ_DELIVERY_RELIABLE,
+};
+const qlinq_stream_config_t vt_net_opus_stream = {
+    .name = "audio/opus", .content_type = QLINQ_CONTENT_AUDIO, .delivery = QLINQ_DELIVERY_DATAGRAM,
+};
+
 typedef struct {
     uint32_t peer_id;
     bool pending;
@@ -47,10 +58,36 @@ typedef struct {
     bool neutralized;
 } input_lease;
 
+enum { VIDEO_RECORD_MAX = VT_IPC_HEADER + VT_NET_VIDEO_PAYLOAD_MAX };
+
+typedef struct {
+    uint64_t generation, queued_ns;
+    bool raw, compact, h264;
+    unsigned fps;
+    vt_video video;
+    uint16_t pixels[VT_VIDEO_PIXELS];
+} video_job;
+
+typedef struct {
+    uint64_t generation, frame, captured_ns, queued_ns, encode_start_ns, encode_end_ns;
+    uint64_t h264_sequence;
+    bool keyframe;
+    size_t raw_size, compressed_size, h264_size;
+    uint8_t raw[VIDEO_RECORD_MAX], compressed[VIDEO_RECORD_MAX], h264[VIDEO_RECORD_MAX];
+} encoded_video;
+
 struct vt_net_host {
     vt_session *session;
     qlinq_endpoint_t *listener;
     qlinq_stream_t *state, *request, *pad, *events, *video, *compact_video, *audio;
+    qlinq_stream_t *h264, *opus;
+    vt_h264 *h264_encoder;
+    vt_opus *opus_encoder;
+    atomic_bool force_key;
+    uint64_t h264_generation, h264_sequence, h264_output_replaced;
+    uint64_t opus_generation, opus_sequence, last_key_request;
+    unsigned h264_fps, video_fps;
+    bool codec_pending;
     participant peers[QLINQ_MAX_CONNECTIONS];
     input_lease input_leases[VT_MAX_ENDPOINTS];
     uint64_t published_revision;
@@ -59,9 +96,14 @@ struct vt_net_host {
     bool catalog_pending, compact_pending;
     vt_invites *invites;
     vt_ipc_tx media;
+    vt_frame_worker *encoder;
     ZSTD_CCtx *compressor;
-    uint8_t *compressed;
+    uint64_t video_generation, video_interval, video_due, capped_frames;
+    uint64_t audio_blocks, audio_payload_bytes, audio_backpressure;
+    FILE *trace;
 };
+
+static bool encode_video(void *opaque, const void *input, void *output);
 
 static bool admit_member(void *context, uint32_t peer_id, qlinq_bytes_t credential)
 {
@@ -75,11 +117,25 @@ static vt_net_host *open_host(qlinq_context_t *context, const qlinq_endpoint_con
     if (!host) {
         return NULL;
     }
+    const char *setting = getenv("VULTITAP_CODECS");
+    bool codecs = setting && !strcmp(setting, "1");
+    if (codecs && !vt_h264_available()) {
+        fputs("VULTITAP_CODECS requires an FFmpeg OpenH264 or x264 encoder and an H.264 decoder.\n", stderr);
+        free(host);
+        return NULL;
+    }
+    atomic_init(&host->force_key, false);
+    host->codec_pending = codecs;
     host->session = session;
     host->state_pending = true;
     host->invites = invites;
     host->catalog_pending = invites != NULL;
     host->compact_pending = true;
+    host->encoder = vt_frame_worker_open(sizeof(video_job), sizeof(encoded_video), encode_video, host);
+    if (!host->encoder) {
+        free(host);
+        return NULL;
+    }
     host->listener = invites ? qlinq_listen_with_admission(context, config, admit_member, invites)
                              : qlinq_listen(context, config);
     if (host->listener) {
@@ -90,9 +146,13 @@ static vt_net_host *open_host(qlinq_context_t *context, const qlinq_endpoint_con
         host->video = qlinq_publish(host->listener, &vt_net_video_stream);
         host->compact_video = qlinq_publish(host->listener, &vt_net_compact_video_stream);
         host->audio = qlinq_publish(host->listener, &vt_net_audio_stream);
+        if (codecs) {
+            host->h264 = qlinq_publish(host->listener, &vt_net_h264_stream);
+            host->opus = qlinq_publish(host->listener, &vt_net_opus_stream);
+        }
     }
     if (!host->state || !host->request || !host->pad || !host->events || !host->video || !host->compact_video ||
-        !host->audio) {
+        !host->audio || (codecs && (!host->h264 || !host->opus))) {
         vt_net_host_close(host);
         return NULL;
     }
@@ -124,8 +184,10 @@ void vt_net_host_close(vt_net_host *host)
             qlinq_endpoint_close(host->listener);
         }
         free(host->media.bytes);
+        vt_frame_worker_close(host->encoder);
         ZSTD_freeCCtx(host->compressor);
-        free(host->compressed);
+        vt_h264_close(&host->h264_encoder);
+        vt_opus_close(&host->opus_encoder);
         free(host);
     }
 }
@@ -260,6 +322,24 @@ bool vt_net_advertises_compact_video(const qlinq_record_t *record)
            vt_get16(bytes + 2) == COMPACT_VIDEO;
 }
 
+bool vt_net_advertises_codecs(const qlinq_record_t *record)
+{
+    const uint8_t *bytes = record->data;
+    return bytes && record->size == 4 && vt_get16(bytes) == VERSION &&
+           vt_get16(bytes + 2) == CODEC_MEDIA;
+}
+
+qlinq_send_result_t vt_net_request_keyframe(qlinq_stream_t *stream, uint64_t sequence,
+                                           uint64_t generation)
+{
+    uint8_t bytes[12];
+    vt_put16(bytes, VERSION);
+    vt_put16(bytes + 2, KEYFRAME_REQUEST);
+    vt_put64(bytes + 4, generation);
+    qlinq_record_t record = {.sequence = sequence, .data = bytes, .size = sizeof(bytes)};
+    return qlinq_stream_send(stream, &record);
+}
+
 bool vt_net_decode_state(const qlinq_record_t *record, vt_net_state *state)
 {
     const uint8_t *bytes = record->data;
@@ -300,8 +380,8 @@ bool vt_net_media_current(const vt_net_state *state, const qlinq_event_t *event)
         return false;
     }
     uint16_t kind = vt_get16(bytes + 6);
-    return (event->content_type == QLINQ_CONTENT_VIDEO && (kind == VT_IPC_VIDEO || kind == VIDEO_ZSTD_KIND)) ||
-           (event->content_type == QLINQ_CONTENT_AUDIO && kind == VT_IPC_AUDIO);
+    return (event->content_type == QLINQ_CONTENT_VIDEO && (kind == VT_IPC_VIDEO || kind == VIDEO_ZSTD_KIND || kind == VT_NET_H264_KIND)) ||
+           (event->content_type == QLINQ_CONTENT_AUDIO && (kind == VT_IPC_AUDIO || kind == VT_NET_OPUS_KIND));
 }
 
 bool vt_net_decode_video(const vt_net_state *state, const qlinq_event_t *event,
@@ -327,6 +407,37 @@ bool vt_net_decode_video(const vt_net_state *state, const qlinq_event_t *event,
         rx.header.length = (uint32_t)expected;
     }
     return rx.header.length == expected && vt_ipc_decode_video(&rx, manifest, pixels, frame);
+}
+
+bool vt_net_h264_payload(const vt_net_state *state, const uint8_t *bytes, size_t size,
+                         vt_video *video, const uint8_t **payload, size_t *length, bool *key)
+{
+    const vt_manifest *manifest = &state->manifest;
+    size_t metadata = VT_IPC_HEADER + 28 + 12 * manifest->endpoint_count;
+    if (size <= metadata + 1 || bytes[metadata] > 1) {
+        return false;
+    }
+    const uint8_t *fields = bytes + VT_IPC_HEADER;
+    if (vt_get32(fields) != manifest->width || vt_get32(fields + 4) != manifest->height ||
+        vt_get32(fields + 24) != manifest->endpoint_count) {
+        return false;
+    }
+    *video = (vt_video){
+        .width = manifest->width, .height = manifest->height, .pitch_bytes = 2 * manifest->width,
+        .index = vt_get64(fields + 8), .pts_ns = vt_get64(fields + 16),
+        .echo_count = manifest->endpoint_count,
+    };
+    for (size_t i = 0; i < video->echo_count; ++i) {
+        video->echoes[i] = (vt_input_echo){vt_get32(fields + 28 + 12 * i),
+                                          vt_get64(fields + 32 + 12 * i)};
+        if (video->echoes[i].endpoint != manifest->endpoints[i].endpoint) {
+            return false;
+        }
+    }
+    *key = bytes[metadata] != 0;
+    *payload = bytes + metadata + 1;
+    *length = size - metadata - 1;
+    return true;
 }
 
 static participant *find_peer(vt_net_host *host, uint32_t id)
@@ -495,6 +606,17 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event, uint64_t
 
 static void handle_request(vt_net_host *host, const qlinq_event_t *event, uint64_t now_ns)
 {
+    const uint8_t *bytes = event->record.data;
+    if (host->h264 && bytes && event->record.size == 12 && vt_get16(bytes) == VERSION &&
+        vt_get16(bytes + 2) == KEYFRAME_REQUEST) {
+        if (find_peer(host, event->peer_id) &&
+            (!host->last_key_request || now_ns - host->last_key_request >= 80000000) &&
+            vt_get64(bytes + 4) == vt_session_status(host->session).generation) {
+            host->last_key_request = now_ns;
+            atomic_store(&host->force_key, true);
+        }
+        return;
+    }
     vt_net_request request;
     if (!decode_request(&event->record, &request)) {
         return;
@@ -571,6 +693,10 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event)
         host->state_pending = true;
         host->catalog_pending = host->invites != NULL;
         host->compact_pending = true;
+        host->codec_pending = host->h264 != NULL;
+    } else if (host->h264 && event->type == QLINQ_EVENT_SUBSCRIBER_JOINED &&
+               event->stream == host->h264) {
+        atomic_store(&host->force_key, true);
     } else if (event->type == QLINQ_EVENT_RECORD) {
         uint64_t now_ns = vt_ipc_now();
         vt_net_host_expire_inputs(host, now_ns);
@@ -674,66 +800,278 @@ static int publish_decisions(vt_net_host *host, uint64_t generation)
 static bool has_subscribers(qlinq_stream_t *stream)
 {
     qlinq_stream_stats_t stats;
-    return qlinq_stream_get_stats(stream, &stats) && stats.subscribers;
+    return stream && qlinq_stream_get_stats(stream, &stats) && stats.subscribers;
 }
 
-static bool send_media(qlinq_stream_t *stream, const uint8_t *bytes, size_t length,
+static qlinq_send_result_t send_media(qlinq_stream_t *stream, const uint8_t *bytes, size_t length,
                        uint64_t sequence, uint64_t generation)
 {
     qlinq_record_t record = {
         .sequence = sequence, .group_id = generation,
         .data = bytes, .size = length, .keyframe = true,
     };
-    qlinq_send_result_t result = qlinq_stream_send_independent(stream, &record);
     /* media has no application backlog; the following tick supersedes it */
+    return qlinq_stream_send_independent(stream, &record);
+}
+
+static bool media_send_valid(qlinq_send_result_t result)
+{
     return result != QLINQ_SEND_INVALID && result != QLINQ_SEND_FAILED;
 }
 
-static bool send_video(vt_net_host *host, uint64_t generation, const vt_video *video)
+static void write_media_header(uint8_t *bytes, uint16_t kind, size_t size, uint64_t generation)
 {
-    bool raw = has_subscribers(host->video);
-    bool compact = has_subscribers(host->compact_video);
-    if (!raw && !compact) {
+    vt_put32(bytes, (uint32_t)(size - VT_IPC_HEADER));
+    vt_put16(bytes + 4, VT_IPC_VERSION);
+    vt_put16(bytes + 6, kind);
+    vt_put64(bytes + 8, generation);
+    vt_put64(bytes + 16, 0);
+}
+
+static bool encode_h264(vt_net_host *host, const video_job *job, encoded_video *frame)
+{
+    if (host->h264_generation != job->generation || host->h264_fps != job->fps) {
+        vt_h264_close(&host->h264_encoder);
+        host->h264_generation = job->generation;
+        host->h264_fps = job->fps;
+    }
+    const vt_video *video = &job->video;
+    size_t metadata = VT_IPC_HEADER + 28 + 12 * video->echo_count;
+    bool key = false;
+    size_t length = vt_h264_encode(&host->h264_encoder, video, job->fps,
+        atomic_exchange(&host->force_key, false), frame->h264 + metadata + 1,
+        sizeof(frame->h264) - metadata - 1, &key);
+    if (!length) {
+        return false;
+    }
+    frame->h264_size = metadata + 1 + length;
+    frame->keyframe = key;
+    /* a completed access unit can be replaced before publishing; keep that gap visible */
+    frame->h264_sequence = ++host->h264_sequence;
+    uint8_t *bytes = frame->h264;
+    write_media_header(bytes, VT_NET_H264_KIND, frame->h264_size, job->generation);
+    uint8_t *fields = bytes + VT_IPC_HEADER;
+    vt_put32(fields, video->width);
+    vt_put32(fields + 4, video->height);
+    vt_put64(fields + 8, video->index);
+    vt_put64(fields + 16, video->pts_ns);
+    vt_put32(fields + 24, (uint32_t)video->echo_count);
+    for (size_t i = 0; i < video->echo_count; ++i) {
+        vt_put32(fields + 28 + 12 * i, video->echoes[i].endpoint);
+        vt_put64(fields + 32 + 12 * i, video->echoes[i].sequence);
+    }
+    bytes[metadata] = key;
+    return true;
+}
+
+static bool encode_video(void *opaque, const void *input, void *output)
+{
+    vt_net_host *host = opaque;
+    const video_job *job = input;
+    encoded_video *frame = output;
+    frame->generation = job->generation;
+    frame->frame = job->video.index;
+    frame->captured_ns = job->video.captured_ns;
+    frame->queued_ns = job->queued_ns;
+    frame->encode_start_ns = vt_ipc_now();
+    frame->raw_size = frame->compressed_size = frame->h264_size = 0;
+    if (job->h264 && !encode_h264(host, job, frame)) {
+        return false;
+    }
+    if (!job->raw && !job->compact) {
+        frame->encode_end_ns = vt_ipc_now();
         return true;
     }
-    if (!vt_ipc_encode_video(&host->media, generation, 0, video)) {
+    vt_ipc_tx tx = {.bytes = frame->raw, .capacity = sizeof(frame->raw)};
+    if (!vt_ipc_encode_video(&tx, job->generation, 0, &job->video)) {
+        return false;
+    }
+    frame->raw_size = tx.length;
+    if (job->compact && !host->compressor) {
+        host->compressor = ZSTD_createCCtx();
+    }
+    if (job->compact && host->compressor) {
+        size_t payload = tx.length - VT_IPC_HEADER;
+        size_t size = ZSTD_compressCCtx(host->compressor, frame->compressed + VT_IPC_HEADER, payload,
+                                       frame->raw + VT_IPC_HEADER, payload, 1);
+        if (!ZSTD_isError(size) && size < payload) {
+            memcpy(frame->compressed, frame->raw, VT_IPC_HEADER);
+            vt_put32(frame->compressed, (uint32_t)size);
+            vt_put16(frame->compressed + 6, VIDEO_ZSTD_KIND);
+            frame->compressed_size = VT_IPC_HEADER + size;
+        }
+    }
+    frame->encode_end_ns = vt_ipc_now();
+    return true;
+}
+
+void vt_net_host_set_trace(vt_net_host *host, FILE *trace)
+{
+    host->trace = trace;
+}
+
+void vt_net_host_set_video_fps(vt_net_host *host, unsigned fps)
+{
+    host->video_fps = fps;
+    host->video_interval = fps ? UINT64_C(1000000000) / fps : 0;
+    host->video_due = 0;
+}
+
+bool vt_net_host_video_pending(vt_net_host *host)
+{
+    return vt_frame_worker_busy(host->encoder);
+}
+
+static bool queue_video(vt_net_host *host, const vt_video *video, uint64_t generation)
+{
+    bool compact = has_subscribers(host->compact_video);
+    bool raw = has_subscribers(host->video);
+    bool h264 = has_subscribers(host->h264) && vt_h264_dimensions_supported(video->width, video->height);
+    if (!raw && !compact && !h264) {
+        return true;
+    }
+    uint64_t now = vt_ipc_now();
+    if (host->video_generation != generation || !host->video_due) {
+        host->video_generation = generation;
+        host->video_due = now;
+    }
+    if (now < host->video_due) {
+        host->capped_frames++;
+        return true;
+    }
+    host->video_due += host->video_interval;
+    if (host->video_due < now) {
+        host->video_due = now + host->video_interval;
+    }
+    if (!video->width || !video->height || video->width > VT_VIDEO_PIXELS / video->height ||
+        video->pitch_bytes != 2 * video->width || !video->pixels) {
+        return false;
+    }
+    video_job *job = vt_frame_worker_input(host->encoder);
+    job->generation = generation;
+    job->queued_ns = vt_ipc_now();
+    job->raw = raw;
+    job->compact = compact;
+    job->h264 = h264;
+    job->fps = vt_session_status(host->session).manifest->ticks_per_second;
+    if (host->video_fps && host->video_fps < job->fps) {
+        job->fps = host->video_fps;
+    }
+    job->video = *video;
+    memcpy(job->pixels, video->pixels, video->pitch_bytes * video->height);
+    job->video.pixels = job->pixels;
+    vt_frame_worker_submit(host->encoder);
+    return true;
+}
+
+static void trace_video(const vt_net_host *host, const encoded_video *frame, uint64_t sequence,
+                        qlinq_send_result_t raw, qlinq_send_result_t compact, qlinq_send_result_t h264)
+{
+    if (!host->trace) {
+        return;
+    }
+    vt_frame_worker_stats worker = vt_frame_worker_get_stats(host->encoder);
+    vt_app_thread_stats app = vt_session_app_stats(host->session);
+    fprintf(host->trace,
+            "{\"event\":\"video_tx\",\"generation\":%" PRIu64 ",\"frame\":%" PRIu64
+            ",\"sequence\":%" PRIu64 ",\"capture_ns\":%" PRIu64 ",\"queued_ns\":%" PRIu64
+            ",\"encode_start_ns\":%" PRIu64 ",\"encode_end_ns\":%" PRIu64 ",\"publish_ns\":%" PRIu64
+            ",\"raw_bytes\":%zu,\"compact_bytes\":%zu,\"raw_send\":%d,\"compact_send\":%d"
+            ",\"h264_sequence\":%" PRIu64 ",\"h264_bytes\":%zu,\"h264_send\":%d,\"keyframe\":%s"
+            ",\"cap_skips\":%" PRIu64 ",\"source_replaced\":%" PRIu64
+            ",\"encoder_input_replaced\":%" PRIu64 ",\"encoder_output_replaced\":%" PRIu64
+            ",\"app_steps\":%" PRIu64 ",\"app_step_ns\":%" PRIu64 ",\"app_late_max_ns\":%" PRIu64
+            ",\"input_dropped\":%" PRIu64 ",\"audio_dropped\":%" PRIu64
+            ",\"audio_blocks\":%" PRIu64 ",\"audio_payload_bytes\":%" PRIu64
+            ",\"audio_backpressure\":%" PRIu64 "}\n",
+            frame->generation, frame->frame, sequence, frame->captured_ns, frame->queued_ns,
+            frame->encode_start_ns, frame->encode_end_ns, vt_ipc_now(),
+            frame->raw_size, frame->compressed_size ? frame->compressed_size : frame->raw_size, raw, compact,
+            frame->h264_size ? frame->h264_sequence : 0, frame->h264_size, h264,
+            frame->h264_size && frame->keyframe ? "true" : "false", host->capped_frames, app.video_replaced, worker.input_replaced, worker.output_replaced,
+            app.steps, app.step_ns, app.late_ns_max, app.input_dropped, app.audio_dropped,
+            host->audio_blocks, host->audio_payload_bytes, host->audio_backpressure);
+}
+
+static bool publish_video(vt_net_host *host, uint64_t generation)
+{
+    bool ok;
+    const encoded_video *frame = vt_frame_worker_take(host->encoder, &ok);
+    if (!frame || frame->generation != generation) {
+        return true;
+    }
+    if (!ok) {
         return false;
     }
     uint64_t sequence = ++host->video_sequence;
-    if (raw && !send_media(host->video, host->media.bytes, host->media.length, sequence, generation)) {
-        return false;
+    qlinq_send_result_t raw = QLINQ_SEND_NO_SUBSCRIBERS;
+    qlinq_send_result_t compact = QLINQ_SEND_NO_SUBSCRIBERS;
+    if (frame->raw_size && has_subscribers(host->video)) {
+        raw = send_media(host->video, frame->raw, frame->raw_size, sequence, generation);
     }
-    if (!compact) {
-        return true;
+    if (frame->raw_size && has_subscribers(host->compact_video)) {
+        const uint8_t *bytes = frame->compressed_size ? frame->compressed : frame->raw;
+        size_t size = frame->compressed_size ? frame->compressed_size : frame->raw_size;
+        compact = send_media(host->compact_video, bytes, size, sequence, generation);
     }
-    if (!host->compressor) {
-        host->compressor = ZSTD_createCCtx();
+    qlinq_send_result_t h264 = QLINQ_SEND_NO_SUBSCRIBERS;
+    if (frame->h264_size && has_subscribers(host->h264)) {
+        vt_frame_worker_stats worker = vt_frame_worker_get_stats(host->encoder);
+        if (worker.output_replaced != host->h264_output_replaced) {
+            host->h264_output_replaced = worker.output_replaced;
+            if (!frame->keyframe) {
+                atomic_store(&host->force_key, true);
+            }
+        }
+        qlinq_record_t record = {
+            .sequence = frame->h264_sequence, .group_id = generation, .data = frame->h264,
+            .size = frame->h264_size, .keyframe = frame->keyframe,
+        };
+        h264 = qlinq_stream_send_independent(host->h264, &record);
+        if (h264 == QLINQ_SEND_PARTIAL || h264 == QLINQ_SEND_WOULD_BLOCK) {
+            atomic_store(&host->force_key, true);
+        }
     }
-    if (!host->compressed) {
-        host->compressed = malloc(VT_IPC_HEADER + VT_NET_VIDEO_PAYLOAD_MAX);
+    trace_video(host, frame, sequence, raw, compact, h264);
+    return media_send_valid(raw) && media_send_valid(compact) && media_send_valid(h264);
+}
+
+static bool publish_opus(void *context, uint64_t first_sample, const uint8_t *packet, size_t length)
+{
+    vt_net_host *host = context;
+    uint8_t bytes[VT_IPC_HEADER + 8 + VT_OPUS_PACKET_MAX];
+    write_media_header(bytes, VT_NET_OPUS_KIND, VT_IPC_HEADER + 8 + length, host->opus_generation);
+    vt_put64(bytes + VT_IPC_HEADER, first_sample);
+    memcpy(bytes + VT_IPC_HEADER + 8, packet, length);
+    qlinq_record_t record = {
+        .sequence = ++host->opus_sequence, .group_id = host->opus_generation,
+        .data = bytes, .size = VT_IPC_HEADER + 8 + length,
+    };
+    qlinq_send_result_t sent = qlinq_stream_send(host->opus, &record);
+    if (sent == QLINQ_SEND_WOULD_BLOCK || sent == QLINQ_SEND_PARTIAL) {
+        host->audio_backpressure++;
     }
-    if (!host->compressor || !host->compressed) {
-        return false;
+    if (sent == QLINQ_SEND_SENT || sent == QLINQ_SEND_BUFFERED || sent == QLINQ_SEND_PARTIAL) {
+        host->audio_blocks++;
+        host->audio_payload_bytes += record.size;
     }
-    const uint8_t *bytes = host->media.bytes;
-    size_t length = host->media.length;
-    size_t payload = length - VT_IPC_HEADER;
-    size_t size = ZSTD_compressCCtx(host->compressor, host->compressed + VT_IPC_HEADER, payload,
-                                   bytes + VT_IPC_HEADER, payload, 1);
-    if (!ZSTD_isError(size) && size < payload) {
-        memcpy(host->compressed, bytes, VT_IPC_HEADER);
-        vt_put32(host->compressed, (uint32_t)size);
-        vt_put16(host->compressed + 6, VIDEO_ZSTD_KIND);
-        bytes = host->compressed;
-        length = VT_IPC_HEADER + size;
-    }
-    return send_media(host->compact_video, bytes, length, sequence, generation);
+    return media_send_valid(sent);
 }
 
 int vt_net_host_publish(vt_net_host *host)
 {
     close_displaced_peers(host);
     vt_session_view view = vt_session_status(host->session);
+    if (host->codec_pending) {
+        uint8_t bytes[4];
+        vt_put16(bytes, VERSION);
+        vt_put16(bytes + 2, CODEC_MEDIA);
+        int sent = send_control(host, bytes, sizeof(bytes), view.generation);
+        if (sent < 0) {
+            return -1;
+        }
+        host->codec_pending = !sent;
+    }
     if (host->compact_pending) {
         uint8_t bytes[4];
         vt_put16(bytes, VERSION);
@@ -771,14 +1109,46 @@ int vt_net_host_publish(vt_net_host *host)
     }
     uint64_t generation;
     const vt_video *video = vt_session_take_video(host->session, &generation);
-    if (video && generation == view.generation && !send_video(host, generation, video)) {
+    if (!publish_video(host, view.generation) ||
+        (video && generation == view.generation && !queue_video(host, video, generation))) {
         return -1;
     }
-    const vt_audio *audio = vt_session_take_audio(host->session, &generation);
-    if (audio && generation == view.generation && has_subscribers(host->audio) &&
-        (!vt_ipc_encode_audio(&host->media, generation, 0, audio) ||
-         !send_media(host->audio, host->media.bytes, host->media.length, ++host->audio_sequence, generation))) {
-        return -1;
+    bool audio_subscribed = has_subscribers(host->audio);
+    bool opus_subscribed = view.manifest && view.manifest->audio_rate >= 8000 &&
+                           view.manifest->audio_rate <= 192000 && has_subscribers(host->opus);
+    if (host->opus_generation != view.generation || !opus_subscribed) {
+        vt_opus_close(&host->opus_encoder);
+        host->opus_generation = view.generation;
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        const vt_audio *audio = vt_session_take_audio(host->session, &generation);
+        if (!audio) {
+            break;
+        }
+        if (generation != view.generation) {
+            continue;
+        }
+        if (opus_subscribed && !vt_opus_encode(&host->opus_encoder, view.manifest->audio_rate,
+                                               audio, publish_opus, host)) {
+            return -1;
+        }
+        if (audio_subscribed) {
+            if (!vt_ipc_encode_audio(&host->media, generation, 0, audio)) {
+                return -1;
+            }
+            qlinq_send_result_t sent = send_media(host->audio, host->media.bytes, host->media.length,
+                                                 ++host->audio_sequence, generation);
+            if (!media_send_valid(sent)) {
+                return -1;
+            }
+            if (sent == QLINQ_SEND_WOULD_BLOCK || sent == QLINQ_SEND_PARTIAL) {
+                host->audio_backpressure++;
+            }
+            if (sent == QLINQ_SEND_SENT || sent == QLINQ_SEND_BUFFERED || sent == QLINQ_SEND_PARTIAL) {
+                host->audio_blocks++;
+                host->audio_payload_bytes += host->media.length;
+            }
+        }
     }
     return 0;
 }
