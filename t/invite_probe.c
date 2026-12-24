@@ -97,12 +97,14 @@ static void send_request(connection conn, uint64_t sequence,
 static vt_grant play_seat_two(connection conn, vt_grant old_grant) {
   vt_net_state state = {0};
   vt_grant grant = {0};
-  bool ready = false, catalog = false, saw_echo = false, neutral = false;
+  vt_net_welcome welcome = {0};
+  bool ready = false, catalog = false, saw_echo = false, neutral = false,
+       have_welcome = false;
   uint64_t transport_sequence = 0, next_send = 0;
   uint64_t deadline = vt_ipc_now() + UINT64_C(5000000000);
   vt_net_request request = {
       .operation = VT_NET_CLAIM, .id = 1, .grant.seat = 2};
-  while (!saw_echo) {
+  while (!saw_echo || !have_welcome) {
     if (vt_ipc_now() >= deadline) {
       fprintf(stderr,
               "Seat 2 timeout: previous=%llu ready=%d catalog=%d app=%s "
@@ -133,6 +135,10 @@ static vt_grant play_seat_two(connection conn, vt_grant old_grant) {
           for (size_t i = 0; i < apps.count; i++) {
             catalog |= !strcmp(apps.entries[i], "dual-pad");
           }
+        } else if (vt_net_decode_welcome(&event.record, &welcome) &&
+                   welcome.participant == 1001) {
+          CHECK(welcome.can_play && welcome.invited && welcome.member_id != 0);
+          have_welcome = true;
         } else if (vt_net_decode_state(&event.record, &state)) {
           CHECK(!strcmp(state.app_id, "dual-pad"));
         } else if (vt_net_decode_decision(&event.record, &decision) &&
@@ -156,6 +162,13 @@ static vt_grant play_seat_two(connection conn, vt_grant old_grant) {
       }
       qlinq_event_release(&event);
     }
+    if (ready && !have_welcome && vt_ipc_now() >= next_send) {
+      CHECK(vt_net_send_hello(conn.requests, ++transport_sequence, 1001, false,
+                              "Player2") != QLINQ_SEND_FAILED);
+      if (!catalog || !neutral) {
+        next_send = vt_ipc_now() + 50000000;
+      }
+    }
     if (catalog && neutral && vt_ipc_now() >= next_send) {
       if (grant.lease) {
         vt_input input = {.seat = 2,
@@ -172,6 +185,7 @@ static vt_grant play_seat_two(connection conn, vt_grant old_grant) {
       next_send = vt_ipc_now() + 50000000;
     }
   }
+  CHECK(have_welcome);
   return grant;
 }
 
@@ -196,11 +210,12 @@ static void wait_removed(connection conn) {
 
 static void check_watch(connection conn, bool admitted, uint32_t seat) {
   vt_net_state state = {0};
+  vt_net_welcome welcome = {0};
   uint64_t participant = seat == 2 ? 1002 : 1001;
   uint64_t next_send = 0, transport_sequence = 0;
-  bool ready = false, rejected = false, denied = false;
+  bool ready = false, rejected = false, denied = false, have_welcome = false;
   uint64_t deadline = vt_ipc_now() + UINT64_C(5000000000);
-  while (!denied && vt_ipc_now() < deadline) {
+  while ((!denied || !have_welcome) && vt_ipc_now() < deadline) {
     CHECK(qlinq_service(conn.context, 5) >= QLINQ_STATUS_OK);
     qlinq_event_t event;
     while (qlinq_next_event(conn.context, &event)) {
@@ -215,8 +230,13 @@ static void check_watch(connection conn, bool admitted, uint32_t seat) {
         CHECK(admitted &&
               ready); /* includes early subscriptions on the rejected path */
         vt_net_decision decision;
-        if (vt_net_decode_decision(&event.record, &decision) &&
-            decision.participant == participant && decision.id == 1) {
+        if (vt_net_decode_welcome(&event.record, &welcome) &&
+            welcome.participant == participant) {
+          CHECK(welcome.invited && welcome.member_id != 0);
+          CHECK(welcome.can_play == (seat == 2));
+          have_welcome = true;
+        } else if (vt_net_decode_decision(&event.record, &decision) &&
+                   decision.participant == participant && decision.id == 1) {
           CHECK(!decision.accepted && !decision.grant.lease);
           denied = true;
         } else {
@@ -232,18 +252,26 @@ static void check_watch(connection conn, bool admitted, uint32_t seat) {
         deadline = settle;
       }
     }
-    if (!denied && state.generation && vt_ipc_now() >= next_send) {
-      send_request(conn, ++transport_sequence,
-                   (vt_net_request){
-                       .operation = VT_NET_CLAIM,
-                       .participant = participant,
-                       .id = 1,
-                       .grant = {.generation = state.generation, .seat = seat},
-                   });
+    if (ready && (!denied || !have_welcome) && vt_ipc_now() >= next_send) {
+      if (!have_welcome) {
+        CHECK(vt_net_send_hello(conn.requests, ++transport_sequence,
+                                participant, false,
+                                "Watcher") != QLINQ_SEND_FAILED);
+      }
+      if (!denied && state.generation) {
+        send_request(
+            conn, ++transport_sequence,
+            (vt_net_request){
+                .operation = VT_NET_CLAIM,
+                .participant = participant,
+                .id = 1,
+                .grant = {.generation = state.generation, .seat = seat},
+            });
+      }
       next_send = vt_ipc_now() + 50000000;
     }
   }
-  CHECK(admitted ? denied : rejected);
+  CHECK(admitted ? (denied && have_welcome) : rejected);
 }
 
 int main(int argc, char **argv) {

@@ -227,3 +227,27 @@ size_t vt_overlay_build_menu(vt_overlay_item items[VT_OVERLAY_MENU_MAX],
   items[count++] = (vt_overlay_item){VT_OVERLAY_LEAVE, "Leave session"};
   return count;
 }
+
+uint32_t vt_find_open_seat(const vt_net_state *state) {
+  if (!state || !state->app_id[0]) {
+    return 0;
+  }
+  const vt_manifest *manifest = &state->manifest;
+  for (size_t i = 0; i < manifest->endpoint_count; i++) {
+    uint32_t seat = manifest->endpoints[i].seat;
+    if (!seat) {
+      continue;
+    }
+    bool occupied = false;
+    for (size_t j = 0; j < manifest->endpoint_count; j++) {
+      if (manifest->endpoints[j].seat == seat && state->leases[j]) {
+        occupied = true;
+        break;
+      }
+    }
+    if (!occupied) {
+      return seat;
+    }
+  }
+  return 0;
+}

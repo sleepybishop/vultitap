@@ -28,6 +28,8 @@ typedef struct {
   uint32_t ready_peer;
   vt_net_state state;
   vt_net_decision decision;
+  vt_net_welcome welcome;
+  bool have_welcome;
   vt_net_roster roster;
   bool saw_video, saw_audio;
   uint64_t echo, pointer_echo, frames;
@@ -61,6 +63,7 @@ static bool receive(client *viewer, qlinq_event_t *event) {
     if (event->content_type == QLINQ_CONTENT_DATA) {
       vt_net_state state;
       vt_net_decision decision;
+      vt_net_welcome welcome;
       if (vt_net_advertises_compact_video(&event->record)) {
         return false;
       }
@@ -72,6 +75,12 @@ static bool receive(client *viewer, qlinq_event_t *event) {
         }
         viewer->state = state;
       } else if (vt_net_decode_roster(&event->record, &viewer->roster)) {
+        return false;
+      } else if (vt_net_decode_welcome(&event->record, &welcome)) {
+        if (welcome.participant == viewer->id) {
+          viewer->welcome = welcome;
+          viewer->have_welcome = true;
+        }
         return false;
       } else {
         CHECK(vt_net_decode_decision(&event->record, &decision));
@@ -742,10 +751,23 @@ int main(int argc, char **argv) {
         saw_rec = true;
       }
     }
-    if (saw_joe && saw_rec) {
+    if (saw_joe && saw_rec && player->have_welcome && spectator->have_welcome) {
       break;
     }
   }
+  CHECK(player->welcome.participant == player->id && player->welcome.can_play &&
+        player->welcome.member_id != 0);
+  CHECK(spectator->welcome.participant == spectator->id &&
+        spectator->welcome.can_play && spectator->welcome.member_id != 0);
+  /* spoofed HELLO using another peer's participant ID must be ignored */
+  uint32_t player_member = player->welcome.member_id;
+  player->have_welcome = false;
+  CHECK(vt_net_send_hello(spectator->request, ++spectator->send_sequence,
+                          player->id, true, "Spoof") == QLINQ_SEND_SENT);
+  for (int i = 0; i < 15; i++) {
+    pump(&test);
+  }
+  CHECK(!player->have_welcome && player->welcome.member_id == player_member);
   vt_net_host_info info;
   vt_net_host_get_info(test.host, &info);
   CHECK(info.online_count == 2 && info.roster.count == 2);

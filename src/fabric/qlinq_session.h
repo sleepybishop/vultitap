@@ -28,8 +28,16 @@ enum {
   VT_NET_REQUEST_SIZE = 40,
   VT_NET_INPUT_SIZE = 56,
   VT_NET_DECISION_SIZE = 44,
+  VT_NET_WELCOME_SIZE = 17,
   VT_NET_CATALOG_MAX = 16
 };
+
+typedef struct {
+  uint64_t participant;
+  uint32_t member_id;
+  bool can_play;
+  bool invited;
+} vt_net_welcome;
 enum {
   VT_NET_ROSTER_MAX = VT_MEMBERSHIP_CAPACITY,
   VT_NET_NICK_MAX = VT_INVITE_NICK_SIZE - 1
@@ -130,6 +138,7 @@ qlinq_send_result_t vt_net_send_hello(qlinq_stream_t *, uint64_t sequence,
                                       uint64_t participant, bool observer,
                                       const char *nickname);
 bool vt_net_decode_decision(const qlinq_record_t *, vt_net_decision *);
+bool vt_net_decode_welcome(const qlinq_record_t *, vt_net_welcome *);
 bool vt_net_decode_catalog(const qlinq_record_t *, vt_net_catalog *);
 bool vt_net_decode_roster(const qlinq_record_t *, vt_net_roster *);
 bool vt_net_advertises_compact_video(const qlinq_record_t *);

@@ -80,5 +80,7 @@ size_t vt_overlay_build_menu(vt_overlay_item items[VT_OVERLAY_MENU_MAX],
                              bool can_play, bool has_seat, bool has_seat_1,
                              bool has_seat_2, bool seat_1_occupied,
                              bool seat_2_occupied, bool has_catalog);
+/* return the first unoccupied seat in manifest order, or zero if none */
+uint32_t vt_find_open_seat(const vt_net_state *state);
 
 #endif

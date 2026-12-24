@@ -24,6 +24,7 @@ enum {
   DESKTOP_STATE = 11,
   HELLO = 12,
   ROSTER = 13,
+  WELCOME = 14,
   DESKTOP_SIZE = 32 + VT_NET_KEY_BYTES + 2,
   VIDEO_ZSTD_KIND = 0x8001,
   STATE_PREFIX = 21 + 8 * VT_MAX_ENDPOINTS,
@@ -101,7 +102,9 @@ const qlinq_stream_config_t vt_net_opus_stream = {
 
 typedef struct {
   uint32_t peer_id;
+  uint64_t participant;
   bool pending;
+  bool welcome_pending;
   bool observer;
   char nickname[VT_INVITE_NICK_SIZE];
   vt_net_decision decision;
@@ -541,6 +544,27 @@ bool vt_net_decode_decision(const qlinq_record_t *record,
       .id = vt_get64(bytes + 12),
       .grant = get_grant(bytes + 20),
       .accepted = vt_get32(bytes + 40) == 1,
+  };
+  return true;
+}
+
+bool vt_net_decode_welcome(const qlinq_record_t *record,
+                           vt_net_welcome *welcome) {
+  const uint8_t *bytes = record->data;
+  if (!bytes || record->size != VT_NET_WELCOME_SIZE ||
+      vt_get16(bytes) != VERSION || vt_get16(bytes + 2) != WELCOME ||
+      bytes[16] > 3) {
+    return false;
+  }
+  uint64_t participant_id = vt_get64(bytes + 4);
+  if (!participant_id) {
+    return false;
+  }
+  *welcome = (vt_net_welcome){
+      .participant = participant_id,
+      .member_id = vt_get32(bytes + 12),
+      .can_play = (bytes[16] & 1u) != 0,
+      .invited = (bytes[16] & 2u) != 0,
   };
   return true;
 }
@@ -1158,15 +1182,30 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
   if (bytes && event->record.size >= 14 && vt_get16(bytes) == VERSION &&
       vt_get16(bytes + 2) == HELLO) {
     participant *peer = find_peer(host, event->peer_id);
+    uint64_t participant_id = vt_get64(bytes + 4);
     size_t name_len = bytes[13];
-    if (!peer || bytes[12] > 1 || name_len > VT_NET_NICK_MAX ||
-        event->record.size != 14 + name_len ||
+    if (!peer || !participant_id || bytes[12] > 1 ||
+        name_len > VT_NET_NICK_MAX || event->record.size != 14 + name_len ||
         memchr(bytes + 14, 0, name_len)) {
       return;
+    }
+    if ((peer->participant && peer->participant != participant_id) ||
+        (peer->decision.participant &&
+         peer->decision.participant != participant_id)) {
+      return;
+    }
+    for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
+      if (&host->peers[i] != peer &&
+          (host->peers[i].participant == participant_id ||
+           host->peers[i].decision.participant == participant_id)) {
+        return;
+      }
     }
     char raw[VT_INVITE_NICK_SIZE];
     memcpy(raw, bytes + 14, name_len);
     raw[name_len] = '\0';
+    peer->participant = participant_id;
+    peer->welcome_pending = true;
     peer->observer = bytes[12] != 0;
     sanitize_nickname(raw, peer->nickname);
     if (host->invites && peer->nickname[0]) {
@@ -1196,6 +1235,7 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
   }
   participant *peer = find_peer(host, event->peer_id);
   if (!peer ||
+      (peer->participant && peer->participant != request.participant) ||
       (peer->decision.participant &&
        peer->decision.participant != request.participant) ||
       request.id < peer->decision.id) {
@@ -1210,7 +1250,8 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
   }
   for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
     if (&host->peers[i] != peer &&
-        host->peers[i].decision.participant == request.participant) {
+        (host->peers[i].participant == request.participant ||
+         host->peers[i].decision.participant == request.participant)) {
       return;
     }
   }
@@ -1285,6 +1326,10 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event) {
     host->compact_pending = true;
     host->codec_pending = host->predictive != NULL;
     host->roster_pending = true;
+    participant *peer = find_peer(host, event->peer_id);
+    if (peer && peer->participant) {
+      peer->welcome_pending = true;
+    }
   } else if (host->predictive && event->type == QLINQ_EVENT_SUBSCRIBER_JOINED &&
              event->stream == host->predictive) {
     atomic_store(&host->force_key, true);
@@ -1400,6 +1445,31 @@ static int publish_roster(vt_net_host *host, uint64_t generation) {
     }
   }
   return send_control(host, bytes, offset, generation);
+}
+
+static int publish_welcomes(vt_net_host *host, uint64_t generation) {
+  for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
+    participant *peer = &host->peers[i];
+    if (!peer->peer_id || !peer->welcome_pending || !peer->participant) {
+      continue;
+    }
+    const vt_membership *member =
+        host->invites ? vt_invites_member(host->invites, peer->peer_id) : NULL;
+    uint32_t member_id = member ? member->id : peer->peer_id;
+    bool player = can_play(host, peer->peer_id);
+    uint8_t bytes[VT_NET_WELCOME_SIZE];
+    vt_put16(bytes, VERSION);
+    vt_put16(bytes + 2, WELCOME);
+    vt_put64(bytes + 4, peer->participant);
+    vt_put32(bytes + 12, member_id);
+    bytes[16] = (uint8_t)((player ? 1u : 0u) | (host->invites ? 2u : 0u));
+    int sent = send_control(host, bytes, sizeof(bytes), generation);
+    if (sent <= 0) {
+      return sent;
+    }
+    peer->welcome_pending = false;
+  }
+  return 1;
 }
 
 static int publish_decisions(vt_net_host *host, uint64_t generation) {
@@ -1947,6 +2017,9 @@ int vt_net_host_publish(vt_net_host *host) {
     if (sent) {
       host->roster_pending = false;
     }
+  }
+  if (publish_welcomes(host, view.generation) < 0) {
+    return -1;
   }
   if (!host->state_pending && host->published_revision == view.revision &&
       publish_decisions(host, view.generation) < 0) {

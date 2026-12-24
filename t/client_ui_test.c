@@ -140,6 +140,33 @@ static void test_overlay_and_errors(void) {
   vt_client_perf_tick(&perf, t + UINT64_C(1000000000));
   CHECK(perf.fps >= 55.0 && perf.fps <= 65.0 && perf.bitrate_mbps > 0.5 &&
         perf.decode_ms > 1.0);
+
+  /* open-seat selection */
+  vt_net_state state = {0};
+  CHECK(vt_find_open_seat(&state) == 0);
+  strcpy(state.app_id, "dual-pad");
+  state.manifest.endpoint_count = 2;
+  state.manifest.endpoints[0] =
+      (vt_endpoint){.seat = 1, .endpoint = 1, .device = VT_DEVICE_GAMEPAD};
+  state.manifest.endpoints[1] =
+      (vt_endpoint){.seat = 2, .endpoint = 2, .device = VT_DEVICE_GAMEPAD};
+  CHECK(vt_find_open_seat(&state) == 1);
+  state.leases[0] = 100;
+  CHECK(vt_find_open_seat(&state) == 2);
+  state.leases[1] = 200;
+  CHECK(vt_find_open_seat(&state) == 0);
+
+  /* multi-endpoint seat (keyboard + pointer on seat 1) */
+  vt_net_state desk = {0};
+  strcpy(desk.app_id, "keyboard-pointer");
+  desk.manifest.endpoint_count = 2;
+  desk.manifest.endpoints[0] =
+      (vt_endpoint){.seat = 1, .endpoint = 1, .device = VT_DEVICE_KEYBOARD};
+  desk.manifest.endpoints[1] =
+      (vt_endpoint){.seat = 1, .endpoint = 2, .device = VT_DEVICE_POINTER};
+  CHECK(vt_find_open_seat(&desk) == 1);
+  desk.leases[0] = 99;
+  CHECK(vt_find_open_seat(&desk) == 0);
 }
 
 int main(void) {

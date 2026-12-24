@@ -111,7 +111,9 @@ typedef struct {
   bool have_latency, have_video, new_frame, have_state, dirty, ready, focused,
       release;
   bool invited, joined, show_catalog, catalog_announced;
-  bool reconnecting, can_play, hello_sent, occupied_notified;
+  bool reconnecting, can_play, have_welcome, want_any_seat, occupied_notified;
+  uint32_t member_id;
+  uint64_t hello_retry_at;
   uint64_t reconnect_since_ns, last_ui_tick_ns;
   uint32_t seat;
   bool observe, follow, mute, compact_video, pixel_art;
@@ -502,7 +504,8 @@ static uint16_t gamepad_mask(const client *viewer, uint64_t now) {
   for (size_t i = 0; i < VT_PAD_BUTTON_COUNT; i++) {
     uint16_t key = viewer->prefs.pad_keys[i];
     int8_t btn = viewer->prefs.pad_buttons[i];
-    if ((key && key < SDL_SCANCODE_COUNT && keyboard[key]) ||
+    if ((key && key != SDL_SCANCODE_SEMICOLON && key < SDL_SCANCODE_COUNT &&
+         keyboard[key]) ||
         (viewer->pad && btn >= 0 &&
          SDL_GetGamepadButton(viewer->pad, (SDL_GamepadButton)btn))) {
       held |= (uint16_t)(1u << i);
@@ -672,7 +675,10 @@ static void disconnect_session(client *viewer) {
   viewer->perf = (vt_client_perf){0};
   viewer->have_roster = viewer->have_state = viewer->have_video = false;
   viewer->ready = viewer->joined = viewer->reconnecting = false;
-  viewer->hello_sent = viewer->occupied_notified = false;
+  viewer->have_welcome = viewer->want_any_seat = viewer->occupied_notified =
+      false;
+  viewer->member_id = 0;
+  viewer->hello_retry_at = 0;
   viewer->show_catalog = viewer->catalog_announced = false;
   viewer->compact_video = false;
   viewer->codec_mode = VT_VIDEO_RAW;
@@ -717,8 +723,12 @@ static bool start_invite_session(client *viewer, const vt_invite *invite) {
     return false;
   }
   viewer->invited = true;
-  viewer->can_play = true;
+  viewer->can_play = false;
+  viewer->have_welcome = false;
+  viewer->member_id = 0;
+  viewer->hello_retry_at = 0;
   viewer->seat = invite->seat_hint;
+  viewer->want_any_seat = invite->seat_hint == 0;
   snprintf(viewer->remote_host, sizeof(viewer->remote_host), "%s",
            invite->address);
   viewer->remote_port = invite->port;
@@ -965,6 +975,7 @@ static bool handle_menu_nav(client *viewer, int dir, bool confirm, bool back,
         break;
       case VT_OVERLAY_RELEASE_SEAT:
         viewer->seat = 0;
+        viewer->want_any_seat = false;
         viewer->release = viewer->grant.lease != 0;
         viewer->overlay = OVERLAY_NONE;
         push_toast(viewer, VT_TOAST_INFO, "Controller released - now watching");
@@ -973,6 +984,7 @@ static bool handle_menu_nav(client *viewer, int dir, bool confirm, bool back,
       case VT_OVERLAY_CLAIM_SEAT_2: {
         uint32_t target = action == VT_OVERLAY_CLAIM_SEAT_1 ? 1 : 2;
         viewer->seat = target;
+        viewer->want_any_seat = false;
         viewer->claim_at = 0;
         viewer->occupied_notified = false;
         viewer->overlay = OVERLAY_NONE;
@@ -1248,6 +1260,9 @@ static bool local_events(client *viewer, bool *quit) {
         if (event.key.down && !event.key.repeat) {
           if (sc == SDL_SCANCODE_ESCAPE) {
             viewer->rebind_slot = -1;
+          } else if (sc == SDL_SCANCODE_SEMICOLON) {
+            push_toast(viewer, VT_TOAST_INFO,
+                       "Semicolon opens the session menu");
           } else if ((unsigned)sc < SDL_SCANCODE_COUNT) {
             viewer->prefs.pad_keys[viewer->rebind_slot] = (uint16_t)sc;
             viewer->rebind_slot = -1;
@@ -1276,6 +1291,12 @@ static bool local_events(client *viewer, bool *quit) {
               viewer->dirty = true;
             }
           }
+        }
+        break;
+      }
+      if (sc == SDL_SCANCODE_SEMICOLON && !viewer->in_launch) {
+        if (event.key.down && !event.key.repeat) {
+          toggle_overlay(viewer);
         }
         break;
       }
@@ -1355,7 +1376,7 @@ static bool local_events(client *viewer, bool *quit) {
             if (!refresh_playback(viewer)) {
               return false;
             }
-          } else {
+          } else if (viewer->can_play) {
             uint32_t seat = sc == SDL_SCANCODE_F2 ? 1 : 2;
             if (viewer->seat != seat) {
               viewer->release =
@@ -1363,6 +1384,7 @@ static bool local_events(client *viewer, bool *quit) {
               viewer->count = 0;
               viewer->seat = seat;
             }
+            viewer->want_any_seat = false;
             viewer->claim_at = 0;
             viewer->occupied_notified = false;
             viewer->dirty = true;
@@ -1458,13 +1480,15 @@ static bool service_requests(client *viewer) {
   if (!viewer->ready) {
     return true;
   }
-  if (!viewer->hello_sent && viewer->requests) {
+  if (!viewer->have_welcome && viewer->requests &&
+      now >= viewer->hello_retry_at) {
     qlinq_send_result_t res =
         vt_net_send_hello(viewer->requests, ++viewer->send_id, viewer->id,
                           viewer->observe, viewer->prefs.nickname);
-    if (res != QLINQ_SEND_WOULD_BLOCK && res != QLINQ_SEND_NO_SUBSCRIBERS) {
-      viewer->hello_sent = true;
-    }
+    viewer->hello_retry_at =
+        now + (res == QLINQ_SEND_WOULD_BLOCK || res == QLINQ_SEND_NO_SUBSCRIBERS
+                   ? 20000000
+                   : 250000000);
   }
   if (!viewer->pending.id) {
     if (viewer->release && viewer->grant.lease) {
@@ -1472,9 +1496,15 @@ static bool service_requests(client *viewer) {
           viewer,
           (vt_net_request){.operation = VT_NET_RELEASE, .grant = viewer->grant},
           now);
-    } else if (!viewer->grant.lease && viewer->focused && viewer->seat &&
+    } else if (!viewer->grant.lease && viewer->focused && viewer->can_play &&
+               (!viewer->invited || viewer->have_welcome) &&
                wants_app(viewer) && now >= viewer->claim_at) {
-      if (seat_lease(&viewer->state, viewer->seat)) {
+      uint32_t target =
+          viewer->seat
+              ? (seat_exists(&viewer->state, viewer->seat) ? viewer->seat : 0)
+              : (viewer->want_any_seat ? vt_find_open_seat(&viewer->state) : 0);
+      if (viewer->seat && seat_exists(&viewer->state, viewer->seat) &&
+          seat_lease(&viewer->state, viewer->seat)) {
         if (!viewer->occupied_notified) {
           char msg[96];
           snprintf(msg, sizeof(msg),
@@ -1483,13 +1513,20 @@ static bool service_requests(client *viewer) {
           push_toast(viewer, VT_TOAST_WARN, msg);
           viewer->occupied_notified = true;
         }
-      } else {
+      } else if (!viewer->seat && viewer->want_any_seat && !target) {
+        if (viewer->state.manifest.endpoint_count &&
+            !viewer->occupied_notified) {
+          push_toast(viewer, VT_TOAST_WARN,
+                     "All seats are occupied - watching until one opens");
+          viewer->occupied_notified = true;
+        }
+      } else if (target) {
         viewer->release = false;
         begin_request(
             viewer,
             (vt_net_request){.operation = VT_NET_CLAIM,
                              .grant = {.generation = viewer->state.generation,
-                                       .seat = viewer->seat}},
+                                       .seat = target}},
             now);
       }
     }
@@ -1601,6 +1638,10 @@ static void apply_decision(client *viewer, const vt_net_decision *decision) {
         decision->grant.lease ==
             seat_lease(&viewer->state, decision->grant.seat)) {
       viewer->grant = decision->grant;
+      if (viewer->want_any_seat && !viewer->seat) {
+        viewer->seat = decision->grant.seat;
+        viewer->want_any_seat = false;
+      }
       viewer->can_play = true;
       viewer->occupied_notified = false;
       if (viewer->seat != viewer->grant.seat || !wants_app(viewer)) {
@@ -1613,9 +1654,15 @@ static void apply_decision(client *viewer, const vt_net_decision *decision) {
       snprintf(msg, sizeof(msg), "Playing as Player %u", viewer->grant.seat);
       push_toast(viewer, VT_TOAST_INFO, msg);
     } else {
-      if (!seat_lease(&viewer->state, viewer->pending.grant.seat)) {
+      if (viewer->want_any_seat && viewer->can_play &&
+          seat_lease(&viewer->state, viewer->pending.grant.seat)) {
+        viewer->claim_at = vt_ipc_now() + UINT64_C(50000000);
+      } else if (!viewer->have_welcome &&
+                 seat_exists(&viewer->state, viewer->pending.grant.seat) &&
+                 !seat_lease(&viewer->state, viewer->pending.grant.seat)) {
         viewer->can_play = false;
         viewer->seat = 0;
+        viewer->want_any_seat = false;
         push_toast(viewer, VT_TOAST_WARN,
                    "Spectator invitation - watching only");
       } else {
@@ -1636,8 +1683,10 @@ static bool apply_state(client *viewer, const vt_net_state *state) {
       return true;
     }
     if (state->generation == viewer->state.generation) {
-      if (seat_lease(&viewer->state, viewer->seat) &&
-          !seat_lease(state, viewer->seat)) {
+      if ((viewer->seat && seat_lease(&viewer->state, viewer->seat) &&
+           !seat_lease(state, viewer->seat)) ||
+          (viewer->want_any_seat && !viewer->seat &&
+           vt_find_open_seat(state) != 0)) {
         viewer->claim_at = 0;
         viewer->occupied_notified = false;
       }
@@ -1650,6 +1699,7 @@ static bool apply_state(client *viewer, const vt_net_state *state) {
         }
         if (host_released) {
           viewer->seat = 0;
+          viewer->want_any_seat = false;
           push_toast(viewer, VT_TOAST_WARN,
                      "Your controller seat was released");
         }
@@ -2035,7 +2085,8 @@ static bool receive(client *viewer, const qlinq_event_t *event) {
     bool was_reconnecting = viewer->reconnecting;
     viewer->ready = viewer->joined = viewer->dirty = true;
     viewer->reconnecting = false;
-    viewer->hello_sent = false;
+    viewer->have_welcome = false;
+    viewer->hello_retry_at = 0;
     puts(viewer->observe ? "{\"v\":1,\"event\":\"connected\"}"
                          : "QLINQ connected");
     if (was_reconnecting) {
@@ -2070,7 +2121,8 @@ static bool receive(client *viewer, const qlinq_event_t *event) {
     vt_friendly_disconnect_error(
         viewer->invited, viewer->joined || event->disconnect.was_ready,
         event->disconnect.reason, event->message, friendly, sizeof(friendly));
-    fprintf(stderr, "%s\n", friendly);
+    fprintf(stderr, "%s%s%s\n", friendly, event->message ? ": " : "",
+            event->message ? event->message : "");
     if (viewer->from_launch) {
       snprintf(viewer->launch_error, sizeof(viewer->launch_error), "%s",
                friendly);
@@ -2082,6 +2134,7 @@ static bool receive(client *viewer, const qlinq_event_t *event) {
     if (event->content_type == QLINQ_CONTENT_DATA) {
       vt_net_state state;
       vt_net_decision decision;
+      vt_net_welcome welcome;
       vt_net_roster roster;
       vt_video_codec mode = vt_net_advertised_codec(&event->record);
       if (mode != VT_VIDEO_RAW) {
@@ -2124,6 +2177,20 @@ static bool receive(client *viewer, const qlinq_event_t *event) {
         viewer->roster = roster;
         viewer->have_roster = true;
         viewer->dirty = true;
+        return true;
+      }
+      if (vt_net_decode_welcome(&event->record, &welcome)) {
+        if (welcome.participant == viewer->id) {
+          viewer->have_welcome = true;
+          viewer->member_id = welcome.member_id;
+          viewer->can_play = welcome.can_play;
+          if (!viewer->can_play) {
+            viewer->seat = 0;
+            viewer->want_any_seat = false;
+            viewer->occupied_notified = false;
+          }
+          viewer->dirty = true;
+        }
         return true;
       }
       if (vt_net_decode_decision(&event->record, &decision)) {
@@ -2283,15 +2350,19 @@ static bool paint_connecting(client *viewer) {
                               (unsigned)viewer->remote_port);
   }
   const char *s1 = viewer->ready ? "[ok]" : "[..]";
+  bool accepted = viewer->ready && (!viewer->invited || viewer->have_welcome);
+  const char *s1b = accepted ? "[ok]" : "[..]";
   const char *s2 = viewer->have_state && wants_app(viewer) ? "[ok]" : "[..]";
-  const char *s3 = viewer->grant.lease ? "[ok]"
-                   : viewer->seat      ? "[..]"
-                                       : "[ok]";
+  const char *s3 = viewer->grant.lease                       ? "[ok]"
+                   : (viewer->seat || viewer->want_any_seat) ? "[..]"
+                                                             : "[ok]";
   SDL_SetRenderDrawColor(r, viewer->ready ? 163 : 216,
                          viewer->ready ? 190 : 222, viewer->ready ? 140 : 233,
                          255);
   SDL_RenderDebugTextFormat(r, 68, 126, "%s Host verified", s1);
-  SDL_RenderDebugTextFormat(r, 68, 142, "%s Invitation accepted", s1);
+  SDL_SetRenderDrawColor(r, accepted ? 163 : 216, accepted ? 190 : 222,
+                         accepted ? 140 : 233, 255);
+  SDL_RenderDebugTextFormat(r, 68, 142, "%s Invitation accepted", s1b);
   SDL_SetRenderDrawColor(r, viewer->have_state ? 163 : 216,
                          viewer->have_state ? 190 : 222,
                          viewer->have_state ? 140 : 233, 255);
@@ -2302,12 +2373,22 @@ static bool paint_connecting(client *viewer) {
   if (viewer->grant.lease) {
     snprintf(seat_line, sizeof(seat_line), "%s Player %u assigned", s3,
              viewer->grant.seat);
+  } else if (viewer->invited && !viewer->have_welcome) {
+    snprintf(seat_line, sizeof(seat_line), "[..] Checking permissions");
   } else if (viewer->seat && seat_lease(&viewer->state, viewer->seat)) {
     snprintf(seat_line, sizeof(seat_line), "[..] Player %u occupied (watching)",
              viewer->seat);
   } else if (viewer->seat) {
     snprintf(seat_line, sizeof(seat_line), "%s Claiming Player %u", s3,
              viewer->seat);
+  } else if (viewer->want_any_seat && viewer->can_play) {
+    if (!viewer->have_state || !wants_app(viewer) ||
+        vt_find_open_seat(&viewer->state)) {
+      snprintf(seat_line, sizeof(seat_line), "[..] Claiming open seat");
+    } else {
+      snprintf(seat_line, sizeof(seat_line),
+               "[..] All seats occupied (watching)");
+    }
   } else {
     snprintf(seat_line, sizeof(seat_line), "[ok] Spectating");
   }
@@ -2316,7 +2397,7 @@ static bool paint_connecting(client *viewer) {
   SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
   SDL_RenderDebugText(r, 112, 212, "Starting playback...");
   SDL_SetRenderDrawColor(r, 160, 170, 185, 255);
-  SDL_RenderDebugText(r, 112, 232, "Press Esc for menu");
+  SDL_RenderDebugText(r, 112, 232, "Esc or ; for menu");
   end_ui_layer(viewer);
   return true;
 }
@@ -2335,7 +2416,7 @@ static bool paint_reconnecting(client *viewer) {
   SDL_SetRenderDrawColor(r, 216, 222, 233, 255);
   SDL_RenderDebugTextFormat(r, 84, 152, "Reconnecting... (%" PRIu64 "s)", secs);
   SDL_SetRenderDrawColor(r, 160, 170, 185, 255);
-  SDL_RenderDebugText(r, 84, 178, "Press Esc for menu / leave");
+  SDL_RenderDebugText(r, 84, 178, "Esc or ; for menu");
   end_ui_layer(viewer);
   return true;
 }
@@ -2374,6 +2455,8 @@ static bool paint_overlay(client *viewer) {
     } else if (viewer->seat) {
       SDL_RenderDebugTextFormat(r, 50, 70, "Watching (Player %u)",
                                 viewer->seat);
+    } else if (viewer->want_any_seat && viewer->can_play) {
+      SDL_RenderDebugText(r, 50, 70, "Watching (waiting for open seat)");
     } else {
       SDL_RenderDebugText(r, 50, 70, "Spectating");
     }
@@ -2711,21 +2794,23 @@ static bool present(client *viewer) {
     } else if (!viewer->ready) {
       strcpy(mode, "Connecting");
     } else if (!viewer->show_catalog && !wants_app(viewer)) {
-      strcpy(mode, "Waiting for app (Esc: menu)");
+      strcpy(mode, "Waiting for app (Esc or ;: menu)");
     } else if (viewer->seat) {
       snprintf(mode, sizeof(mode), "Player %u%s", viewer->seat,
                viewer->grant.lease                        ? ""
                : seat_lease(&viewer->state, viewer->seat) ? " (occupied)"
                                                           : " (available)");
+    } else if (viewer->want_any_seat && viewer->can_play) {
+      strcpy(mode, "Waiting for open seat");
     }
     const char *scaling = viewer->pixel_art ? " | PixelArt" : "";
     if (viewer->have_latency) {
       snprintf(title, sizeof(title),
-               "Vultitap | %s | %s%s | %.1f ms (Esc: menu)", app, mode, scaling,
-               viewer->latency_ms);
+               "Vultitap | %s | %s%s | %.1f ms (Esc or ;: menu)", app, mode,
+               scaling, viewer->latency_ms);
     } else {
-      snprintf(title, sizeof(title), "Vultitap | %s | %s%s (Esc: menu)", app,
-               mode, scaling);
+      snprintf(title, sizeof(title), "Vultitap | %s | %s%s (Esc or ;: menu)",
+               app, mode, scaling);
     }
   }
   SDL_SetWindowTitle(viewer->window, title);
@@ -3015,8 +3100,9 @@ int main(int argc, char **argv) {
     pixel_art = viewer->prefs.pixel_art;
   }
   viewer->seat = seat;
+  viewer->want_any_seat = invited && !observe && !seat;
   viewer->invited = invited;
-  viewer->can_play = true;
+  viewer->can_play = !invited;
   viewer->observe = observe;
   viewer->mute = mute;
   viewer->follow = follow;
