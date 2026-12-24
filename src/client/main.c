@@ -125,7 +125,8 @@ typedef struct {
   bool have_latency, have_video, new_frame, have_state, dirty, ready, focused,
       release;
   bool invited, joined, show_catalog, catalog_announced;
-  bool reconnecting, can_play, have_welcome, want_any_seat, occupied_notified;
+  bool reconnecting, can_play, have_welcome, hello_dirty, want_any_seat,
+      occupied_notified;
   uint32_t member_id;
   uint64_t hello_retry_at;
   uint64_t reconnect_since_ns, last_ui_tick_ns;
@@ -695,8 +696,8 @@ static void disconnect_session(client *viewer) {
   viewer->perf = (vt_client_perf){0};
   viewer->have_roster = viewer->have_state = viewer->have_video = false;
   viewer->ready = viewer->joined = viewer->reconnecting = false;
-  viewer->have_welcome = viewer->want_any_seat = viewer->occupied_notified =
-      false;
+  viewer->have_welcome = viewer->hello_dirty = viewer->want_any_seat =
+      viewer->occupied_notified = false;
   viewer->member_id = 0;
   viewer->hello_retry_at = 0;
   viewer->show_catalog = viewer->catalog_announced = false;
@@ -747,6 +748,7 @@ static bool start_invite_session(client *viewer, const vt_invite *invite) {
   viewer->invited = true;
   viewer->can_play = false;
   viewer->have_welcome = false;
+  viewer->hello_dirty = false;
   viewer->member_id = 0;
   viewer->hello_retry_at = 0;
   viewer->seat = invite->seat_hint;
@@ -924,10 +926,8 @@ static bool handle_av_adjust(client *viewer, int delta) {
     } else {
       SDL_StopTextInput(viewer->window);
       changed = true;
-      if (viewer->ready && viewer->requests) {
-        vt_net_send_hello(viewer->requests, ++viewer->send_id, viewer->id,
-                          viewer->observe, viewer->prefs.nickname);
-      }
+      viewer->hello_dirty = true;
+      viewer->hello_retry_at = 0;
     }
     break;
   default:
@@ -1301,10 +1301,8 @@ static bool local_events(client *viewer, bool *quit) {
             viewer->editing_nick = false;
             SDL_StopTextInput(viewer->window);
             save_prefs(viewer);
-            if (viewer->ready && viewer->requests) {
-              vt_net_send_hello(viewer->requests, ++viewer->send_id, viewer->id,
-                                viewer->observe, viewer->prefs.nickname);
-            }
+            viewer->hello_dirty = true;
+            viewer->hello_retry_at = 0;
             viewer->dirty = true;
           } else if (sc == SDL_SCANCODE_BACKSPACE) {
             size_t len = strlen(viewer->prefs.nickname);
@@ -1502,15 +1500,17 @@ static bool service_requests(client *viewer) {
   if (!viewer->ready) {
     return true;
   }
-  if (!viewer->have_welcome && viewer->requests &&
+  if ((!viewer->have_welcome || viewer->hello_dirty) && viewer->requests &&
       now >= viewer->hello_retry_at) {
     qlinq_send_result_t res =
         vt_net_send_hello(viewer->requests, ++viewer->send_id, viewer->id,
                           viewer->observe, viewer->prefs.nickname);
-    viewer->hello_retry_at =
-        now + (res == QLINQ_SEND_WOULD_BLOCK || res == QLINQ_SEND_NO_SUBSCRIBERS
-                   ? 20000000
-                   : 250000000);
+    bool retry_fast =
+        res == QLINQ_SEND_WOULD_BLOCK || res == QLINQ_SEND_NO_SUBSCRIBERS;
+    if (!retry_fast && res != QLINQ_SEND_FAILED && res != QLINQ_SEND_INVALID) {
+      viewer->hello_dirty = false;
+    }
+    viewer->hello_retry_at = now + (retry_fast ? 20000000 : 250000000);
   }
   if (!viewer->pending.id) {
     if (viewer->release && viewer->grant.lease) {

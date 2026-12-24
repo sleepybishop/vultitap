@@ -98,20 +98,21 @@ static vt_grant play_seat_two(connection conn, vt_grant old_grant) {
   vt_net_state state = {0};
   vt_grant grant = {0};
   vt_net_welcome welcome = {0};
+  const char *expected_nick = old_grant.lease ? "Player2Renamed" : "Player2";
   bool ready = false, catalog = false, saw_echo = false, neutral = false,
-       have_welcome = false;
+       have_welcome = false, saw_nick = false;
   uint64_t transport_sequence = 0, next_send = 0;
   uint64_t deadline = vt_ipc_now() + UINT64_C(5000000000);
   vt_net_request request = {
       .operation = VT_NET_CLAIM, .id = 1, .grant.seat = 2};
-  while (!saw_echo || !have_welcome) {
+  while (!saw_echo || !have_welcome || !saw_nick) {
     if (vt_ipc_now() >= deadline) {
       fprintf(stderr,
               "Seat 2 timeout: previous=%llu ready=%d catalog=%d app=%s "
-              "neutral=%d lease=%llu sent=%llu\n",
+              "neutral=%d lease=%llu sent=%llu nick=%d\n",
               (unsigned long long)old_grant.lease, ready, catalog, state.app_id,
               neutral, (unsigned long long)grant.lease,
-              (unsigned long long)transport_sequence);
+              (unsigned long long)transport_sequence, saw_nick);
       exit(EXIT_FAILURE);
     }
     CHECK(qlinq_service(conn.context, 5) >= QLINQ_STATUS_OK);
@@ -131,9 +132,17 @@ static vt_grant play_seat_two(connection conn, vt_grant old_grant) {
         CHECK(ready);
         vt_net_decision decision;
         vt_net_catalog apps;
+        vt_net_roster roster;
         if (vt_net_decode_catalog(&event.record, &apps)) {
           for (size_t i = 0; i < apps.count; i++) {
             catalog |= !strcmp(apps.entries[i], "dual-pad");
+          }
+        } else if (vt_net_decode_roster(&event.record, &roster)) {
+          for (size_t i = 0; i < roster.count; i++) {
+            if (!strcmp(roster.entries[i].nickname, expected_nick) &&
+                roster.entries[i].online) {
+              saw_nick = true;
+            }
           }
         } else if (vt_net_decode_welcome(&event.record, &welcome) &&
                    welcome.participant == 1001) {
@@ -162,9 +171,9 @@ static vt_grant play_seat_two(connection conn, vt_grant old_grant) {
       }
       qlinq_event_release(&event);
     }
-    if (ready && !have_welcome && vt_ipc_now() >= next_send) {
+    if (ready && (!have_welcome || !saw_nick) && vt_ipc_now() >= next_send) {
       CHECK(vt_net_send_hello(conn.requests, ++transport_sequence, 1001, false,
-                              "Player2") != QLINQ_SEND_FAILED);
+                              expected_nick) != QLINQ_SEND_FAILED);
       if (!catalog || !neutral) {
         next_send = vt_ipc_now() + 50000000;
       }
@@ -185,7 +194,7 @@ static vt_grant play_seat_two(connection conn, vt_grant old_grant) {
       next_send = vt_ipc_now() + 50000000;
     }
   }
-  CHECK(have_welcome);
+  CHECK(have_welcome && saw_nick);
   return grant;
 }
 

@@ -1263,14 +1263,15 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
     char raw[VT_INVITE_NICK_SIZE];
     memcpy(raw, bytes + 14, name_len);
     raw[name_len] = '\0';
+    bool had_client_nick = peer->nickname[0] != '\0';
     peer->participant = participant_id;
     peer->welcome_pending = true;
     peer->observer = bytes[12] != 0;
     sanitize_nickname(raw, peer->nickname);
-    if (host->invites && peer->nickname[0]) {
+    if (host->invites && (peer->nickname[0] || had_client_nick)) {
       const vt_membership *member =
           vt_invites_member(host->invites, event->peer_id);
-      if (member && !member->nickname[0]) {
+      if (member) {
         vt_invites_set_nickname(host->invites, member->id, peer->nickname);
       }
     }
@@ -1340,6 +1341,12 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
     accepted =
         player && vt_session_release(host->session, event->peer_id, &grant);
     if (accepted) {
+      for (size_t i = 0; i < VT_MAX_ENDPOINTS; i++) {
+        if (host->input_leases[i].owner == event->peer_id &&
+            host->input_leases[i].grant.lease == grant.lease) {
+          host->input_leases[i] = (input_lease){0};
+        }
+      }
       host->roster_pending = true;
     }
     break;
