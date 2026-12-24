@@ -304,14 +304,25 @@ static void clear_grant(vt_client_runtime *rt) {
   p->pad_latch = (vt_pad_latch){0};
 }
 
+static bool app_has_video(const vt_client_runtime *rt) {
+  return rt && rt->state.manifest.width && rt->state.manifest.height;
+}
+
+static bool app_has_audio(const vt_client_runtime *rt) {
+  return rt && rt->state.manifest.audio_rate != 0;
+}
+
 static bool subscribe_video(vt_client_runtime *rt) {
+  if (!app_has_video(rt)) {
+    return true;
+  }
   rt->video_stream = qlinq_subscribe(rt->endpoint, video_stream_config(rt));
   return rt->video_stream != NULL;
 }
 
 static bool subscribe_audio_if_needed(vt_client_runtime *rt) {
   if (rt->observe || rt->mute || rt->audio_stream || !rt->endpoint ||
-      !vt_client_wants_app(rt)) {
+      !vt_client_wants_app(rt) || !app_has_audio(rt)) {
     return true;
   }
   if (rt->callbacks.on_audio_prepare &&
@@ -347,7 +358,12 @@ static bool refresh_playback(vt_client_runtime *rt) {
   }
   notify_dirty(rt);
   if (rt->observe) {
-    if (!rt->video_stream && !subscribe_video(rt)) {
+    if (!app_has_video(rt)) {
+      if (rt->video_stream) {
+        qlinq_stream_close(rt->video_stream);
+        rt->video_stream = NULL;
+      }
+    } else if (!rt->video_stream && !subscribe_video(rt)) {
       return false;
     }
     return !rt->callbacks.on_playback_refresh ||
@@ -369,10 +385,20 @@ static bool refresh_playback(vt_client_runtime *rt) {
                                              rt->reconnecting);
   }
   rt->have_video = false;
-  if (!rt->video_stream && !subscribe_video(rt)) {
+  if (!app_has_video(rt)) {
+    if (rt->video_stream) {
+      qlinq_stream_close(rt->video_stream);
+      rt->video_stream = NULL;
+    }
+  } else if (!rt->video_stream && !subscribe_video(rt)) {
     return false;
   }
-  if (!subscribe_audio_if_needed(rt)) {
+  if (!app_has_audio(rt)) {
+    if (rt->audio_stream) {
+      qlinq_stream_close(rt->audio_stream);
+      rt->audio_stream = NULL;
+    }
+  } else if (!subscribe_audio_if_needed(rt)) {
     return false;
   }
   return !rt->callbacks.on_playback_refresh ||

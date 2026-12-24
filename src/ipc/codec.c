@@ -85,9 +85,13 @@ bool vt_ipc_decode_manifest(const uint8_t *bytes, size_t length,
       .camera = (media & 1) != 0,
       .microphone = (media & 2) != 0,
   };
-  if (!decoded.height || !decoded.width ||
-      decoded.width > VT_VIDEO_PIXELS / decoded.height ||
-      !decoded.ticks_per_second || !decoded.audio_rate) {
+  bool has_video = decoded.width != 0 || decoded.height != 0;
+  if (has_video && (!decoded.width || !decoded.height ||
+                    decoded.width > VT_VIDEO_PIXELS / decoded.height)) {
+    return false;
+  }
+  if ((decoded.camera && !has_video) ||
+      (decoded.microphone && !decoded.audio_rate)) {
     return false;
   }
   for (size_t index = 0; index < count; index++) {

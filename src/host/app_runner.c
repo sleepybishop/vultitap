@@ -98,8 +98,9 @@ static void output_video(void *context, uint64_t generation,
 static void output_audio(void *context, uint64_t generation,
                          const vt_audio *block) {
   vt_app_runner *runner = context;
-  if (generation != runner->generation || !block || !block->samples ||
-      !block->frame_count || block->frame_count > VT_AUDIO_FRAMES) {
+  if (generation != runner->generation || !runner->manifest.audio_rate ||
+      !block || !block->samples || !block->frame_count ||
+      block->frame_count > VT_AUDIO_FRAMES) {
     return;
   }
   pthread_mutex_lock(&runner->lock);

@@ -445,12 +445,52 @@ static void check_bad_peers(void) {
   CHECK(rmdir(directory) == 0);
 }
 
+static void check_optional_media_manifests(void) {
+  uint8_t bytes[VT_IPC_CONTROL_MAX];
+  vt_manifest out;
+
+  /* no video, no audio, no tick rate */
+  vt_manifest empty = {0};
+  size_t len = vt_ipc_encode_manifest(bytes, &empty);
+  CHECK(vt_ipc_decode_manifest(bytes, len, &out));
+  CHECK(!out.width && !out.height && !out.ticks_per_second && !out.audio_rate &&
+        !out.endpoint_count);
+
+  /* video only (no audio) */
+  vt_manifest video_only = {
+      .width = 256, .height = 224, .ticks_per_second = 60};
+  len = vt_ipc_encode_manifest(bytes, &video_only);
+  CHECK(vt_ipc_decode_manifest(bytes, len, &out));
+  CHECK(out.width == 256 && out.height == 224 && out.audio_rate == 0);
+
+  /* audio only (no video) */
+  vt_manifest audio_only = {.audio_rate = 48000};
+  len = vt_ipc_encode_manifest(bytes, &audio_only);
+  CHECK(vt_ipc_decode_manifest(bytes, len, &out));
+  CHECK(!out.width && !out.height && out.audio_rate == 48000);
+
+  /* half-specified video dimensions must fail */
+  vt_manifest half = {.width = 256, .height = 0};
+  len = vt_ipc_encode_manifest(bytes, &half);
+  CHECK(!vt_ipc_decode_manifest(bytes, len, &out));
+
+  /* camera without video and microphone without audio must fail */
+  vt_manifest bad_cam = {.camera = true};
+  len = vt_ipc_encode_manifest(bytes, &bad_cam);
+  CHECK(!vt_ipc_decode_manifest(bytes, len, &out));
+
+  vt_manifest bad_mic = {.microphone = true};
+  len = vt_ipc_encode_manifest(bytes, &bad_mic);
+  CHECK(!vt_ipc_decode_manifest(bytes, len, &out));
+}
+
 int main(int argc, char **argv) {
   if (argc == 1) {
     fake_peer(argv[0]);
     return 0;
   }
   check_framing();
+  check_optional_media_manifests();
   const vt_layout layouts[] = {VT_LAYOUT_DUAL_PAD, VT_LAYOUT_KEYBOARD_POINTER};
   for (size_t index = 0; index < 2; index++) {
     check_replay((vt_config){.width = 256,

@@ -135,7 +135,8 @@ static int receive_media(uds_app *app) {
       }
     } else {
       vt_audio audio;
-      if (!vt_ipc_decode_audio(rx, app->samples, &audio)) {
+      if (!app->manifest.audio_rate ||
+          !vt_ipc_decode_audio(rx, app->samples, &audio)) {
         return -1;
       }
       if (app->outputs.audio) {
@@ -337,11 +338,14 @@ static int uds_describe(vt_app *opaque, vt_manifest *manifest) {
     return -1;
   }
   free(app->pixels);
-  app->pixels = malloc((size_t)app->manifest.width * app->manifest.height *
-                       sizeof(*app->pixels));
-  if (!app->pixels) {
-    app->failed = true;
-    return -1;
+  app->pixels = NULL;
+  if (app->manifest.width && app->manifest.height) {
+    app->pixels = malloc((size_t)app->manifest.width * app->manifest.height *
+                         sizeof(*app->pixels));
+    if (!app->pixels) {
+      app->failed = true;
+      return -1;
+    }
   }
   *manifest = app->manifest;
   return 0;

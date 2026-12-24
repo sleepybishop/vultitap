@@ -36,12 +36,82 @@ static int record_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
   return vt_pattern_ops.step(app, now_ns, next_wake_ns);
 }
 
+static vt_outputs headless_outputs;
+
+static int headless_open(const vt_config *config, const vt_outputs *outputs,
+                         vt_app **app) {
+  (void)config;
+  headless_outputs = *outputs;
+  *app = (vt_app *)&headless_outputs;
+  return 0;
+}
+
+static int headless_describe(vt_app *app, vt_manifest *manifest) {
+  (void)app;
+  *manifest = (vt_manifest){0};
+  return 0;
+}
+
+static bool headless_input(vt_app *app, const vt_input *input) {
+  (void)app;
+  (void)input;
+  return false;
+}
+
+static int headless_reset(vt_app *app, uint32_t seat) {
+  (void)app;
+  (void)seat;
+  return 0;
+}
+
+static int headless_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
+  (void)app;
+  (void)now_ns;
+  /* stray video/audio from a media-less app must be ignored by the host */
+  uint16_t pixel = 0x1234;
+  int16_t pcm[2] = {100, -100};
+  vt_video frame = {
+      .pixels = &pixel, .width = 1, .height = 1, .pitch_bytes = 2, .index = 0};
+  vt_audio block = {.samples = pcm, .frame_count = 1, .first_sample = 0};
+  headless_outputs.video(headless_outputs.context, headless_outputs.generation,
+                         &frame);
+  headless_outputs.audio(headless_outputs.context, headless_outputs.generation,
+                         &block);
+  *next_wake_ns = UINT64_MAX;
+  return 0;
+}
+
+static void headless_close(vt_app *app) { (void)app; }
+
+static const vt_app_ops_v1 headless_ops = {
+    .version = VT_APP_VERSION,
+    .open = headless_open,
+    .describe = headless_describe,
+    .input = headless_input,
+    .reset_seat = headless_reset,
+    .step = headless_step,
+    .close = headless_close,
+};
+
 static int bad_describe(vt_app *app, vt_manifest *manifest) {
   if (describe_failure_mode == 1) {
     return -1;
   }
   if (vt_pattern_ops.describe(app, manifest) != 0) {
     return -1;
+  }
+  if (describe_failure_mode == 3) {
+    /* camera without video dimensions must be rejected */
+    manifest->width = 0;
+    manifest->height = 0;
+    manifest->camera = true;
+    return 0;
+  }
+  if (describe_failure_mode == 4) {
+    /* microphone without audio rate must be rejected */
+    manifest->audio_rate = 0;
+    manifest->microphone = true;
+    return 0;
   }
   /* duplicate endpoint id should be rejected by valid_manifest */
   manifest->endpoints[1].endpoint = manifest->endpoints[0].endpoint;
@@ -128,6 +198,7 @@ int main(void) {
       {"failed-describe",
        &broken_describe,
        {.width = 256, .height = 224, .layout = VT_LAYOUT_DUAL_PAD}},
+      {"headless", &headless_ops, {.width = 0, .height = 0}},
   };
   catalog[0].ops = &tracked;
   vt_session *session =
@@ -270,6 +341,23 @@ int main(void) {
 
   CHECK(vt_session_select(session, "keyboard-pointer") == VT_SELECT_OK);
   check_view(session, "keyboard-pointer", 9);
+
+  /* apps without video or audio are valid; stray media output is ignored */
+  CHECK(vt_session_select(session, "headless") == VT_SELECT_OK);
+  check_view(session, "headless", 10);
+  CHECK(vt_session_step(session, 0, &next) == 0 && next == UINT64_MAX);
+  CHECK(!vt_session_take_video(session, &generation));
+  CHECK(!vt_session_take_audio(session, &generation));
+
+  /* camera without video or microphone without audio is still rejected */
+  describe_failure_mode = 3;
+  bad_describe_closed = false;
+  CHECK(vt_session_select(session, "failed-describe") == VT_SELECT_FAILED);
+  CHECK(bad_describe_closed);
+  describe_failure_mode = 4;
+  bad_describe_closed = false;
+  CHECK(vt_session_select(session, "failed-describe") == VT_SELECT_FAILED);
+  CHECK(bad_describe_closed);
 
   vt_session_destroy(session);
   puts("Native session switch passed with held input, stale output and failed "

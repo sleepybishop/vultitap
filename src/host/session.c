@@ -36,12 +36,16 @@ struct vt_session {
 };
 
 static bool valid_dimensions(uint32_t width, uint32_t height) {
+  if (width == 0 && height == 0) {
+    return true;
+  }
   return width != 0 && height != 0 && width <= VT_VIDEO_PIXELS / height;
 }
 
 static bool valid_manifest(const vt_manifest *manifest) {
   if (!valid_dimensions(manifest->width, manifest->height) ||
-      manifest->ticks_per_second == 0 || manifest->audio_rate == 0 ||
+      (manifest->camera && !manifest->width) ||
+      (manifest->microphone && !manifest->audio_rate) ||
       manifest->endpoint_count > VT_MAX_ENDPOINTS) {
     return false;
   }
@@ -66,8 +70,8 @@ static void queue_video(void *context, uint64_t generation,
   vt_session *session = context;
   const vt_manifest *manifest = &session->router.manifest;
   if (!session->entry || generation != session->router.generation || !frame ||
-      !frame->pixels || frame->width != manifest->width ||
-      frame->height != manifest->height ||
+      !frame->pixels || !manifest->width || !manifest->height ||
+      frame->width != manifest->width || frame->height != manifest->height ||
       frame->pitch_bytes != frame->width * sizeof(*frame->pixels) ||
       frame->echo_count > VT_MAX_ENDPOINTS) {
     return;
@@ -82,9 +86,9 @@ static void queue_video(void *context, uint64_t generation,
 static void queue_audio(void *context, uint64_t generation,
                         const vt_audio *block) {
   vt_session *session = context;
-  if (!session->entry || generation != session->router.generation || !block ||
-      !block->samples || block->frame_count == 0 ||
-      block->frame_count > VT_AUDIO_FRAMES) {
+  if (!session->entry || generation != session->router.generation ||
+      !session->router.manifest.audio_rate || !block || !block->samples ||
+      block->frame_count == 0 || block->frame_count > VT_AUDIO_FRAMES) {
     return;
   }
   memcpy(session->samples, block->samples,

@@ -861,11 +861,24 @@ static void draw_main(const vt_host_tui *tui, screen_buf *sb, uint64_t now_ns) {
   draw_header(sb, width, view.app_id != NULL);
 
   if (view.app_id && view.manifest) {
-    sb_printf(sb,
-              " \033[2mNow playing\033[0m     \033[1m%s\033[0m  \033[2m(%ux%u "
-              "· %u Hz)\033[0m\r\n",
-              view.app_id, view.manifest->width, view.manifest->height,
-              view.manifest->ticks_per_second);
+    if (view.manifest->width && view.manifest->height) {
+      sb_printf(
+          sb,
+          " \033[2mNow playing\033[0m     \033[1m%s\033[0m  \033[2m(%ux%u "
+          "· %u Hz)\033[0m\r\n",
+          view.app_id, view.manifest->width, view.manifest->height,
+          view.manifest->ticks_per_second);
+    } else if (view.manifest->ticks_per_second) {
+      sb_printf(sb,
+                " \033[2mNow playing\033[0m     \033[1m%s\033[0m  \033[2m(no "
+                "video · %u Hz)\033[0m\r\n",
+                view.app_id, view.manifest->ticks_per_second);
+    } else {
+      sb_printf(sb,
+                " \033[2mNow playing\033[0m     \033[1m%s\033[0m  \033[2m(no "
+                "video)\033[0m\r\n",
+                view.app_id);
+    }
   } else {
     sb_append(sb, " \033[2mNow playing\033[0m     Idle  \033[2m(press [A] to "
                   "pick an app)\033[0m\r\n");

@@ -11,7 +11,7 @@
 #include <zstd.h>
 
 enum {
-  VERSION = 4,
+  VERSION = 1,
   STATE = 1,
   DECISION = 2,
   INPUT = 4,
@@ -2300,6 +2300,9 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
   job->compact = compact;
   job->predictive = predictive;
   job->fps = vt_session_status(host->session).manifest->ticks_per_second;
+  if (!job->fps) {
+    job->fps = 60;
+  }
   if (host->video_fps && host->video_fps < job->fps) {
     job->fps = host->video_fps;
   }
@@ -2625,7 +2628,8 @@ int vt_net_host_publish(vt_net_host *host) {
     return -1;
   }
   uint64_t generation;
-  bool audio_subscribed = has_subscribers(host->audio);
+  bool audio_subscribed = view.manifest && view.manifest->audio_rate &&
+                          has_subscribers(host->audio);
   bool opus_subscribed = view.manifest && view.manifest->audio_rate >= 8000 &&
                          view.manifest->audio_rate <= 192000 &&
                          has_subscribers(host->opus);
