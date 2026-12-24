@@ -11,8 +11,8 @@ IPC_SOURCES = src/ipc/wire.c src/ipc/codec.c
 IPC_HEADERS = src/ipc/wire.h src/ipc/codec.h
 SESSION_TEST = $(BUILD_DIR)/session-switch
 IPC_TEST = $(BUILD_DIR)/ipc-test
-SESSION_SOURCES = $(PATTERN_SOURCE) src/host/session.c src/host/app_runner.c src/host/catalog.c src/fabric/router.c src/ipc/adapter.c $(IPC_SOURCES)
-SESSION_HEADERS = $(PATTERN_HEADERS) src/host/session.h src/host/app_runner.h src/fabric/router.h src/ipc/adapter.h $(IPC_HEADERS)
+SESSION_SOURCES = $(PATTERN_SOURCE) src/apps/checkpoint.c src/host/session.c src/host/app_runner.c src/host/catalog.c src/fabric/router.c src/ipc/adapter.c $(IPC_SOURCES)
+SESSION_HEADERS = $(PATTERN_HEADERS) src/apps/checkpoint.h src/host/session.h src/host/app_runner.h src/fabric/router.h src/ipc/adapter.h $(IPC_HEADERS)
 
 .PHONY: all check clean
 all: $(HOST) $(PATTERN_HELPER) $(PATTERN_SMOKE) $(SESSION_TEST) $(IPC_TEST)
@@ -75,7 +75,7 @@ check-qlinq: qlinq $(IPC_TEST)
 $(QLINQ_HOST): src/host/main.c $(SNES_SOURCES) $(SNES_HEADERS) $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)
 	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) -DVT_WITH_QLINQ $(SNES_CPPFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
-$(QLINQ_LOOPBACK): t/qlinq_loopback.c $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(IPC_TEST) $(PATTERN_HELPER)
+$(QLINQ_LOOPBACK): t/qlinq_loopback.c src/client/pad_latch.h $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(IPC_TEST) $(PATTERN_HELPER)
 	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 SDL_CFLAGS ?= $(shell pkg-config --cflags sdl3)
@@ -85,7 +85,7 @@ QLINQ_CLIENT = $(BUILD_DIR)/vultitap-client
 .PHONY: client
 client: $(QLINQ_CLIENT)
 
-$(QLINQ_CLIENT): src/client/main.c $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
+$(QLINQ_CLIENT): src/client/main.c src/client/pad_latch.h $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(SDL_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(SDL_LIBS) $(LDLIBS)
 
 .PHONY: check-client check-client-codecs

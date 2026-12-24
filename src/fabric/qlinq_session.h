@@ -3,15 +3,18 @@
 
 #include "fabric/invite.h"
 #include "host/session.h"
+#include "media/codecs.h"
 #include "qlinq.h"
 
 #include <stdio.h>
 
 #define VT_NET_APP_ID_MAX 63
 
+enum { VT_NET_KEY_BYTES = 32 };
+
 #define VT_NET_INPUT_INTERVAL_NS UINT64_C(25000000)
 
-enum { VT_NET_H264_KIND = 0x8002, VT_NET_OPUS_KIND = 0x8003 };
+enum { VT_NET_H264_KIND = 0x8002, VT_NET_OPUS_KIND = 0x8003, VT_NET_ZMBV_KIND = 0x8004 };
 
 enum { VT_NET_VIDEO_PAYLOAD_MAX = 28 + 12 * VT_MAX_ENDPOINTS + 2 * VT_VIDEO_PIXELS };
 
@@ -49,7 +52,7 @@ typedef struct vt_net_host vt_net_host;
 extern const qlinq_stream_config_t vt_net_state_stream, vt_net_request_stream;
 extern const qlinq_stream_config_t vt_net_pad_stream, vt_net_events_stream;
 extern const qlinq_stream_config_t vt_net_video_stream, vt_net_compact_video_stream;
-extern const qlinq_stream_config_t vt_net_audio_stream, vt_net_h264_stream, vt_net_opus_stream;
+extern const qlinq_stream_config_t vt_net_audio_stream, vt_net_h264_stream, vt_net_zmbv_stream, vt_net_opus_stream;
 
 /* QLINQ context and app session are borrowed and must outlive the host */
 vt_net_host *vt_net_host_open(qlinq_context_t *, const qlinq_endpoint_config_t *, vt_session *);
@@ -71,12 +74,14 @@ bool vt_net_host_video_pending(vt_net_host *);
 void vt_net_encode_request(uint8_t [VT_NET_REQUEST_SIZE], const vt_net_request *);
 qlinq_send_result_t vt_net_send_input(qlinq_stream_t *, const vt_grant *, const vt_input *);
 qlinq_send_result_t vt_net_send_refresh(qlinq_stream_t *, const vt_grant *, uint64_t sequence);
+qlinq_send_result_t vt_net_send_desktop_state(qlinq_stream_t *, const vt_grant *, uint64_t sequence,
+                                              const uint8_t keys[VT_NET_KEY_BYTES], uint16_t buttons);
 bool vt_net_decode_decision(const qlinq_record_t *, vt_net_decision *);
 bool vt_net_decode_catalog(const qlinq_record_t *, vt_net_catalog *);
 bool vt_net_advertises_compact_video(const qlinq_record_t *);
-bool vt_net_advertises_codecs(const qlinq_record_t *);
+vt_video_codec vt_net_advertised_codec(const qlinq_record_t *);
 qlinq_send_result_t vt_net_request_keyframe(qlinq_stream_t *, uint64_t sequence, uint64_t generation);
-bool vt_net_h264_payload(const vt_net_state *, const uint8_t *, size_t, vt_video *,
+bool vt_net_predictive_payload(const vt_net_state *, const uint8_t *, size_t, vt_video *,
                          const uint8_t **, size_t *, bool *);
 bool vt_net_decode_state(const qlinq_record_t *, vt_net_state *);
 /* participant displays media only after it has the matching app snapshot */

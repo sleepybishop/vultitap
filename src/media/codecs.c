@@ -1,9 +1,12 @@
 #include "media/codecs.h"
 
-bool vt_h264_dimensions_supported(uint32_t width, uint32_t height)
+bool vt_predictive_dimensions_supported(vt_video_codec mode, uint32_t width, uint32_t height)
 {
-    return width >= 16 && height >= 16 && width <= 4096 && height <= 4096 &&
-           width <= VT_VIDEO_PIXELS / height && !(width % 2 || height % 2);
+    /* leave room in the media record for a worst-case deflated BGR0 frame */
+    unsigned max_pixels = mode == VT_VIDEO_ZMBV ? VT_VIDEO_PIXELS / 3 : VT_VIDEO_PIXELS;
+    return mode != VT_VIDEO_RAW && width >= 16 && height >= 16 &&
+           width <= 4096 && height <= 4096 && width <= max_pixels / height &&
+           !(width % 2 || height % 2);
 }
 
 #ifdef VT_WITH_CODECS
@@ -17,42 +20,52 @@ bool vt_h264_dimensions_supported(uint32_t width, uint32_t height)
 #include <stdlib.h>
 #include <string.h>
 
-struct vt_h264 {
+struct vt_predictive {
     AVCodecContext *context;
     AVFrame *frame;
     AVPacket *packet;
     struct SwsContext *scale;
     int64_t pts;
+    vt_video_codec mode;
 };
 
-static const AVCodec *h264_decoder(void)
+static const AVCodec *video_decoder(vt_video_codec mode)
 {
+    if (mode == VT_VIDEO_ZMBV) {
+        return avcodec_find_decoder(AV_CODEC_ID_ZMBV);
+    }
     const AVCodec *native = avcodec_find_decoder_by_name("h264");
-    return native ? native : avcodec_find_decoder_by_name("libopenh264");
+    return native || mode == VT_VIDEO_H264_444 ? native : avcodec_find_decoder_by_name("libopenh264");
 }
 
-static const AVCodec *h264_encoder(void)
+static const AVCodec *video_encoder(vt_video_codec mode)
 {
+    if (mode == VT_VIDEO_ZMBV) {
+        return avcodec_find_encoder(AV_CODEC_ID_ZMBV);
+    }
+    if (mode == VT_VIDEO_H264_444) {
+        return avcodec_find_encoder_by_name("libx264");
+    }
     const AVCodec *openh264 = avcodec_find_encoder_by_name("libopenh264");
     return openh264 ? openh264 : avcodec_find_encoder_by_name("libx264");
 }
 
-bool vt_h264_available(void)
+bool vt_predictive_available(vt_video_codec mode)
 {
-    return h264_encoder() && h264_decoder();
+    return video_encoder(mode) && video_decoder(mode);
 }
 
-bool vt_h264_can_decode(void)
+bool vt_predictive_can_decode(vt_video_codec mode)
 {
-    return h264_decoder() != NULL;
+    return video_decoder(mode) != NULL;
 }
 
-void vt_h264_close(vt_h264 **slot)
+void vt_predictive_close(vt_predictive **slot)
 {
     if (!slot) {
         return;
     }
-    vt_h264 *codec = *slot;
+    vt_predictive *codec = *slot;
     if (codec) {
         sws_freeContext(codec->scale);
         av_packet_free(&codec->packet);
@@ -63,16 +76,17 @@ void vt_h264_close(vt_h264 **slot)
     }
 }
 
-static vt_h264 *open_h264(const AVCodec *implementation, unsigned width, unsigned height,
-                          unsigned fps)
+static vt_predictive *open_video_codec(const AVCodec *implementation, vt_video_codec mode,
+                                       unsigned width, unsigned height, unsigned fps, unsigned bitrate_kbps)
 {
     if (!implementation || !width || !height || width > VT_VIDEO_PIXELS / height) {
         return NULL;
     }
-    vt_h264 *codec = calloc(1, sizeof(*codec));
+    vt_predictive *codec = calloc(1, sizeof(*codec));
     if (!codec) {
         return NULL;
     }
+    codec->mode = mode;
     codec->context = avcodec_alloc_context3(implementation);
     codec->frame = av_frame_alloc();
     codec->packet = av_packet_alloc();
@@ -84,20 +98,25 @@ static vt_h264 *open_h264(const AVCodec *implementation, unsigned width, unsigne
     ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
     ctx->max_pixels = VT_VIDEO_PIXELS;
     if (fps) {
+        bool zmbv = mode == VT_VIDEO_ZMBV;
+        bool yuv444 = mode == VT_VIDEO_H264_444;
         ctx->width = (int)width;
         ctx->height = (int)height;
-        ctx->pix_fmt = AV_PIX_FMT_YUV420P;
+        ctx->pix_fmt = zmbv ? AV_PIX_FMT_BGR0 : yuv444 ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_YUV420P;
         ctx->time_base = (AVRational){1, (int)fps};
         ctx->framerate = (AVRational){(int)fps, 1};
-        ctx->bit_rate = 500000;
-        ctx->rc_max_rate = 600000;
+        ctx->bit_rate = bitrate_kbps * INT64_C(1000);
+        ctx->rc_max_rate = yuv444 ? ctx->bit_rate : ctx->bit_rate * 6 / 5;
         ctx->gop_size = (int)((fps + 3) / 4);
         ctx->max_b_frames = 0;
-        if (strcmp(implementation->name, "libx264") == 0) {
-            ctx->rc_buffer_size = 100000;
+        if (zmbv) {
+            ctx->me_range = 1;
+            ctx->compression_level = 3;
+        } else if (strcmp(implementation->name, "libx264") == 0) {
+            ctx->rc_buffer_size = (int)(ctx->bit_rate / 5);
             if (av_opt_set(ctx->priv_data, "preset", "ultrafast", 0) < 0 ||
                 av_opt_set(ctx->priv_data, "tune", "zerolatency", 0) < 0 ||
-                av_opt_set(ctx->priv_data, "profile", "baseline", 0) < 0 ||
+                av_opt_set(ctx->priv_data, "profile", yuv444 ? "high444" : "baseline", 0) < 0 ||
                 av_opt_set(ctx->priv_data, "x264-params", "repeat-headers=1:scenecut=0", 0) < 0 ||
                 av_opt_set_int(ctx->priv_data, "forced-idr", 1, 0) < 0) {
                 goto fail;
@@ -111,47 +130,69 @@ static vt_h264 *open_h264(const AVCodec *implementation, unsigned width, unsigne
         codec->frame->format = ctx->pix_fmt;
         codec->frame->width = ctx->width;
         codec->frame->height = ctx->height;
-        codec->scale = sws_getContext(ctx->width, ctx->height, AV_PIX_FMT_RGB565,
-                                      ctx->width, ctx->height, ctx->pix_fmt, SWS_BILINEAR,
-                                      NULL, NULL, NULL);
-        if (!codec->scale || av_frame_get_buffer(codec->frame, 0) < 0) {
+        if (!zmbv) {
+            codec->scale = sws_getContext(ctx->width, ctx->height, AV_PIX_FMT_RGB565,
+                                          ctx->width, ctx->height, ctx->pix_fmt, SWS_BILINEAR,
+                                          NULL, NULL, NULL);
+        }
+        if ((!zmbv && !codec->scale) || av_frame_get_buffer(codec->frame, 0) < 0) {
             goto fail;
         }
     } else {
+        if (mode == VT_VIDEO_ZMBV) {
+            ctx->width = (int)width;
+            ctx->height = (int)height;
+        }
         ctx->err_recognition = AV_EF_EXPLODE;
     }
     if (avcodec_open2(ctx, implementation, NULL) == 0) {
         return codec;
     }
 fail:
-    vt_h264_close(&codec);
+    vt_predictive_close(&codec);
     return NULL;
 }
 
-size_t vt_h264_encode(vt_h264 **slot, const vt_video *frame, unsigned fps, bool force_key,
-                      uint8_t *bytes, size_t capacity, bool *key)
+size_t vt_predictive_encode(vt_predictive **slot, vt_video_codec mode, const vt_video *frame,
+                            unsigned fps, unsigned bitrate_kbps, bool force_key,
+                            uint8_t *bytes, size_t capacity, bool *key)
 {
     if (!slot || !frame || !frame->pixels || !bytes || !key || !fps || fps > (unsigned)INT_MAX - 3 ||
-        !vt_h264_dimensions_supported(frame->width, frame->height)) {
+        !vt_predictive_dimensions_supported(mode, frame->width, frame->height) ||
+        (mode != VT_VIDEO_ZMBV && (!bitrate_kbps || bitrate_kbps > 50000))) {
         return 0;
     }
     if (*slot && ((*slot)->context->width != (int)frame->width ||
                   (*slot)->context->height != (int)frame->height ||
-                  (*slot)->context->framerate.num != (int)fps)) {
-        vt_h264_close(slot);
+                  (*slot)->context->framerate.num != (int)fps ||
+                  (*slot)->mode != mode ||
+                  (mode == VT_VIDEO_ZMBV ? force_key :
+                   (*slot)->context->bit_rate != bitrate_kbps * INT64_C(1000)))) {
+        vt_predictive_close(slot);
     }
     if (!*slot) {
-        *slot = open_h264(h264_encoder(), frame->width, frame->height, fps);
+        *slot = open_video_codec(video_encoder(mode), mode, frame->width, frame->height, fps, bitrate_kbps);
     }
-    vt_h264 *codec = *slot;
+    vt_predictive *codec = *slot;
     if (!codec || av_frame_make_writable(codec->frame) < 0) {
         return 0;
     }
     const uint8_t *source[4] = {(const uint8_t *)frame->pixels};
     int stride[4] = {(int)frame->pitch_bytes};
     AVFrame *picture = codec->frame;
-    if (sws_scale(codec->scale, source, stride, 0, (int)frame->height,
-                  picture->data, picture->linesize) != (int)frame->height) {
+    if (mode == VT_VIDEO_ZMBV) {
+        for (uint32_t y = 0; y < frame->height; y++) {
+            const uint16_t *row = frame->pixels + y * (frame->pitch_bytes / 2);
+            uint8_t *out = picture->data[0] + (ptrdiff_t)y * picture->linesize[0];
+            for (uint32_t x = 0; x < frame->width; x++, out += 4) {
+                out[0] = (uint8_t)((row[x] & 31u) << 3);
+                out[1] = (uint8_t)(((row[x] >> 5) & 63u) << 2);
+                out[2] = (uint8_t)((row[x] >> 11) << 3);
+                out[3] = 0;
+            }
+        }
+    } else if (sws_scale(codec->scale, source, stride, 0, (int)frame->height,
+                         picture->data, picture->linesize) != (int)frame->height) {
         return 0;
     }
     picture->pts = codec->pts++;
@@ -171,16 +212,21 @@ size_t vt_h264_encode(vt_h264 **slot, const vt_video *frame, unsigned fps, bool 
     return size;
 }
 
-bool vt_h264_decode(vt_h264 **slot, uint32_t width, uint32_t height,
-                    const uint8_t *bytes, size_t size, uint16_t *pixels)
+bool vt_predictive_decode(vt_predictive **slot, vt_video_codec mode, uint32_t width, uint32_t height,
+                          const uint8_t *bytes, size_t size, uint16_t *pixels)
 {
     if (!slot || !bytes || !pixels || !size || size > INT_MAX) {
         return false;
     }
-    if (!*slot) {
-        *slot = open_h264(h264_decoder(), width, height, 0);
+    if (*slot && ((*slot)->mode != mode ||
+                  (mode == VT_VIDEO_ZMBV && ((*slot)->context->width != (int)width ||
+                                             (*slot)->context->height != (int)height)))) {
+        vt_predictive_close(slot);
     }
-    vt_h264 *codec = *slot;
+    if (!*slot) {
+        *slot = open_video_codec(video_decoder(mode), mode, width, height, 0, 0);
+    }
+    vt_predictive *codec = *slot;
     if (!codec || av_new_packet(codec->packet, (int)size) < 0) {
         return false;
     }
@@ -192,6 +238,20 @@ bool vt_h264_decode(vt_h264 **slot, uint32_t width, uint32_t height,
         picture->width != (int)width || picture->height != (int)height ||
         (picture->flags & AV_FRAME_FLAG_CORRUPT)) {
         return false;
+    }
+    if (mode == VT_VIDEO_ZMBV) {
+        if (picture->format != AV_PIX_FMT_BGR0) {
+            return false;
+        }
+        for (uint32_t y = 0; y < height; y++) {
+            const uint8_t *row = picture->data[0] + (ptrdiff_t)y * picture->linesize[0];
+            for (uint32_t x = 0; x < width; x++, row += 4) {
+                pixels[y * width + x] = (uint16_t)(((unsigned)(row[2] >> 3) << 11) |
+                                                   ((unsigned)(row[1] >> 2) << 5) |
+                                                   (unsigned)(row[0] >> 3));
+            }
+        }
+        return true;
     }
     codec->scale = sws_getCachedContext(codec->scale, picture->width, picture->height,
         picture->format, picture->width, picture->height, AV_PIX_FMT_RGB565,
@@ -318,27 +378,33 @@ bool vt_opus_decode(vt_opus **slot, const uint8_t *bytes, size_t length, int16_t
            VT_OPUS_SAMPLES;
 }
 #else
-bool vt_h264_available(void)
+bool vt_predictive_available(vt_video_codec mode)
 {
+    (void)mode;
     return false;
 }
 
-bool vt_h264_can_decode(void)
+bool vt_predictive_can_decode(vt_video_codec mode)
 {
+    (void)mode;
     return false;
 }
 
-void vt_h264_close(vt_h264 **codec)
+void vt_predictive_close(vt_predictive **codec)
 {
     (void)codec;
 }
 
-size_t vt_h264_encode(vt_h264 **codec, const vt_video *frame, unsigned fps, bool force_key,
+size_t vt_predictive_encode(vt_predictive **codec, vt_video_codec mode, const vt_video *frame,
+                            unsigned fps,
+                      unsigned bitrate_kbps, bool force_key,
                       uint8_t *bytes, size_t capacity, bool *key)
 {
     (void)codec;
     (void)frame;
     (void)fps;
+    (void)mode;
+    (void)bitrate_kbps;
     (void)force_key;
     (void)bytes;
     (void)capacity;
@@ -346,10 +412,11 @@ size_t vt_h264_encode(vt_h264 **codec, const vt_video *frame, unsigned fps, bool
     return 0;
 }
 
-bool vt_h264_decode(vt_h264 **codec, uint32_t width, uint32_t height, const uint8_t *bytes,
+bool vt_predictive_decode(vt_predictive **codec, vt_video_codec mode, uint32_t width, uint32_t height, const uint8_t *bytes,
                     size_t size, uint16_t *pixels)
 {
     (void)codec;
+    (void)mode;
     (void)width;
     (void)height;
     (void)bytes;

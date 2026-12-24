@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "client/pad_latch.h"
 #include "fabric/qlinq_session.h"
 #include "ipc/adapter.h"
 #include "ipc/wire.h"
@@ -308,6 +309,52 @@ static void wait_media(loopback *test, uint64_t echo, uint16_t pixel)
     wait_media_clients(test, 2, echo, pixel);
 }
 
+static void check_lost_tap(loopback *test, vt_grant grant)
+{
+    client *player = &test->clients[0], *viewer = &test->clients[1];
+    const uint16_t right = 1u << 9;
+    vt_pad_latch latch = {.pressed = right};
+    uint64_t now = vt_ipc_now();
+    vt_input input = {.seat = 1, .endpoint = 1, .device = VT_DEVICE_GAMEPAD,
+                      .sequence = 1, .state.pad_buttons = vt_pad_latch_mask(&latch, 0, now)};
+    CHECK(input.state.pad_buttons == right);
+    test->drop_player = true;
+    send_pad(test, player, grant, input);
+    vt_pad_latch_sent(&latch, right, now, true);
+    uint64_t next = now + 2 * VT_NET_INPUT_INTERVAL_NS;
+    do {
+        CHECK(vt_session_step(test->session, test->next_tick, &test->next_tick) == 0);
+        pump(test);
+        CHECK(viewer->echo != input.sequence);
+    } while (vt_ipc_now() < next);
+
+    test->drop_player = false;
+    now = vt_ipc_now();
+    input.sequence++;
+    input.state.pad_buttons = vt_pad_latch_mask(&latch, 0, now);
+    CHECK(input.state.pad_buttons == right);
+    send_pad(test, player, grant, input);
+    vt_pad_latch_sent(&latch, 0, now, true);
+    uint64_t deadline = now + UINT64_C(1000000000);
+    while (viewer->echo != input.sequence) {
+        CHECK(vt_ipc_now() < deadline);
+        CHECK(vt_session_step(test->session, test->next_tick, &test->next_tick) == 0);
+        pump(test);
+    }
+    CHECK(viewer->right_pixel == 0x07e0);
+    input.sequence++;
+    input.state.pad_buttons = vt_pad_latch_mask(&latch, 0, now + VT_NET_INPUT_INTERVAL_NS);
+    CHECK(!input.state.pad_buttons);
+    send_pad(test, player, grant, input);
+    while (viewer->echo != input.sequence) {
+        CHECK(vt_ipc_now() < deadline);
+        CHECK(vt_session_step(test->session, test->next_tick, &test->next_tick) == 0);
+        pump(test);
+    }
+    CHECK(viewer->right_pixel == 0);
+    puts("A short tap survived loss of its first pressed datagram.");
+}
+
 static void check_player_outage(loopback *test)
 {
     client *first = &test->clients[0], *second = &test->clients[1];
@@ -319,9 +366,10 @@ static void check_player_outage(loopback *test)
     vt_net_decision second_grant = request(test, second, claim);
     CHECK(first_grant.accepted && second_grant.accepted);
     wait_seats(test, generation, 0, 3);
+    check_lost_tap(test, first_grant.grant);
 
     vt_input right = {.seat = 1, .endpoint = 1, .device = VT_DEVICE_GAMEPAD,
-                      .sequence = 1, .state.pad_buttons = 1u << 9};
+                      .sequence = 4, .state.pad_buttons = 1u << 9};
     vt_input second_pad = {.seat = 2, .endpoint = 2, .device = VT_DEVICE_GAMEPAD,
                            .sequence = 1, .state.pad_buttons = 1};
     send_pad(test, first, first_grant.grant, right);
@@ -369,6 +417,47 @@ static void check_player_outage(loopback *test)
     CHECK(released_at && released_at - blocked_at >= UINT64_C(1900000000));
     CHECK(last_echo > 20 && test->host_disconnects == disconnects);
     puts("Player 1 outage neutralized and released its seat while Player 2 kept playing.");
+}
+
+static void check_desktop_recovery(loopback *test, client *player, vt_grant grant)
+{
+    uint8_t keys[VT_NET_KEY_BYTES] = {1u << 4};
+    CHECK(vt_net_send_desktop_state(player->events, &grant, 14, keys, 1) == QLINQ_SEND_SENT);
+    CHECK(vt_net_send_refresh(player->pad, &grant, 15) == QLINQ_SEND_SENT);
+    uint64_t deadline = vt_ipc_now() + UINT64_C(40000000);
+    while (vt_ipc_now() < deadline) {
+        pump(test);
+    }
+    test->drop_player = true;
+    deadline = vt_ipc_now() + UINT64_C(210000000);
+    while (vt_ipc_now() < deadline) {
+        pump(test);
+    }
+    test->drop_player = false;
+    wait_media_clients(test, 1, 0, player->pixel);
+    CHECK(player->pointer_echo == 0 && player->state.leases[0] == grant.lease);
+
+    CHECK(vt_net_send_refresh(player->pad, &grant, 21) == QLINQ_SEND_SENT);
+    deadline = vt_ipc_now() + UINT64_C(20000000);
+    while (vt_ipc_now() < deadline) {
+        pump(test);
+    }
+    vt_input stale = {.seat = 1, .endpoint = 1, .device = VT_DEVICE_KEYBOARD,
+                      .sequence = 19, .state.key = {5, true}};
+    CHECK(vt_net_send_input(player->events, &grant, &stale) == QLINQ_SEND_SENT);
+    CHECK(vt_net_send_desktop_state(player->events, &grant, 20, keys, 1) == QLINQ_SEND_SENT);
+    wait_media_clients(test, 1, 0, player->pixel);
+    CHECK(player->pointer_echo == 0);
+
+    CHECK(vt_net_send_desktop_state(player->events, &grant, 22, keys, 1) == QLINQ_SEND_SENT);
+    deadline = vt_ipc_now() + UINT64_C(1000000000);
+    while (player->echo != 22 || player->pointer_echo != 22) {
+        CHECK(vt_ipc_now() < deadline);
+        CHECK(vt_session_step(test->session, test->next_tick, &test->next_tick) == 0);
+        pump(test);
+    }
+    CHECK(player->state.leases[0] == grant.lease);
+    puts("Desktop held controls recovered on the same seat after neutralization.");
 }
 
 static void open_client(loopback *test, client *viewer, uint64_t id,
@@ -549,6 +638,8 @@ int main(int argc, char **argv)
         CHECK(vt_session_step(test.session, test.next_tick, &test.next_tick) == 0);
         pump(&test);
     }
+
+    check_desktop_recovery(&test, player, granted.grant);
 
     CHECK(vt_session_select(test.session, "dual-pad") == VT_SELECT_OK);
     open_client(&test, spectator, 2, &config);

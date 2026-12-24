@@ -5,17 +5,20 @@
 
 enum { VT_OPUS_RATE = 48000, VT_OPUS_SAMPLES = 480, VT_OPUS_PACKET_MAX = 1275 };
 
-typedef struct vt_h264 vt_h264;
+typedef struct vt_predictive vt_predictive;
 typedef struct vt_opus vt_opus;
 
-bool vt_h264_available(void);
-bool vt_h264_can_decode(void);
-bool vt_h264_dimensions_supported(uint32_t width, uint32_t height);
-void vt_h264_close(vt_h264 **codec);
-size_t vt_h264_encode(vt_h264 **codec, const vt_video *frame, unsigned fps, bool force_key,
-                      uint8_t *bytes, size_t capacity, bool *key);
-bool vt_h264_decode(vt_h264 **codec, uint32_t width, uint32_t height,
-                    const uint8_t *bytes, size_t size, uint16_t *pixels);
+typedef enum { VT_VIDEO_RAW, VT_VIDEO_H264, VT_VIDEO_H264_444, VT_VIDEO_ZMBV } vt_video_codec;
+
+bool vt_predictive_available(vt_video_codec mode);
+bool vt_predictive_can_decode(vt_video_codec mode);
+bool vt_predictive_dimensions_supported(vt_video_codec mode, uint32_t width, uint32_t height);
+void vt_predictive_close(vt_predictive **codec);
+size_t vt_predictive_encode(vt_predictive **codec, vt_video_codec mode, const vt_video *frame,
+                            unsigned fps, unsigned bitrate_kbps, bool force_key,
+                            uint8_t *bytes, size_t capacity, bool *key);
+bool vt_predictive_decode(vt_predictive **codec, vt_video_codec mode, uint32_t width, uint32_t height,
+                          const uint8_t *bytes, size_t size, uint16_t *pixels);
 
 typedef bool (*vt_opus_packet)(void *context, uint64_t first_sample,
                                const uint8_t *bytes, size_t length);

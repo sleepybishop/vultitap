@@ -16,10 +16,12 @@ typedef enum {
     VT_SELECT_UNKNOWN,
     VT_SELECT_INVALID,
     VT_SELECT_FAILED,
+    VT_SELECT_BUSY,
 } vt_select_result;
 
 typedef enum {
     VT_CHECKPOINT_OK,
+    VT_CHECKPOINT_PENDING,
     VT_CHECKPOINT_UNAVAILABLE,
     VT_CHECKPOINT_FAILED,
 } vt_checkpoint_result;
@@ -45,12 +47,17 @@ bool vt_session_audio_pending(const vt_session *);
 vt_session_view vt_session_status(const vt_session *);
 const vt_catalog_entry *vt_session_catalog(const vt_session *, size_t *count);
 vt_select_result vt_session_select(vt_session *, const char *id);
+/* with an app worker, completion is delivered via its wake fd */
 vt_checkpoint_result vt_session_checkpoint(vt_session *, const char *path, bool load);
+bool vt_session_checkpoint_take(vt_session *, vt_checkpoint_result *);
+uint64_t vt_session_checkpoint_floor(const vt_session *);
 int vt_session_step(vt_session *, uint64_t now_ns, uint64_t *next_wake_ns);
 
 bool vt_session_claim(vt_session *, uint64_t owner, uint32_t seat, vt_grant *);
 bool vt_session_neutralize(vt_session *, uint64_t owner, const vt_grant *);
 bool vt_session_release(vt_session *, uint64_t owner, const vt_grant *);
+/* apply multiple changes to one endpoint at one input sequence */
+bool vt_session_inputs(vt_session *, uint64_t owner, const vt_grant *, const vt_input *, size_t count);
 bool vt_session_input(vt_session *, uint64_t owner, const vt_grant *, const vt_input *);
 
 /* claim is the participant opt-in; media data is borrowed for the call */

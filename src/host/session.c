@@ -1,9 +1,16 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "host/session.h"
+#include "apps/checkpoint.h"
 #include "host/app_runner.h"
 #include "ipc/wire.h"
 
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 
 struct vt_session {
     const vt_catalog_entry *catalog;
@@ -12,6 +19,11 @@ struct vt_session {
     vt_app *app;
     vt_app_runner *runner;
     int app_wake_fd;
+    pthread_t checkpoint_thread;
+    char *checkpoint_path;
+    uint64_t checkpoint_floor_ns;
+    bool checkpoint_load, checkpoint_ok;
+    atomic_bool checkpoint_done;
     vt_router router;
     uint64_t revision;
 
@@ -116,7 +128,9 @@ static void retire_app(vt_session *session, uint64_t generation)
 static void fail_app(vt_session *session)
 {
     uint64_t generation = session->router.generation;
-    retire_app(session, generation + (generation < UINT64_MAX));
+    if (!session->checkpoint_path) {
+        retire_app(session, generation + (generation < UINT64_MAX));
+    }
 }
 
 vt_session *vt_session_create(const vt_catalog_entry *catalog, size_t count)
@@ -126,6 +140,7 @@ vt_session *vt_session_create(const vt_catalog_entry *catalog, size_t count)
         session->catalog = catalog;
         session->catalog_count = count;
         session->app_wake_fd = -1;
+        atomic_init(&session->checkpoint_done, false);
     }
     return session;
 }
@@ -134,6 +149,10 @@ void vt_session_destroy(vt_session *session)
 {
     if (!session) {
         return;
+    }
+    if (session->checkpoint_path) {
+        pthread_join(session->checkpoint_thread, NULL);
+        free(session->checkpoint_path);
     }
     retire_app(session, session->router.generation);
     free(session);
@@ -202,6 +221,9 @@ vt_select_result vt_session_select(vt_session *session, const char *id)
         return VT_SELECT_UNKNOWN;
     }
 
+    if (session->checkpoint_path) {
+        return VT_SELECT_BUSY;
+    }
     const vt_app_ops_v1 *ops = entry->ops;
     if (!ops || ops->version != VT_APP_VERSION || !ops->open || !ops->describe ||
         !ops->input || !ops->reset_seat || !ops->step || !ops->close ||
@@ -239,26 +261,103 @@ vt_select_result vt_session_select(vt_session *session, const char *id)
     return VT_SELECT_OK;
 }
 
-vt_checkpoint_result vt_session_checkpoint(vt_session *session, const char *path, bool load)
+static bool checkpoint(vt_session *session, const char *path, bool load)
 {
-    if (!session->entry) {
-        return VT_CHECKPOINT_UNAVAILABLE;
+    size_t length = 0;
+    void *data = load ? vt_state_read(path, VT_STATE_MAX_BYTES, &length) : NULL;
+    if (load && !data) {
+        return false;
     }
     const vt_app_ops_v1 *ops = session->entry->ops;
-    bool (*checkpoint)(vt_app *, const char *) = load ? ops->load_state : ops->save_state;
-    if (!checkpoint) {
-        return VT_CHECKPOINT_UNAVAILABLE;
+    bool ok;
+    if (session->runner) {
+        ok = vt_app_runner_checkpoint(session->runner, &data, &length, load,
+                                      &session->checkpoint_floor_ns);
+    } else if (load) {
+        ok = ops->restore(session->app, data, length);
+        if (ok) {
+            session->checkpoint_floor_ns = vt_ipc_now();
+        }
+    } else {
+        data = ops->snapshot(session->app, &length);
+        ok = data != NULL;
     }
-    if (!path || !*path) {
-        return VT_CHECKPOINT_FAILED;
+    if (ok && !load) {
+        ok = vt_state_write(path, data, length);
     }
-    bool ok = session->runner ? vt_app_runner_checkpoint(session->runner, path, load)
-                              : checkpoint(session->app, path);
+    free(data);
+    return ok;
+}
+
+static void *run_checkpoint(void *opaque)
+{
+    vt_session *session = opaque;
+    session->checkpoint_ok = checkpoint(session, session->checkpoint_path, session->checkpoint_load);
+    atomic_store_explicit(&session->checkpoint_done, true, memory_order_release);
+    int result;
+    do {
+        result = eventfd_write(session->app_wake_fd, 1);
+    } while (result < 0 && errno == EINTR);
+    return NULL;
+}
+
+static vt_checkpoint_result checkpoint_result(vt_session *session, bool load, bool ok)
+{
     if (ok && load) {
         session->video_pending = false;
         session->audio_pending = false;
     }
     return ok ? VT_CHECKPOINT_OK : VT_CHECKPOINT_FAILED;
+}
+
+vt_checkpoint_result vt_session_checkpoint(vt_session *session, const char *path, bool load)
+{
+    if (session->checkpoint_path) {
+        return VT_CHECKPOINT_FAILED;
+    }
+    if (!session->entry) {
+        return VT_CHECKPOINT_UNAVAILABLE;
+    }
+    const vt_app_ops_v1 *ops = session->entry->ops;
+    if (load ? !ops->restore : !ops->snapshot) {
+        return VT_CHECKPOINT_UNAVAILABLE;
+    }
+    if (!path || !*path) {
+        return VT_CHECKPOINT_FAILED;
+    }
+    if (!session->runner) {
+        return checkpoint_result(session, load, checkpoint(session, path, load));
+    }
+    session->checkpoint_path = strdup(path);
+    if (!session->checkpoint_path) {
+        return VT_CHECKPOINT_FAILED;
+    }
+    session->checkpoint_load = load;
+    atomic_store_explicit(&session->checkpoint_done, false, memory_order_relaxed);
+    if (pthread_create(&session->checkpoint_thread, NULL, run_checkpoint, session) != 0) {
+        free(session->checkpoint_path);
+        session->checkpoint_path = NULL;
+        return VT_CHECKPOINT_FAILED;
+    }
+    return VT_CHECKPOINT_PENDING;
+}
+
+bool vt_session_checkpoint_take(vt_session *session, vt_checkpoint_result *result)
+{
+    if (!session->checkpoint_path ||
+        !atomic_load_explicit(&session->checkpoint_done, memory_order_acquire)) {
+        return false;
+    }
+    pthread_join(session->checkpoint_thread, NULL);
+    free(session->checkpoint_path);
+    session->checkpoint_path = NULL;
+    *result = checkpoint_result(session, session->checkpoint_load, session->checkpoint_ok);
+    return true;
+}
+
+uint64_t vt_session_checkpoint_floor(const vt_session *session)
+{
+    return session->checkpoint_floor_ns;
 }
 
 int vt_session_step(vt_session *session, uint64_t now_ns, uint64_t *next_wake_ns)
@@ -269,7 +368,7 @@ int vt_session_step(vt_session *session, uint64_t now_ns, uint64_t *next_wake_ns
     }
     bool ok = session->runner ? !vt_app_runner_failed(session->runner)
                              : session->entry->ops->step(session->app, now_ns, next_wake_ns) == 0;
-    if (ok) {
+    if (ok || session->checkpoint_path) {
         return 0;
     }
     fail_app(session);
@@ -311,20 +410,37 @@ bool vt_session_release(vt_session *session, uint64_t owner, const vt_grant *gra
     return reset_input(session, grant);
 }
 
-bool vt_session_input(vt_session *session, uint64_t owner, const vt_grant *grant,
-                      const vt_input *input)
+bool vt_session_inputs(vt_session *session, uint64_t owner, const vt_grant *grant,
+                       const vt_input *inputs, size_t count)
 {
-    if (!vt_router_input(&session->router, owner, grant, input)) {
+    if (!count) {
+        return false;
+    }
+    for (size_t i = 1; i < count; i++) {
+        if (inputs[i].seat != inputs[0].seat || inputs[i].endpoint != inputs[0].endpoint ||
+            inputs[i].device != inputs[0].device || inputs[i].sequence != inputs[0].sequence) {
+            return false;
+        }
+    }
+    if (!vt_router_input(&session->router, owner, grant, inputs)) {
         return false;
     }
     if (session->runner) {
-        return vt_app_runner_input(session->runner, input);
+        return vt_app_runner_inputs(session->runner, inputs, count);
     }
-    if (!session->entry->ops->input(session->app, input)) {
-        fail_app(session);
-        return false;
+    for (size_t i = 0; i < count; i++) {
+        if (!session->entry->ops->input(session->app, &inputs[i])) {
+            fail_app(session);
+            return false;
+        }
     }
     return true;
+}
+
+bool vt_session_input(vt_session *session, uint64_t owner, const vt_grant *grant,
+                      const vt_input *input)
+{
+    return vt_session_inputs(session, owner, grant, input, 1);
 }
 
 static bool bind_media(vt_session *session, vt_media_endpoint endpoint, uint64_t lease)

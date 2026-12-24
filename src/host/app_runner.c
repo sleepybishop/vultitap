@@ -10,7 +10,7 @@
 #include <sys/eventfd.h>
 #include <time.h>
 
-enum { INPUT_SLOTS = 128, AUDIO_SLOTS = 4 };
+enum { INPUT_SLOTS = 512, AUDIO_SLOTS = 4 };
 
 typedef struct {
     vt_video frame;
@@ -26,10 +26,15 @@ typedef struct {
     uint64_t lease;
     vt_media_endpoint endpoint;
     const vt_media_input *input;
-    const char *state_path;
-    bool load;
     bool ok;
 } app_call;
+
+typedef struct {
+    void *data;
+    size_t length;
+    uint64_t restored_ns;
+    bool load, ok;
+} app_checkpoint;
 
 struct vt_app_runner {
     const vt_catalog_entry *entry;
@@ -52,6 +57,7 @@ struct vt_app_runner {
     uint32_t resets[VT_MAX_ENDPOINTS];
     size_t reset_count;
     app_call *control;
+    app_checkpoint *checkpoint;
     vt_app_thread_stats stats;
 };
 
@@ -155,19 +161,6 @@ static void close_app(vt_app_runner *runner)
 static bool run_control(vt_app_runner *runner, const app_call *call)
 {
     const vt_app_ops_v1 *ops = runner->entry->ops;
-    if (call->state_path) {
-        if (!call->load) {
-            return ops->save_state(runner->app, call->state_path);
-        }
-        if (!ops->load_state(runner->app, call->state_path)) {
-            return false;
-        }
-        pthread_mutex_lock(&runner->lock);
-        runner->video_ready = false;
-        runner->audio_head = runner->audio_count = 0;
-        pthread_mutex_unlock(&runner->lock);
-        return true;
-    }
     return call->input ? ops->media(runner->app, call->lease, call->input)
                        : ops->bind_media(runner->app, call->endpoint, call->lease) == 0;
 }
@@ -189,7 +182,8 @@ static void *run_app(void *opaque)
     uint64_t deadline = 0;
     while (ok && !runner->stopping) {
         uint64_t now = vt_ipc_now();
-        if (!runner->reset_count && !runner->input_count && !runner->control && now < deadline) {
+        if (!runner->reset_count && !runner->input_count && !runner->control &&
+            !runner->checkpoint && now < deadline) {
             if (deadline == UINT64_MAX) {
                 pthread_cond_wait(&runner->wake, &runner->lock);
             } else {
@@ -206,6 +200,7 @@ static void *run_app(void *opaque)
         memcpy(inputs, runner->inputs, input_count * sizeof(*inputs));
         runner->reset_count = runner->input_count = 0;
         app_call *call = runner->control;
+        app_checkpoint *checkpoint = runner->checkpoint;
         pthread_mutex_unlock(&runner->lock);
 
         for (size_t i = 0; ok && i < reset_count; i++) {
@@ -215,6 +210,23 @@ static void *run_app(void *opaque)
             ok = ops->input(runner->app, &inputs[i]);
         }
         bool control_ok = ok && call && run_control(runner, call);
+        if (checkpoint) {
+            if (ok && checkpoint->load) {
+                checkpoint->ok = ops->restore(runner->app, checkpoint->data, checkpoint->length);
+            } else if (ok) {
+                checkpoint->data = ops->snapshot(runner->app, &checkpoint->length);
+                checkpoint->ok = checkpoint->data != NULL;
+            }
+            pthread_mutex_lock(&runner->lock);
+            if (checkpoint->ok && checkpoint->load) {
+                checkpoint->restored_ns = vt_ipc_now();
+                runner->video_ready = false;
+                runner->audio_head = runner->audio_count = 0;
+            }
+            runner->checkpoint = NULL;
+            pthread_cond_broadcast(&runner->wake);
+            pthread_mutex_unlock(&runner->lock);
+        }
         now = vt_ipc_now();
         bool step = ok && (now >= deadline ||
                            (deadline == UINT64_MAX && (input_count || reset_count || call)));
@@ -301,7 +313,7 @@ void vt_app_runner_close(vt_app_runner *runner)
     }
     pthread_mutex_lock(&runner->lock);
     runner->stopping = true;
-    pthread_cond_signal(&runner->wake);
+    pthread_cond_broadcast(&runner->wake);
     pthread_mutex_unlock(&runner->lock);
     pthread_join(runner->thread, NULL);
     pthread_cond_destroy(&runner->wake);
@@ -317,17 +329,18 @@ bool vt_app_runner_failed(vt_app_runner *runner)
     return failed;
 }
 
-bool vt_app_runner_input(vt_app_runner *runner, const vt_input *input)
+bool vt_app_runner_inputs(vt_app_runner *runner, const vt_input *inputs, size_t count)
 {
     pthread_mutex_lock(&runner->lock);
-    bool accepted = !runner->failed && runner->input_count < INPUT_SLOTS;
+    bool accepted = !runner->failed && count <= INPUT_SLOTS - runner->input_count;
     if (accepted) {
-        runner->inputs[runner->input_count++] = *input;
+        memcpy(runner->inputs + runner->input_count, inputs, count * sizeof(*inputs));
+        runner->input_count += count;
     } else if (!runner->failed) {
-        runner->stats.input_dropped++;
-        add_reset(runner, input->seat);
+        runner->stats.input_dropped += count;
+        add_reset(runner, inputs[0].seat);
     }
-    pthread_cond_signal(&runner->wake);
+    pthread_cond_broadcast(&runner->wake);
     pthread_mutex_unlock(&runner->lock);
     return accepted;
 }
@@ -338,7 +351,7 @@ bool vt_app_runner_reset(vt_app_runner *runner, uint32_t seat)
     bool up = !runner->failed;
     if (up) {
         add_reset(runner, seat);
-        pthread_cond_signal(&runner->wake);
+        pthread_cond_broadcast(&runner->wake);
     }
     pthread_mutex_unlock(&runner->lock);
     return up;
@@ -349,7 +362,7 @@ static bool call_app(vt_app_runner *runner, app_call *call)
     pthread_mutex_lock(&runner->lock);
     if (!runner->failed) {
         runner->control = call;
-        pthread_cond_signal(&runner->wake);
+        pthread_cond_broadcast(&runner->wake);
         while (runner->control && !runner->failed) {
             pthread_cond_wait(&runner->wake, &runner->lock);
         }
@@ -369,9 +382,26 @@ bool vt_app_runner_media(vt_app_runner *runner, uint64_t lease, const vt_media_i
     return call_app(runner, &(app_call){.lease = lease, .input = input});
 }
 
-bool vt_app_runner_checkpoint(vt_app_runner *runner, const char *path, bool load)
+bool vt_app_runner_checkpoint(vt_app_runner *runner, void **data, size_t *length, bool load,
+                              uint64_t *restored_ns)
 {
-    return call_app(runner, &(app_call){.state_path = path, .load = load});
+    app_checkpoint checkpoint = {.data = *data, .length = *length, .load = load};
+    pthread_mutex_lock(&runner->lock);
+    if (!runner->failed) {
+        runner->checkpoint = &checkpoint;
+        pthread_cond_broadcast(&runner->wake);
+        while (runner->checkpoint && !runner->failed) {
+            pthread_cond_wait(&runner->wake, &runner->lock);
+        }
+        runner->checkpoint = NULL;
+    }
+    pthread_mutex_unlock(&runner->lock);
+    *data = checkpoint.data;
+    *length = checkpoint.length;
+    if (restored_ns) {
+        *restored_ns = checkpoint.restored_ns;
+    }
+    return checkpoint.ok;
 }
 
 const vt_video *vt_app_runner_take_video(vt_app_runner *runner)

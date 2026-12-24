@@ -27,8 +27,8 @@ def main(host_binary, client_binary, mode=None):
             VULTITAP_BIND_ADDRESS="127.0.0.1",
             SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy",
         )
-        codecs = mode == "--codecs"
-        env["VULTITAP_CODECS"] = "1" if codecs else "0"
+        env["VULTITAP_CODECS"] = {None: "0", "--codecs": "1", "--codecs-444": "444", "--codecs-zmbv": "zmbv"}[mode]
+        codecs = mode is not None
         trace = Path(directory) / "client.jsonl"
         with subprocess.Popen(
             [host_binary, "--listen", port, cert, key, cert, "--select", "pattern-uds"],
@@ -50,7 +50,8 @@ def main(host_binary, client_binary, mode=None):
                     assert "Opus blocks" in result.stdout
                     video = [row for line in trace.read_text().splitlines()
                              if (row := json.loads(line))["event"] == "video_rx"]
-                    assert len(video) == 12 and all(row["codec"] == "h264" for row in video)
+                    expected = "zmbv" if mode == "--codecs-zmbv" else "h264"
+                    assert len(video) == 12 and all(row["codec"] == expected for row in video)
                     assert video[0]["keyframe"], video[0]
                 print(result.stdout, end="")
             except BaseException as exc:

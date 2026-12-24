@@ -49,6 +49,9 @@ static bool select_app(vt_session *session, const char *id)
     case VT_SELECT_INVALID:
         fprintf(stderr, "invalid catalog entry: %s\n", id);
         break;
+    case VT_SELECT_BUSY:
+        fputs("A checkpoint is in progress.\n", stderr);
+        break;
     case VT_SELECT_FAILED:
         fprintf(stderr, "idle: could not start %s\n", id);
         break;
@@ -58,6 +61,8 @@ static bool select_app(vt_session *session, const char *id)
 
 typedef struct {
     vt_session *session;
+    char checkpoint_path[256];
+    bool checkpoint_load;
 #ifdef VT_WITH_QLINQ
     qlinq_context_t *context;
     vt_net_host *network;
@@ -142,6 +147,26 @@ static void issue_invite(runtime *host, const char *role, const char *space)
 }
 #endif
 
+static void report_checkpoint(runtime *host, const char *path, bool load,
+                             vt_checkpoint_result result)
+{
+    if (result == VT_CHECKPOINT_UNAVAILABLE) {
+        fputs("The active app does not support this save-state operation.\n", stderr);
+    } else if (result == VT_CHECKPOINT_FAILED) {
+        fprintf(stderr, "Could not %s state: %s\n", load ? "load" : "save", path);
+    } else {
+#ifdef VT_WITH_QLINQ
+        if (load && host->network) {
+            vt_net_host_checkpoint_loaded(host->network,
+                                          vt_session_checkpoint_floor(host->session));
+        }
+#else
+        (void)host;
+#endif
+        printf("%s state %s %s\n", load ? "Loaded" : "Saved", load ? "from" : "to", path);
+    }
+}
+
 static void checkpoint_app(runtime *host, char *path, bool load)
 {
     if (path) {
@@ -155,21 +180,12 @@ static void checkpoint_app(runtime *host, char *path, bool load)
         fprintf(stderr, "usage: %s-state <path>\n", load ? "load" : "save");
         return;
     }
-    uint64_t floor_ns = monotonic_ns();
     vt_checkpoint_result result = vt_session_checkpoint(host->session, path, load);
-    if (result == VT_CHECKPOINT_UNAVAILABLE) {
-        fputs("The active app does not support this save-state operation.\n", stderr);
-    } else if (result == VT_CHECKPOINT_FAILED) {
-        fprintf(stderr, "Could not %s state: %s\n", load ? "load" : "save", path);
+    if (result == VT_CHECKPOINT_PENDING) {
+        strcpy(host->checkpoint_path, path);
+        host->checkpoint_load = load;
     } else {
-#ifdef VT_WITH_QLINQ
-        if (load && host->network) {
-            vt_net_host_checkpoint_loaded(host->network, floor_ns);
-        }
-#else
-        (void)floor_ns;
-#endif
-        printf("%s state %s %s\n", load ? "Loaded" : "Saved", load ? "from" : "to", path);
+        report_checkpoint(host, path, load, result);
     }
 }
 
@@ -281,7 +297,37 @@ static int run(runtime *host)
     bool bad_line = false;
     struct pollfd input = {.fd = STDIN_FILENO, .events = POLLIN};
 
+    char bytes[256];
+    ssize_t index = 0, count = 0;
+    bool console_closed = false;
     while (!stop_requested) {
+        vt_checkpoint_result result;
+        if (vt_session_checkpoint_take(session, &result)) {
+            report_checkpoint(host, host->checkpoint_path, host->checkpoint_load, result);
+            host->checkpoint_path[0] = '\0';
+        }
+        while (!host->checkpoint_path[0] && index < count) {
+            char byte = bytes[index++];
+            if (byte == '\n') {
+                line[length] = '\0';
+                if (!bad_line && !run_command(host, line)) {
+                    return EXIT_SUCCESS;
+                }
+                length = 0;
+                bad_line = false;
+            } else if (!bad_line) {
+                if (length == sizeof(line) - 1 || byte == '\0') {
+                    fputs("invalid command line\n", stderr);
+                    bad_line = true;
+                } else {
+                    line[length++] = byte;
+                }
+            }
+        }
+        bool checkpoint_pending = host->checkpoint_path[0] != '\0';
+        if (console_closed && !checkpoint_pending) {
+            return EXIT_SUCCESS;
+        }
         uint64_t now_ns = monotonic_ns();
 #ifdef VT_WITH_QLINQ
         uint64_t input_wake = host->network ? vt_net_host_expire_inputs(host->network, now_ns)
@@ -312,7 +358,8 @@ static int run(runtime *host)
                        (timeout < 0 || timeout > 2)) {
                 timeout = 2;
             }
-            int wake_fd = host->poll_fd >= 0 ? host->poll_fd : input.fd;
+            int wake_fd = checkpoint_pending ? host->app_wake_fd
+                                             : host->poll_fd >= 0 ? host->poll_fd : input.fd;
             qlinq_status_t service_status =
                 qlinq_service_fd(host->context, timeout, wake_fd, POLLIN, &events);
             if (stop_requested) {
@@ -328,20 +375,20 @@ static int run(runtime *host)
                 qlinq_event_release(&event);
             }
             ready = 0;
-            if (host->poll_fd < 0) {
+            if (checkpoint_pending || host->poll_fd < 0) {
                 if (host->app_wake_fd >= 0) {
                     eventfd_t notifications;
                     eventfd_read(host->app_wake_fd, &notifications);
                 }
-                ready = events != 0;
+                ready = !checkpoint_pending && events != 0;
             } else if (events) {
                 struct epoll_event pending[2];
-                int count = epoll_wait(host->poll_fd, pending, 2, 0);
-                if (count < 0 && errno != EINTR) {
+                int ready_count = epoll_wait(host->poll_fd, pending, 2, 0);
+                if (ready_count < 0 && errno != EINTR) {
                     perror("epoll_wait");
                     return EXIT_FAILURE;
                 }
-                for (int i = 0; i < count; ++i) {
+                for (int i = 0; i < ready_count; ++i) {
                     if (pending[i].data.fd == STDIN_FILENO) {
                         ready = 1;
                     } else {
@@ -366,8 +413,8 @@ static int run(runtime *host)
             return EXIT_FAILURE;
         }
 
-        char bytes[256];
-        ssize_t count = read(STDIN_FILENO, bytes, sizeof(bytes));
+        index = 0;
+        count = read(STDIN_FILENO, bytes, sizeof(bytes));
         if (count < 0 && (errno == EINTR || errno == EAGAIN)) {
             continue;
         }
@@ -379,25 +426,9 @@ static int run(runtime *host)
             if (!bad_line && length != 0) {
                 line[length] = '\0';
                 run_command(host, line);
-            }
-            return EXIT_SUCCESS;
-        }
-        for (ssize_t index = 0; index < count; index++) {
-            if (bytes[index] == '\n') {
-                line[length] = '\0';
-                if (!bad_line && !run_command(host, line)) {
-                    return EXIT_SUCCESS;
-                }
                 length = 0;
-                bad_line = false;
-            } else if (!bad_line) {
-                if (length == sizeof(line) - 1 || bytes[index] == '\0') {
-                    fputs("invalid command line\n", stderr);
-                    bad_line = true;
-                } else {
-                    line[length++] = bytes[index];
-                }
             }
+            console_closed = true;
         }
     }
     return EXIT_SUCCESS;
