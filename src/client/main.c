@@ -80,14 +80,21 @@ typedef struct {
 } decoded_video;
 
 typedef struct {
+  SDL_Mutex *lock;
+  char *path;
+  bool ready;
+  bool cancelled;
+  int refs;
+} dialog_state;
+
+typedef struct {
   SDL_Window *window;
   SDL_Renderer *renderer;
   SDL_Texture *texture;
+  uint32_t texture_w, texture_h;
   SDL_AudioStream *audio;
   SDL_Gamepad *pad;
-  SDL_Mutex *dialog_lock;
-  char dialog_path[512];
-  bool dialog_ready;
+  dialog_state *dialog;
 
   qlinq_context_t *context;
   qlinq_endpoint_t *endpoint;
@@ -414,6 +421,7 @@ static bool refresh_playback(client *viewer) {
   if (!viewer->reconnecting && viewer->texture) {
     SDL_DestroyTexture(viewer->texture);
     viewer->texture = NULL;
+    viewer->texture_w = viewer->texture_h = 0;
   }
   if (viewer->audio) {
     SDL_DestroyAudioStream(viewer->audio);
@@ -439,6 +447,7 @@ static bool refresh_playback(client *viewer) {
   if (viewer->texture) {
     SDL_DestroyTexture(viewer->texture);
     viewer->texture = NULL;
+    viewer->texture_w = viewer->texture_h = 0;
   }
   viewer->have_video = false;
   if (!viewer->video_stream && !subscribe_video(viewer)) {
@@ -455,7 +464,12 @@ static bool refresh_playback(client *viewer) {
   viewer->texture = SDL_CreateTexture(
       viewer->renderer, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STREAMING,
       (int)manifest->width, (int)manifest->height);
-  return viewer->texture && apply_texture_scale(viewer);
+  if (!viewer->texture || !apply_texture_scale(viewer)) {
+    return false;
+  }
+  viewer->texture_w = manifest->width;
+  viewer->texture_h = manifest->height;
+  return true;
 }
 
 static const vt_endpoint *input_endpoint(const client *viewer,
@@ -575,7 +589,22 @@ static void clear_grant(client *viewer) {
 }
 
 static void neutralize_local_input(client *viewer) {
-  viewer->count = 0;
+  bool desktop = viewer->grant.lease && !viewer->release &&
+                 !input_endpoint(viewer, VT_DEVICE_GAMEPAD);
+  if (desktop) {
+    for (unsigned code = 0; code < VT_NET_KEY_BYTES * 8; code++) {
+      if (viewer->keys[code / 8] & (1u << (code % 8))) {
+        queue_input(viewer, (vt_input){.device = VT_DEVICE_KEYBOARD,
+                                       .state.key = {(uint8_t)code, false}});
+      }
+    }
+    if (viewer->pointer_buttons) {
+      queue_input(viewer, (vt_input){.device = VT_DEVICE_POINTER,
+                                     .state.pointer = {0, 0, 0}});
+    }
+  } else {
+    viewer->count = 0;
+  }
   viewer->pointer_buttons = 0;
   memset(viewer->keys, 0, sizeof(viewer->keys));
   viewer->pad_latch = (vt_pad_latch){0};
@@ -651,18 +680,32 @@ static bool connect_qlinq(client *viewer,
   viewer->context = qlinq_context_create(NULL);
   if (!viewer->context ||
       !(viewer->endpoint = qlinq_connect(viewer->context, config))) {
-    return false;
+    goto fail;
   }
   viewer->requests = qlinq_publish(viewer->endpoint, &vt_net_request_stream);
   if (viewer->observe) {
-    return viewer->requests &&
-           qlinq_subscribe(viewer->endpoint, &vt_net_state_stream) != NULL;
+    if (viewer->requests &&
+        qlinq_subscribe(viewer->endpoint, &vt_net_state_stream) != NULL) {
+      return true;
+    }
+    goto fail;
   }
   viewer->pad_stream = qlinq_publish(viewer->endpoint, &vt_net_pad_stream);
   viewer->events_stream =
       qlinq_publish(viewer->endpoint, &vt_net_events_stream);
-  return viewer->requests && viewer->pad_stream && viewer->events_stream &&
-         qlinq_subscribe(viewer->endpoint, &vt_net_state_stream);
+  if (viewer->requests && viewer->pad_stream && viewer->events_stream &&
+      qlinq_subscribe(viewer->endpoint, &vt_net_state_stream)) {
+    return true;
+  }
+fail:
+  if (viewer->context) {
+    qlinq_context_destroy(viewer->context);
+    viewer->context = NULL;
+  }
+  viewer->endpoint = NULL;
+  viewer->requests = viewer->pad_stream = viewer->events_stream = NULL;
+  viewer->video_stream = viewer->audio_stream = NULL;
+  return false;
 }
 
 static void disconnect_session(client *viewer) {
@@ -691,10 +734,15 @@ static void disconnect_session(client *viewer) {
   if (viewer->texture) {
     SDL_DestroyTexture(viewer->texture);
     viewer->texture = NULL;
+    viewer->texture_w = viewer->texture_h = 0;
   }
   if (viewer->audio) {
     SDL_DestroyAudioStream(viewer->audio);
     viewer->audio = NULL;
+  }
+  if (viewer->window) {
+    SDL_StopTextInput(viewer->window);
+    SDL_SetWindowRelativeMouseMode(viewer->window, false);
   }
   clear_predictive_queue(viewer);
   vt_opus_close(&viewer->opus_decoder);
@@ -702,6 +750,14 @@ static void disconnect_session(client *viewer) {
   viewer->state = (vt_net_state){0};
   viewer->roster = (vt_net_roster){0};
   viewer->perf = (vt_client_perf){0};
+  viewer->pending = (vt_net_request){0};
+  viewer->claim_at = viewer->retry_at = viewer->last_key_request = 0;
+  viewer->seat = 0;
+  viewer->frames = viewer->blocks = 0;
+  viewer->video_received = viewer->video_missing = 0;
+  viewer->audio_missing_samples = viewer->audio_clears = 0;
+  viewer->played_generation = 0;
+  viewer->have_latency = false;
   viewer->have_roster = viewer->have_state = viewer->have_video = false;
   viewer->ready = viewer->joined = viewer->reconnecting = false;
   viewer->have_welcome = viewer->hello_dirty = viewer->want_any_seat =
@@ -713,6 +769,8 @@ static void disconnect_session(client *viewer) {
   viewer->audio_reorder_count = 0;
   viewer->codec_mode = VT_VIDEO_RAW;
   viewer->overlay = OVERLAY_NONE;
+  viewer->editing_nick = false;
+  viewer->rebind_slot = -1;
   viewer->video_epoch++;
 }
 
@@ -749,6 +807,12 @@ static bool start_invite_session(client *viewer, const vt_invite *invite) {
     if (viewer->multicast_interface[0]) {
       config.group_delivery.interface_address = viewer->multicast_interface;
     }
+  }
+  if (!random_id(&viewer->id)) {
+    explicit_bzero(authorization, sizeof(authorization));
+    snprintf(viewer->launch_error, sizeof(viewer->launch_error),
+             "Could not generate participant identifier.");
+    return false;
   }
   bool ok = connect_qlinq(viewer, &config);
   explicit_bzero(authorization, sizeof(authorization));
@@ -828,26 +892,61 @@ static bool try_paste_invite(client *viewer) {
   return ok;
 }
 
+static void dialog_state_release(dialog_state *state, bool cancel) {
+  if (!state) {
+    return;
+  }
+  SDL_LockMutex(state->lock);
+  if (cancel) {
+    state->cancelled = true;
+  }
+  int remaining = --state->refs;
+  SDL_UnlockMutex(state->lock);
+  if (remaining == 0) {
+    SDL_free(state->path);
+    SDL_DestroyMutex(state->lock);
+    free(state);
+  }
+}
+
 static void SDLCALL file_dialog_done(void *userdata,
                                      const char *const *filelist, int filter) {
   (void)filter;
-  client *viewer = userdata;
-  if (!viewer || !viewer->dialog_lock || !filelist || !filelist[0]) {
+  dialog_state *state = userdata;
+  if (!state) {
     return;
   }
-  SDL_LockMutex(viewer->dialog_lock);
-  snprintf(viewer->dialog_path, sizeof(viewer->dialog_path), "%s", filelist[0]);
-  viewer->dialog_ready = true;
-  SDL_UnlockMutex(viewer->dialog_lock);
+  SDL_LockMutex(state->lock);
+  if (!state->cancelled && filelist && filelist[0]) {
+    char *copy = SDL_strdup(filelist[0]);
+    if (copy) {
+      SDL_free(state->path);
+      state->path = copy;
+      state->ready = true;
+    }
+  }
+  int remaining = --state->refs;
+  SDL_UnlockMutex(state->lock);
+  if (remaining == 0) {
+    SDL_free(state->path);
+    SDL_DestroyMutex(state->lock);
+    free(state);
+  }
 }
 
 static void open_invite_dialog(client *viewer) {
+  if (!viewer->dialog) {
+    return;
+  }
   static const SDL_DialogFileFilter filters[] = {
       {"Vultitap Invites", "vti"},
       {"All Files", "*"},
   };
-  SDL_ShowOpenFileDialog(file_dialog_done, viewer, viewer->window, filters, 2,
-                         NULL, false);
+  SDL_LockMutex(viewer->dialog->lock);
+  viewer->dialog->refs++;
+  SDL_UnlockMutex(viewer->dialog->lock);
+  SDL_ShowOpenFileDialog(file_dialog_done, viewer->dialog, viewer->window,
+                         filters, 2, NULL, false);
 }
 
 static bool build_current_menu(const client *viewer,
@@ -1451,6 +1550,9 @@ static bool service_requests(client *viewer) {
     }
     viewer->hello_retry_at = now + (retry_fast ? 20000000 : 250000000);
   }
+  if (viewer->observe) {
+    return true;
+  }
   if (!viewer->pending.id) {
     if (viewer->release && viewer->grant.lease) {
       begin_request(
@@ -1492,6 +1594,9 @@ static bool service_requests(client *viewer) {
       }
     }
   }
+  if (viewer->observe) {
+    return true;
+  }
   if (!viewer->pending.id) {
     return true;
   }
@@ -1520,6 +1625,23 @@ static bool service_input(client *viewer) {
   }
   const vt_endpoint *endpoint = input_endpoint(viewer, VT_DEVICE_GAMEPAD);
   uint64_t now = vt_ipc_now();
+  if (!endpoint && gameplay_paused(viewer)) {
+    /* flush queued release events, then pause refreshes so host neutralizes */
+    while (viewer->count) {
+      qlinq_send_result_t result = vt_net_send_input(
+          viewer->events_stream, &viewer->grant, &viewer->inputs[viewer->head]);
+      if (result == QLINQ_SEND_WOULD_BLOCK ||
+          result == QLINQ_SEND_NO_SUBSCRIBERS) {
+        break;
+      }
+      if (result == QLINQ_SEND_FAILED || result == QLINQ_SEND_INVALID) {
+        return false;
+      }
+      viewer->head = (viewer->head + 1) % INPUT_QUEUE;
+      viewer->count--;
+    }
+    return true;
+  }
   uint16_t mask = endpoint ? gamepad_mask(viewer, now) : 0;
   bool changed = endpoint && (!viewer->pad_at || mask != viewer->pad_mask ||
                               viewer->pad_latch.pressed);
@@ -1637,13 +1759,36 @@ static void apply_decision(client *viewer, const vt_net_decision *decision) {
   viewer->dirty = true;
 }
 
+static bool same_manifest(const vt_net_state *a, const vt_net_state *b) {
+  if (strcmp(a->app_id, b->app_id) != 0 ||
+      a->manifest.width != b->manifest.width ||
+      a->manifest.height != b->manifest.height ||
+      a->manifest.ticks_per_second != b->manifest.ticks_per_second ||
+      a->manifest.audio_rate != b->manifest.audio_rate ||
+      a->manifest.endpoint_count != b->manifest.endpoint_count ||
+      a->manifest.camera != b->manifest.camera ||
+      a->manifest.microphone != b->manifest.microphone) {
+    return false;
+  }
+  for (size_t i = 0; i < a->manifest.endpoint_count; i++) {
+    if (a->manifest.endpoints[i].seat != b->manifest.endpoints[i].seat ||
+        a->manifest.endpoints[i].endpoint !=
+            b->manifest.endpoints[i].endpoint ||
+        a->manifest.endpoints[i].device != b->manifest.endpoints[i].device) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static bool apply_state(client *viewer, const vt_net_state *state) {
   if (viewer->have_state) {
     if (state->revision <= viewer->state.revision ||
         state->generation < viewer->state.generation) {
       return true;
     }
-    if (state->generation == viewer->state.generation) {
+    if (state->generation == viewer->state.generation &&
+        same_manifest(&viewer->state, state)) {
       if ((viewer->seat && seat_lease(&viewer->state, viewer->seat) &&
            !seat_lease(state, viewer->seat)) ||
           (viewer->want_any_seat && !viewer->seat &&
@@ -1845,6 +1990,10 @@ static bool present_decoded_video(client *viewer) {
   viewer->have_video = viewer->new_frame = viewer->dirty = true;
   for (size_t i = 0; i < frame->echo_count; i++) {
     viewer->echo[i] = frame->echoes[i].sequence;
+  }
+  if (!viewer->texture || frame->width != viewer->texture_w ||
+      frame->height != viewer->texture_h) {
+    return true;
   }
   return SDL_UpdateTexture(viewer->texture, NULL, frame->pixels,
                            (int)frame->pitch_bytes);
@@ -2179,12 +2328,27 @@ static bool receive(client *viewer, const qlinq_event_t *event) {
   } else if (event->type == QLINQ_EVENT_PEER_REJECTED ||
              event->type == QLINQ_EVENT_PEER_DISCONNECTED ||
              event->type == QLINQ_EVENT_ERROR) {
-    char friendly[160];
+    char friendly[160], safe_msg[160] = {0};
     vt_friendly_disconnect_error(
         viewer->invited, viewer->joined || event->disconnect.was_ready,
         event->disconnect.reason, event->message, friendly, sizeof(friendly));
-    fprintf(stderr, "%s%s%s\n", friendly, event->message ? ": " : "",
-            event->message ? event->message : "");
+    for (size_t i = 0; friendly[i]; i++) {
+      unsigned char c = (unsigned char)friendly[i];
+      if (c < 32 || c > 126) {
+        friendly[i] = '?';
+      }
+    }
+    if (event->message) {
+      size_t out = 0;
+      for (const unsigned char *p = (const unsigned char *)event->message;
+           *p && out + 1 < sizeof(safe_msg); p++) {
+        if (*p >= 32 && *p <= 126) {
+          safe_msg[out++] = (char)*p;
+        }
+      }
+      safe_msg[out] = '\0';
+    }
+    fprintf(stderr, "%s%s%s\n", friendly, safe_msg[0] ? ": " : "", safe_msg);
     if (viewer->from_launch) {
       snprintf(viewer->launch_error, sizeof(viewer->launch_error), "%s",
                friendly);
@@ -2882,16 +3046,20 @@ static bool run(client *viewer, uint64_t frame_limit) {
     if (quit) {
       return frame_limit == 0;
     }
-    if (viewer->dialog_lock) {
-      char selected[512] = {0};
-      SDL_LockMutex(viewer->dialog_lock);
-      if (viewer->dialog_ready) {
-        strcpy(selected, viewer->dialog_path);
-        viewer->dialog_ready = false;
+    if (viewer->dialog) {
+      char *selected = NULL;
+      SDL_LockMutex(viewer->dialog->lock);
+      if (viewer->dialog->ready) {
+        selected = viewer->dialog->path;
+        viewer->dialog->path = NULL;
+        viewer->dialog->ready = false;
       }
-      SDL_UnlockMutex(viewer->dialog_lock);
-      if (selected[0] && viewer->in_launch) {
-        try_open_invite_file(viewer, selected);
+      SDL_UnlockMutex(viewer->dialog->lock);
+      if (selected) {
+        if (selected[0] && viewer->in_launch) {
+          try_open_invite_file(viewer, selected);
+        }
+        SDL_free(selected);
       }
     }
     if (viewer->return_to_launch) {
@@ -2944,6 +3112,9 @@ static bool run(client *viewer, uint64_t frame_limit) {
       return false;
     }
     pump_predictive_queue(viewer);
+    if (!service_requests(viewer)) {
+      return false;
+    }
     if (!viewer->observe) {
       vt_client_perf_tick(&viewer->perf, now);
       if (viewer->toasts.count || viewer->reconnecting ||
@@ -2959,7 +3130,7 @@ static bool run(client *viewer, uint64_t frame_limit) {
       if (relative != SDL_GetWindowRelativeMouseMode(viewer->window)) {
         SDL_SetWindowRelativeMouseMode(viewer->window, relative);
       }
-      if (!service_requests(viewer) || (viewer->dirty && !present(viewer))) {
+      if (viewer->dirty && !present(viewer)) {
         return false;
       }
     }
@@ -3233,8 +3404,16 @@ int main(int argc, char **argv) {
                                           SDL_WINDOW_RESIZABLE, &viewer->window,
                                           &viewer->renderer)));
   if (ok && !observe) {
-    viewer->dialog_lock = SDL_CreateMutex();
-    ok = viewer->dialog_lock != NULL;
+    viewer->dialog = calloc(1, sizeof(*viewer->dialog));
+    if (viewer->dialog) {
+      viewer->dialog->lock = SDL_CreateMutex();
+      viewer->dialog->refs = 1;
+      if (!viewer->dialog->lock) {
+        free(viewer->dialog);
+        viewer->dialog = NULL;
+      }
+    }
+    ok = viewer->dialog != NULL;
     viewer->focused =
         (SDL_GetWindowFlags(viewer->window) & SDL_WINDOW_INPUT_FOCUS) != 0;
     if (viewer->prefs.fullscreen && !frame_limit) {
@@ -3273,14 +3452,12 @@ int main(int argc, char **argv) {
   if (viewer->pad) {
     SDL_CloseGamepad(viewer->pad);
   }
-  if (viewer->dialog_lock) {
-    SDL_DestroyMutex(viewer->dialog_lock);
-  }
   if (!observe) {
     SDL_DestroyRenderer(viewer->renderer);
     SDL_DestroyWindow(viewer->window);
     SDL_Quit();
   }
+  dialog_state_release(viewer->dialog, true);
   free(viewer);
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 

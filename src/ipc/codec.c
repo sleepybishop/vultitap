@@ -68,7 +68,7 @@ size_t vt_ipc_encode_manifest(uint8_t *bytes, const vt_manifest *manifest) {
 
 bool vt_ipc_decode_manifest(const uint8_t *bytes, size_t length,
                             vt_manifest *manifest) {
-  if (length < 24) {
+  if (!bytes || !manifest || length < 24) {
     return false;
   }
   uint32_t count = vt_get32(bytes + 16);
@@ -76,7 +76,7 @@ bool vt_ipc_decode_manifest(const uint8_t *bytes, size_t length,
   if (count > VT_MAX_ENDPOINTS || length != 24 + 12 * count || media > 3) {
     return false;
   }
-  *manifest = (vt_manifest){
+  vt_manifest decoded = {
       .width = vt_get32(bytes),
       .height = vt_get32(bytes + 4),
       .ticks_per_second = vt_get32(bytes + 8),
@@ -85,15 +85,27 @@ bool vt_ipc_decode_manifest(const uint8_t *bytes, size_t length,
       .camera = (media & 1) != 0,
       .microphone = (media & 2) != 0,
   };
-  if (!manifest->height || !manifest->width ||
-      manifest->width > VT_VIDEO_PIXELS / manifest->height) {
+  if (!decoded.height || !decoded.width ||
+      decoded.width > VT_VIDEO_PIXELS / decoded.height ||
+      !decoded.ticks_per_second || !decoded.audio_rate) {
     return false;
   }
   for (size_t index = 0; index < count; index++) {
     const uint8_t *endpoint = bytes + 24 + index * 12;
-    manifest->endpoints[index] = (vt_endpoint){
-        vt_get32(endpoint), vt_get32(endpoint + 4), vt_get32(endpoint + 8)};
+    vt_endpoint ep = {vt_get32(endpoint), vt_get32(endpoint + 4),
+                      vt_get32(endpoint + 8)};
+    if (!ep.seat || !ep.endpoint || ep.device < VT_DEVICE_GAMEPAD ||
+        ep.device > VT_DEVICE_POINTER) {
+      return false;
+    }
+    for (size_t prior = 0; prior < index; prior++) {
+      if (decoded.endpoints[prior].endpoint == ep.endpoint) {
+        return false;
+      }
+    }
+    decoded.endpoints[index] = ep;
   }
+  *manifest = decoded;
   return true;
 }
 
@@ -140,7 +152,17 @@ bool vt_ipc_encode_video(vt_ipc_tx *tx, uint64_t generation, uint64_t lease,
 
 bool vt_ipc_decode_video(const vt_ipc_rx *rx, const vt_manifest *manifest,
                          uint16_t *pixels, vt_video *video) {
+  if (!rx || !rx->payload || !manifest || !pixels || !video ||
+      (rx->header.kind != VT_IPC_VIDEO && rx->header.kind != VT_IPC_CAMERA) ||
+      !manifest->width || !manifest->height ||
+      manifest->width > VT_VIDEO_PIXELS / manifest->height ||
+      manifest->endpoint_count > VT_MAX_ENDPOINTS) {
+    return false;
+  }
   bool camera = rx->header.kind == VT_IPC_CAMERA;
+  if (rx->header.length < (camera ? 32U : 28U)) {
+    return false;
+  }
   const uint8_t *fields = rx->payload + (camera ? 8 : 0);
   uint32_t width = vt_get32(fields);
   uint32_t height = vt_get32(fields + 4);
@@ -208,7 +230,15 @@ bool vt_ipc_encode_audio(vt_ipc_tx *tx, uint64_t generation, uint64_t lease,
 
 bool vt_ipc_decode_audio(const vt_ipc_rx *rx, int16_t *samples,
                          vt_audio *audio) {
+  if (!rx || !rx->payload || !samples || !audio ||
+      (rx->header.kind != VT_IPC_AUDIO &&
+       rx->header.kind != VT_IPC_MICROPHONE)) {
+    return false;
+  }
   size_t offset = rx->header.kind == VT_IPC_MICROPHONE ? 8 : 0;
+  if (rx->header.length < offset + 20U) {
+    return false;
+  }
   const uint8_t *fields = rx->payload + offset;
   uint32_t frames = vt_get32(fields);
   if (frames == 0 || frames > VT_AUDIO_FRAMES ||

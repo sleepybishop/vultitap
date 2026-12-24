@@ -46,6 +46,7 @@ typedef struct {
 
 typedef struct {
   uint32_t id, peer_id, displaced_peer;
+  uint64_t participant;
   bool player, can_reconnect;
   char nickname[VT_INVITE_NICK_SIZE];
   uint8_t credential[VT_INVITE_KEY_SIZE];
@@ -75,6 +76,8 @@ bool vt_invites_admit(vt_invites *, uint32_t peer_id, const uint8_t *, size_t,
 const vt_membership *vt_invites_member(const vt_invites *, uint32_t peer_id);
 bool vt_invites_set_nickname(vt_invites *, uint32_t member_id,
                              const char *nickname);
+bool vt_invites_bind_participant(vt_invites *, uint32_t peer_id,
+                                 uint64_t participant);
 void vt_invites_detach(vt_invites *, uint32_t peer_id);
 bool vt_invites_remove(vt_invites *, uint32_t member_id, uint32_t *peer_id);
 bool vt_invites_revoke(vt_invites *, const char *path, uint64_t now_ns);

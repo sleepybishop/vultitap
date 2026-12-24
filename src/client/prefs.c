@@ -185,21 +185,27 @@ bool vt_client_prefs_load(vt_client_prefs *prefs, const char *path_override) {
 }
 
 static bool ensure_parent_dirs(const char *path) {
-  char copy[512];
+  if (!path || !*path) {
+    return false;
+  }
   size_t len = strlen(path);
-  if (len >= sizeof(copy)) {
+  char *copy = malloc(len + 1);
+  if (!copy) {
     return false;
   }
   memcpy(copy, path, len + 1);
+  bool ok = true;
   for (char *slash = strchr(copy + 1, '/'); slash;
        slash = strchr(slash + 1, '/')) {
     *slash = '\0';
     if (mkdir(copy, 0700) != 0 && errno != EEXIST) {
-      return false;
+      ok = false;
+      break;
     }
     *slash = '/';
   }
-  return true;
+  free(copy);
+  return ok;
 }
 
 bool vt_client_prefs_save(const vt_client_prefs *prefs,
@@ -214,6 +220,8 @@ bool vt_client_prefs_save(const vt_client_prefs *prefs,
       return false;
     }
     path = path_buf;
+  } else if (!*path) {
+    return false;
   }
   if (!ensure_parent_dirs(path)) {
     return false;

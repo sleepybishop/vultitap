@@ -4,8 +4,10 @@
 #include "ipc/wire.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +16,8 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+
+extern char **environ;
 
 enum {
   TUI_BUF_SIZE = 32768,
@@ -60,6 +64,7 @@ struct vt_host_tui {
   char inv_nick[VT_INVITE_NICK_SIZE];
   char inv_token[VT_INVITE_TEXT_SIZE];
   uint32_t inv_created_id;
+  bool inv_shared;
 
   /* prompt state */
   prompt_kind prompt;
@@ -150,37 +155,65 @@ static void update_size(vt_host_tui *tui) {
   }
 }
 
-static void clear_invite_token(vt_host_tui *tui) {
+static void sanitize_text(const char *src, char *dst, size_t cap) {
+  if (!cap) {
+    return;
+  }
+  size_t out = 0;
+  if (src) {
+    for (const unsigned char *p = (const unsigned char *)src;
+         *p && out + 1 < cap; p++) {
+      if (*p >= 32 && *p <= 126) {
+        dst[out++] = (char)*p;
+      }
+    }
+  }
+  dst[out] = '\0';
+}
+
+static void clear_invite_token(vt_host_tui *tui, bool revoke_unshared,
+                               uint64_t now_ns) {
+  if (revoke_unshared && tui->inv_created_id && !tui->inv_shared &&
+      tui->config.invites) {
+    vt_invites_revoke_id(tui->config.invites, tui->inv_created_id, now_ns);
+  }
   explicit_bzero(tui->inv_token, sizeof(tui->inv_token));
   tui->inv_created_id = 0;
+  tui->inv_shared = false;
 }
 
 static bool pipe_to_command(const char *const argv[], const char *data,
                             size_t len) {
   int fds[2];
-  if (pipe(fds) != 0) {
+  if (pipe2(fds, O_CLOEXEC) != 0) {
     return false;
   }
-  pid_t pid = fork();
-  if (pid < 0) {
+  posix_spawn_file_actions_t actions;
+  if (posix_spawn_file_actions_init(&actions) != 0) {
     close(fds[0]);
     close(fds[1]);
     return false;
   }
-  if (pid == 0) {
-    dup2(fds[0], STDIN_FILENO);
-    close(fds[0]);
-    close(fds[1]);
-    FILE *devnull = fopen("/dev/null", "wb");
-    if (devnull) {
-      dup2(fileno(devnull), STDOUT_FILENO);
-      dup2(fileno(devnull), STDERR_FILENO);
-      fclose(devnull);
-    }
-    execvp(argv[0], (char *const *)argv);
-    _exit(127);
+  int rc = posix_spawn_file_actions_adddup2(&actions, fds[0], STDIN_FILENO);
+  if (rc == 0) {
+    rc = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null",
+                                          O_WRONLY, 0);
   }
+  if (rc == 0) {
+    rc = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null",
+                                          O_WRONLY, 0);
+  }
+  pid_t pid = -1;
+  if (rc == 0) {
+    rc = posix_spawnp(&pid, argv[0], &actions, NULL, (char *const *)argv,
+                      environ);
+  }
+  posix_spawn_file_actions_destroy(&actions);
   close(fds[0]);
+  if (rc != 0) {
+    close(fds[1]);
+    return false;
+  }
   write_all(fds[1], data, len);
   close(fds[1]);
   int status = 0;
@@ -275,7 +308,7 @@ void vt_host_tui_close(vt_host_tui *tui) {
   if (!tui) {
     return;
   }
-  clear_invite_token(tui);
+  clear_invite_token(tui, true, vt_ipc_now());
   if (tui->active) {
     const char leave[] = "\033[0m\033[?25h\033[?1049l";
     write_all(STDOUT_FILENO, leave, sizeof(leave) - 1);
@@ -357,15 +390,20 @@ static void handle_prompt_submit(vt_host_tui *tui, uint64_t now_ns) {
       tui->view = VIEW_INVITE;
       return;
     }
+    bool newly_created = tui->inv_created_id == 0;
     if (ensure_invite_created(tui, now_ns)) {
       if (vt_invite_write_file(tui->prompt_buf, tui->inv_token)) {
         char msg[160];
         snprintf(msg, sizeof(msg), "Saved invitation #%02" PRIu32 " to %.110s",
                  tui->inv_created_id, tui->prompt_buf);
         vt_host_tui_toast(tui, false, msg);
-        clear_invite_token(tui);
+        tui->inv_shared = true;
+        clear_invite_token(tui, false, now_ns);
         tui->view = VIEW_MAIN;
       } else {
+        if (newly_created) {
+          clear_invite_token(tui, true, now_ns);
+        }
         vt_host_tui_toast(
             tui, true,
             "Could not write file (already exists or path invalid).");
@@ -477,7 +515,7 @@ static bool handle_key(vt_host_tui *tui, int key, uint64_t now_ns) {
 
   if (tui->view == VIEW_TOKEN) {
     if (key == KEY_ESC || key == KEY_ENTER || key == 'q' || key == 'Q') {
-      clear_invite_token(tui);
+      clear_invite_token(tui, false, now_ns);
       tui->view = VIEW_MAIN;
     } else if (key == 'c' || key == 'C') {
       bool ok = copy_to_clipboard(tui->inv_token);
@@ -498,7 +536,7 @@ static bool handle_key(vt_host_tui *tui, int key, uint64_t now_ns) {
             tui, true,
             "Start host with --listen-invites to create invitations.");
       } else {
-        clear_invite_token(tui);
+        clear_invite_token(tui, true, now_ns);
         tui->inv_nick[0] = '\0';
         tui->inv_app_index = 0;
         tui->cursor = 0;
@@ -525,7 +563,7 @@ static bool handle_key(vt_host_tui *tui, int key, uint64_t now_ns) {
     vt_session_catalog(tui->config.session, &app_count);
     int max_app_choice = (int)app_count + 2;
     if (key == KEY_ESC) {
-      clear_invite_token(tui);
+      clear_invite_token(tui, true, now_ns);
       tui->view = VIEW_MAIN;
       return true;
     }
@@ -542,7 +580,7 @@ static bool handle_key(vt_host_tui *tui, int key, uint64_t now_ns) {
         size_t len = strlen(tui->inv_nick);
         if (len) {
           tui->inv_nick[len - 1] = '\0';
-          clear_invite_token(tui);
+          clear_invite_token(tui, true, now_ns);
         }
         return true;
       }
@@ -551,7 +589,7 @@ static bool handle_key(vt_host_tui *tui, int key, uint64_t now_ns) {
         if (len < VT_NET_NICK_MAX) {
           tui->inv_nick[len] = (char)key;
           tui->inv_nick[len + 1] = '\0';
-          clear_invite_token(tui);
+          clear_invite_token(tui, true, now_ns);
         }
         return true;
       }
@@ -562,7 +600,7 @@ static bool handle_key(vt_host_tui *tui, int key, uint64_t now_ns) {
     }
     if (key == KEY_LEFT || key == KEY_RIGHT || key == ' ') {
       int delta = key == KEY_LEFT ? -1 : 1;
-      clear_invite_token(tui);
+      clear_invite_token(tui, true, now_ns);
       if (tui->cursor == 0) {
         tui->inv_player = !tui->inv_player;
         if (!tui->inv_player) {
@@ -582,6 +620,7 @@ static bool handle_key(vt_host_tui *tui, int key, uint64_t now_ns) {
     if (key == 'c' || key == 'C' || key == KEY_ENTER) {
       if (ensure_invite_created(tui, now_ns)) {
         bool ok = copy_to_clipboard(tui->inv_token);
+        tui->inv_shared = true;
         char msg[160];
         snprintf(msg, sizeof(msg),
                  ok ? "Created #%02" PRIu32
@@ -591,7 +630,7 @@ static bool handle_key(vt_host_tui *tui, int key, uint64_t now_ns) {
                  tui->inv_created_id);
         vt_host_tui_toast(tui, false, msg);
         if (ok) {
-          clear_invite_token(tui);
+          clear_invite_token(tui, false, now_ns);
           tui->view = VIEW_MAIN;
         }
       }
@@ -599,6 +638,7 @@ static bool handle_key(vt_host_tui *tui, int key, uint64_t now_ns) {
     }
     if (key == 't' || key == 'T') {
       if (ensure_invite_created(tui, now_ns)) {
+        tui->inv_shared = true;
         tui->view = VIEW_TOKEN;
       }
       return true;
@@ -722,7 +762,7 @@ bool vt_host_tui_input(vt_host_tui *tui, uint64_t now_ns) {
     return errno == EINTR || errno == EAGAIN;
   }
   if (count == 0) {
-    return true;
+    return false;
   }
   size_t pos = 0;
   while (pos < (size_t)count) {
@@ -749,8 +789,12 @@ static void format_role(const vt_net_participant *p, char out[16]) {
 static void format_name(const vt_net_participant *p,
                         char out[VT_INVITE_NICK_SIZE]) {
   if (p->nickname[0]) {
-    snprintf(out, VT_INVITE_NICK_SIZE, "%s", p->nickname);
-  } else if (p->observer) {
+    sanitize_text(p->nickname, out, VT_INVITE_NICK_SIZE);
+    if (out[0]) {
+      return;
+    }
+  }
+  if (p->observer) {
     snprintf(out, VT_INVITE_NICK_SIZE, "Observer #%" PRIu32, p->member_id);
   } else {
     snprintf(out, VT_INVITE_NICK_SIZE, "Guest #%" PRIu32, p->member_id);
@@ -770,8 +814,10 @@ static void draw_header(screen_buf *sb, int width, bool live) {
 static void draw_toast(const vt_host_tui *tui, screen_buf *sb,
                        uint64_t now_ns) {
   if (tui->toast[0] && now_ns < tui->toast_until_ns) {
+    char safe[sizeof(tui->toast)];
+    sanitize_text(tui->toast, safe, sizeof(safe));
     sb_printf(sb, "\r\n %s%s\033[0m\r\n",
-              tui->toast_error ? "\033[31m" : "\033[36m", tui->toast);
+              tui->toast_error ? "\033[31m" : "\033[36m", safe);
   }
 }
 
@@ -867,12 +913,13 @@ static void draw_main(const vt_host_tui *tui, screen_buf *sb, uint64_t now_ns) {
         snprintf(role, sizeof(role), "%s",
                  entry->player ? "Player" : "Spectator");
       }
+      char safe_nick[VT_INVITE_NICK_SIZE];
+      sanitize_text(entry->nickname, safe_nick, sizeof(safe_nick));
       sb_printf(sb,
                 "   #%02" PRIu32
                 "           %-14s  %-14.14s  Expires in %02" PRIu64
                 ":%02" PRIu64 "\r\n",
-                entry->id, role, entry->nickname[0] ? entry->nickname : "",
-                rem_sec / 60, rem_sec % 60);
+                entry->id, role, safe_nick, rem_sec / 60, rem_sec % 60);
     }
     if (!active_invites) {
       sb_append(sb, "   \033[2mNo pending invitations.\033[0m\r\n");
@@ -1051,7 +1098,9 @@ static void draw_prompt(const vt_host_tui *tui, screen_buf *sb,
   draw_header(sb, width, view.app_id != NULL);
   sb_printf(sb, " \033[1m%s\033[0m\r\n", tui->prompt_title);
   sb_rule(sb, width);
-  sb_printf(sb, " > %s_\r\n", tui->prompt_buf);
+  char safe_prompt[sizeof(tui->prompt_buf)];
+  sanitize_text(tui->prompt_buf, safe_prompt, sizeof(safe_prompt));
+  sb_printf(sb, " > %s_\r\n", safe_prompt);
   draw_toast(tui, sb, now_ns);
   sb_append(
       sb,

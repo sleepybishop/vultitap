@@ -2,33 +2,77 @@
 
 #include "apps/checkpoint.h"
 
+#include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 void *vt_state_read(const char *path, size_t max_size, size_t *length) {
-  FILE *file = fopen(path, "rb");
-  if (!file) {
+  if (!path || !*path || !max_size || !length) {
     return NULL;
   }
-  void *bytes = NULL;
-  long size = fseek(file, 0, SEEK_END) == 0 ? ftell(file) : -1;
-  if (size > 0 && (size_t)size <= max_size && fseek(file, 0, SEEK_SET) == 0) {
-    bytes = malloc((size_t)size);
-    if (bytes && fread(bytes, 1, (size_t)size, file) != (size_t)size) {
+  int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) {
+    return NULL;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+      (uintmax_t)st.st_size > max_size) {
+    close(fd);
+    return NULL;
+  }
+  FILE *file = fdopen(fd, "rb");
+  if (!file) {
+    close(fd);
+    return NULL;
+  }
+  size_t size = (size_t)st.st_size;
+  void *bytes = malloc(size);
+  if (bytes) {
+    unsigned char extra;
+    if (fread(bytes, 1, size, file) != size || fread(&extra, 1, 1, file) != 0 ||
+        ferror(file)) {
       free(bytes);
       bytes = NULL;
     }
   }
   fclose(file);
   if (bytes) {
-    *length = (size_t)size;
+    *length = size;
   }
   return bytes;
 }
 
+static void sync_parent_dir(const char *path) {
+  const char *slash = strrchr(path, '/');
+  int dir_fd = -1;
+  if (!slash) {
+    dir_fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  } else if (slash == path) {
+    dir_fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  } else {
+    size_t dlen = (size_t)(slash - path);
+    char *dir = malloc(dlen + 1);
+    if (dir) {
+      memcpy(dir, path, dlen);
+      dir[dlen] = '\0';
+      dir_fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      free(dir);
+    }
+  }
+  if (dir_fd >= 0) {
+    (void)fsync(dir_fd);
+    close(dir_fd);
+  }
+}
+
 bool vt_state_write(const char *path, const void *state, size_t size) {
+  if (!path || !*path || (size && !state)) {
+    return false;
+  }
   static const char suffix[] = ".tmp.XXXXXX";
   size_t length = strlen(path);
   char *temp = malloc(length + sizeof(suffix));
@@ -42,13 +86,17 @@ bool vt_state_write(const char *path, const void *state, size_t size) {
     free(temp);
     return false;
   }
+  (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
   FILE *file = fdopen(fd, "wb");
   bool saved = false;
   if (file) {
-    saved = fwrite(state, 1, size, file) == size && fflush(file) == 0 &&
-            fsync(fd) == 0;
+    saved = (!size || fwrite(state, 1, size, file) == size) &&
+            fflush(file) == 0 && fsync(fd) == 0;
     saved = fclose(file) == 0 && saved;
     saved = saved && rename(temp, path) == 0;
+    if (saved) {
+      sync_parent_dir(path);
+    }
   } else {
     close(fd);
   }

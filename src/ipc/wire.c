@@ -129,22 +129,28 @@ int vt_ipc_read(int fd, vt_ipc_rx *rx, vt_ipc_kind first, vt_ipc_kind last) {
     uint32_t length = vt_get32(rx->bytes);
     if (vt_get16(rx->bytes + 4) != VT_IPC_VERSION || kind < (unsigned)first ||
         kind > (unsigned)last || !valid_length((vt_ipc_kind)kind, length)) {
+      rx->received = 0;
       return -1;
     }
-    rx->header =
-        (vt_ipc_header){(vt_ipc_kind)kind, length, vt_get64(rx->bytes + 8),
-                        vt_get64(rx->bytes + 16)};
     if (length > rx->capacity) {
       uint8_t *payload = realloc(rx->payload, length);
       if (!payload) {
+        rx->received = 0;
         return -1;
       }
       rx->payload = payload;
       rx->capacity = length;
     }
+    rx->header =
+        (vt_ipc_header){(vt_ipc_kind)kind, length, vt_get64(rx->bytes + 8),
+                        vt_get64(rx->bytes + 16)};
   }
   size_t payload_received = rx->received - VT_IPC_HEADER;
   int result = receive(fd, rx->payload, rx->header.length, &payload_received);
+  if (result < 0) {
+    rx->received = 0;
+    return -1;
+  }
   rx->received = VT_IPC_HEADER + payload_received;
   return result;
 }

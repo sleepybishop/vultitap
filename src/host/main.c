@@ -11,6 +11,7 @@
 #endif
 
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <poll.h>
@@ -30,9 +31,13 @@ static void handle_signal(int signal_number) {
 
 static bool install_signals(void) {
   struct sigaction action = {.sa_handler = handle_signal};
+  struct sigaction ignore = {.sa_handler = SIG_IGN};
   return sigemptyset(&action.sa_mask) == 0 &&
+         sigemptyset(&ignore.sa_mask) == 0 &&
          sigaction(SIGINT, &action, NULL) == 0 &&
-         sigaction(SIGTERM, &action, NULL) == 0;
+         sigaction(SIGTERM, &action, NULL) == 0 &&
+         sigaction(SIGHUP, &action, NULL) == 0 &&
+         sigaction(SIGPIPE, &ignore, NULL) == 0;
 }
 
 static bool select_app(vt_session *session, const char *id) {
@@ -823,8 +828,13 @@ int main(int argc, char *argv[]) {
     }
     const char *trace = getenv("VULTITAP_TRACE_FILE");
     if (trace && *trace) {
-      host.trace = fopen(trace, "w");
+      int trace_fd =
+          open(trace, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+      host.trace = trace_fd >= 0 ? fdopen(trace_fd, "w") : NULL;
       if (!host.trace) {
+        if (trace_fd >= 0) {
+          close(trace_fd);
+        }
         perror(trace);
         goto done;
       }

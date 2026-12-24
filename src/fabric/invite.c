@@ -11,6 +11,7 @@
 #include <openssl/rand.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 enum { HEADER_SIZE = 7 + VT_INVITE_KEY_SIZE };
@@ -156,8 +157,21 @@ bool vt_invite_decode(const char *text, vt_invite *invite) {
 }
 
 bool vt_invite_read(const char *path, vt_invite *invite) {
-  FILE *file = fopen(path, "rb");
+  if (!path || !*path || !invite) {
+    return false;
+  }
+  int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) {
+    return false;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    return false;
+  }
+  FILE *file = fdopen(fd, "rb");
   if (!file) {
+    close(fd);
     return false;
   }
   char text[VT_INVITE_TEXT_SIZE + 3];
@@ -225,7 +239,7 @@ static bool copy_nickname(char dest[VT_INVITE_NICK_SIZE], const char *src) {
   }
   for (size_t i = 0; i < len; i++) {
     unsigned char c = (unsigned char)src[i];
-    if (c < 32 || c == 127) {
+    if (c < 32 || c > 126) {
       return false;
     }
   }
@@ -339,14 +353,25 @@ find_invite(vt_invites *invites, const uint8_t *credential, uint64_t now_ns) {
   return NULL;
 }
 
+static bool all_zero_key(const uint8_t key[VT_INVITE_KEY_SIZE]) {
+  uint8_t acc = 0;
+  for (size_t i = 0; i < VT_INVITE_KEY_SIZE; i++) {
+    acc |= key[i];
+  }
+  return acc == 0;
+}
+
 bool vt_invites_admit(vt_invites *invites, uint32_t peer_id,
                       const uint8_t *credential, size_t size, uint64_t now_ns) {
-  if (!peer_id || !credential ||
+  if (!invites || !peer_id || !credential ||
       (size != VT_INVITE_KEY_SIZE && size != VT_INVITE_AUTH_SIZE)) {
     return false;
   }
   const uint8_t *resume =
       size == VT_INVITE_AUTH_SIZE ? credential + VT_INVITE_KEY_SIZE : NULL;
+  if (resume && all_zero_key(resume)) {
+    return false;
+  }
   vt_membership *slot = NULL;
   for (size_t i = 0; i < VT_MEMBERSHIP_CAPACITY; i++) {
     vt_membership *member = &invites->members[i];
@@ -363,6 +388,9 @@ bool vt_invites_admit(vt_invites *invites, uint32_t peer_id,
       return true;
     }
   }
+  if (resume && !CRYPTO_memcmp(resume, credential, VT_INVITE_KEY_SIZE)) {
+    return false;
+  }
   vt_invite_entry *entry = find_invite(invites, credential, now_ns);
   if (!entry || !slot || invites->next_member == UINT32_MAX) {
     return false;
@@ -378,6 +406,33 @@ bool vt_invites_admit(vt_invites *invites, uint32_t peer_id,
     memcpy(slot->credential, resume, VT_INVITE_KEY_SIZE);
   }
   OPENSSL_cleanse(entry, sizeof(*entry));
+  return true;
+}
+
+bool vt_invites_bind_participant(vt_invites *invites, uint32_t peer_id,
+                                 uint64_t participant) {
+  if (!invites || !peer_id || !participant) {
+    return false;
+  }
+  vt_membership *target = NULL;
+  for (size_t i = 0; i < VT_MEMBERSHIP_CAPACITY; i++) {
+    vt_membership *member = &invites->members[i];
+    if (!member->id) {
+      continue;
+    }
+    if (member->peer_id == peer_id) {
+      target = member;
+    } else if (member->participant == participant) {
+      return false;
+    }
+  }
+  if (!target) {
+    return false;
+  }
+  if (target->participant && target->participant != participant) {
+    return false;
+  }
+  target->participant = participant;
   return true;
 }
 

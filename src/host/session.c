@@ -22,7 +22,7 @@ struct vt_session {
   pthread_t checkpoint_thread;
   char *checkpoint_path;
   uint64_t checkpoint_floor_ns;
-  bool checkpoint_load, checkpoint_ok;
+  bool checkpoint_load, checkpoint_ok, app_failed;
   atomic_bool checkpoint_done;
   vt_router router;
   uint64_t revision;
@@ -103,6 +103,7 @@ static void retire_app(vt_session *session, uint64_t generation) {
   session->app = NULL;
   session->router = (vt_router){.generation = generation};
   session->revision++;
+  session->app_failed = false;
   session->video_pending = false;
   session->audio_pending = false;
   if (session->runner) {
@@ -128,6 +129,7 @@ static void retire_app(vt_session *session, uint64_t generation) {
 
 static void fail_app(vt_session *session) {
   uint64_t generation = session->router.generation;
+  session->app_failed = true;
   if (!session->checkpoint_path) {
     retire_app(session, generation + (generation < UINT64_MAX));
   }
@@ -369,6 +371,14 @@ int vt_session_step(vt_session *session, uint64_t now_ns,
   bool ok = session->runner ? !vt_app_runner_failed(session->runner)
                             : session->entry->ops->step(session->app, now_ns,
                                                         next_wake_ns) == 0;
+  if (session->app_failed) {
+    if (!session->checkpoint_path) {
+      fail_app(session);
+      *next_wake_ns = UINT64_MAX;
+      return -1;
+    }
+    return 0;
+  }
   if (ok || session->checkpoint_path) {
     return 0;
   }
@@ -463,7 +473,12 @@ bool vt_session_claim_media(vt_session *session, uint64_t owner,
   if (!vt_router_claim_media(&session->router, owner, endpoint, grant)) {
     return false;
   }
-  return bind_media(session, endpoint, grant->lease);
+  if (!bind_media(session, endpoint, grant->lease)) {
+    vt_router_release_media(&session->router, owner, grant);
+    *grant = (vt_media_grant){0};
+    return false;
+  }
+  return true;
 }
 
 bool vt_session_release_media(vt_session *session, uint64_t owner,
@@ -494,9 +509,7 @@ void vt_session_disconnect(vt_session *session, uint64_t owner) {
     if (router->seats[index].owner == owner) {
       vt_grant grant = {router->generation, router->seats[index].lease,
                         router->manifest.endpoints[index].seat};
-      if (!vt_session_release(session, owner, &grant)) {
-        return;
-      }
+      (void)vt_session_release(session, owner, &grant);
     }
   }
   for (size_t index = 0; index < 2; index++) {
@@ -504,9 +517,7 @@ void vt_session_disconnect(vt_session *session, uint64_t owner) {
       vt_media_grant grant = {router->generation, router->media[index].lease,
                               index == 0 ? VT_MEDIA_CAMERA
                                          : VT_MEDIA_MICROPHONE};
-      if (!vt_session_release_media(session, owner, &grant)) {
-        return;
-      }
+      (void)vt_session_release_media(session, owner, &grant);
     }
   }
 }

@@ -780,6 +780,27 @@ int main(int argc, char **argv) {
   puts("Roster nicknames synced and host released seat without disconnecting "
        "player.");
 
+  /* observer flag blocks seat claims until peer leaves observer mode */
+  claim.grant.seat = 2;
+  CHECK(!request(&test, spectator, claim).accepted);
+  CHECK(vt_net_send_hello(spectator->request, ++spectator->send_sequence,
+                          spectator->id, false, "Player2") == QLINQ_SEND_SENT);
+  deadline = vt_ipc_now() + UINT64_C(3000000000);
+  for (;;) {
+    CHECK(vt_ipc_now() < deadline);
+    pump(&test);
+    bool cleared = false;
+    for (size_t i = 0; i < spectator->roster.count; i++) {
+      const vt_net_participant *p = &spectator->roster.entries[i];
+      if (!strcmp(p->nickname, "Player2") && !p->observer) {
+        cleared = true;
+      }
+    }
+    if (cleared) {
+      break;
+    }
+  }
+
   check_player_outage(&test);
 
   vt_net_host_close(test.host);

@@ -65,9 +65,23 @@ static pid_t launch(const char *path, int fd[2]) {
   if (posix_spawn_file_actions_init(&actions) != 0) {
     goto done;
   }
+  posix_spawnattr_t attr;
+  if (posix_spawnattr_init(&attr) != 0) {
+    posix_spawn_file_actions_destroy(&actions);
+    goto done;
+  }
+  sigset_t empty_mask, default_sigs;
+  sigemptyset(&empty_mask);
+  sigfillset(&default_sigs);
   char *const argv[] = {(char *)path, NULL};
   char *const environment[] = {NULL};
-  if (posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null",
+  if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP |
+                                          POSIX_SPAWN_SETSIGMASK |
+                                          POSIX_SPAWN_SETSIGDEF) == 0 &&
+      posix_spawnattr_setpgroup(&attr, 0) == 0 &&
+      posix_spawnattr_setsigmask(&attr, &empty_mask) == 0 &&
+      posix_spawnattr_setsigdefault(&attr, &default_sigs) == 0 &&
+      posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null",
                                        O_RDWR, 0) == 0 &&
       posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDOUT_FILENO) ==
           0 &&
@@ -79,13 +93,14 @@ static pid_t launch(const char *path, int fd[2]) {
                                        VT_IPC_MEDIA_FD) == 0 &&
       posix_spawn_file_actions_addclosefrom_np(&actions, VT_IPC_MEDIA_FD + 1) ==
           0 &&
-      posix_spawn(&pid, path, &actions, NULL, argv, environment) == 0) {
+      posix_spawn(&pid, path, &actions, &attr, argv, environment) == 0) {
     fd[0] = control[0];
     fd[1] = media[0];
     control[0] = media[0] = -1;
   } else {
     pid = -1;
   }
+  posix_spawnattr_destroy(&attr);
   posix_spawn_file_actions_destroy(&actions);
 
 done:
@@ -160,7 +175,12 @@ static int flush_input(uds_app *app) {
   if (app->input_tx.length && vt_ipc_poll_ms(app->input_deadline) == 0) {
     return -1;
   }
-  return vt_ipc_write(app->control, &app->input_tx);
+  size_t before_sent = app->input_tx.sent;
+  int result = vt_ipc_write(app->control, &app->input_tx);
+  if (result == 1 || (result == 0 && app->input_tx.sent > before_sent)) {
+    app->input_deadline = vt_ipc_deadline();
+  }
+  return result;
 }
 
 static int finish_input(uds_app *app) {
@@ -220,6 +240,7 @@ static void reap_child(pid_t child, bool acknowledged) {
     poll(NULL, 0, 1);
   } while (true);
 
+  kill(-child, SIGKILL);
   kill(child, SIGKILL);
   while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {
   }

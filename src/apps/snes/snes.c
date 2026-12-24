@@ -35,6 +35,9 @@ struct vt_app {
 static vt_app *active;
 
 static bool environment(unsigned command, void *data) {
+  if (!data || !active) {
+    return false;
+  }
   switch (command) {
   case RETRO_ENVIRONMENT_GET_CAN_DUPE:
     *(bool *)data = true;
@@ -103,14 +106,42 @@ static void video(const void *data, unsigned width, unsigned height,
   app->have_video = true;
 }
 
+static void flush_audio(vt_app *app) {
+  if (!app->samples) {
+    return;
+  }
+  if (app->outputs.audio) {
+    vt_audio audio = {.samples = app->pcm,
+                      .frame_count = app->samples,
+                      .first_sample = app->first_sample,
+                      .pts_ns = (uint64_t)app->next_ns};
+    app->outputs.audio(app->outputs.context, app->outputs.generation, &audio);
+  }
+  app->first_sample += app->samples;
+  app->samples = 0;
+}
+
 static size_t audio_batch(const int16_t *data, size_t frames) {
-  if (frames > VT_AUDIO_FRAMES - active->samples) {
-    active->failed = true;
+  if (!active || !data || !frames) {
     return 0;
   }
-  memcpy(active->pcm + active->samples * 2, data, frames * 2 * sizeof(*data));
-  active->samples += frames;
-  return frames;
+  size_t consumed = 0;
+  while (consumed < frames) {
+    size_t space = VT_AUDIO_FRAMES - active->samples;
+    if (!space) {
+      flush_audio(active);
+      space = VT_AUDIO_FRAMES;
+    }
+    size_t chunk = frames - consumed;
+    if (chunk > space) {
+      chunk = space;
+    }
+    memcpy(active->pcm + active->samples * 2, data + consumed * 2,
+           chunk * 2 * sizeof(*data));
+    active->samples += chunk;
+    consumed += chunk;
+  }
+  return consumed;
 }
 
 static void audio_sample(int16_t left, int16_t right) {
@@ -356,6 +387,9 @@ static int step(vt_app *app, uint64_t now, uint64_t *wake) {
   if (!app->frame) {
     app->origin_ns = now;
   }
+  if (now < app->origin_ns) {
+    now = app->origin_ns;
+  }
   uint64_t elapsed = now - app->origin_ns;
   if (elapsed < (uint64_t)app->next_ns) {
     *wake = app->origin_ns + (uint64_t)app->next_ns;
@@ -382,14 +416,7 @@ static int step(vt_app *app, uint64_t now, uint64_t *wake) {
     };
     app->outputs.video(app->outputs.context, app->outputs.generation, &frame);
   }
-  if (app->samples && app->outputs.audio) {
-    vt_audio audio = {.samples = app->pcm,
-                      .frame_count = app->samples,
-                      .first_sample = app->first_sample,
-                      .pts_ns = (uint64_t)app->next_ns};
-    app->outputs.audio(app->outputs.context, app->outputs.generation, &audio);
-    app->first_sample += app->samples;
-  }
+  flush_audio(app);
   app->frame++;
   app->next_ns += app->frame_ns;
   *wake = app->origin_ns + (uint64_t)app->next_ns;

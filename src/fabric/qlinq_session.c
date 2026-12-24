@@ -525,9 +525,12 @@ static size_t sanitize_nickname(const char *src,
   size_t out_len = 0;
   for (size_t i = 0; i < len; i++) {
     unsigned char c = (unsigned char)src[i];
-    if (c >= 32 && c != 127) {
+    if (c >= 32 && c <= 126) {
       out[out_len++] = (char)c;
     }
+  }
+  while (out_len && out[out_len - 1] == ' ') {
+    out_len--;
   }
   out[out_len] = '\0';
   return out_len;
@@ -584,7 +587,7 @@ bool vt_net_decode_roster(const qlinq_record_t *record, vt_net_roster *roster) {
     }
     for (size_t j = 0; j < name_len; j++) {
       unsigned char c = bytes[offset + j];
-      if (c < 32 || c == 127) {
+      if (c < 32 || c > 126) {
         return false;
       }
     }
@@ -679,9 +682,9 @@ qlinq_send_result_t vt_net_request_keyframe(qlinq_stream_t *stream,
 }
 
 bool vt_net_decode_state(const qlinq_record_t *record, vt_net_state *state) {
-  const uint8_t *bytes = record->data;
-  if (!bytes || record->size < STATE_PREFIX || vt_get16(bytes) != VERSION ||
-      vt_get16(bytes + 2) != STATE) {
+  const uint8_t *bytes = record ? record->data : NULL;
+  if (!state || !bytes || record->size < STATE_PREFIX ||
+      vt_get16(bytes) != VERSION || vt_get16(bytes + 2) != STATE) {
     return false;
   }
   size_t length = bytes[20];
@@ -689,23 +692,30 @@ bool vt_net_decode_state(const qlinq_record_t *record, vt_net_state *state) {
       memchr(bytes + STATE_PREFIX, '\0', length)) {
     return false;
   }
-  *state = (vt_net_state){
+  for (size_t i = 0; i < length; i++) {
+    unsigned char c = bytes[STATE_PREFIX + i];
+    if (c < 32 || c > 126) {
+      return false;
+    }
+  }
+  vt_net_state decoded = {
       .generation = vt_get64(bytes + 4),
       .revision = vt_get64(bytes + 12),
   };
-  memcpy(state->app_id, bytes + STATE_PREFIX, length);
+  memcpy(decoded.app_id, bytes + STATE_PREFIX, length);
   size_t offset = STATE_PREFIX + length;
   if (length ? !vt_ipc_decode_manifest(bytes + offset, record->size - offset,
-                                       &state->manifest)
+                                       &decoded.manifest)
              : record->size != offset) {
     return false;
   }
-  for (size_t i = 0; i < state->manifest.endpoint_count; i++) {
-    state->leases[i] = vt_get64(bytes + 21 + i * 8);
-    if (state->leases[i]) {
-      state->occupied_endpoints |= UINT32_C(1) << i;
+  for (size_t i = 0; i < decoded.manifest.endpoint_count; i++) {
+    decoded.leases[i] = vt_get64(bytes + 21 + i * 8);
+    if (decoded.leases[i]) {
+      decoded.occupied_endpoints |= UINT32_C(1) << i;
     }
   }
+  *state = decoded;
   return true;
 }
 
@@ -739,12 +749,16 @@ bool vt_net_decode_video(const vt_net_state *state, const qlinq_event_t *event,
     return false;
   }
   const uint8_t *bytes = event->record.data;
+  uint16_t kind = vt_get16(bytes + 6);
+  if (kind != VT_IPC_VIDEO && kind != VIDEO_ZSTD_KIND) {
+    return false;
+  }
   vt_ipc_rx rx = {.header.kind = VT_IPC_VIDEO,
                   .header.length = vt_get32(bytes),
                   .payload = (uint8_t *)bytes + VT_IPC_HEADER};
   size_t expected = 28 + 12 * manifest->endpoint_count +
                     2 * (size_t)manifest->width * manifest->height;
-  if (vt_get16(bytes + 6) == VIDEO_ZSTD_KIND) {
+  if (kind == VIDEO_ZSTD_KIND) {
     if (rx.header.length >= expected ||
         ZSTD_decompress(scratch, expected, rx.payload, rx.header.length) !=
             expected) {
@@ -761,7 +775,15 @@ bool vt_net_predictive_payload(const vt_net_state *state, const uint8_t *bytes,
                                size_t size, vt_video *video,
                                const uint8_t **payload, size_t *length,
                                bool *key) {
+  if (!state || !bytes || !video || !payload || !length || !key) {
+    return false;
+  }
   const vt_manifest *manifest = &state->manifest;
+  if (!manifest->width || !manifest->height ||
+      manifest->width > VT_VIDEO_PIXELS / manifest->height ||
+      manifest->endpoint_count > VT_MAX_ENDPOINTS) {
+    return false;
+  }
   size_t metadata = VT_IPC_HEADER + 28 + 12 * manifest->endpoint_count;
   if (size <= metadata + 1 || bytes[metadata] > 1) {
     return false;
@@ -1111,10 +1133,22 @@ bool vt_net_host_get_delivery_stats(const vt_net_host *host,
   return vt_net_delivery_stats_snapshot(host->listener, out);
 }
 
-static bool can_play(const vt_net_host *host, uint32_t peer_id) {
+static bool membership_can_play(const vt_net_host *host, uint32_t peer_id) {
   const vt_membership *member =
       host->invites ? vt_invites_member(host->invites, peer_id) : NULL;
   return !host->invites || (member && member->player);
+}
+
+static bool can_play(const vt_net_host *host, uint32_t peer_id) {
+  for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
+    if (host->peers[i].peer_id == peer_id) {
+      if (host->peers[i].observer) {
+        return false;
+      }
+      break;
+    }
+  }
+  return membership_can_play(host, peer_id);
 }
 
 static size_t seat_index(vt_session_view view, uint32_t seat) {
@@ -1308,6 +1342,10 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
          peer->decision.participant != participant_id)) {
       return;
     }
+    if (host->invites && !vt_invites_bind_participant(
+                             host->invites, event->peer_id, participant_id)) {
+      return;
+    }
     for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
       if (&host->peers[i] != peer &&
           (host->peers[i].participant == participant_id ||
@@ -1321,7 +1359,10 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
     bool had_client_nick = peer->nickname[0] != '\0';
     peer->participant = participant_id;
     peer->welcome_pending = true;
-    peer->observer = bytes[12] != 0;
+    /* reject observer flag while peer already holds a seat */
+    if (!peer_seat(host, event->peer_id)) {
+      peer->observer = bytes[12] != 0;
+    }
     sanitize_nickname(raw, peer->nickname);
     if (host->invites && (peer->nickname[0] || had_client_nick)) {
       const vt_membership *member =
@@ -1362,6 +1403,11 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
   }
   if (peer->pending) {
     return; /* one outstanding decision per authenticated peer */
+  }
+  if (host->invites &&
+      !vt_invites_bind_participant(host->invites, event->peer_id,
+                                   request.participant)) {
+    return;
   }
   for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
     if (&host->peers[i] != peer &&
@@ -1475,7 +1521,7 @@ static int send_control(vt_net_host *host, const uint8_t *bytes, size_t length,
       .data = bytes,
       .size = length,
   };
-  switch (qlinq_stream_send(host->state, &record)) {
+  switch (qlinq_stream_send_independent(host->state, &record)) {
   case QLINQ_SEND_SENT:
   case QLINQ_SEND_BUFFERED:
   case QLINQ_SEND_PARTIAL:
@@ -1485,7 +1531,8 @@ static int send_control(vt_net_host *host, const uint8_t *bytes, size_t length,
   case QLINQ_SEND_WOULD_BLOCK:
     return 0;
   default:
-    return -1;
+    /* do not let one peer's limits or stream error crash the host */
+    return 1;
   }
 }
 
@@ -1555,7 +1602,7 @@ static int publish_welcomes(vt_net_host *host, uint64_t generation) {
     const vt_membership *member =
         host->invites ? vt_invites_member(host->invites, peer->peer_id) : NULL;
     uint32_t member_id = member ? member->id : peer->peer_id;
-    bool player = can_play(host, peer->peer_id);
+    bool player = membership_can_play(host, peer->peer_id);
     uint8_t bytes[VT_NET_WELCOME_SIZE];
     vt_put16(bytes, VERSION);
     vt_put16(bytes + 2, WELCOME);
@@ -2003,12 +2050,27 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
   if (!media_send_valid(host->raw_send) ||
       !media_send_valid(host->compact_send) ||
       !media_send_valid(host->predictive_send)) {
-    return false;
+    if (!media_send_valid(host->predictive_send)) {
+      atomic_store(&host->force_key, true);
+    }
+    host->video_sending = NULL;
+    return true;
   }
+  bool raw_sent = host->raw_send == QLINQ_SEND_SENT ||
+                  host->raw_send == QLINQ_SEND_BUFFERED ||
+                  host->raw_send == QLINQ_SEND_PARTIAL;
+  bool compact_sent = host->compact_send == QLINQ_SEND_SENT ||
+                      host->compact_send == QLINQ_SEND_BUFFERED ||
+                      host->compact_send == QLINQ_SEND_PARTIAL;
+  bool predictive_sent = host->predictive_send == QLINQ_SEND_SENT ||
+                         host->predictive_send == QLINQ_SEND_BUFFERED ||
+                         host->predictive_send == QLINQ_SEND_PARTIAL;
+  bool any_sent = raw_sent || compact_sent || predictive_sent;
   if (host->raw_send == QLINQ_SEND_WOULD_BLOCK ||
       host->compact_send == QLINQ_SEND_WOULD_BLOCK ||
       host->predictive_send == QLINQ_SEND_WOULD_BLOCK) {
-    if (vt_ipc_now() + 1000 <= expires_ns) {
+    /* do not let one stalled stream block healthy streams that already sent */
+    if (!any_sent && vt_ipc_now() + 1000 <= expires_ns) {
       return true;
     }
     host->video_deadline_skips++;
@@ -2071,7 +2133,10 @@ static bool publish_opus(void *context, uint64_t first_sample,
     host->audio_payload_bytes += record.size;
     note_media_tx(host, record.size, false, vt_ipc_now());
   }
-  return media_send_valid(sent);
+  if (!media_send_valid(sent)) {
+    host->audio_backpressure++;
+  }
+  return true;
 }
 
 int vt_net_host_publish(vt_net_host *host) {
@@ -2168,7 +2233,7 @@ int vt_net_host_publish(vt_net_host *host) {
           send_pcm(host->audio, host->media.bytes, host->media.length,
                    ++host->audio_sequence, generation);
       if (!media_send_valid(sent)) {
-        return -1;
+        host->audio_backpressure++;
       }
       if (sent == QLINQ_SEND_WOULD_BLOCK || sent == QLINQ_SEND_PARTIAL) {
         host->audio_backpressure++;

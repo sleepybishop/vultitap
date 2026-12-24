@@ -256,6 +256,8 @@ static void *run_app(void *opaque) {
     }
   }
   runner->failed = !ok;
+  runner->control = NULL;
+  runner->checkpoint = NULL;
   pthread_cond_broadcast(&runner->wake);
   pthread_mutex_unlock(&runner->lock);
   notify(runner);
@@ -363,13 +365,18 @@ bool vt_app_runner_reset(vt_app_runner *runner, uint32_t seat) {
 
 static bool call_app(vt_app_runner *runner, app_call *call) {
   pthread_mutex_lock(&runner->lock);
-  if (!runner->failed) {
+  while (runner->control && !runner->failed && !runner->stopping) {
+    pthread_cond_wait(&runner->wake, &runner->lock);
+  }
+  if (!runner->failed && !runner->stopping) {
     runner->control = call;
     pthread_cond_broadcast(&runner->wake);
-    while (runner->control && !runner->failed) {
+    while (runner->control == call && !runner->failed && !runner->stopping) {
       pthread_cond_wait(&runner->wake, &runner->lock);
     }
-    runner->control = NULL;
+    if (runner->control == call) {
+      runner->control = NULL;
+    }
   }
   pthread_mutex_unlock(&runner->lock);
   return call->ok;
@@ -390,13 +397,19 @@ bool vt_app_runner_checkpoint(vt_app_runner *runner, void **data,
                               uint64_t *restored_ns) {
   app_checkpoint checkpoint = {.data = *data, .length = *length, .load = load};
   pthread_mutex_lock(&runner->lock);
-  if (!runner->failed) {
+  while (runner->checkpoint && !runner->failed && !runner->stopping) {
+    pthread_cond_wait(&runner->wake, &runner->lock);
+  }
+  if (!runner->failed && !runner->stopping) {
     runner->checkpoint = &checkpoint;
     pthread_cond_broadcast(&runner->wake);
-    while (runner->checkpoint && !runner->failed) {
+    while (runner->checkpoint == &checkpoint && !runner->failed &&
+           !runner->stopping) {
       pthread_cond_wait(&runner->wake, &runner->lock);
     }
-    runner->checkpoint = NULL;
+    if (runner->checkpoint == &checkpoint) {
+      runner->checkpoint = NULL;
+    }
   }
   pthread_mutex_unlock(&runner->lock);
   *data = checkpoint.data;

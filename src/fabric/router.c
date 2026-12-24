@@ -1,6 +1,9 @@
 #include "fabric/router.h"
 
 static vt_seat *find_seat(vt_router *router, uint32_t seat) {
+  if (!router || !seat || router->manifest.endpoint_count > VT_MAX_ENDPOINTS) {
+    return NULL;
+  }
   for (size_t index = 0; index < router->manifest.endpoint_count; index++) {
     if (router->manifest.endpoints[index].seat == seat) {
       return &router->seats[index];
@@ -23,9 +26,15 @@ static vt_seat *authorized_seat(vt_router *router, uint64_t owner,
 bool vt_router_claim(vt_router *router, uint64_t owner, uint32_t id,
                      vt_grant *grant) {
   vt_seat *seat = find_seat(router, id);
-  if (!seat || owner == 0 || router->generation == 0 || seat->owner != 0 ||
-      router->next_lease == UINT64_MAX) {
+  if (!seat || !grant || owner == 0 || router->generation == 0 ||
+      seat->owner != 0 || router->next_lease == UINT64_MAX) {
     return false;
+  }
+  /* enforce at most one occupied seat per owner */
+  for (size_t index = 0; index < router->manifest.endpoint_count; index++) {
+    if (router->seats[index].owner == owner) {
+      return false;
+    }
   }
   *seat = (vt_seat){owner, ++router->next_lease};
   *grant = (vt_grant){router->generation, seat->lease, id};
@@ -122,7 +131,8 @@ bool vt_router_media(vt_router *router, uint64_t owner,
     const vt_video *video = &input->data.video;
     return video->pixels && video->width == router->manifest.width &&
            video->height == router->manifest.height &&
-           video->pitch_bytes == 2 * video->width && video->echo_count == 0;
+           video->pitch_bytes == 2 * (size_t)video->width &&
+           video->echo_count == 0;
   }
   const vt_audio *audio = &input->data.audio;
   return audio->samples && audio->frame_count &&
