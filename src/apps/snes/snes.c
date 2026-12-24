@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "apps/app.h"
 
 #include <dlfcn.h>
@@ -5,12 +7,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+enum { SNES_FILE_LIMIT = 16 * 1024 * 1024 };
 
 struct vt_app {
     void *library;
     void (*deinit)(void);
     void (*unload_game)(void);
     void (*run)(void);
+    size_t (*serialize_size)(void);
+    bool (*serialize)(void *, size_t);
+    bool (*unserialize)(const void *, size_t);
     bool initialized, loaded, have_video, failed;
     void *rom;
     vt_outputs outputs;
@@ -168,9 +176,91 @@ static void *read_file(const char *path, size_t max_size, size_t *length)
     return bytes;
 }
 
+static void *serialize_state(vt_app *app, size_t *length)
+{
+    if (!app->serialize_size || !app->serialize) {
+        return NULL;
+    }
+    size_t size = app->serialize_size();
+    if (!size || size > SNES_FILE_LIMIT) {
+        return NULL;
+    }
+    void *state = malloc(size);
+    if (!state || !app->serialize(state, size)) {
+        free(state);
+        return NULL;
+    }
+    *length = size;
+    return state;
+}
+
+static bool write_state(const char *path, const void *state, size_t size)
+{
+    static const char suffix[] = ".tmp.XXXXXX";
+    size_t length = strlen(path);
+    char *temp = malloc(length + sizeof(suffix));
+    if (!temp) {
+        return false;
+    }
+    memcpy(temp, path, length);
+    memcpy(temp + length, suffix, sizeof(suffix));
+    int fd = mkstemp(temp);
+    if (fd < 0) {
+        free(temp);
+        return false;
+    }
+    FILE *file = fdopen(fd, "wb");
+    bool saved = false;
+    if (file) {
+        saved = fwrite(state, 1, size, file) == size && fflush(file) == 0 && fsync(fd) == 0;
+        saved = fclose(file) == 0 && saved;
+        saved = saved && rename(temp, path) == 0;
+    } else {
+        close(fd);
+    }
+    if (!saved) {
+        unlink(temp);
+    }
+    free(temp);
+    return saved;
+}
+
+static bool save_state(vt_app *app, const char *path)
+{
+    if (app->failed || !path || !*path) {
+        return false;
+    }
+    size_t size;
+    void *state = serialize_state(app, &size);
+    bool saved = state && write_state(path, state, size);
+    free(state);
+    return saved;
+}
+
+static bool load_state(vt_app *app, const char *path)
+{
+    if (app->failed || !app->unserialize || !path || !*path) {
+        return false;
+    }
+    size_t size, prior_size;
+    void *state = read_file(path, SNES_FILE_LIMIT, &size);
+    void *prior = state ? serialize_state(app, &prior_size) : NULL;
+    bool attempted = prior && size <= prior_size;
+    bool loaded = attempted && app->unserialize(state, size);
+    if (loaded) {
+        app->have_video = false;
+        app->samples = 0;
+    } else if (attempted && !app->unserialize(prior, prior_size)) {
+        app->failed = true;
+    }
+    free(prior);
+    free(state);
+    return loaded;
+}
+
 static bool load_rom(vt_app *app, struct retro_game_info *game)
 {
-    app->rom = read_file(game->path, 16 * 1024 * 1024, &game->size);
+    app->rom = read_file(game->path, SNES_FILE_LIMIT, &game->size);
     game->data = app->rom;
     return game->data != NULL;
 }
@@ -205,16 +295,17 @@ static int open_snes(const vt_config *config, const vt_outputs *outputs, vt_app 
     void (*get_system_info)(struct retro_system_info *);
     void (*get_system_av_info)(struct retro_system_av_info *);
     bool (*load_game)(const struct retro_game_info *);
-    bool (*unserialize)(const void *, size_t) = NULL;
-
-#define LOAD(symbol, function) do {                                     \
+#define FIND(symbol, function) do {                                     \
     void *entry = dlsym(app->library, "retro_" #symbol);                  \
     _Static_assert(sizeof(function) == sizeof(entry), "dlsym size");     \
-    if (!entry) {                                                       \
+    memcpy(&function, &entry, sizeof(function));                         \
+} while (0)
+#define LOAD(symbol, function) do {                                     \
+    FIND(symbol, function);                                             \
+    if (!(function)) {                                                  \
         fprintf(stderr, "SNES core lacks retro_%s\n", #symbol);          \
         goto fail;                                                     \
     }                                                                  \
-    memcpy(&function, &entry, sizeof(function));                         \
 } while (0)
     LOAD(api_version, api_version);
     LOAD(init, init);
@@ -231,10 +322,11 @@ static int open_snes(const vt_config *config, const vt_outputs *outputs, vt_app 
     LOAD(get_system_info, get_system_info);
     LOAD(get_system_av_info, get_system_av_info);
     LOAD(load_game, load_game);
-    if (config->state_path && *config->state_path) {
-        LOAD(unserialize, unserialize);
-    }
+    FIND(serialize_size, app->serialize_size);
+    FIND(serialize, app->serialize);
+    FIND(unserialize, app->unserialize);
 #undef LOAD
+#undef FIND
     if (api_version() != RETRO_API_VERSION) {
         goto fail;
     }
@@ -273,10 +365,10 @@ static int open_snes(const vt_config *config, const vt_outputs *outputs, vt_app 
     app->frame_ns = 1000000000.0 / av.timing.fps;
     set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
     set_controller_port_device(1, RETRO_DEVICE_JOYPAD);
-    if (unserialize) {
+    if (config->state_path && *config->state_path) {
         size_t length;
-        void *state = read_file(config->state_path, 16 * 1024 * 1024, &length);
-        bool restored = state && unserialize(state, length);
+        void *state = read_file(config->state_path, SNES_FILE_LIMIT, &length);
+        bool restored = state && app->unserialize && app->unserialize(state, length);
         free(state);
         if (!restored) {
             fprintf(stderr, "SNES save state could not be restored: %s\n", config->state_path);
@@ -320,6 +412,9 @@ static int reset_seat(vt_app *app, uint32_t seat)
 
 static int step(vt_app *app, uint64_t now, uint64_t *wake)
 {
+    if (app->failed) {
+        return -1;
+    }
     if (!app->frame) {
         app->origin_ns = now;
     }
@@ -360,4 +455,5 @@ static int step(vt_app *app, uint64_t now, uint64_t *wake)
 const vt_app_ops_v1 vt_snes_ops = {
     .version = VT_APP_VERSION, .open = open_snes, .describe = describe, .input = input,
     .reset_seat = reset_seat, .step = step, .close = close_snes,
+    .save_state = save_state, .load_state = load_state,
 };

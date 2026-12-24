@@ -70,10 +70,21 @@ typedef struct {
 static uint64_t monotonic_ns(void);
 
 #ifdef VT_WITH_QLINQ
-static bool open_app_notifications(runtime *host)
+static bool configure_app_thread(runtime *host)
 {
+    const char *setting = getenv("VULTITAP_APP_THREAD");
+    if (setting && *setting) {
+        if (strcmp(setting, "0") == 0) {
+            return true;
+        }
+        if (strcmp(setting, "1") != 0) {
+            fputs("Use VULTITAP_APP_THREAD=0 for inline execution or 1 for a worker.\n", stderr);
+            return false;
+        }
+    }
     host->app_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (host->app_wake_fd < 0) {
+        perror("app wake notification");
         return false;
     }
     host->poll_fd = epoll_create1(EPOLL_CLOEXEC);
@@ -131,15 +142,51 @@ static void issue_invite(runtime *host, const char *role, const char *space)
 }
 #endif
 
+static void checkpoint_app(runtime *host, char *path, bool load)
+{
+    if (path) {
+        path += strspn(path, " \t");
+        size_t length = strlen(path);
+        while (length && (path[length - 1] == ' ' || path[length - 1] == '\t')) {
+            path[--length] = '\0';
+        }
+    }
+    if (!path || !*path) {
+        fprintf(stderr, "usage: %s-state <path>\n", load ? "load" : "save");
+        return;
+    }
+    uint64_t floor_ns = monotonic_ns();
+    vt_checkpoint_result result = vt_session_checkpoint(host->session, path, load);
+    if (result == VT_CHECKPOINT_UNAVAILABLE) {
+        fputs("The active app does not support this save-state operation.\n", stderr);
+    } else if (result == VT_CHECKPOINT_FAILED) {
+        fprintf(stderr, "Could not %s state: %s\n", load ? "load" : "save", path);
+    } else {
+#ifdef VT_WITH_QLINQ
+        if (load && host->network) {
+            vt_net_host_checkpoint_loaded(host->network, floor_ns);
+        }
+#else
+        (void)floor_ns;
+#endif
+        printf("%s state %s %s\n", load ? "Loaded" : "Saved", load ? "from" : "to", path);
+    }
+}
+
 static bool run_command(runtime *host, char *line)
 {
     vt_session *session = host->session;
     const char *space = " \t\r\n";
     const char *command = strtok(line, space);
-    const char *argument = strtok(NULL, space);
     if (!command) {
         return true;
     }
+    bool load = strcmp(command, "load-state") == 0;
+    if (load || strcmp(command, "save-state") == 0) {
+        checkpoint_app(host, strtok(NULL, "\r\n"), load);
+        return true;
+    }
+    const char *argument = strtok(NULL, space);
     if (strcmp(command, "list") == 0 && !argument) {
         const char *active = vt_session_status(session).app_id;
         size_t count;
@@ -188,16 +235,17 @@ static bool run_command(runtime *host, char *line)
     } else {
 #ifdef VT_WITH_QLINQ
         if (host->invites.profile.port) {
-            fputs("commands: list, select <id>, video-fps <0-120>, invite watch|player <app-or-> <file> [seat], revoke-invite <file>, members, remove-member <id>, stop\n",
+            fputs("commands: list, select <id>, save-state <path>, load-state <path>, video-fps <0-120>, "
+                  "invite watch|player <app-or-> <file> [seat], revoke-invite <file>, members, remove-member <id>, stop\n",
                   stderr);
             return true;
         }
         if (host->network) {
-            fputs("commands: list, select <id>, video-fps <0-120>, stop\n", stderr);
+            fputs("commands: list, select <id>, save-state <path>, load-state <path>, video-fps <0-120>, stop\n", stderr);
             return true;
         }
 #endif
-        fputs("commands: list, select <id>, stop\n", stderr);
+        fputs("commands: list, select <id>, save-state <path>, load-state <path>, stop\n", stderr);
     }
     return true;
 }
@@ -259,7 +307,8 @@ static int run(runtime *host)
             int timeout = poll_timeout(monotonic_ns(), wake_ns);
             if (vt_session_audio_pending(session)) {
                 timeout = 0;
-            } else if ((host->poll_fd < 0 || vt_net_host_video_pending(host->network)) &&
+            } else if (((host->app_wake_fd >= 0 && host->poll_fd < 0) ||
+                        vt_net_host_video_pending(host->network)) &&
                        (timeout < 0 || timeout > 2)) {
                 timeout = 2;
             }
@@ -280,8 +329,10 @@ static int run(runtime *host)
             }
             ready = 0;
             if (host->poll_fd < 0) {
-                eventfd_t notifications;
-                eventfd_read(host->app_wake_fd, &notifications);
+                if (host->app_wake_fd >= 0) {
+                    eventfd_t notifications;
+                    eventfd_read(host->app_wake_fd, &notifications);
+                }
                 ready = events != 0;
             } else if (events) {
                 struct epoll_event pending[2];
@@ -453,8 +504,7 @@ int main(int argc, char *argv[])
     int status = EXIT_FAILURE;
 #ifdef VT_WITH_QLINQ
     if (config.port) {
-        if (!open_app_notifications(&host)) {
-            perror("app wake notification");
+        if (!configure_app_thread(&host)) {
             goto done;
         }
         host.context = qlinq_context_create(NULL);

@@ -65,6 +65,7 @@ int vt_net_host_publish(vt_net_host *);
 /* the caller owns the optional JSONL trace file */
 void vt_net_host_set_trace(vt_net_host *, FILE *);
 void vt_net_host_set_video_fps(vt_net_host *, unsigned fps);
+void vt_net_host_checkpoint_loaded(vt_net_host *, uint64_t floor_ns);
 bool vt_net_host_video_pending(vt_net_host *);
 
 void vt_net_encode_request(uint8_t [VT_NET_REQUEST_SIZE], const vt_net_request *);

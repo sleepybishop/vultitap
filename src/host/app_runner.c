@@ -26,8 +26,10 @@ typedef struct {
     uint64_t lease;
     vt_media_endpoint endpoint;
     const vt_media_input *input;
+    const char *state_path;
+    bool load;
     bool ok;
-} media_call;
+} app_call;
 
 struct vt_app_runner {
     const vt_catalog_entry *entry;
@@ -49,7 +51,7 @@ struct vt_app_runner {
     size_t input_count;
     uint32_t resets[VT_MAX_ENDPOINTS];
     size_t reset_count;
-    media_call *control;
+    app_call *control;
     vt_app_thread_stats stats;
 };
 
@@ -150,6 +152,26 @@ static void close_app(vt_app_runner *runner)
     }
 }
 
+static bool run_control(vt_app_runner *runner, const app_call *call)
+{
+    const vt_app_ops_v1 *ops = runner->entry->ops;
+    if (call->state_path) {
+        if (!call->load) {
+            return ops->save_state(runner->app, call->state_path);
+        }
+        if (!ops->load_state(runner->app, call->state_path)) {
+            return false;
+        }
+        pthread_mutex_lock(&runner->lock);
+        runner->video_ready = false;
+        runner->audio_head = runner->audio_count = 0;
+        pthread_mutex_unlock(&runner->lock);
+        return true;
+    }
+    return call->input ? ops->media(runner->app, call->lease, call->input)
+                       : ops->bind_media(runner->app, call->endpoint, call->lease) == 0;
+}
+
 static void *run_app(void *opaque)
 {
     vt_app_runner *runner = opaque;
@@ -183,7 +205,7 @@ static void *run_app(void *opaque)
         memcpy(resets, runner->resets, reset_count * sizeof(*resets));
         memcpy(inputs, runner->inputs, input_count * sizeof(*inputs));
         runner->reset_count = runner->input_count = 0;
-        media_call *call = runner->control;
+        app_call *call = runner->control;
         pthread_mutex_unlock(&runner->lock);
 
         for (size_t i = 0; ok && i < reset_count; i++) {
@@ -192,11 +214,7 @@ static void *run_app(void *opaque)
         for (size_t i = 0; ok && i < input_count; i++) {
             ok = ops->input(runner->app, &inputs[i]);
         }
-        bool control_ok = false;
-        if (ok && call) {
-            control_ok = call->input ? ops->media(runner->app, call->lease, call->input)
-                                     : ops->bind_media(runner->app, call->endpoint, call->lease) == 0;
-        }
+        bool control_ok = ok && call && run_control(runner, call);
         now = vt_ipc_now();
         bool step = ok && (now >= deadline ||
                            (deadline == UINT64_MAX && (input_count || reset_count || call)));
@@ -326,7 +344,7 @@ bool vt_app_runner_reset(vt_app_runner *runner, uint32_t seat)
     return up;
 }
 
-static bool call_media(vt_app_runner *runner, media_call *call)
+static bool call_app(vt_app_runner *runner, app_call *call)
 {
     pthread_mutex_lock(&runner->lock);
     if (!runner->failed) {
@@ -343,12 +361,17 @@ static bool call_media(vt_app_runner *runner, media_call *call)
 
 bool vt_app_runner_bind_media(vt_app_runner *runner, vt_media_endpoint endpoint, uint64_t lease)
 {
-    return call_media(runner, &(media_call){.endpoint = endpoint, .lease = lease});
+    return call_app(runner, &(app_call){.endpoint = endpoint, .lease = lease});
 }
 
 bool vt_app_runner_media(vt_app_runner *runner, uint64_t lease, const vt_media_input *input)
 {
-    return call_media(runner, &(media_call){.lease = lease, .input = input});
+    return call_app(runner, &(app_call){.lease = lease, .input = input});
+}
+
+bool vt_app_runner_checkpoint(vt_app_runner *runner, const char *path, bool load)
+{
+    return call_app(runner, &(app_call){.state_path = path, .load = load});
 }
 
 const vt_video *vt_app_runner_take_video(vt_app_runner *runner)

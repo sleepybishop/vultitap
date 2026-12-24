@@ -61,7 +61,7 @@ typedef struct {
 enum { VIDEO_RECORD_MAX = VT_IPC_HEADER + VT_NET_VIDEO_PAYLOAD_MAX };
 
 typedef struct {
-    uint64_t generation, queued_ns;
+    uint64_t generation, queued_ns, capture_floor;
     bool raw, compact, h264;
     unsigned fps;
     vt_video video;
@@ -86,6 +86,7 @@ struct vt_net_host {
     atomic_bool force_key;
     uint64_t h264_generation, h264_sequence, h264_output_replaced;
     uint64_t opus_generation, opus_sequence, last_key_request;
+    uint64_t capture_floor, h264_capture_floor;
     unsigned h264_fps, video_fps;
     bool codec_pending;
     participant peers[QLINQ_MAX_CONNECTIONS];
@@ -830,10 +831,12 @@ static void write_media_header(uint8_t *bytes, uint16_t kind, size_t size, uint6
 
 static bool encode_h264(vt_net_host *host, const video_job *job, encoded_video *frame)
 {
-    if (host->h264_generation != job->generation || host->h264_fps != job->fps) {
+    if (host->h264_generation != job->generation || host->h264_fps != job->fps ||
+        host->h264_capture_floor != job->capture_floor) {
         vt_h264_close(&host->h264_encoder);
         host->h264_generation = job->generation;
         host->h264_fps = job->fps;
+        host->h264_capture_floor = job->capture_floor;
     }
     const vt_video *video = &job->video;
     size_t metadata = VT_IPC_HEADER + 28 + 12 * video->echo_count;
@@ -917,6 +920,13 @@ void vt_net_host_set_video_fps(vt_net_host *host, unsigned fps)
     host->video_due = 0;
 }
 
+void vt_net_host_checkpoint_loaded(vt_net_host *host, uint64_t floor_ns)
+{
+    host->capture_floor = floor_ns > host->capture_floor ? floor_ns : host->capture_floor + 1;
+    host->video_due = 0;
+    vt_opus_close(&host->opus_encoder);
+}
+
 bool vt_net_host_video_pending(vt_net_host *host)
 {
     return vt_frame_worker_busy(host->encoder);
@@ -924,6 +934,9 @@ bool vt_net_host_video_pending(vt_net_host *host)
 
 static bool queue_video(vt_net_host *host, const vt_video *video, uint64_t generation)
 {
+    if (video->captured_ns < host->capture_floor) {
+        return true;
+    }
     bool compact = has_subscribers(host->compact_video);
     bool raw = has_subscribers(host->video);
     bool h264 = has_subscribers(host->h264) && vt_h264_dimensions_supported(video->width, video->height);
@@ -950,6 +963,7 @@ static bool queue_video(vt_net_host *host, const vt_video *video, uint64_t gener
     video_job *job = vt_frame_worker_input(host->encoder);
     job->generation = generation;
     job->queued_ns = vt_ipc_now();
+    job->capture_floor = host->capture_floor;
     job->raw = raw;
     job->compact = compact;
     job->h264 = h264;
@@ -997,7 +1011,7 @@ static bool publish_video(vt_net_host *host, uint64_t generation)
 {
     bool ok;
     const encoded_video *frame = vt_frame_worker_take(host->encoder, &ok);
-    if (!frame || frame->generation != generation) {
+    if (!frame || frame->generation != generation || frame->captured_ns < host->capture_floor) {
         return true;
     }
     if (!ok) {

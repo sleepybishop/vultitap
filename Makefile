@@ -44,7 +44,7 @@ $(IPC_TEST): t/ipc.c $(SESSION_SOURCES) $(SESSION_HEADERS) | $(BUILD_DIR) $(PATT
 $(BUILD_DIR):
 	mkdir -p -- $@
 
-QLINQ_DIR ?= ../qlinq
+QLINQ_DIR ?= deps/qlinq
 QLINQ_LIB ?= $(QLINQ_DIR)/libqlinq_unicast.a
 QLINQ_LDLIBS ?= -lpthread -lrt -ldl -lm -lssl -lcrypto
 ZSTD_LDLIBS ?= -lzstd

@@ -95,7 +95,7 @@ static vt_h264 *open_h264(const AVCodec *implementation, unsigned width, unsigne
         ctx->max_b_frames = 0;
         if (strcmp(implementation->name, "libx264") == 0) {
             ctx->rc_buffer_size = 100000;
-            if (av_opt_set(ctx->priv_data, "preset", "veryfast", 0) < 0 ||
+            if (av_opt_set(ctx->priv_data, "preset", "ultrafast", 0) < 0 ||
                 av_opt_set(ctx->priv_data, "tune", "zerolatency", 0) < 0 ||
                 av_opt_set(ctx->priv_data, "profile", "baseline", 0) < 0 ||
                 av_opt_set(ctx->priv_data, "x264-params", "repeat-headers=1:scenecut=0", 0) < 0 ||
@@ -244,6 +244,7 @@ static vt_opus *open_opus_encoder(unsigned rate, uint64_t first_sample)
     codec->encoder = opus_encoder_create(VT_OPUS_RATE, 2, OPUS_APPLICATION_RESTRICTED_LOWDELAY, NULL);
     if (!codec->encoder ||
         opus_encoder_ctl(codec->encoder, OPUS_SET_BITRATE(64000)) != OPUS_OK ||
+        opus_encoder_ctl(codec->encoder, OPUS_SET_COMPLEXITY(4)) != OPUS_OK ||
         opus_encoder_ctl(codec->encoder, OPUS_SET_VBR_CONSTRAINT(1)) != OPUS_OK ||
         swr_alloc_set_opts2(&codec->resample, &stereo, AV_SAMPLE_FMT_S16, VT_OPUS_RATE,
                             &stereo, AV_SAMPLE_FMT_S16, (int)rate, 0, NULL) < 0 ||

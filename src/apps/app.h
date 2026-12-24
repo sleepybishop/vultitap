@@ -126,6 +126,9 @@ typedef struct {
     bool (*media)(vt_app *, uint64_t lease, const vt_media_input *);
     int (*step)(vt_app *, uint64_t now_ns, uint64_t *next_wake_ns);
     void (*close)(vt_app *);
+    /* optional host-console operations; paths are borrowed for the call */
+    bool (*save_state)(vt_app *, const char *path);
+    bool (*load_state)(vt_app *, const char *path);
 } vt_app_ops_v1;
 
 #endif

@@ -239,6 +239,28 @@ vt_select_result vt_session_select(vt_session *session, const char *id)
     return VT_SELECT_OK;
 }
 
+vt_checkpoint_result vt_session_checkpoint(vt_session *session, const char *path, bool load)
+{
+    if (!session->entry) {
+        return VT_CHECKPOINT_UNAVAILABLE;
+    }
+    const vt_app_ops_v1 *ops = session->entry->ops;
+    bool (*checkpoint)(vt_app *, const char *) = load ? ops->load_state : ops->save_state;
+    if (!checkpoint) {
+        return VT_CHECKPOINT_UNAVAILABLE;
+    }
+    if (!path || !*path) {
+        return VT_CHECKPOINT_FAILED;
+    }
+    bool ok = session->runner ? vt_app_runner_checkpoint(session->runner, path, load)
+                              : checkpoint(session->app, path);
+    if (ok && load) {
+        session->video_pending = false;
+        session->audio_pending = false;
+    }
+    return ok ? VT_CHECKPOINT_OK : VT_CHECKPOINT_FAILED;
+}
+
 int vt_session_step(vt_session *session, uint64_t now_ns, uint64_t *next_wake_ns)
 {
     *next_wake_ns = UINT64_MAX;

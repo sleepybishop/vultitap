@@ -15,6 +15,7 @@ bool vt_app_runner_input(vt_app_runner *, const vt_input *);
 bool vt_app_runner_reset(vt_app_runner *, uint32_t seat);
 bool vt_app_runner_bind_media(vt_app_runner *, vt_media_endpoint, uint64_t lease);
 bool vt_app_runner_media(vt_app_runner *, uint64_t lease, const vt_media_input *);
+bool vt_app_runner_checkpoint(vt_app_runner *, const char *path, bool load);
 const vt_video *vt_app_runner_take_video(vt_app_runner *);
 const vt_audio *vt_app_runner_take_audio(vt_app_runner *);
 bool vt_app_runner_audio_pending(vt_app_runner *);

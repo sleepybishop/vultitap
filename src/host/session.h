@@ -18,6 +18,12 @@ typedef enum {
     VT_SELECT_FAILED,
 } vt_select_result;
 
+typedef enum {
+    VT_CHECKPOINT_OK,
+    VT_CHECKPOINT_UNAVAILABLE,
+    VT_CHECKPOINT_FAILED,
+} vt_checkpoint_result;
+
 typedef struct {
     uint64_t generation, revision;
     uint64_t leases[VT_MAX_ENDPOINTS]; /* zero for endpoints on a free seat */
@@ -39,6 +45,7 @@ bool vt_session_audio_pending(const vt_session *);
 vt_session_view vt_session_status(const vt_session *);
 const vt_catalog_entry *vt_session_catalog(const vt_session *, size_t *count);
 vt_select_result vt_session_select(vt_session *, const char *id);
+vt_checkpoint_result vt_session_checkpoint(vt_session *, const char *path, bool load);
 int vt_session_step(vt_session *, uint64_t now_ns, uint64_t *next_wake_ns);
 
 bool vt_session_claim(vt_session *, uint64_t owner, uint32_t seat, vt_grant *);
