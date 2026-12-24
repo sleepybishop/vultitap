@@ -6,59 +6,79 @@
 #include <stdint.h>
 
 enum {
-    VT_INVITE_KEY_SIZE = 32,
-    VT_INVITE_ADDRESS_SIZE = 16,
-    VT_INVITE_NAME_SIZE = 254,
-    VT_INVITE_APP_SIZE = 64,
-    VT_INVITE_TRUST_SIZE = 4096,
-    VT_INVITE_CAPACITY = 16,
-    VT_MEMBERSHIP_CAPACITY = 32,
-    VT_INVITE_AUTH_SIZE = VT_INVITE_KEY_SIZE * 2,
-    VT_INVITE_TEXT_SIZE = 4 + 4 * ((40 + VT_INVITE_ADDRESS_SIZE + VT_INVITE_NAME_SIZE +
-                                    VT_INVITE_APP_SIZE + VT_INVITE_TRUST_SIZE + 2) / 3) + 1,
+  VT_INVITE_KEY_SIZE = 32,
+  VT_INVITE_ADDRESS_SIZE = 16,
+  VT_INVITE_NAME_SIZE = 254,
+  VT_INVITE_APP_SIZE = 64,
+  VT_INVITE_NICK_SIZE = 32,
+  VT_INVITE_TRUST_SIZE = 4096,
+  VT_INVITE_CAPACITY = 16,
+  VT_MEMBERSHIP_CAPACITY = 32,
+  VT_INVITE_AUTH_SIZE = VT_INVITE_KEY_SIZE * 2,
+  VT_INVITE_TEXT_SIZE =
+      4 +
+      4 * ((40 + VT_INVITE_ADDRESS_SIZE + VT_INVITE_NAME_SIZE +
+            VT_INVITE_APP_SIZE + VT_INVITE_TRUST_SIZE + 2) /
+           3) +
+      1,
 };
 
 typedef struct {
-    char address[VT_INVITE_ADDRESS_SIZE];
-    char tls_name[VT_INVITE_NAME_SIZE];
-    char app_id[VT_INVITE_APP_SIZE];
-    uint16_t port;
-    uint8_t seat_hint;
-    uint8_t credential[VT_INVITE_KEY_SIZE];
-    uint8_t trust[VT_INVITE_TRUST_SIZE];
-    size_t trust_size;
+  char address[VT_INVITE_ADDRESS_SIZE];
+  char tls_name[VT_INVITE_NAME_SIZE];
+  char app_id[VT_INVITE_APP_SIZE];
+  uint16_t port;
+  uint8_t seat_hint;
+  uint8_t credential[VT_INVITE_KEY_SIZE];
+  uint8_t trust[VT_INVITE_TRUST_SIZE];
+  size_t trust_size;
 } vt_invite;
 
 typedef struct {
-    uint64_t expires_ns;
-    bool player;
-    uint8_t credential[VT_INVITE_KEY_SIZE];
+  uint32_t id;
+  uint64_t expires_ns;
+  bool player;
+  uint8_t seat_hint;
+  char app_id[VT_INVITE_APP_SIZE];
+  char nickname[VT_INVITE_NICK_SIZE];
+  uint8_t credential[VT_INVITE_KEY_SIZE];
 } vt_invite_entry;
 
 typedef struct {
-    uint32_t id, peer_id, displaced_peer;
-    bool player, can_reconnect;
-    uint8_t credential[VT_INVITE_KEY_SIZE];
+  uint32_t id, peer_id, displaced_peer;
+  bool player, can_reconnect;
+  char nickname[VT_INVITE_NICK_SIZE];
+  uint8_t credential[VT_INVITE_KEY_SIZE];
 } vt_membership;
 
 typedef struct {
-    vt_invite profile;
-    vt_invite_entry entries[VT_INVITE_CAPACITY];
-    vt_membership members[VT_MEMBERSHIP_CAPACITY];
-    uint32_t next_member;
+  vt_invite profile;
+  vt_invite_entry entries[VT_INVITE_CAPACITY];
+  vt_membership members[VT_MEMBERSHIP_CAPACITY];
+  uint32_t next_member;
+  uint32_t next_invite;
 } vt_invites;
 
 bool vt_invite_decode(const char *text, vt_invite *);
 bool vt_invite_read(const char *path, vt_invite *);
-bool vt_invites_init(vt_invites *, const char *address, uint16_t port, const char *tls_name,
-                     const char *trust_file);
-bool vt_invites_issue(vt_invites *, const char *app_id, bool player, uint8_t seat_hint,
-                      const char *path, uint64_t now_ns);
-bool vt_invites_admit(vt_invites *, uint32_t peer_id, const uint8_t *, size_t, uint64_t now_ns);
+bool vt_invite_write_file(const char *path, const char *text);
+bool vt_invites_init(vt_invites *, const char *address, uint16_t port,
+                     const char *tls_name, const char *trust_file);
+bool vt_invites_create(vt_invites *, const char *app_id, bool player,
+                       uint8_t seat_hint, const char *nickname,
+                       uint64_t lifetime_ns, uint64_t now_ns,
+                       char text[VT_INVITE_TEXT_SIZE], uint32_t *invite_id);
+bool vt_invites_issue(vt_invites *, const char *app_id, bool player,
+                      uint8_t seat_hint, const char *path, uint64_t now_ns);
+bool vt_invites_admit(vt_invites *, uint32_t peer_id, const uint8_t *, size_t,
+                      uint64_t now_ns);
 const vt_membership *vt_invites_member(const vt_invites *, uint32_t peer_id);
+bool vt_invites_set_nickname(vt_invites *, uint32_t member_id,
+                             const char *nickname);
 void vt_invites_detach(vt_invites *, uint32_t peer_id);
 bool vt_invites_remove(vt_invites *, uint32_t member_id, uint32_t *peer_id);
 bool vt_invites_revoke(vt_invites *, const char *path, uint64_t now_ns);
+bool vt_invites_revoke_id(vt_invites *, uint32_t invite_id, uint64_t now_ns);
 void vt_invites_clear(vt_invites *);
 
 #endif

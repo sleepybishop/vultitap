@@ -4,58 +4,58 @@
 #include "apps/app.h"
 
 enum {
-    VT_IPC_VERSION = 1,
-    VT_IPC_HEADER = 24,
-    VT_IPC_CONTROL_MAX = 64,
-    VT_IPC_TIMEOUT_MS = 500,
-    VT_IPC_CONTROL_FD = 3,
-    VT_IPC_MEDIA_FD = 4,
+  VT_IPC_VERSION = 1,
+  VT_IPC_HEADER = 24,
+  VT_IPC_CONTROL_MAX = 64,
+  VT_IPC_TIMEOUT_MS = 500,
+  VT_IPC_CONTROL_FD = 3,
+  VT_IPC_MEDIA_FD = 4,
 };
 
 typedef enum {
-    VT_IPC_REGISTER = 1,
-    VT_IPC_OPEN,
-    VT_IPC_DESCRIBE,
-    VT_IPC_INPUT,
-    VT_IPC_RESET_SEAT,
-    VT_IPC_BIND_MEDIA,
-    VT_IPC_CLOSE,
-    VT_IPC_TICK,
-    VT_IPC_REPLY,
-    VT_IPC_VIDEO,
-    VT_IPC_AUDIO,
-    VT_IPC_CAMERA,
-    VT_IPC_MICROPHONE,
+  VT_IPC_REGISTER = 1,
+  VT_IPC_OPEN,
+  VT_IPC_DESCRIBE,
+  VT_IPC_INPUT,
+  VT_IPC_RESET_SEAT,
+  VT_IPC_BIND_MEDIA,
+  VT_IPC_CLOSE,
+  VT_IPC_TICK,
+  VT_IPC_REPLY,
+  VT_IPC_VIDEO,
+  VT_IPC_AUDIO,
+  VT_IPC_CAMERA,
+  VT_IPC_MICROPHONE,
 } vt_ipc_kind;
 
 typedef struct {
-    vt_ipc_kind kind;
-    uint32_t length;
-    uint64_t generation;
-    uint64_t request;
+  vt_ipc_kind kind;
+  uint32_t length;
+  uint64_t generation;
+  uint64_t request;
 } vt_ipc_header;
 
 typedef struct {
-    vt_ipc_header header;
-    uint8_t bytes[VT_IPC_HEADER];
-    uint8_t *payload;
-    size_t capacity;
-    size_t received;
+  vt_ipc_header header;
+  uint8_t bytes[VT_IPC_HEADER];
+  uint8_t *payload;
+  size_t capacity;
+  size_t received;
 } vt_ipc_rx;
 
 typedef struct {
-    uint8_t *bytes;
-    size_t capacity;
-    size_t length;
-    size_t sent;
+  uint8_t *bytes;
+  size_t capacity;
+  size_t length;
+  size_t sent;
 } vt_ipc_tx;
 
 typedef struct {
-    vt_ipc_tx active;
-    vt_ipc_tx latest[2];
-    unsigned next;
-    unsigned active_slot;
-    uint64_t dropped[2];
+  vt_ipc_tx active;
+  vt_ipc_tx latest[2];
+  unsigned next;
+  unsigned active_slot;
+  uint64_t dropped[2];
 } vt_ipc_queue;
 
 void vt_put16(uint8_t *, uint16_t);

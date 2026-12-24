@@ -5,13 +5,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CHECK(condition)                                                        \
-    do {                                                                        \
-        if (!(condition)) {                                                     \
-            fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);        \
-            exit(EXIT_FAILURE);                                                 \
-        }                                                                       \
-    } while (0)
+#define CHECK(condition)                                                       \
+  do {                                                                         \
+    if (!(condition)) {                                                        \
+      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);          \
+      exit(EXIT_FAILURE);                                                      \
+    }                                                                          \
+  } while (0)
 
 /* observe the old adapter's reset and keep its sink token for late delivery */
 static vt_outputs old_outputs;
@@ -22,241 +22,257 @@ static bool fail_next_step;
 static int describe_failure_mode;
 static bool bad_describe_closed;
 
-static int record_open(const vt_config *config, const vt_outputs *outputs, vt_app **app)
-{
-    old_outputs = *outputs;
-    return vt_pattern_ops.open(config, outputs, app);
+static int record_open(const vt_config *config, const vt_outputs *outputs,
+                       vt_app **app) {
+  old_outputs = *outputs;
+  return vt_pattern_ops.open(config, outputs, app);
 }
 
-static int record_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns)
-{
-    if (fail_next_step) {
-        fail_next_step = false;
-        return -1;
-    }
-    return vt_pattern_ops.step(app, now_ns, next_wake_ns);
+static int record_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
+  if (fail_next_step) {
+    fail_next_step = false;
+    return -1;
+  }
+  return vt_pattern_ops.step(app, now_ns, next_wake_ns);
 }
 
-static int bad_describe(vt_app *app, vt_manifest *manifest)
-{
-    if (describe_failure_mode == 1) {
-        return -1;
-    }
-    if (vt_pattern_ops.describe(app, manifest) != 0) {
-        return -1;
-    }
-    /* duplicate endpoint id should be rejected by valid_manifest */
-    manifest->endpoints[1].endpoint = manifest->endpoints[0].endpoint;
-    return 0;
+static int bad_describe(vt_app *app, vt_manifest *manifest) {
+  if (describe_failure_mode == 1) {
+    return -1;
+  }
+  if (vt_pattern_ops.describe(app, manifest) != 0) {
+    return -1;
+  }
+  /* duplicate endpoint id should be rejected by valid_manifest */
+  manifest->endpoints[1].endpoint = manifest->endpoints[0].endpoint;
+  return 0;
 }
 
-static void bad_describe_close(vt_app *app)
-{
-    bad_describe_closed = true;
-    vt_pattern_ops.close(app);
+static void bad_describe_close(vt_app *app) {
+  bad_describe_closed = true;
+  vt_pattern_ops.close(app);
 }
 
-static bool record_input(vt_app *app, const vt_input *input)
-{
-    if (input->seat == 1 && input->device == VT_DEVICE_GAMEPAD) {
-        old_button_held = input->state.pad_buttons != 0;
-    }
-    return vt_pattern_ops.input(app, input);
+static bool record_input(vt_app *app, const vt_input *input) {
+  if (input->seat == 1 && input->device == VT_DEVICE_GAMEPAD) {
+    old_button_held = input->state.pad_buttons != 0;
+  }
+  return vt_pattern_ops.input(app, input);
 }
 
-static int record_reset(vt_app *app, uint32_t seat)
-{
-    if (seat == 1 && old_button_held) {
-        reset_held_button = true;
-        old_button_held = false;
-    }
-    return vt_pattern_ops.reset_seat(app, seat);
-}
-
-static void record_close(vt_app *app)
-{
-    CHECK(reset_held_button && !old_button_held);
-    old_app_closed = true;
-    vt_pattern_ops.close(app);
-}
-
-static void submit_late_output(void)
-{
-    static const uint16_t pixels[256 * 224] = {0x07e0};
-    const int16_t samples[] = {1234, 1234};
-    const vt_video frame = {
-        .pixels = pixels, .width = 256, .height = 224, .pitch_bytes = 512, .index = 99,
-    };
-    const vt_audio block = {.samples = samples, .frame_count = 1, .first_sample = 99};
-    old_outputs.video(old_outputs.context, old_outputs.generation, &frame);
-    old_outputs.audio(old_outputs.context, old_outputs.generation, &block);
-}
-
-static void check_view(vt_session *session, const char *app_id, uint64_t generation)
-{
-    vt_session_view view = vt_session_status(session);
-    CHECK(view.generation == generation);
-    if (app_id) {
-        CHECK(view.app_id && strcmp(view.app_id, app_id) == 0 && view.manifest);
-    } else {
-        CHECK(!view.app_id && !view.manifest);
-    }
-}
-
-int main(void)
-{
-    vt_app_ops_v1 tracked = vt_pattern_ops;
-    tracked.open = record_open;
-    tracked.input = record_input;
-    tracked.reset_seat = record_reset;
-    tracked.step = record_step;
-    tracked.close = record_close;
-
-    vt_app_ops_v1 broken_describe = vt_pattern_ops;
-    broken_describe.describe = bad_describe;
-    broken_describe.close = bad_describe_close;
-
-    vt_session_destroy(NULL);
-
-    CHECK(vt_builtin_catalog_count >= 2);
-    vt_catalog_entry catalog[] = {
-        vt_builtin_catalog[0], vt_builtin_catalog[1],
-        {"invalid", &vt_pattern_ops, {.width = 0, .height = 224, .layout = VT_LAYOUT_DUAL_PAD}},
-        {"failed-open", &vt_pattern_ops, {.width = 320, .height = 224, .layout = VT_LAYOUT_DUAL_PAD}},
-        {"failed-describe", &broken_describe, {.width = 256, .height = 224, .layout = VT_LAYOUT_DUAL_PAD}},
-    };
-    catalog[0].ops = &tracked;
-    vt_session *session = vt_session_create(catalog, sizeof(catalog) / sizeof(*catalog));
-    CHECK(session);
-
-    const uint64_t player = 1;
-    const uint64_t other = 2;
-    vt_grant old, fresh, unused;
-    uint64_t next, generation;
-    vt_input pad = {.seat = 1, .endpoint = 1, .device = VT_DEVICE_GAMEPAD,
-                    .sequence = 1, .state.pad_buttons = 1};
-    vt_input key = {.seat = 1, .endpoint = 1, .device = VT_DEVICE_KEYBOARD,
-                    .sequence = 1, .state.key = {.code = 1, .pressed = true}};
-
-    check_view(session, NULL, 0);
-    CHECK(!vt_session_claim(session, player, 1, &unused));
-    CHECK(vt_session_select(session, "dual-pad") == VT_SELECT_OK);
-    check_view(session, "dual-pad", 1);
-    CHECK(vt_session_claim(session, player, 1, &old));
-    CHECK(!vt_session_claim(session, other, 1, &unused));
-    CHECK(!vt_session_input(session, other, &old, &pad));
-    CHECK(!vt_session_input(session, player, &old, &key));
-    CHECK(vt_session_input(session, player, &old, &pad));
-    CHECK(!vt_session_input(session, player, &old, &pad));
-    CHECK(vt_session_step(session, 0, &next) == 0);
-    const vt_video *video = vt_session_take_video(session, &generation);
-    CHECK(video && generation == 1 && video->pixels[0] == 0x07e0);
-    CHECK(video->echoes[0].sequence == 1);
-    const vt_audio *audio = vt_session_take_audio(session, &generation);
-    CHECK(audio && generation == 1 && audio->first_sample == 0);
-
-    CHECK(vt_session_select(session, "missing") == VT_SELECT_UNKNOWN);
-    CHECK(vt_session_select(session, "invalid") == VT_SELECT_INVALID);
-    check_view(session, "dual-pad", 1);
-    CHECK(old_button_held && !old_app_closed);
-    pad.sequence = 2;
-    CHECK(vt_session_input(session, player, &old, &pad));
-    CHECK(vt_session_step(session, next, &next) == 0);
-    /* this tick leaves both streams queued at the switch */
-
-    CHECK(vt_session_select(session, "keyboard-pointer") == VT_SELECT_OK);
-    check_view(session, "keyboard-pointer", 2);
-    CHECK(reset_held_button && old_app_closed);
-    CHECK(!vt_session_take_video(session, &generation));
-    CHECK(!vt_session_take_audio(session, &generation));
-    CHECK(!vt_session_input(session, player, &old, &key));
-    CHECK(!vt_session_release(session, player, &old));
-    CHECK(!vt_session_claim(session, player, 2, &unused));
-
-    submit_late_output();
-    CHECK(!vt_session_take_video(session, &generation));
-    CHECK(!vt_session_take_audio(session, &generation));
-    CHECK(vt_session_step(session, next, &next) == 0);
-    submit_late_output();
-    video = vt_session_take_video(session, &generation);
-    CHECK(video && generation == 2 && video->index == 0);
-    size_t key_pixel = 32 * video->width + 4;
-    CHECK(video->pixels[key_pixel] == 0 && video->echoes[0].sequence == 0);
-    audio = vt_session_take_audio(session, &generation);
-    CHECK(audio && generation == 2 && audio->first_sample == 0 && audio->frame_count == 800);
-    CHECK(audio->samples[0] == 10000 && audio->samples[1] == 10000);
-
-    vt_input ptr = {.seat = 1, .endpoint = 2, .device = VT_DEVICE_POINTER,
-                    .sequence = 1, .state.pointer = {10, 20, 1}};
-    CHECK(vt_session_claim(session, player, 1, &fresh));
-    CHECK(fresh.generation == 2);
-    CHECK(!vt_session_input(session, player, &old, &key));
-    CHECK(vt_session_input(session, player, &fresh, &key));
-    CHECK(vt_session_input(session, player, &fresh, &ptr));
-    CHECK(vt_session_step(session, next, &next) == 0);
-    video = vt_session_take_video(session, &generation);
-    CHECK(video && generation == 2 && video->pixels[key_pixel] == 0x07e0);
-    CHECK(video->echoes[0].sequence == 1 && video->echoes[1].sequence == 1);
-
-    CHECK(!vt_session_release(session, other, &fresh));
-    CHECK(vt_session_release(session, player, &fresh));
-    CHECK(vt_session_claim(session, player, 1, &unused));
-    CHECK(unused.lease != fresh.lease);
-    CHECK(!vt_session_input(session, player, &fresh, &key));
-    CHECK(vt_session_step(session, next, &next) == 0);
-    video = vt_session_take_video(session, &generation);
-    CHECK(video && video->pixels[key_pixel] == 0);
-    CHECK(video->echoes[0].sequence == 0 && video->echoes[1].sequence == 0);
-    /* fresh lease can restart sequence numbers on both endpoints of seat 1 */
-    CHECK(vt_session_input(session, player, &unused, &key));
-    CHECK(vt_session_input(session, player, &unused, &ptr));
-
-    /* re-selecting the active app starts a fresh generation and revokes grants */
-    CHECK(vt_session_select(session, "keyboard-pointer") == VT_SELECT_OK);
-    check_view(session, "keyboard-pointer", 3);
-    CHECK(!vt_session_input(session, player, &unused, &key));
-
-    CHECK(vt_session_select(session, "failed-open") == VT_SELECT_FAILED);
-    check_view(session, NULL, 4);
-    CHECK(!vt_session_take_audio(session, &generation));
-    CHECK(!vt_session_claim(session, player, 1, &fresh));
-    CHECK(vt_session_step(session, next, &next) == 0 && next == UINT64_MAX);
-
-    /* describe failure and invalid manifest both close the app and stay idle */
-    describe_failure_mode = 1;
-    bad_describe_closed = false;
-    CHECK(vt_session_select(session, "failed-describe") == VT_SELECT_FAILED);
-    CHECK(bad_describe_closed);
-    check_view(session, NULL, 5);
-
-    describe_failure_mode = 2;
-    bad_describe_closed = false;
-    CHECK(vt_session_select(session, "failed-describe") == VT_SELECT_FAILED);
-    CHECK(bad_describe_closed);
-    check_view(session, NULL, 6);
-
-    /* step failure retires the app, resets held seats and allows recovery */
+static int record_reset(vt_app *app, uint32_t seat) {
+  if (seat == 1 && old_button_held) {
+    reset_held_button = true;
     old_button_held = false;
-    reset_held_button = false;
-    old_app_closed = false;
-    CHECK(vt_session_select(session, "dual-pad") == VT_SELECT_OK);
-    check_view(session, "dual-pad", 7);
-    CHECK(vt_session_claim(session, player, 1, &fresh));
-    pad.sequence = 1;
-    CHECK(vt_session_input(session, player, &fresh, &pad));
-    CHECK(vt_session_step(session, 0, &next) == 0);
-    fail_next_step = true;
-    CHECK(vt_session_step(session, next, &next) != 0);
-    CHECK(next == UINT64_MAX && reset_held_button && old_app_closed);
-    check_view(session, NULL, 8);
-    CHECK(!vt_session_take_video(session, &generation));
-    CHECK(!vt_session_take_audio(session, &generation));
-    CHECK(!vt_session_claim(session, player, 1, &unused));
+  }
+  return vt_pattern_ops.reset_seat(app, seat);
+}
 
-    CHECK(vt_session_select(session, "keyboard-pointer") == VT_SELECT_OK);
-    check_view(session, "keyboard-pointer", 9);
+static void record_close(vt_app *app) {
+  CHECK(reset_held_button && !old_button_held);
+  old_app_closed = true;
+  vt_pattern_ops.close(app);
+}
 
-    vt_session_destroy(session);
-    puts("Native session switch passed with held input, stale output and failed startup.");
-    return EXIT_SUCCESS;
+static void submit_late_output(void) {
+  static const uint16_t pixels[256 * 224] = {0x07e0};
+  const int16_t samples[] = {1234, 1234};
+  const vt_video frame = {
+      .pixels = pixels,
+      .width = 256,
+      .height = 224,
+      .pitch_bytes = 512,
+      .index = 99,
+  };
+  const vt_audio block = {
+      .samples = samples, .frame_count = 1, .first_sample = 99};
+  old_outputs.video(old_outputs.context, old_outputs.generation, &frame);
+  old_outputs.audio(old_outputs.context, old_outputs.generation, &block);
+}
+
+static void check_view(vt_session *session, const char *app_id,
+                       uint64_t generation) {
+  vt_session_view view = vt_session_status(session);
+  CHECK(view.generation == generation);
+  if (app_id) {
+    CHECK(view.app_id && strcmp(view.app_id, app_id) == 0 && view.manifest);
+  } else {
+    CHECK(!view.app_id && !view.manifest);
+  }
+}
+
+int main(void) {
+  vt_app_ops_v1 tracked = vt_pattern_ops;
+  tracked.open = record_open;
+  tracked.input = record_input;
+  tracked.reset_seat = record_reset;
+  tracked.step = record_step;
+  tracked.close = record_close;
+
+  vt_app_ops_v1 broken_describe = vt_pattern_ops;
+  broken_describe.describe = bad_describe;
+  broken_describe.close = bad_describe_close;
+
+  vt_session_destroy(NULL);
+
+  CHECK(vt_builtin_catalog_count >= 2);
+  vt_catalog_entry catalog[] = {
+      vt_builtin_catalog[0],
+      vt_builtin_catalog[1],
+      {"invalid",
+       &vt_pattern_ops,
+       {.width = 0, .height = 224, .layout = VT_LAYOUT_DUAL_PAD}},
+      {"failed-open",
+       &vt_pattern_ops,
+       {.width = 320, .height = 224, .layout = VT_LAYOUT_DUAL_PAD}},
+      {"failed-describe",
+       &broken_describe,
+       {.width = 256, .height = 224, .layout = VT_LAYOUT_DUAL_PAD}},
+  };
+  catalog[0].ops = &tracked;
+  vt_session *session =
+      vt_session_create(catalog, sizeof(catalog) / sizeof(*catalog));
+  CHECK(session);
+
+  const uint64_t player = 1;
+  const uint64_t other = 2;
+  vt_grant old, fresh, unused;
+  uint64_t next, generation;
+  vt_input pad = {.seat = 1,
+                  .endpoint = 1,
+                  .device = VT_DEVICE_GAMEPAD,
+                  .sequence = 1,
+                  .state.pad_buttons = 1};
+  vt_input key = {.seat = 1,
+                  .endpoint = 1,
+                  .device = VT_DEVICE_KEYBOARD,
+                  .sequence = 1,
+                  .state.key = {.code = 1, .pressed = true}};
+
+  check_view(session, NULL, 0);
+  CHECK(!vt_session_claim(session, player, 1, &unused));
+  CHECK(vt_session_select(session, "dual-pad") == VT_SELECT_OK);
+  check_view(session, "dual-pad", 1);
+  CHECK(vt_session_claim(session, player, 1, &old));
+  CHECK(!vt_session_claim(session, other, 1, &unused));
+  CHECK(!vt_session_input(session, other, &old, &pad));
+  CHECK(!vt_session_input(session, player, &old, &key));
+  CHECK(vt_session_input(session, player, &old, &pad));
+  CHECK(!vt_session_input(session, player, &old, &pad));
+  CHECK(vt_session_step(session, 0, &next) == 0);
+  const vt_video *video = vt_session_take_video(session, &generation);
+  CHECK(video && generation == 1 && video->pixels[0] == 0x07e0);
+  CHECK(video->echoes[0].sequence == 1);
+  const vt_audio *audio = vt_session_take_audio(session, &generation);
+  CHECK(audio && generation == 1 && audio->first_sample == 0);
+
+  CHECK(vt_session_select(session, "missing") == VT_SELECT_UNKNOWN);
+  CHECK(vt_session_select(session, "invalid") == VT_SELECT_INVALID);
+  check_view(session, "dual-pad", 1);
+  CHECK(old_button_held && !old_app_closed);
+  pad.sequence = 2;
+  CHECK(vt_session_input(session, player, &old, &pad));
+  CHECK(vt_session_step(session, next, &next) == 0);
+  /* this tick leaves both streams queued at the switch */
+
+  CHECK(vt_session_select(session, "keyboard-pointer") == VT_SELECT_OK);
+  check_view(session, "keyboard-pointer", 2);
+  CHECK(reset_held_button && old_app_closed);
+  CHECK(!vt_session_take_video(session, &generation));
+  CHECK(!vt_session_take_audio(session, &generation));
+  CHECK(!vt_session_input(session, player, &old, &key));
+  CHECK(!vt_session_release(session, player, &old));
+  CHECK(!vt_session_claim(session, player, 2, &unused));
+
+  submit_late_output();
+  CHECK(!vt_session_take_video(session, &generation));
+  CHECK(!vt_session_take_audio(session, &generation));
+  CHECK(vt_session_step(session, next, &next) == 0);
+  submit_late_output();
+  video = vt_session_take_video(session, &generation);
+  CHECK(video && generation == 2 && video->index == 0);
+  size_t key_pixel = 32 * video->width + 4;
+  CHECK(video->pixels[key_pixel] == 0 && video->echoes[0].sequence == 0);
+  audio = vt_session_take_audio(session, &generation);
+  CHECK(audio && generation == 2 && audio->first_sample == 0 &&
+        audio->frame_count == 800);
+  CHECK(audio->samples[0] == 10000 && audio->samples[1] == 10000);
+
+  vt_input ptr = {.seat = 1,
+                  .endpoint = 2,
+                  .device = VT_DEVICE_POINTER,
+                  .sequence = 1,
+                  .state.pointer = {10, 20, 1}};
+  CHECK(vt_session_claim(session, player, 1, &fresh));
+  CHECK(fresh.generation == 2);
+  CHECK(!vt_session_input(session, player, &old, &key));
+  CHECK(vt_session_input(session, player, &fresh, &key));
+  CHECK(vt_session_input(session, player, &fresh, &ptr));
+  CHECK(vt_session_step(session, next, &next) == 0);
+  video = vt_session_take_video(session, &generation);
+  CHECK(video && generation == 2 && video->pixels[key_pixel] == 0x07e0);
+  CHECK(video->echoes[0].sequence == 1 && video->echoes[1].sequence == 1);
+
+  CHECK(!vt_session_release(session, other, &fresh));
+  CHECK(vt_session_release(session, player, &fresh));
+  CHECK(vt_session_claim(session, player, 1, &unused));
+  CHECK(unused.lease != fresh.lease);
+  CHECK(!vt_session_input(session, player, &fresh, &key));
+  CHECK(vt_session_step(session, next, &next) == 0);
+  video = vt_session_take_video(session, &generation);
+  CHECK(video && video->pixels[key_pixel] == 0);
+  CHECK(video->echoes[0].sequence == 0 && video->echoes[1].sequence == 0);
+  /* fresh lease can restart sequence numbers on both endpoints of seat 1 */
+  CHECK(vt_session_input(session, player, &unused, &key));
+  CHECK(vt_session_input(session, player, &unused, &ptr));
+
+  /* re-selecting the active app starts a fresh generation and revokes grants */
+  CHECK(vt_session_select(session, "keyboard-pointer") == VT_SELECT_OK);
+  check_view(session, "keyboard-pointer", 3);
+  CHECK(!vt_session_input(session, player, &unused, &key));
+
+  CHECK(vt_session_select(session, "failed-open") == VT_SELECT_FAILED);
+  check_view(session, NULL, 4);
+  CHECK(!vt_session_take_audio(session, &generation));
+  CHECK(!vt_session_claim(session, player, 1, &fresh));
+  CHECK(vt_session_step(session, next, &next) == 0 && next == UINT64_MAX);
+
+  /* describe failure and invalid manifest both close the app and stay idle */
+  describe_failure_mode = 1;
+  bad_describe_closed = false;
+  CHECK(vt_session_select(session, "failed-describe") == VT_SELECT_FAILED);
+  CHECK(bad_describe_closed);
+  check_view(session, NULL, 5);
+
+  describe_failure_mode = 2;
+  bad_describe_closed = false;
+  CHECK(vt_session_select(session, "failed-describe") == VT_SELECT_FAILED);
+  CHECK(bad_describe_closed);
+  check_view(session, NULL, 6);
+
+  /* step failure retires the app, resets held seats and allows recovery */
+  old_button_held = false;
+  reset_held_button = false;
+  old_app_closed = false;
+  CHECK(vt_session_select(session, "dual-pad") == VT_SELECT_OK);
+  check_view(session, "dual-pad", 7);
+  CHECK(vt_session_claim(session, player, 1, &fresh));
+  pad.sequence = 1;
+  CHECK(vt_session_input(session, player, &fresh, &pad));
+  CHECK(vt_session_step(session, 0, &next) == 0);
+  fail_next_step = true;
+  CHECK(vt_session_step(session, next, &next) != 0);
+  CHECK(next == UINT64_MAX && reset_held_button && old_app_closed);
+  check_view(session, NULL, 8);
+  CHECK(!vt_session_take_video(session, &generation));
+  CHECK(!vt_session_take_audio(session, &generation));
+  CHECK(!vt_session_claim(session, player, 1, &unused));
+
+  CHECK(vt_session_select(session, "keyboard-pointer") == VT_SELECT_OK);
+  check_view(session, "keyboard-pointer", 9);
+
+  vt_session_destroy(session);
+  puts("Native session switch passed with held input, stale output and failed "
+       "startup.");
+  return EXIT_SUCCESS;
 }

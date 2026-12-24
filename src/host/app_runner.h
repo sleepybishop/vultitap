@@ -4,19 +4,24 @@
 #include "host/session.h"
 
 typedef struct vt_app_runner vt_app_runner;
-typedef bool (*vt_manifest_validator)(const vt_catalog_entry *, const vt_manifest *);
+typedef bool (*vt_manifest_validator)(const vt_catalog_entry *,
+                                      const vt_manifest *);
 
-/* the session still owns routing; all adapter calls stay on the runner thread */
-vt_app_runner *vt_app_runner_open(const vt_catalog_entry *, uint64_t generation, int wake_fd,
-                                  vt_manifest_validator, vt_manifest *);
+/* the session still owns routing; all adapter calls stay on the runner thread
+ */
+vt_app_runner *vt_app_runner_open(const vt_catalog_entry *, uint64_t generation,
+                                  int wake_fd, vt_manifest_validator,
+                                  vt_manifest *);
 void vt_app_runner_close(vt_app_runner *);
 bool vt_app_runner_failed(vt_app_runner *);
 bool vt_app_runner_inputs(vt_app_runner *, const vt_input *, size_t count);
 bool vt_app_runner_reset(vt_app_runner *, uint32_t seat);
-bool vt_app_runner_bind_media(vt_app_runner *, vt_media_endpoint, uint64_t lease);
-bool vt_app_runner_media(vt_app_runner *, uint64_t lease, const vt_media_input *);
-bool vt_app_runner_checkpoint(vt_app_runner *, void **data, size_t *length, bool load,
-                              uint64_t *restored_ns);
+bool vt_app_runner_bind_media(vt_app_runner *, vt_media_endpoint,
+                              uint64_t lease);
+bool vt_app_runner_media(vt_app_runner *, uint64_t lease,
+                         const vt_media_input *);
+bool vt_app_runner_checkpoint(vt_app_runner *, void **data, size_t *length,
+                              bool load, uint64_t *restored_ns);
 const vt_video *vt_app_runner_take_video(vt_app_runner *);
 const vt_audio *vt_app_runner_take_audio(vt_app_runner *);
 bool vt_app_runner_audio_pending(vt_app_runner *);

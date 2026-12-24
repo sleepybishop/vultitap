@@ -14,405 +14,456 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define CHECK(condition)                                                        \
-    do {                                                                        \
-        if (!(condition)) {                                                     \
-            fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);        \
-            exit(EXIT_FAILURE);                                                 \
-        }                                                                       \
-    } while (0)
+#define CHECK(condition)                                                       \
+  do {                                                                         \
+    if (!(condition)) {                                                        \
+      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);          \
+      exit(EXIT_FAILURE);                                                      \
+    }                                                                          \
+  } while (0)
 
-static void check_framing(void)
-{
-    int fd[2];
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd) == 0);
-    vt_ipc_rx rx = {0};
-    uint8_t record[VT_IPC_HEADER + 4] = {0};
-    vt_put32(record, 4);
-    vt_put16(record + 4, VT_IPC_VERSION);
-    vt_put16(record + 6, VT_IPC_RESET_SEAT);
-    vt_put64(record + 8, 42);
-    vt_put64(record + 16, 10);
-    vt_put32(record + VT_IPC_HEADER, 2);
-    for (size_t index = 0; index < sizeof(record); index++) {
-        CHECK(write(fd[0], record + index, 1) == 1);
-        int result = vt_ipc_read(fd[1], &rx, VT_IPC_RESET_SEAT, VT_IPC_RESET_SEAT);
-        CHECK(result == (index == sizeof(record) - 1));
-    }
-    CHECK(rx.header.generation == 42 && rx.header.request == 10 && vt_get32(rx.payload) == 2);
-    vt_ipc_consume(&rx);
-    vt_put32(record, UINT32_MAX);
-    CHECK(write(fd[0], record, VT_IPC_HEADER) == VT_IPC_HEADER);
-    CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_RESET_SEAT, VT_IPC_RESET_SEAT) == -1);
-    CHECK(rx.capacity == 4);
-    close(fd[0]);
-    close(fd[1]);
-    vt_ipc_rx_free(&rx);
+static void check_framing(void) {
+  int fd[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd) == 0);
+  vt_ipc_rx rx = {0};
+  uint8_t record[VT_IPC_HEADER + 4] = {0};
+  vt_put32(record, 4);
+  vt_put16(record + 4, VT_IPC_VERSION);
+  vt_put16(record + 6, VT_IPC_RESET_SEAT);
+  vt_put64(record + 8, 42);
+  vt_put64(record + 16, 10);
+  vt_put32(record + VT_IPC_HEADER, 2);
+  for (size_t index = 0; index < sizeof(record); index++) {
+    CHECK(write(fd[0], record + index, 1) == 1);
+    int result = vt_ipc_read(fd[1], &rx, VT_IPC_RESET_SEAT, VT_IPC_RESET_SEAT);
+    CHECK(result == (index == sizeof(record) - 1));
+  }
+  CHECK(rx.header.generation == 42 && rx.header.request == 10 &&
+        vt_get32(rx.payload) == 2);
+  vt_ipc_consume(&rx);
+  vt_put32(record, UINT32_MAX);
+  CHECK(write(fd[0], record, VT_IPC_HEADER) == VT_IPC_HEADER);
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_RESET_SEAT, VT_IPC_RESET_SEAT) == -1);
+  CHECK(rx.capacity == 4);
+  close(fd[0]);
+  close(fd[1]);
+  vt_ipc_rx_free(&rx);
 
-    /* verify started large record finishes while queued replacement drops */
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd) == 0);
-    vt_ipc_queue queue = {0};
-    uint16_t *pixels = calloc(640 * 360, sizeof(*pixels));
-    CHECK(pixels);
-    pixels[0] = 0x1111;
-    vt_video frame = {.pixels = pixels, .width = 640, .height = 360, .pitch_bytes = 640 * 2};
-    CHECK(vt_ipc_encode_video(vt_ipc_latest(&queue, 0), 1, 7, &frame));
-    CHECK(vt_ipc_flush(fd[0], &queue) == 0);
-    CHECK(queue.active.sent > 0 && queue.active.sent < queue.active.length);
-    pixels[0] = 0x2222;
-    CHECK(vt_ipc_encode_video(vt_ipc_latest(&queue, 0), 1, 7, &frame));
-    vt_ipc_drop(&queue, 0);
-    CHECK(queue.dropped[0] == 1 && queue.active.length > 0 && queue.latest[0].length == 0);
-    vt_ipc_rx media_rx = {0};
-    int done = 0;
-    while (done == 0) {
-        CHECK(vt_ipc_flush(fd[0], &queue) >= 0);
-        done = vt_ipc_read(fd[1], &media_rx, VT_IPC_CAMERA, VT_IPC_CAMERA);
-        CHECK(done >= 0);
-    }
-    CHECK(done == 1 && !vt_ipc_pending(&queue) && vt_get64(media_rx.payload) == 7);
-    vt_manifest manifest = {.width = 640, .height = 360};
-    vt_video decoded;
-    uint16_t *out = calloc(640 * 360, sizeof(*out));
-    CHECK(out && vt_ipc_decode_video(&media_rx, &manifest, out, &decoded) && out[0] == 0x1111);
-    free(out);
-    free(pixels);
-    vt_ipc_rx_free(&media_rx);
-    vt_ipc_queue_free(&queue);
-    close(fd[0]);
-    close(fd[1]);
+  /* verify started large record finishes while queued replacement drops */
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd) == 0);
+  vt_ipc_queue queue = {0};
+  uint16_t *pixels = calloc(640 * 360, sizeof(*pixels));
+  CHECK(pixels);
+  pixels[0] = 0x1111;
+  vt_video frame = {
+      .pixels = pixels, .width = 640, .height = 360, .pitch_bytes = 640 * 2};
+  CHECK(vt_ipc_encode_video(vt_ipc_latest(&queue, 0), 1, 7, &frame));
+  CHECK(vt_ipc_flush(fd[0], &queue) == 0);
+  CHECK(queue.active.sent > 0 && queue.active.sent < queue.active.length);
+  pixels[0] = 0x2222;
+  CHECK(vt_ipc_encode_video(vt_ipc_latest(&queue, 0), 1, 7, &frame));
+  vt_ipc_drop(&queue, 0);
+  CHECK(queue.dropped[0] == 1 && queue.active.length > 0 &&
+        queue.latest[0].length == 0);
+  vt_ipc_rx media_rx = {0};
+  int done = 0;
+  while (done == 0) {
+    CHECK(vt_ipc_flush(fd[0], &queue) >= 0);
+    done = vt_ipc_read(fd[1], &media_rx, VT_IPC_CAMERA, VT_IPC_CAMERA);
+    CHECK(done >= 0);
+  }
+  CHECK(done == 1 && !vt_ipc_pending(&queue) &&
+        vt_get64(media_rx.payload) == 7);
+  vt_manifest manifest = {.width = 640, .height = 360};
+  vt_video decoded;
+  uint16_t *out = calloc(640 * 360, sizeof(*out));
+  CHECK(out && vt_ipc_decode_video(&media_rx, &manifest, out, &decoded) &&
+        out[0] == 0x1111);
+  free(out);
+  free(pixels);
+  vt_ipc_rx_free(&media_rx);
+  vt_ipc_queue_free(&queue);
+  close(fd[0]);
+  close(fd[1]);
 }
 
-static void compare_manifest(const vt_manifest *native, const vt_manifest *child)
-{
-    uint8_t first[VT_IPC_CONTROL_MAX], second[VT_IPC_CONTROL_MAX];
-    size_t length = vt_ipc_encode_manifest(first, native);
-    CHECK(vt_ipc_encode_manifest(second, child) == length && memcmp(first, second, length) == 0);
+static void compare_manifest(const vt_manifest *native,
+                             const vt_manifest *child) {
+  uint8_t first[VT_IPC_CONTROL_MAX], second[VT_IPC_CONTROL_MAX];
+  size_t length = vt_ipc_encode_manifest(first, native);
+  CHECK(vt_ipc_encode_manifest(second, child) == length &&
+        memcmp(first, second, length) == 0);
 }
 
-static void compare_output(vt_session *native, vt_session *child, uint64_t offset, uint64_t tick,
-                           uint16_t camera_pixel, bool camera, bool microphone)
-{
-    uint64_t generation;
-    const vt_video *first = vt_session_take_video(native, &generation);
-    CHECK(first && generation == 1);
-    const vt_video *second = vt_session_take_video(child, &generation);
-    CHECK(second && generation == 2);
-    CHECK(first->index == tick && second->index == tick && second->pts_ns - first->pts_ns == offset);
-    CHECK(first->width == second->width && first->height == second->height &&
-          first->pitch_bytes == second->pitch_bytes && first->echo_count == second->echo_count);
-    CHECK(!memcmp(first->pixels, second->pixels, first->pitch_bytes * first->height));
-    for (size_t i = 0; i < first->echo_count; i++) {
-        CHECK(first->echoes[i].endpoint == second->echoes[i].endpoint);
-        CHECK(first->echoes[i].sequence == second->echoes[i].sequence);
-    }
-    if (camera) {
-        CHECK(second->pixels[(size_t)second->width * second->height - 1] == camera_pixel);
-    } else {
-        CHECK(second->pixels[(size_t)second->width * second->height - 1] != camera_pixel);
-    }
-    const vt_audio *pcm = vt_session_take_audio(native, &generation);
-    CHECK(pcm && generation == 1);
-    const vt_audio *other = vt_session_take_audio(child, &generation);
-    CHECK(other && generation == 2);
-    CHECK(pcm->first_sample == tick * 800 && pcm->first_sample == other->first_sample &&
-          pcm->frame_count == other->frame_count && other->pts_ns - pcm->pts_ns == offset);
-    CHECK(!memcmp(pcm->samples, other->samples, pcm->frame_count * 4));
-    CHECK((other->samples[0] == -1234 && other->samples[1] == 5678) == microphone);
+static void compare_output(vt_session *native, vt_session *child,
+                           uint64_t offset, uint64_t tick,
+                           uint16_t camera_pixel, bool camera,
+                           bool microphone) {
+  uint64_t generation;
+  const vt_video *first = vt_session_take_video(native, &generation);
+  CHECK(first && generation == 1);
+  const vt_video *second = vt_session_take_video(child, &generation);
+  CHECK(second && generation == 2);
+  CHECK(first->index == tick && second->index == tick &&
+        second->pts_ns - first->pts_ns == offset);
+  CHECK(first->width == second->width && first->height == second->height &&
+        first->pitch_bytes == second->pitch_bytes &&
+        first->echo_count == second->echo_count);
+  CHECK(!memcmp(first->pixels, second->pixels,
+                first->pitch_bytes * first->height));
+  for (size_t i = 0; i < first->echo_count; i++) {
+    CHECK(first->echoes[i].endpoint == second->echoes[i].endpoint);
+    CHECK(first->echoes[i].sequence == second->echoes[i].sequence);
+  }
+  if (camera) {
+    CHECK(second->pixels[(size_t)second->width * second->height - 1] ==
+          camera_pixel);
+  } else {
+    CHECK(second->pixels[(size_t)second->width * second->height - 1] !=
+          camera_pixel);
+  }
+  const vt_audio *pcm = vt_session_take_audio(native, &generation);
+  CHECK(pcm && generation == 1);
+  const vt_audio *other = vt_session_take_audio(child, &generation);
+  CHECK(other && generation == 2);
+  CHECK(pcm->first_sample == tick * 800 &&
+        pcm->first_sample == other->first_sample &&
+        pcm->frame_count == other->frame_count &&
+        other->pts_ns - pcm->pts_ns == offset);
+  CHECK(!memcmp(pcm->samples, other->samples, pcm->frame_count * 4));
+  CHECK((other->samples[0] == -1234 && other->samples[1] == 5678) ==
+        microphone);
 }
 
-static void check_replay(vt_config config)
-{
-    vt_catalog_entry entries[] = {
-        {"pattern", &vt_pattern_ops, config},
-        {"pattern-uds", &vt_uds_ops, config},
-    };
-    vt_session *native = vt_session_create(entries, 2);
-    vt_session *child = vt_session_create(entries, 2);
-    CHECK(native && child);
-    CHECK(vt_session_select(native, "pattern") == VT_SELECT_OK);
-    CHECK(vt_session_select(child, "pattern") == VT_SELECT_OK);
-    vt_grant old;
-    CHECK(vt_session_claim(child, 1, 1, &old));
-    vt_input held = {.seat = 1, .endpoint = 1, .sequence = 1};
+static void check_replay(vt_config config) {
+  vt_catalog_entry entries[] = {
+      {"pattern", &vt_pattern_ops, config},
+      {"pattern-uds", &vt_uds_ops, config},
+  };
+  vt_session *native = vt_session_create(entries, 2);
+  vt_session *child = vt_session_create(entries, 2);
+  CHECK(native && child);
+  CHECK(vt_session_select(native, "pattern") == VT_SELECT_OK);
+  CHECK(vt_session_select(child, "pattern") == VT_SELECT_OK);
+  vt_grant old;
+  CHECK(vt_session_claim(child, 1, 1, &old));
+  vt_input held = {.seat = 1, .endpoint = 1, .sequence = 1};
+  if (config.layout == VT_LAYOUT_DUAL_PAD) {
+    held.device = VT_DEVICE_GAMEPAD;
+    held.state.pad_buttons = 1;
+  } else {
+    held.device = VT_DEVICE_KEYBOARD;
+    held.state.key.code = 7;
+    held.state.key.pressed = true;
+  }
+  CHECK(vt_session_input(child, 1, &old, &held));
+  uint64_t next, generation;
+  CHECK(vt_session_step(child, 0, &next) == 0);
+  CHECK(vt_session_select(child, "pattern-uds") == VT_SELECT_OK);
+  CHECK(!vt_session_take_video(child, &generation) &&
+        !vt_session_take_audio(child, &generation));
+  CHECK(!vt_session_input(child, 1, &old, &held));
+  compare_manifest(vt_session_status(native).manifest,
+                   vt_session_status(child).manifest);
+
+  vt_session *sessions[] = {native, child};
+  vt_grant pad[2], second[2];
+  vt_media_grant camera[2], mic[2];
+  enum { CAMERA_PIXEL = 0x5678 };
+  uint16_t *pixels =
+      calloc((size_t)config.width * config.height, sizeof(*pixels));
+  CHECK(pixels);
+  pixels[0] = CAMERA_PIXEL;
+  int16_t samples[] = {-1234, 5678};
+  vt_media_input picture = {.endpoint = VT_MEDIA_CAMERA,
+                            .data.video = {
+                                .pixels = pixels,
+                                .width = config.width,
+                                .height = config.height,
+                                .pitch_bytes = 2 * config.width,
+                                .index = 7,
+                                .pts_ns = 42,
+                            }};
+  vt_media_input sound = {.endpoint = VT_MEDIA_MICROPHONE,
+                          .data.audio = {samples, 1, 10, 42}};
+  for (size_t i = 0; i < 2; i++) {
+    CHECK(vt_session_claim(sessions[i], 1, 1, &pad[i]));
     if (config.layout == VT_LAYOUT_DUAL_PAD) {
-        held.device = VT_DEVICE_GAMEPAD;
-        held.state.pad_buttons = 1;
+      CHECK(vt_session_claim(sessions[i], 2, 2, &second[i]));
     } else {
-        held.device = VT_DEVICE_KEYBOARD;
-        held.state.key.code = 7;
-        held.state.key.pressed = true;
+      second[i] = pad[i];
     }
-    CHECK(vt_session_input(child, 1, &old, &held));
-    uint64_t next, generation;
-    CHECK(vt_session_step(child, 0, &next) == 0);
-    CHECK(vt_session_select(child, "pattern-uds") == VT_SELECT_OK);
-    CHECK(!vt_session_take_video(child, &generation) && !vt_session_take_audio(child, &generation));
-    CHECK(!vt_session_input(child, 1, &old, &held));
-    compare_manifest(vt_session_status(native).manifest, vt_session_status(child).manifest);
+    CHECK(vt_session_claim_media(sessions[i], 3, VT_MEDIA_CAMERA, &camera[i]));
+    CHECK(vt_session_claim_media(sessions[i], 4, VT_MEDIA_MICROPHONE, &mic[i]));
+    vt_media_grant duplicate;
+    CHECK(!vt_session_claim_media(sessions[i], 1, VT_MEDIA_CAMERA, &duplicate));
+    CHECK(!vt_session_media(sessions[i], 4, &camera[i], &picture));
+    CHECK(!vt_session_media(sessions[i], 3, &camera[i], &sound));
+  }
 
-    vt_session *sessions[] = {native, child};
-    vt_grant pad[2], second[2];
-    vt_media_grant camera[2], mic[2];
-    enum { CAMERA_PIXEL = 0x5678 };
-    uint16_t *pixels = calloc((size_t)config.width * config.height, sizeof(*pixels));
-    CHECK(pixels);
-    pixels[0] = CAMERA_PIXEL;
-    int16_t samples[] = {-1234, 5678};
-    vt_media_input picture = {.endpoint = VT_MEDIA_CAMERA, .data.video = {
-        .pixels = pixels, .width = config.width, .height = config.height,
-        .pitch_bytes = 2 * config.width, .index = 7, .pts_ns = 42,
-    }};
-    vt_media_input sound = {.endpoint = VT_MEDIA_MICROPHONE,
-                            .data.audio = {samples, 1, 10, 42}};
+  uint64_t offset = 1700000000;
+  uint64_t now[] = {5000000, 5000000 + offset};
+  for (uint64_t tick = 0; tick < 62; tick++) {
     for (size_t i = 0; i < 2; i++) {
+      vt_input other = {.seat = 2,
+                        .endpoint = 2,
+                        .device = VT_DEVICE_GAMEPAD,
+                        .sequence = 2,
+                        .state.pad_buttons = 0x8000};
+      uint64_t other_owner = 2;
+      if (config.layout == VT_LAYOUT_KEYBOARD_POINTER) {
+        other = (vt_input){.seat = 1,
+                           .endpoint = 2,
+                           .device = VT_DEVICE_POINTER,
+                           .sequence = 2,
+                           .state.pointer = {35, -8, 1}};
+        other_owner = 1;
+      }
+      if (tick == 1) {
+        CHECK(vt_session_input(sessions[i], 1, &pad[i], &held));
+        CHECK(vt_session_input(sessions[i], other_owner, &second[i], &other));
+      }
+      if (tick == 2) {
+        CHECK(vt_session_media(sessions[i], 3, &camera[i], &picture));
+        CHECK(vt_session_media(sessions[i], 4, &mic[i], &sound));
+      }
+      if (tick == 3) {
+        CHECK(vt_session_media(sessions[i], 3, &camera[i], &picture));
+        CHECK(vt_session_media(sessions[i], 4, &mic[i], &sound));
+        CHECK(vt_session_release_media(sessions[i], 3, &camera[i]));
+        vt_session_disconnect(sessions[i], 4);
+        CHECK(!vt_session_media(sessions[i], 3, &camera[i], &picture));
+        CHECK(!vt_session_media(sessions[i], 4, &mic[i], &sound));
+        CHECK(vt_session_release(sessions[i], 1, &pad[i]));
         CHECK(vt_session_claim(sessions[i], 1, 1, &pad[i]));
-        if (config.layout == VT_LAYOUT_DUAL_PAD) {
-            CHECK(vt_session_claim(sessions[i], 2, 2, &second[i]));
-        } else {
-            second[i] = pad[i];
-        }
-        CHECK(vt_session_claim_media(sessions[i], 3, VT_MEDIA_CAMERA, &camera[i]));
-        CHECK(vt_session_claim_media(sessions[i], 4, VT_MEDIA_MICROPHONE, &mic[i]));
-        vt_media_grant duplicate;
-        CHECK(!vt_session_claim_media(sessions[i], 1, VT_MEDIA_CAMERA, &duplicate));
-        CHECK(!vt_session_media(sessions[i], 4, &camera[i], &picture));
-        CHECK(!vt_session_media(sessions[i], 3, &camera[i], &sound));
+      }
+      CHECK(vt_session_step(sessions[i], now[i], &next) == 0 && next > now[i]);
+      now[i] = next;
     }
-
-    uint64_t offset = 1700000000;
-    uint64_t now[] = {5000000, 5000000 + offset};
-    for (uint64_t tick = 0; tick < 62; tick++) {
-        for (size_t i = 0; i < 2; i++) {
-            vt_input other = {.seat = 2, .endpoint = 2, .device = VT_DEVICE_GAMEPAD,
-                              .sequence = 2, .state.pad_buttons = 0x8000};
-            uint64_t other_owner = 2;
-            if (config.layout == VT_LAYOUT_KEYBOARD_POINTER) {
-                other = (vt_input){.seat = 1, .endpoint = 2, .device = VT_DEVICE_POINTER,
-                                   .sequence = 2, .state.pointer = {35, -8, 1}};
-                other_owner = 1;
-            }
-            if (tick == 1) {
-                CHECK(vt_session_input(sessions[i], 1, &pad[i], &held));
-                CHECK(vt_session_input(sessions[i], other_owner, &second[i], &other));
-            }
-            if (tick == 2) {
-                CHECK(vt_session_media(sessions[i], 3, &camera[i], &picture));
-                CHECK(vt_session_media(sessions[i], 4, &mic[i], &sound));
-            }
-            if (tick == 3) {
-                CHECK(vt_session_media(sessions[i], 3, &camera[i], &picture));
-                CHECK(vt_session_media(sessions[i], 4, &mic[i], &sound));
-                CHECK(vt_session_release_media(sessions[i], 3, &camera[i]));
-                vt_session_disconnect(sessions[i], 4);
-                CHECK(!vt_session_media(sessions[i], 3, &camera[i], &picture));
-                CHECK(!vt_session_media(sessions[i], 4, &mic[i], &sound));
-                CHECK(vt_session_release(sessions[i], 1, &pad[i]));
-                CHECK(vt_session_claim(sessions[i], 1, 1, &pad[i]));
-            }
-            CHECK(vt_session_step(sessions[i], now[i], &next) == 0 && next > now[i]);
-            now[i] = next;
-        }
-        CHECK(now[1] - now[0] == offset);
-        compare_output(native, child, offset, tick, CAMERA_PIXEL, tick == 2, tick == 2);
-    }
-    CHECK(vt_session_input(child, 1, &pad[1], &held));
-    CHECK(vt_session_step(child, now[1], &next) == 0);
-    now[1] = next;
-    CHECK(vt_session_claim_media(child, 3, VT_MEDIA_CAMERA, &camera[1]));
-    CHECK(vt_session_media(child, 3, &camera[1], &picture));
-    CHECK(vt_session_select(child, "pattern") == VT_SELECT_OK);
-    CHECK(!vt_session_take_video(child, &generation) && !vt_session_take_audio(child, &generation));
-    held.sequence++;
-    CHECK(!vt_session_input(child, 1, &pad[1], &held));
-    CHECK(!vt_session_media(child, 3, &camera[1], &picture));
-    CHECK(vt_session_step(child, now[1], &next) == 0);
-    const vt_video *video = vt_session_take_video(child, &generation);
-    CHECK(video && video->index == 0 && video->echoes[0].sequence == 0 && generation == 3);
-    CHECK(video->pixels[(size_t)video->width * video->height - 1] != CAMERA_PIXEL);
-    vt_session_destroy(child);
-    vt_session_destroy(native);
-    free(pixels);
+    CHECK(now[1] - now[0] == offset);
+    compare_output(native, child, offset, tick, CAMERA_PIXEL, tick == 2,
+                   tick == 2);
+  }
+  CHECK(vt_session_input(child, 1, &pad[1], &held));
+  CHECK(vt_session_step(child, now[1], &next) == 0);
+  now[1] = next;
+  CHECK(vt_session_claim_media(child, 3, VT_MEDIA_CAMERA, &camera[1]));
+  CHECK(vt_session_media(child, 3, &camera[1], &picture));
+  CHECK(vt_session_select(child, "pattern") == VT_SELECT_OK);
+  CHECK(!vt_session_take_video(child, &generation) &&
+        !vt_session_take_audio(child, &generation));
+  held.sequence++;
+  CHECK(!vt_session_input(child, 1, &pad[1], &held));
+  CHECK(!vt_session_media(child, 3, &camera[1], &picture));
+  CHECK(vt_session_step(child, now[1], &next) == 0);
+  const vt_video *video = vt_session_take_video(child, &generation);
+  CHECK(video && video->index == 0 && video->echoes[0].sequence == 0 &&
+        generation == 3);
+  CHECK(video->pixels[(size_t)video->width * video->height - 1] !=
+        CAMERA_PIXEL);
+  vt_session_destroy(child);
+  vt_session_destroy(native);
+  free(pixels);
 }
 
-static void check_stalled_reader(void)
-{
-    const vt_catalog_entry entry = {
-        "pattern-uds", &vt_uds_ops, {.width = 640, .height = 360, .layout = VT_LAYOUT_DUAL_PAD},
-    };
-    vt_session *session = vt_session_create(&entry, 1);
-    CHECK(session && vt_session_select(session, entry.id) == VT_SELECT_OK);
-    vt_grant grant;
-    CHECK(vt_session_claim(session, 1, 1, &grant));
-    vt_input input = {.seat = 1, .endpoint = 1, .device = VT_DEVICE_GAMEPAD,
-                      .sequence = 1, .state.pad_buttons = 1};
-    CHECK(vt_session_input(session, 1, &grant, &input));
-    /* several large pictures arrive without a single host read */
-    CHECK(poll(NULL, 0, 225) == 0);
-    CHECK(vt_session_release(session, 1, &grant));
-    CHECK(vt_session_claim(session, 2, 1, &grant));
-    input.sequence = 5;
-    input.state.pad_buttons = 2;
-    CHECK(vt_session_input(session, 2, &grant, &input));
-    uint64_t deadline = vt_ipc_deadline();
-    bool fresh = false;
-    bool gap = false;
-    uint64_t last = 0;
-    bool have_frame = false;
-    do {
-        uint64_t next, generation;
-        CHECK(vt_session_step(session, vt_ipc_now(), &next) == 0);
-        const vt_video *frame = vt_session_take_video(session, &generation);
-        if (frame) {
-            gap |= (have_frame && frame->index > last + 1) || (!have_frame && frame->index > 0);
-            have_frame = true;
-            last = frame->index;
-            fresh |= frame->echoes[0].sequence == 5 && frame->pixels[0] == 0;
-        }
-        poll(NULL, 0, 2);
-    } while ((!fresh || !gap) && vt_ipc_poll_ms(deadline));
-    CHECK(fresh && gap);
-    vt_session_destroy(session);
+static void check_stalled_reader(void) {
+  const vt_catalog_entry entry = {
+      "pattern-uds",
+      &vt_uds_ops,
+      {.width = 640, .height = 360, .layout = VT_LAYOUT_DUAL_PAD},
+  };
+  vt_session *session = vt_session_create(&entry, 1);
+  CHECK(session && vt_session_select(session, entry.id) == VT_SELECT_OK);
+  vt_grant grant;
+  CHECK(vt_session_claim(session, 1, 1, &grant));
+  vt_input input = {.seat = 1,
+                    .endpoint = 1,
+                    .device = VT_DEVICE_GAMEPAD,
+                    .sequence = 1,
+                    .state.pad_buttons = 1};
+  CHECK(vt_session_input(session, 1, &grant, &input));
+  /* several large pictures arrive without a single host read */
+  CHECK(poll(NULL, 0, 225) == 0);
+  CHECK(vt_session_release(session, 1, &grant));
+  CHECK(vt_session_claim(session, 2, 1, &grant));
+  input.sequence = 5;
+  input.state.pad_buttons = 2;
+  CHECK(vt_session_input(session, 2, &grant, &input));
+  uint64_t deadline = vt_ipc_deadline();
+  bool fresh = false;
+  bool gap = false;
+  uint64_t last = 0;
+  bool have_frame = false;
+  do {
+    uint64_t next, generation;
+    CHECK(vt_session_step(session, vt_ipc_now(), &next) == 0);
+    const vt_video *frame = vt_session_take_video(session, &generation);
+    if (frame) {
+      gap |= (have_frame && frame->index > last + 1) ||
+             (!have_frame && frame->index > 0);
+      have_frame = true;
+      last = frame->index;
+      fresh |= frame->echoes[0].sequence == 5 && frame->pixels[0] == 0;
+    }
+    poll(NULL, 0, 2);
+  } while ((!fresh || !gap) && vt_ipc_poll_ms(deadline));
+  CHECK(fresh && gap);
+  vt_session_destroy(session);
 }
 
 static void peer_reply(vt_ipc_rx *rx, vt_ipc_kind kind, uint64_t generation,
-                       const uint8_t *data, uint32_t length)
-{
-    uint64_t deadline = vt_ipc_deadline();
-    int ready;
-    do {
-        ready = vt_ipc_read(VT_IPC_CONTROL_FD, rx, kind, kind);
-        if (ready == 0) {
-            struct pollfd fd = {VT_IPC_CONTROL_FD, POLLIN, 0};
-            CHECK(poll(&fd, 1, vt_ipc_poll_ms(deadline)) > 0);
-        }
-    } while (ready == 0);
-    CHECK(ready == 1);
-    if (kind != VT_IPC_REPLY) {
-        CHECK(vt_ipc_send(VT_IPC_CONTROL_FD,
-                          (vt_ipc_header){VT_IPC_REPLY, length, generation, rx->header.request},
-                          data, deadline) == 0);
+                       const uint8_t *data, uint32_t length) {
+  uint64_t deadline = vt_ipc_deadline();
+  int ready;
+  do {
+    ready = vt_ipc_read(VT_IPC_CONTROL_FD, rx, kind, kind);
+    if (ready == 0) {
+      struct pollfd fd = {VT_IPC_CONTROL_FD, POLLIN, 0};
+      CHECK(poll(&fd, 1, vt_ipc_poll_ms(deadline)) > 0);
     }
-    vt_ipc_consume(rx);
+  } while (ready == 0);
+  CHECK(ready == 1);
+  if (kind != VT_IPC_REPLY) {
+    CHECK(vt_ipc_send(VT_IPC_CONTROL_FD,
+                      (vt_ipc_header){VT_IPC_REPLY, length, generation,
+                                      rx->header.request},
+                      data, deadline) == 0);
+  }
+  vt_ipc_consume(rx);
 }
 
-static void fake_peer(const char *name)
-{
-    if (strstr(name, "timeout")) {
-        poll(NULL, 0, -1);
-        return;
-    }
-    if (strstr(name, "version")) {
-        uint8_t bytes[VT_IPC_HEADER] = {0};
-        vt_put32(bytes, 4);
-        vt_put16(bytes + 4, VT_IPC_VERSION + 1);
-        vt_put16(bytes + 6, VT_IPC_REGISTER);
-        CHECK(write(VT_IPC_CONTROL_FD, bytes, sizeof(bytes)) == sizeof(bytes));
-        poll(NULL, 0, -1);
-        return;
-    }
+static void fake_peer(const char *name) {
+  if (strstr(name, "timeout")) {
+    poll(NULL, 0, -1);
+    return;
+  }
+  if (strstr(name, "version")) {
+    uint8_t bytes[VT_IPC_HEADER] = {0};
+    vt_put32(bytes, 4);
+    vt_put16(bytes + 4, VT_IPC_VERSION + 1);
+    vt_put16(bytes + 6, VT_IPC_REGISTER);
+    CHECK(write(VT_IPC_CONTROL_FD, bytes, sizeof(bytes)) == sizeof(bytes));
+    poll(NULL, 0, -1);
+    return;
+  }
 
-    uint8_t bytes[VT_IPC_CONTROL_MAX] = {0};
-    vt_put32(bytes, 1);
-    CHECK(vt_ipc_send(VT_IPC_CONTROL_FD, (vt_ipc_header){VT_IPC_REGISTER, 4, 0, 1},
-                      bytes, vt_ipc_deadline()) == 0);
-    vt_ipc_rx rx = {0};
-    peer_reply(&rx, VT_IPC_REPLY, 0, NULL, 0);
-    uint64_t generation = rx.header.generation;
-    vt_put32(bytes, 0);
-    peer_reply(&rx, VT_IPC_OPEN, generation, bytes, 4);
-    vt_manifest manifest = {.width = 256, .height = 224, .ticks_per_second = 60, .audio_rate = 48000,
-                            .endpoint_count = 1, .endpoints = {{1, 1, VT_DEVICE_GAMEPAD}}};
-    size_t length = vt_ipc_encode_manifest(bytes + 4, &manifest);
-    peer_reply(&rx, VT_IPC_DESCRIBE, generation, bytes, 4 + (uint32_t)length);
-    vt_ipc_rx_free(&rx);
-    if (strstr(name, "stall")) {
-        poll(NULL, 0, -1);
-        return;
-    }
-    uint8_t partial[VT_IPC_HEADER + 9] = {0};
-    vt_put32(partial, 28 + 256 * 224 * 2);
-    vt_put16(partial + 4, VT_IPC_VERSION);
-    vt_put16(partial + 6, VT_IPC_VIDEO);
-    vt_put64(partial + 8, generation);
-    CHECK(write(VT_IPC_MEDIA_FD, partial, sizeof(partial)) == sizeof(partial));
+  uint8_t bytes[VT_IPC_CONTROL_MAX] = {0};
+  vt_put32(bytes, 1);
+  CHECK(vt_ipc_send(VT_IPC_CONTROL_FD,
+                    (vt_ipc_header){VT_IPC_REGISTER, 4, 0, 1}, bytes,
+                    vt_ipc_deadline()) == 0);
+  vt_ipc_rx rx = {0};
+  peer_reply(&rx, VT_IPC_REPLY, 0, NULL, 0);
+  uint64_t generation = rx.header.generation;
+  vt_put32(bytes, 0);
+  peer_reply(&rx, VT_IPC_OPEN, generation, bytes, 4);
+  vt_manifest manifest = {.width = 256,
+                          .height = 224,
+                          .ticks_per_second = 60,
+                          .audio_rate = 48000,
+                          .endpoint_count = 1,
+                          .endpoints = {{1, 1, VT_DEVICE_GAMEPAD}}};
+  size_t length = vt_ipc_encode_manifest(bytes + 4, &manifest);
+  peer_reply(&rx, VT_IPC_DESCRIBE, generation, bytes, 4 + (uint32_t)length);
+  vt_ipc_rx_free(&rx);
+  if (strstr(name, "stall")) {
+    poll(NULL, 0, -1);
+    return;
+  }
+  uint8_t partial[VT_IPC_HEADER + 9] = {0};
+  vt_put32(partial, 28 + 256 * 224 * 2);
+  vt_put16(partial + 4, VT_IPC_VERSION);
+  vt_put16(partial + 6, VT_IPC_VIDEO);
+  vt_put64(partial + 8, generation);
+  CHECK(write(VT_IPC_MEDIA_FD, partial, sizeof(partial)) == sizeof(partial));
 }
 
-static void check_bad_peers(void)
-{
-    char directory[] = "/tmp/vultitap-peers.XXXXXX";
-    CHECK(mkdtemp(directory));
-    char executable[64];
-    snprintf(executable, sizeof(executable), "/proc/%ld/exe", (long)getpid());
-    const char *modes[] = {"timeout", "version", "partial", "stall"};
-    char paths[4][128];
-    vt_catalog_entry entries[6];
-    entries[0] = vt_builtin_catalog[0];
-    for (size_t index = 0; index < 4; index++) {
-        snprintf(paths[index], sizeof(paths[index]), "%s/%s", directory, modes[index]);
-        CHECK(symlink(executable, paths[index]) == 0);
-        entries[index + 1] = (vt_catalog_entry){
-            modes[index], &vt_uds_ops, {.width = 256, .height = 224, .helper_path = paths[index]},
-        };
-    }
-    entries[5] = (vt_catalog_entry){
-        "bad-open", &vt_uds_ops, {.width = 320, .height = 224, .layout = VT_LAYOUT_DUAL_PAD},
+static void check_bad_peers(void) {
+  char directory[] = "/tmp/vultitap-peers.XXXXXX";
+  CHECK(mkdtemp(directory));
+  char executable[64];
+  snprintf(executable, sizeof(executable), "/proc/%ld/exe", (long)getpid());
+  const char *modes[] = {"timeout", "version", "partial", "stall"};
+  char paths[4][128];
+  vt_catalog_entry entries[6];
+  entries[0] = vt_builtin_catalog[0];
+  for (size_t index = 0; index < 4; index++) {
+    snprintf(paths[index], sizeof(paths[index]), "%s/%s", directory,
+             modes[index]);
+    CHECK(symlink(executable, paths[index]) == 0);
+    entries[index + 1] = (vt_catalog_entry){
+        modes[index],
+        &vt_uds_ops,
+        {.width = 256, .height = 224, .helper_path = paths[index]},
     };
-    vt_session *session = vt_session_create(entries, 6);
-    CHECK(session);
-    for (size_t index = 0; index < 2; index++) {
-        CHECK(vt_session_select(session, modes[index]) == VT_SELECT_FAILED);
-        CHECK(!vt_session_status(session).app_id);
-        CHECK(vt_session_select(session, entries[0].id) == VT_SELECT_OK);
-    }
-    CHECK(vt_session_select(session, "bad-open") == VT_SELECT_FAILED);
+  }
+  entries[5] = (vt_catalog_entry){
+      "bad-open",
+      &vt_uds_ops,
+      {.width = 320, .height = 224, .layout = VT_LAYOUT_DUAL_PAD},
+  };
+  vt_session *session = vt_session_create(entries, 6);
+  CHECK(session);
+  for (size_t index = 0; index < 2; index++) {
+    CHECK(vt_session_select(session, modes[index]) == VT_SELECT_FAILED);
     CHECK(!vt_session_status(session).app_id);
     CHECK(vt_session_select(session, entries[0].id) == VT_SELECT_OK);
-    CHECK(vt_session_select(session, "partial") == VT_SELECT_OK);
-    uint64_t deadline = vt_ipc_deadline(), next, generation;
-    while (vt_session_step(session, vt_ipc_now(), &next) == 0) {
-        CHECK(vt_ipc_poll_ms(deadline) > 0);
-        poll(NULL, 0, 1);
+  }
+  CHECK(vt_session_select(session, "bad-open") == VT_SELECT_FAILED);
+  CHECK(!vt_session_status(session).app_id);
+  CHECK(vt_session_select(session, entries[0].id) == VT_SELECT_OK);
+  CHECK(vt_session_select(session, "partial") == VT_SELECT_OK);
+  uint64_t deadline = vt_ipc_deadline(), next, generation;
+  while (vt_session_step(session, vt_ipc_now(), &next) == 0) {
+    CHECK(vt_ipc_poll_ms(deadline) > 0);
+    poll(NULL, 0, 1);
+  }
+  CHECK(!vt_session_status(session).app_id &&
+        !vt_session_take_video(session, &generation));
+  CHECK(vt_session_select(session, "stall") == VT_SELECT_OK);
+  vt_grant grant;
+  CHECK(vt_session_claim(session, 1, 1, &grant));
+  bool overflowed = false;
+  for (uint64_t seq = 1; seq <= 16384; seq++) {
+    vt_input input = {.seat = 1,
+                      .endpoint = 1,
+                      .device = VT_DEVICE_GAMEPAD,
+                      .sequence = seq,
+                      .state.pad_buttons = 1};
+    if (!vt_session_input(session, 1, &grant, &input)) {
+      overflowed = true;
+      break;
     }
-    CHECK(!vt_session_status(session).app_id && !vt_session_take_video(session, &generation));
-    CHECK(vt_session_select(session, "stall") == VT_SELECT_OK);
-    vt_grant grant;
-    CHECK(vt_session_claim(session, 1, 1, &grant));
-    bool overflowed = false;
-    for (uint64_t seq = 1; seq <= 16384; seq++) {
-        vt_input input = {.seat = 1, .endpoint = 1, .device = VT_DEVICE_GAMEPAD,
-                          .sequence = seq, .state.pad_buttons = 1};
-        if (!vt_session_input(session, 1, &grant, &input)) {
-            overflowed = true;
-            break;
-        }
-    }
-    CHECK(overflowed && !vt_session_status(session).app_id);
-    CHECK(vt_session_select(session, entries[0].id) == VT_SELECT_OK);
-    vt_session_destroy(session);
-    CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
-    for (size_t index = 0; index < 4; index++) {
-        CHECK(unlink(paths[index]) == 0);
-    }
-    CHECK(rmdir(directory) == 0);
+  }
+  CHECK(overflowed && !vt_session_status(session).app_id);
+  CHECK(vt_session_select(session, entries[0].id) == VT_SELECT_OK);
+  vt_session_destroy(session);
+  CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+  for (size_t index = 0; index < 4; index++) {
+    CHECK(unlink(paths[index]) == 0);
+  }
+  CHECK(rmdir(directory) == 0);
 }
 
-int main(int argc, char **argv)
-{
-    if (argc == 1) {
-        fake_peer(argv[0]);
-        return 0;
-    }
-    check_framing();
-    const vt_layout layouts[] = {VT_LAYOUT_DUAL_PAD, VT_LAYOUT_KEYBOARD_POINTER};
-    for (size_t index = 0; index < 2; index++) {
-        check_replay((vt_config){.width = 256, .height = 224, .layout = layouts[index],
-                                 .manual_clock = true});
-        check_replay((vt_config){.width = 640, .height = 360, .layout = layouts[index],
-                                 .manual_clock = true});
-    }
-    check_stalled_reader();
-    check_bad_peers();
-    puts("UDS replay, inbound media, backpressure and helper recovery passed.");
+int main(int argc, char **argv) {
+  if (argc == 1) {
+    fake_peer(argv[0]);
     return 0;
+  }
+  check_framing();
+  const vt_layout layouts[] = {VT_LAYOUT_DUAL_PAD, VT_LAYOUT_KEYBOARD_POINTER};
+  for (size_t index = 0; index < 2; index++) {
+    check_replay((vt_config){.width = 256,
+                             .height = 224,
+                             .layout = layouts[index],
+                             .manual_clock = true});
+    check_replay((vt_config){.width = 640,
+                             .height = 360,
+                             .layout = layouts[index],
+                             .manual_clock = true});
+  }
+  check_stalled_reader();
+  check_bad_peers();
+  puts("UDS replay, inbound media, backpressure and helper recovery passed.");
+  return 0;
 }

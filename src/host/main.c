@@ -5,6 +5,7 @@
 #ifdef VT_WITH_QLINQ
 #include "fabric/invite.h"
 #include "fabric/qlinq_session.h"
+#include "host/tui.h"
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #endif
@@ -22,569 +23,760 @@
 
 static volatile sig_atomic_t stop_requested;
 
-static void handle_signal(int signal_number)
-{
-    (void)signal_number;
-    stop_requested = 1;
+static void handle_signal(int signal_number) {
+  (void)signal_number;
+  stop_requested = 1;
 }
 
-static bool install_signals(void)
-{
-    struct sigaction action = {.sa_handler = handle_signal};
-    return sigemptyset(&action.sa_mask) == 0 &&
-           sigaction(SIGINT, &action, NULL) == 0 &&
-           sigaction(SIGTERM, &action, NULL) == 0;
+static bool install_signals(void) {
+  struct sigaction action = {.sa_handler = handle_signal};
+  return sigemptyset(&action.sa_mask) == 0 &&
+         sigaction(SIGINT, &action, NULL) == 0 &&
+         sigaction(SIGTERM, &action, NULL) == 0;
 }
 
-static bool select_app(vt_session *session, const char *id)
-{
-    switch (vt_session_select(session, id)) {
-    case VT_SELECT_OK:
-        printf("running %s (generation %" PRIu64 ")\n", id,
-               vt_session_status(session).generation);
-        return true;
-    case VT_SELECT_UNKNOWN:
-        fprintf(stderr, "unknown app: %s\n", id);
-        break;
-    case VT_SELECT_INVALID:
-        fprintf(stderr, "invalid catalog entry: %s\n", id);
-        break;
-    case VT_SELECT_BUSY:
-        fputs("A checkpoint is in progress.\n", stderr);
-        break;
-    case VT_SELECT_FAILED:
-        fprintf(stderr, "idle: could not start %s\n", id);
-        break;
-    }
-    return false;
+static bool select_app(vt_session *session, const char *id) {
+  switch (vt_session_select(session, id)) {
+  case VT_SELECT_OK:
+    printf("running %s (generation %" PRIu64 ")\n", id,
+           vt_session_status(session).generation);
+    return true;
+  case VT_SELECT_UNKNOWN:
+    fprintf(stderr, "unknown app: %s\n", id);
+    break;
+  case VT_SELECT_INVALID:
+    fprintf(stderr, "invalid catalog entry: %s\n", id);
+    break;
+  case VT_SELECT_BUSY:
+    fputs("A checkpoint is in progress.\n", stderr);
+    break;
+  case VT_SELECT_FAILED:
+    fprintf(stderr, "idle: could not start %s\n", id);
+    break;
+  }
+  return false;
 }
 
 typedef struct {
-    vt_session *session;
-    char checkpoint_path[256];
-    bool checkpoint_load;
+  vt_session *session;
+  char checkpoint_path[256];
+  bool checkpoint_load;
 #ifdef VT_WITH_QLINQ
-    qlinq_context_t *context;
-    vt_net_host *network;
-    vt_invites invites;
-    int app_wake_fd, poll_fd;
-    FILE *trace;
+  qlinq_context_t *context;
+  vt_net_host *network;
+  vt_invites invites;
+  vt_host_tui *tui;
+  int app_wake_fd, poll_fd;
+  FILE *trace;
 #endif
 } runtime;
 
 static uint64_t monotonic_ns(void);
 
 #ifdef VT_WITH_QLINQ
-static bool configure_app_thread(runtime *host)
-{
-    const char *setting = getenv("VULTITAP_APP_THREAD");
-    if (setting && *setting) {
-        if (strcmp(setting, "0") == 0) {
-            return true;
-        }
-        if (strcmp(setting, "1") != 0) {
-            fputs("Use VULTITAP_APP_THREAD=0 for inline execution or 1 for a worker.\n", stderr);
-            return false;
-        }
+static bool configure_app_thread(runtime *host) {
+  const char *setting = getenv("VULTITAP_APP_THREAD");
+  if (setting && *setting) {
+    if (strcmp(setting, "0") == 0) {
+      return true;
     }
-    host->app_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (host->app_wake_fd < 0) {
-        perror("app wake notification");
-        return false;
+    if (strcmp(setting, "1") != 0) {
+      fputs(
+          "Use VULTITAP_APP_THREAD=0 for inline execution or 1 for a worker.\n",
+          stderr);
+      return false;
     }
-    host->poll_fd = epoll_create1(EPOLL_CLOEXEC);
-    if (host->poll_fd >= 0) {
-        struct epoll_event app_event = {.events = EPOLLIN, .data.fd = host->app_wake_fd};
-        struct epoll_event input_event = {.events = EPOLLIN, .data.fd = STDIN_FILENO};
-        if (epoll_ctl(host->poll_fd, EPOLL_CTL_ADD, host->app_wake_fd, &app_event) != 0 ||
-            epoll_ctl(host->poll_fd, EPOLL_CTL_ADD, STDIN_FILENO, &input_event) != 0) {
-            /* a regular file on stdin cannot be registered with epoll */
-            close(host->poll_fd);
-            host->poll_fd = -1;
-        }
+  }
+  host->app_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (host->app_wake_fd < 0) {
+    perror("app wake notification");
+    return false;
+  }
+  host->poll_fd = epoll_create1(EPOLL_CLOEXEC);
+  if (host->poll_fd >= 0) {
+    struct epoll_event app_event = {.events = EPOLLIN,
+                                    .data.fd = host->app_wake_fd};
+    struct epoll_event input_event = {.events = EPOLLIN,
+                                      .data.fd = STDIN_FILENO};
+    if (epoll_ctl(host->poll_fd, EPOLL_CTL_ADD, host->app_wake_fd,
+                  &app_event) != 0 ||
+        epoll_ctl(host->poll_fd, EPOLL_CTL_ADD, STDIN_FILENO, &input_event) !=
+            0) {
+      /* a regular file on stdin cannot be registered with epoll */
+      close(host->poll_fd);
+      host->poll_fd = -1;
     }
-    vt_session_use_app_thread(host->session, host->app_wake_fd);
-    return true;
+  }
+  vt_session_use_app_thread(host->session, host->app_wake_fd);
+  return true;
 }
 
-static bool set_video_fps(vt_net_host *network, const char *value)
-{
-    char *end;
-    unsigned long fps = value ? strtoul(value, &end, 10) : 0;
-    if (!value || value[0] < '0' || value[0] > '9' || *end || fps > 120) {
-        fputs("Use video-fps followed by 0 for native video or a cap from 1 to 120.\n", stderr);
-        return false;
-    }
-    vt_net_host_set_video_fps(network, (unsigned)fps);
-    printf("Video rate cap: %lu FPS (0 uses the app rate)\n", fps);
-    return true;
+static bool set_video_fps(vt_net_host *network, const char *value) {
+  char *end;
+  unsigned long fps = value ? strtoul(value, &end, 10) : 0;
+  if (!value || value[0] < '0' || value[0] > '9' || *end || fps > 120) {
+    fputs("Use video-fps followed by 0 for native video or a cap from 1 to "
+          "120.\n",
+          stderr);
+    return false;
+  }
+  vt_net_host_set_video_fps(network, (unsigned)fps);
+  printf("Video rate cap: %lu FPS (0 uses the app rate)\n", fps);
+  return true;
 }
 
-static void issue_invite(runtime *host, const char *role, const char *space)
-{
-    const char *app = strtok(NULL, space);
-    const char *path = strtok(NULL, space);
-    const char *hint = strtok(NULL, space);
-    bool player = role && !strcmp(role, "player");
-    uint8_t seat = hint && !strcmp(hint, "1") ? 1 : hint && !strcmp(hint, "2") ? 2 : 0;
-    if (!role || (!player && strcmp(role, "watch")) || !app || !path ||
-        (hint && (!player || !seat || strtok(NULL, space)))) {
-        fputs("usage: invite watch|player <app-or-> <new-file.vti> [player-seat]\n", stderr);
-        return;
-    }
-    bool known = !strcmp(app, "-");
-    size_t count;
-    const vt_catalog_entry *entries = vt_session_catalog(host->session, &count);
-    for (size_t i = 0; i < count && !known; i++) {
-        known = entries[i].id && !strcmp(entries[i].id, app);
-    }
-    if (!known || !vt_invites_issue(&host->invites, !strcmp(app, "-") ? "" : app,
-                                    player, seat, path, monotonic_ns())) {
-        fputs("could not issue invite for the requested app or write a new file\n", stderr);
-        return;
-    }
-    printf("wrote %s invite to %s\n", role, path);
+static void issue_invite(runtime *host, const char *role, const char *space) {
+  const char *app = strtok(NULL, space);
+  const char *path = strtok(NULL, space);
+  const char *hint = strtok(NULL, space);
+  bool player = role && !strcmp(role, "player");
+  uint8_t seat = hint && !strcmp(hint, "1")   ? 1
+                 : hint && !strcmp(hint, "2") ? 2
+                                              : 0;
+  if (!role || (!player && strcmp(role, "watch")) || !app || !path ||
+      (hint && (!player || !seat || strtok(NULL, space)))) {
+    fputs("usage: invite watch|player <app-or-> <new-file.vti> [player-seat]\n",
+          stderr);
+    return;
+  }
+  bool known = !strcmp(app, "-");
+  size_t count;
+  const vt_catalog_entry *entries = vt_session_catalog(host->session, &count);
+  for (size_t i = 0; i < count && !known; i++) {
+    known = entries[i].id && !strcmp(entries[i].id, app);
+  }
+  if (!known || !vt_invites_issue(&host->invites, !strcmp(app, "-") ? "" : app,
+                                  player, seat, path, monotonic_ns())) {
+    fputs("could not issue invite for the requested app or write a new file\n",
+          stderr);
+    return;
+  }
+  printf("wrote %s invite to %s\n", role, path);
 }
 #endif
 
 static void report_checkpoint(runtime *host, const char *path, bool load,
-                             vt_checkpoint_result result)
-{
-    if (result == VT_CHECKPOINT_UNAVAILABLE) {
-        fputs("The active app does not support this save-state operation.\n", stderr);
-    } else if (result == VT_CHECKPOINT_FAILED) {
-        fprintf(stderr, "Could not %s state: %s\n", load ? "load" : "save", path);
-    } else {
+                              vt_checkpoint_result result) {
+  char msg[256];
+  if (result == VT_CHECKPOINT_UNAVAILABLE) {
+    snprintf(msg, sizeof(msg),
+             "The active app does not support this save-state operation.");
 #ifdef VT_WITH_QLINQ
-        if (load && host->network) {
-            vt_net_host_checkpoint_loaded(host->network,
-                                          vt_session_checkpoint_floor(host->session));
-        }
+    if (host->tui) {
+      vt_host_tui_toast(host->tui, true, msg);
+      return;
+    }
+#endif
+    fprintf(stderr, "%s\n", msg);
+  } else if (result == VT_CHECKPOINT_FAILED) {
+    snprintf(msg, sizeof(msg), "Could not %s state: %.180s",
+             load ? "load" : "save", path);
+#ifdef VT_WITH_QLINQ
+    if (host->tui) {
+      vt_host_tui_toast(host->tui, true, msg);
+      return;
+    }
+#endif
+    fprintf(stderr, "%s\n", msg);
+  } else {
+#ifdef VT_WITH_QLINQ
+    if (load && host->network) {
+      vt_net_host_checkpoint_loaded(host->network,
+                                    vt_session_checkpoint_floor(host->session));
+    }
+    if (host->tui) {
+      snprintf(msg, sizeof(msg), "%s state %s %.180s",
+               load ? "Loaded" : "Saved", load ? "from" : "to", path);
+      vt_host_tui_toast(host->tui, false, msg);
+      return;
+    }
 #else
-        (void)host;
+    (void)host;
 #endif
-        printf("%s state %s %s\n", load ? "Loaded" : "Saved", load ? "from" : "to", path);
-    }
+    printf("%s state %s %s\n", load ? "Loaded" : "Saved", load ? "from" : "to",
+           path);
+  }
 }
 
-static void checkpoint_app(runtime *host, char *path, bool load)
-{
-    if (path) {
-        path += strspn(path, " \t");
-        size_t length = strlen(path);
-        while (length && (path[length - 1] == ' ' || path[length - 1] == '\t')) {
-            path[--length] = '\0';
-        }
-    }
-    if (!path || !*path) {
-        fprintf(stderr, "usage: %s-state <path>\n", load ? "load" : "save");
-        return;
-    }
-    vt_checkpoint_result result = vt_session_checkpoint(host->session, path, load);
-    if (result == VT_CHECKPOINT_PENDING) {
-        strcpy(host->checkpoint_path, path);
-        host->checkpoint_load = load;
-    } else {
-        report_checkpoint(host, path, load, result);
-    }
-}
-
-static bool run_command(runtime *host, char *line)
-{
-    vt_session *session = host->session;
-    const char *space = " \t\r\n";
-    const char *command = strtok(line, space);
-    if (!command) {
-        return true;
-    }
-    bool load = strcmp(command, "load-state") == 0;
-    if (load || strcmp(command, "save-state") == 0) {
-        checkpoint_app(host, strtok(NULL, "\r\n"), load);
-        return true;
-    }
-    const char *argument = strtok(NULL, space);
-    if (strcmp(command, "list") == 0 && !argument) {
-        const char *active = vt_session_status(session).app_id;
-        size_t count;
-        const vt_catalog_entry *catalog = vt_session_catalog(session, &count);
-        for (size_t index = 0; index < count; index++) {
-            const char *id = catalog[index].id;
-            printf("%s%s\n", id, active && strcmp(id, active) == 0 ? " (active)" : "");
-        }
-    } else if (strcmp(command, "select") == 0 && argument && !strtok(NULL, space)) {
-        select_app(session, argument);
+static bool begin_checkpoint(runtime *host, const char *path, bool load) {
+  vt_checkpoint_result result =
+      vt_session_checkpoint(host->session, path, load);
+  if (result == VT_CHECKPOINT_PENDING) {
+    snprintf(host->checkpoint_path, sizeof(host->checkpoint_path), "%s", path);
+    host->checkpoint_load = load;
 #ifdef VT_WITH_QLINQ
-    } else if (host->network && strcmp(command, "video-fps") == 0 &&
-               argument && !strtok(NULL, space)) {
-        set_video_fps(host->network, argument);
-    } else if (host->invites.profile.port && strcmp(command, "invite") == 0) {
-        issue_invite(host, argument, space);
-    } else if (host->invites.profile.port && strcmp(command, "revoke-invite") == 0 &&
-               argument && !strtok(NULL, space)) {
-        if (vt_invites_revoke(&host->invites, argument, monotonic_ns())) {
-            puts("invite revoked");
-        } else {
-            fputs("invite is unavailable or no longer active\n", stderr);
-        }
-    } else if (host->invites.profile.port && !strcmp(command, "members") && !argument) {
-        for (size_t i = 0; i < VT_MEMBERSHIP_CAPACITY; i++) {
-            const vt_membership *member = &host->invites.members[i];
-            if (member->id) {
-                printf("member %" PRIu32 " %s %s\n", member->id,
-                       member->player ? "player" : "watch", member->peer_id ? "online" : "offline");
-            }
-        }
-        puts("end members");
-    } else if (host->invites.profile.port && !strcmp(command, "remove-member") &&
-               argument && !strtok(NULL, space)) {
-        char *end;
-        unsigned long id = strtoul(argument, &end, 10);
-        if (argument[0] < '0' || argument[0] > '9' || *end || !id || id > UINT32_MAX ||
-            !vt_net_host_remove_member(host->network, (uint32_t)id)) {
-            fputs("member not found\n", stderr);
-        } else {
-            printf("removed member %lu\n", id);
-        }
-#endif
-    } else if (strcmp(command, "stop") == 0 && !argument) {
-        return false;
-    } else {
-#ifdef VT_WITH_QLINQ
-        if (host->invites.profile.port) {
-            fputs("commands: list, select <id>, save-state <path>, load-state <path>, video-fps <0-120>, "
-                  "invite watch|player <app-or-> <file> [seat], revoke-invite <file>, members, remove-member <id>, stop\n",
-                  stderr);
-            return true;
-        }
-        if (host->network) {
-            fputs("commands: list, select <id>, save-state <path>, load-state <path>, video-fps <0-120>, stop\n", stderr);
-            return true;
-        }
-#endif
-        fputs("commands: list, select <id>, save-state <path>, load-state <path>, stop\n", stderr);
+    if (host->tui) {
+      vt_host_tui_toast(host->tui, false,
+                        load ? "Loading state..." : "Saving state...");
     }
+#endif
     return true;
+  }
+  report_checkpoint(host, path, load, result);
+  return result == VT_CHECKPOINT_OK;
 }
 
-static int poll_timeout(uint64_t now_ns, uint64_t wake_ns)
-{
-    if (wake_ns == UINT64_MAX) {
-        return -1;
-    }
-    if (wake_ns <= now_ns) {
-        return 0;
-    }
-    uint64_t remaining = wake_ns - now_ns;
-    uint64_t ms = remaining / 1000000 + (remaining % 1000000 != 0);
-    return ms > INT_MAX ? INT_MAX : (int)ms;
-}
-
-static uint64_t monotonic_ns(void)
-{
-    struct timespec now;
-    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
-        perror("clock_gettime");
-        exit(EXIT_FAILURE);
-    }
-    return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
-}
-
-static int run(runtime *host)
-{
-    vt_session *session = host->session;
-    char line[256];
-    size_t length = 0;
-    bool bad_line = false;
-    struct pollfd input = {.fd = STDIN_FILENO, .events = POLLIN};
-
-    char bytes[256];
-    ssize_t index = 0, count = 0;
-    bool console_closed = false;
-    while (!stop_requested) {
-        vt_checkpoint_result result;
-        if (vt_session_checkpoint_take(session, &result)) {
-            report_checkpoint(host, host->checkpoint_path, host->checkpoint_load, result);
-            host->checkpoint_path[0] = '\0';
-        }
-        while (!host->checkpoint_path[0] && index < count) {
-            char byte = bytes[index++];
-            if (byte == '\n') {
-                line[length] = '\0';
-                if (!bad_line && !run_command(host, line)) {
-                    return EXIT_SUCCESS;
-                }
-                length = 0;
-                bad_line = false;
-            } else if (!bad_line) {
-                if (length == sizeof(line) - 1 || byte == '\0') {
-                    fputs("invalid command line\n", stderr);
-                    bad_line = true;
-                } else {
-                    line[length++] = byte;
-                }
-            }
-        }
-        bool checkpoint_pending = host->checkpoint_path[0] != '\0';
-        if (console_closed && !checkpoint_pending) {
-            return EXIT_SUCCESS;
-        }
-        uint64_t now_ns = monotonic_ns();
 #ifdef VT_WITH_QLINQ
-        uint64_t input_wake = host->network ? vt_net_host_expire_inputs(host->network, now_ns)
-                                            : UINT64_MAX;
+static bool tui_start_checkpoint(void *context, const char *path, bool load) {
+  return begin_checkpoint(context, path, load);
+}
 #endif
-        uint64_t wake_ns;
-        if (vt_session_step(session, now_ns, &wake_ns) != 0) {
-            fputs("idle: app step failed\n", stderr);
-        }
-#ifdef VT_WITH_QLINQ
-        if (input_wake < wake_ns) {
-            wake_ns = input_wake;
-        }
-#endif
-        int ready;
-#ifdef VT_WITH_QLINQ
-        if (host->network) {
-            short events = 0;
-            if (vt_net_host_publish(host->network) < 0) {
-                fputs("QLINQ publish failed\n", stderr);
-                return EXIT_FAILURE;
-            }
-            int timeout = poll_timeout(monotonic_ns(), wake_ns);
-            if (vt_session_audio_pending(session)) {
-                timeout = 0;
-            } else if (((host->app_wake_fd >= 0 && host->poll_fd < 0) ||
-                        vt_net_host_video_pending(host->network)) &&
-                       (timeout < 0 || timeout > 2)) {
-                timeout = 2;
-            }
-            int wake_fd = checkpoint_pending ? host->app_wake_fd
-                                             : host->poll_fd >= 0 ? host->poll_fd : input.fd;
-            qlinq_status_t service_status =
-                qlinq_service_fd(host->context, timeout, wake_fd, POLLIN, &events);
-            if (stop_requested) {
-                return EXIT_SUCCESS;
-            }
-            if (service_status < QLINQ_STATUS_OK) {
-                fputs("QLINQ service failed\n", stderr);
-                return EXIT_FAILURE;
-            }
-            qlinq_event_t event;
-            while (qlinq_next_event(host->context, &event)) {
-                vt_net_host_event(host->network, &event);
-                qlinq_event_release(&event);
-            }
-            ready = 0;
-            if (checkpoint_pending || host->poll_fd < 0) {
-                if (host->app_wake_fd >= 0) {
-                    eventfd_t notifications;
-                    eventfd_read(host->app_wake_fd, &notifications);
-                }
-                ready = !checkpoint_pending && events != 0;
-            } else if (events) {
-                struct epoll_event pending[2];
-                int ready_count = epoll_wait(host->poll_fd, pending, 2, 0);
-                if (ready_count < 0 && errno != EINTR) {
-                    perror("epoll_wait");
-                    return EXIT_FAILURE;
-                }
-                for (int i = 0; i < ready_count; ++i) {
-                    if (pending[i].data.fd == STDIN_FILENO) {
-                        ready = 1;
-                    } else {
-                        eventfd_t notifications;
-                        eventfd_read(host->app_wake_fd, &notifications);
-                    }
-                }
-            }
-        } else
-#endif
-        {
-            ready = poll(&input, 1, poll_timeout(monotonic_ns(), wake_ns));
-        }
-        if (stop_requested) {
-            return EXIT_SUCCESS;
-        }
-        if (ready == 0 || (ready < 0 && errno == EINTR)) {
-            continue;
-        }
-        if (ready < 0) {
-            perror("poll");
-            return EXIT_FAILURE;
-        }
 
-        index = 0;
-        count = read(STDIN_FILENO, bytes, sizeof(bytes));
-        if (count < 0 && (errno == EINTR || errno == EAGAIN)) {
-            continue;
-        }
-        if (count < 0) {
-            perror("read");
-            return EXIT_FAILURE;
-        }
-        if (count == 0) {
-            if (!bad_line && length != 0) {
-                line[length] = '\0';
-                run_command(host, line);
-                length = 0;
-            }
-            console_closed = true;
-        }
+static void checkpoint_app(runtime *host, char *path, bool load) {
+  if (path) {
+    path += strspn(path, " \t");
+    size_t length = strlen(path);
+    while (length && (path[length - 1] == ' ' || path[length - 1] == '\t')) {
+      path[--length] = '\0';
     }
-    return EXIT_SUCCESS;
+  }
+  if (!path || !*path) {
+    fprintf(stderr, "usage: %s-state <path>\n", load ? "load" : "save");
+    return;
+  }
+  begin_checkpoint(host, path, load);
 }
 
-int main(int argc, char *argv[])
-{
-    int argument = 1;
-    runtime host = {0};
+static bool run_command(runtime *host, char *line) {
+  vt_session *session = host->session;
+  const char *space = " \t\r\n";
+  const char *command = strtok(line, space);
+  if (!command) {
+    return true;
+  }
+  bool load = strcmp(command, "load-state") == 0;
+  if (load || strcmp(command, "save-state") == 0) {
+    checkpoint_app(host, strtok(NULL, "\r\n"), load);
+    return true;
+  }
+  const char *argument = strtok(NULL, space);
+  if (strcmp(command, "list") == 0 && !argument) {
+    const char *active = vt_session_status(session).app_id;
+    size_t count;
+    const vt_catalog_entry *catalog = vt_session_catalog(session, &count);
+    for (size_t index = 0; index < count; index++) {
+      const char *id = catalog[index].id;
+      printf("%s%s\n", id,
+             active && strcmp(id, active) == 0 ? " (active)" : "");
+    }
+  } else if (strcmp(command, "select") == 0 && argument &&
+             !strtok(NULL, space)) {
+    select_app(session, argument);
 #ifdef VT_WITH_QLINQ
-    host.app_wake_fd = host.poll_fd = -1;
-    qlinq_endpoint_config_t config = {0};
-    bool invite_mode = argc >= 6 && strcmp(argv[argument], "--listen-invites") == 0;
-    if (invite_mode || (argc >= 6 && strcmp(argv[argument], "--listen") == 0)) {
-        char *end;
-        unsigned long port = strtoul(argv[2], &end, 10);
-        const char *secret = getenv("VULTITAP_SESSION_SECRET");
-        if (end == argv[2] || *end || !port || port > UINT16_MAX ||
-            (!invite_mode && (!secret || !*secret))) {
-            fputs("use a port from 1 to 65535 and set VULTITAP_SESSION_SECRET for --listen\n", stderr);
-            return EXIT_FAILURE;
+  } else if (host->network && strcmp(command, "video-fps") == 0 && argument &&
+             !strtok(NULL, space)) {
+    set_video_fps(host->network, argument);
+  } else if (host->network && strcmp(command, "release-seat") == 0 &&
+             argument && !strtok(NULL, space)) {
+    char *end;
+    unsigned long seat = strtoul(argument, &end, 10);
+    if (argument[0] < '0' || argument[0] > '9' || *end || !seat ||
+        seat > VT_MAX_ENDPOINTS ||
+        !vt_net_host_release_seat(host->network, (uint32_t)seat)) {
+      fputs("seat is not currently occupied\n", stderr);
+    } else {
+      printf("released seat %lu\n", seat);
+    }
+  } else if (host->network && strcmp(command, "nickname") == 0 && argument) {
+    char *end;
+    unsigned long id = strtoul(argument, &end, 10);
+    char *name = strtok(NULL, "\r\n");
+    if (argument[0] < '0' || argument[0] > '9' || *end || !id ||
+        id > UINT32_MAX ||
+        !vt_net_host_set_nickname(host->network, (uint32_t)id,
+                                  name ? name : "")) {
+      fputs("could not update nickname\n", stderr);
+    } else {
+      printf("updated nickname for member %lu\n", id);
+    }
+  } else if (host->invites.profile.port && strcmp(command, "invites") == 0 &&
+             !argument) {
+    uint64_t now_ns = monotonic_ns();
+    for (size_t i = 0; i < VT_INVITE_CAPACITY; i++) {
+      const vt_invite_entry *entry = &host->invites.entries[i];
+      if (entry->expires_ns > now_ns) {
+        uint64_t rem = (entry->expires_ns - now_ns) / UINT64_C(1000000000);
+        printf("invite #%" PRIu32 " %s %" PRIu64 "s\n", entry->id,
+               entry->player ? "player" : "watch", rem);
+      }
+    }
+    puts("end invites");
+  } else if (host->invites.profile.port &&
+             strcmp(command, "revoke-invite-id") == 0 && argument &&
+             !strtok(NULL, space)) {
+    char *end;
+    unsigned long id = strtoul(argument, &end, 10);
+    if (argument[0] < '0' || argument[0] > '9' || *end || !id ||
+        id > UINT32_MAX ||
+        !vt_invites_revoke_id(&host->invites, (uint32_t)id, monotonic_ns())) {
+      fputs("invite is unavailable or no longer active\n", stderr);
+    } else {
+      puts("invite revoked");
+    }
+  } else if (host->invites.profile.port && strcmp(command, "invite") == 0) {
+    issue_invite(host, argument, space);
+  } else if (host->invites.profile.port &&
+             strcmp(command, "revoke-invite") == 0 && argument &&
+             !strtok(NULL, space)) {
+    if (vt_invites_revoke(&host->invites, argument, monotonic_ns())) {
+      puts("invite revoked");
+    } else {
+      fputs("invite is unavailable or no longer active\n", stderr);
+    }
+  } else if (host->invites.profile.port && !strcmp(command, "members") &&
+             !argument) {
+    for (size_t i = 0; i < VT_MEMBERSHIP_CAPACITY; i++) {
+      const vt_membership *member = &host->invites.members[i];
+      if (member->id) {
+        printf("member %" PRIu32 " %s %s\n", member->id,
+               member->player ? "player" : "watch",
+               member->peer_id ? "online" : "offline");
+      }
+    }
+    puts("end members");
+  } else if (host->invites.profile.port && !strcmp(command, "remove-member") &&
+             argument && !strtok(NULL, space)) {
+    char *end;
+    unsigned long id = strtoul(argument, &end, 10);
+    if (argument[0] < '0' || argument[0] > '9' || *end || !id ||
+        id > UINT32_MAX ||
+        !vt_net_host_remove_member(host->network, (uint32_t)id)) {
+      fputs("member not found\n", stderr);
+    } else {
+      printf("removed member %lu\n", id);
+    }
+#endif
+  } else if (strcmp(command, "stop") == 0 && !argument) {
+    return false;
+  } else {
+#ifdef VT_WITH_QLINQ
+    if (host->invites.profile.port) {
+      fputs("commands: list, select <id>, save-state <path>, load-state "
+            "<path>, video-fps <0-120>, "
+            "release-seat <seat>, nickname <id> <name>, invites, invite "
+            "watch|player <app-or-> <file> [seat], "
+            "revoke-invite <file>, revoke-invite-id <id>, members, "
+            "remove-member <id>, stop\n",
+            stderr);
+      return true;
+    }
+    if (host->network) {
+      fputs("commands: list, select <id>, save-state <path>, load-state "
+            "<path>, video-fps <0-120>, "
+            "release-seat <seat>, nickname <id> <name>, stop\n",
+            stderr);
+      return true;
+    }
+#endif
+    fputs("commands: list, select <id>, save-state <path>, load-state <path>, "
+          "stop\n",
+          stderr);
+  }
+  return true;
+}
+
+static int poll_timeout(uint64_t now_ns, uint64_t wake_ns) {
+  if (wake_ns == UINT64_MAX) {
+    return -1;
+  }
+  if (wake_ns <= now_ns) {
+    return 0;
+  }
+  uint64_t remaining = wake_ns - now_ns;
+  uint64_t ms = remaining / 1000000 + (remaining % 1000000 != 0);
+  return ms > INT_MAX ? INT_MAX : (int)ms;
+}
+
+static uint64_t monotonic_ns(void) {
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+    perror("clock_gettime");
+    exit(EXIT_FAILURE);
+  }
+  return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
+}
+
+static int run(runtime *host) {
+  vt_session *session = host->session;
+  char line[256];
+  size_t length = 0;
+  bool bad_line = false;
+  struct pollfd input = {.fd = STDIN_FILENO, .events = POLLIN};
+
+  char bytes[256];
+  ssize_t index = 0, count = 0;
+  bool console_closed = false;
+  while (!stop_requested) {
+    vt_checkpoint_result result;
+    if (vt_session_checkpoint_take(session, &result)) {
+      report_checkpoint(host, host->checkpoint_path, host->checkpoint_load,
+                        result);
+      host->checkpoint_path[0] = '\0';
+    }
+    while (!host->checkpoint_path[0] && index < count) {
+      char byte = bytes[index++];
+      if (byte == '\n') {
+        line[length] = '\0';
+        if (!bad_line && !run_command(host, line)) {
+          return EXIT_SUCCESS;
         }
-        const char *bind_address = getenv("VULTITAP_BIND_ADDRESS");
-        if (!bind_address || !*bind_address) {
-            bind_address = "127.0.0.1";
-        }
-        config = (qlinq_endpoint_config_t){
-            .bind_addresses = {bind_address}, .bind_address_count = 1, .port = (uint16_t)port,
-            .security = {.certificate_file = argv[3], .private_key_file = argv[4]},
-        };
-        if (invite_mode) {
-            const char *advertise = getenv("VULTITAP_INVITE_ADDRESS");
-            const char *tls_name = getenv("VULTITAP_TLS_SERVER_NAME");
-            if (!advertise || !*advertise) {
-                advertise = bind_address;
-            }
-            if (!vt_invites_init(&host.invites, advertise, config.port,
-                                 tls_name && *tls_name ? tls_name : advertise, argv[5])) {
-                fputs("could not configure the invite address or public trust certificate\n", stderr);
-                return EXIT_FAILURE;
-            }
-            /* guests verify the server; private admission authenticates guests */
-            config.security.allow_insecure_peer = true;
-            config.idle_timeout_ms = 5000;
+        length = 0;
+        bad_line = false;
+      } else if (!bad_line) {
+        if (length == sizeof(line) - 1 || byte == '\0') {
+          fputs("invalid command line\n", stderr);
+          bad_line = true;
         } else {
-            config.security.trust_store_file = argv[5];
-            config.security.verify_peer = true;
-            config.security.shared_secret = secret;
-            config.security.shared_secret_size = strlen(secret);
+          line[length++] = byte;
         }
-        argument = 6;
+      }
+    }
+    bool checkpoint_pending = host->checkpoint_path[0] != '\0';
+    if (console_closed && !checkpoint_pending) {
+      return EXIT_SUCCESS;
+    }
+    uint64_t now_ns = monotonic_ns();
+#ifdef VT_WITH_QLINQ
+    uint64_t input_wake = host->network
+                              ? vt_net_host_expire_inputs(host->network, now_ns)
+                              : UINT64_MAX;
+    uint64_t tui_wake =
+        host->tui ? vt_host_tui_draw(host->tui, now_ns) : UINT64_MAX;
+#endif
+    uint64_t wake_ns;
+    if (vt_session_step(session, now_ns, &wake_ns) != 0) {
+#ifdef VT_WITH_QLINQ
+      if (host->tui) {
+        vt_host_tui_toast(host->tui, true,
+                          "App stopped after an internal error.");
+      } else
+#endif
+        fputs("idle: app step failed\n", stderr);
+    }
+#ifdef VT_WITH_QLINQ
+    if (input_wake < wake_ns) {
+      wake_ns = input_wake;
+    }
+    if (tui_wake < wake_ns) {
+      wake_ns = tui_wake;
     }
 #endif
-    bool help = argc - argument == 1 && strcmp(argv[argument], "--help") == 0;
-    bool startup = argc - argument == 2 && strcmp(argv[argument], "--select") == 0;
-    if (help || (argc != argument && !startup)) {
+    int ready;
 #ifdef VT_WITH_QLINQ
-        fputs("usage: vultitap-host-qlinq [--listen|--listen-invites <port> <cert> <key> <trust>] [--select <id>]\n",
-              help ? stdout : stderr);
+    if (host->network) {
+      short events = 0;
+      if (vt_net_host_publish(host->network) < 0) {
+        fputs("QLINQ publish failed\n", stderr);
+        return EXIT_FAILURE;
+      }
+      int timeout = poll_timeout(monotonic_ns(), wake_ns);
+      if (vt_session_audio_pending(session)) {
+        timeout = 0;
+      } else if (((host->app_wake_fd >= 0 && host->poll_fd < 0) ||
+                  vt_net_host_video_pending(host->network)) &&
+                 (timeout < 0 || timeout > 2)) {
+        timeout = 2;
+      }
+      bool pause_console = checkpoint_pending && !host->tui;
+      int wake_fd = pause_console        ? host->app_wake_fd
+                    : host->poll_fd >= 0 ? host->poll_fd
+                                         : input.fd;
+      qlinq_status_t service_status =
+          qlinq_service_fd(host->context, timeout, wake_fd, POLLIN, &events);
+      if (stop_requested) {
+        return EXIT_SUCCESS;
+      }
+      if (service_status < QLINQ_STATUS_OK) {
+        fputs("QLINQ service failed\n", stderr);
+        return EXIT_FAILURE;
+      }
+      qlinq_event_t event;
+      while (qlinq_next_event(host->context, &event)) {
+        vt_net_host_event(host->network, &event);
+        qlinq_event_release(&event);
+      }
+      ready = 0;
+      if (pause_console || host->poll_fd < 0) {
+        if (host->app_wake_fd >= 0) {
+          eventfd_t notifications;
+          eventfd_read(host->app_wake_fd, &notifications);
+        }
+        ready = !pause_console && events != 0;
+      } else if (events) {
+        struct epoll_event pending[2];
+        int ready_count = epoll_wait(host->poll_fd, pending, 2, 0);
+        if (ready_count < 0 && errno != EINTR) {
+          perror("epoll_wait");
+          return EXIT_FAILURE;
+        }
+        for (int i = 0; i < ready_count; ++i) {
+          if (pending[i].data.fd == STDIN_FILENO) {
+            ready = 1;
+          } else {
+            eventfd_t notifications;
+            eventfd_read(host->app_wake_fd, &notifications);
+          }
+        }
+      }
+    } else
+#endif
+    {
+      ready = poll(&input, 1, poll_timeout(monotonic_ns(), wake_ns));
+    }
+    if (stop_requested) {
+      return EXIT_SUCCESS;
+    }
+    if (ready == 0 || (ready < 0 && errno == EINTR)) {
+      continue;
+    }
+    if (ready < 0) {
+      perror("poll");
+      return EXIT_FAILURE;
+    }
+
+#ifdef VT_WITH_QLINQ
+    if (host->tui) {
+      if (!vt_host_tui_input(host->tui, monotonic_ns())) {
+        return EXIT_SUCCESS;
+      }
+      continue;
+    }
+#endif
+
+    index = 0;
+    count = read(STDIN_FILENO, bytes, sizeof(bytes));
+    if (count < 0 && (errno == EINTR || errno == EAGAIN)) {
+      continue;
+    }
+    if (count < 0) {
+      perror("read");
+      return EXIT_FAILURE;
+    }
+    if (count == 0) {
+      if (!bad_line && length != 0) {
+        line[length] = '\0';
+        run_command(host, line);
+        length = 0;
+      }
+      console_closed = true;
+    }
+  }
+  return EXIT_SUCCESS;
+}
+
+int main(int argc, char *argv[]) {
+  int argument = 1;
+  runtime host = {0};
+#ifdef VT_WITH_QLINQ
+  host.app_wake_fd = host.poll_fd = -1;
+  qlinq_endpoint_config_t config = {0};
+  bool invite_mode =
+      argc >= 6 && strcmp(argv[argument], "--listen-invites") == 0;
+  if (invite_mode || (argc >= 6 && strcmp(argv[argument], "--listen") == 0)) {
+    char *end;
+    unsigned long port = strtoul(argv[2], &end, 10);
+    const char *secret = getenv("VULTITAP_SESSION_SECRET");
+    if (end == argv[2] || *end || !port || port > UINT16_MAX ||
+        (!invite_mode && (!secret || !*secret))) {
+      fputs("use a port from 1 to 65535 and set VULTITAP_SESSION_SECRET for "
+            "--listen\n",
+            stderr);
+      return EXIT_FAILURE;
+    }
+    const char *bind_address = getenv("VULTITAP_BIND_ADDRESS");
+    if (!bind_address || !*bind_address) {
+      bind_address = "127.0.0.1";
+    }
+    config = (qlinq_endpoint_config_t){
+        .bind_addresses = {bind_address},
+        .bind_address_count = 1,
+        .port = (uint16_t)port,
+        .security = {.certificate_file = argv[3], .private_key_file = argv[4]},
+    };
+    if (invite_mode) {
+      const char *advertise = getenv("VULTITAP_INVITE_ADDRESS");
+      const char *tls_name = getenv("VULTITAP_TLS_SERVER_NAME");
+      if (!advertise || !*advertise) {
+        advertise = bind_address;
+      }
+      if (!vt_invites_init(&host.invites, advertise, config.port,
+                           tls_name && *tls_name ? tls_name : advertise,
+                           argv[5])) {
+        fputs("could not configure the invite address or public trust "
+              "certificate\n",
+              stderr);
+        return EXIT_FAILURE;
+      }
+      /* guests verify the server; private admission authenticates guests */
+      config.security.allow_insecure_peer = true;
+      config.idle_timeout_ms = 5000;
+    } else {
+      config.security.trust_store_file = argv[5];
+      config.security.verify_peer = true;
+      config.security.shared_secret = secret;
+      config.security.shared_secret_size = strlen(secret);
+    }
+    argument = 6;
+  }
+#endif
+#ifdef VT_WITH_QLINQ
+  bool no_tui = false;
+  const char *display_address = NULL;
+  if (invite_mode) {
+    display_address = host.invites.profile.address;
+  } else if (config.port) {
+    display_address = config.bind_addresses[0];
+  }
+  if (argument < argc && strcmp(argv[argument], "--no-tui") == 0) {
+    no_tui = true;
+    argument++;
+  }
+#endif
+  bool help = argc - argument == 1 && strcmp(argv[argument], "--help") == 0;
+  const char *startup_app = NULL;
+  if (!help) {
+    while (argument < argc) {
+      if (strcmp(argv[argument], "--select") == 0 && argument + 1 < argc &&
+          !startup_app) {
+        startup_app = argv[argument + 1];
+        argument += 2;
+#ifdef VT_WITH_QLINQ
+      } else if (strcmp(argv[argument], "--no-tui") == 0 && !no_tui) {
+        no_tui = true;
+        argument++;
+#endif
+      } else {
+        break;
+      }
+    }
+  }
+  if (help || argument != argc) {
+#ifdef VT_WITH_QLINQ
+    fputs("usage: vultitap-host-qlinq [--listen|--listen-invites <port> <cert> "
+          "<key> <trust>] [--no-tui] [--select <id>]\n",
+          help ? stdout : stderr);
 #else
-        fputs("usage: vultitap-host [--select <id>]\n", help ? stdout : stderr);
+    fputs("usage: vultitap-host [--select <id>]\n", help ? stdout : stderr);
 #endif
-        return help ? EXIT_SUCCESS : EXIT_FAILURE;
-    }
-    if (!install_signals()) {
-        perror("sigaction");
-        return EXIT_FAILURE;
-    }
-    setvbuf(stdout, NULL, _IOLBF, 0);
-    const vt_catalog_entry *entries = vt_builtin_catalog;
-    size_t count = vt_builtin_catalog_count;
+    return help ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (!install_signals()) {
+    perror("sigaction");
+    return EXIT_FAILURE;
+  }
+  setvbuf(stdout, NULL, _IOLBF, 0);
+  const vt_catalog_entry *entries = vt_builtin_catalog;
+  size_t count = vt_builtin_catalog_count;
 #ifdef VT_WITH_SNES
-    extern const vt_app_ops_v1 vt_snes_ops;
-    vt_catalog_entry catalog[16];
-    const char *ids[] = {"snes", "snes-2", "snes-3"};
-    if (count + sizeof(ids) / sizeof(*ids) > sizeof(catalog) / sizeof(*catalog)) {
-        return EXIT_FAILURE;
+  extern const vt_app_ops_v1 vt_snes_ops;
+  vt_catalog_entry catalog[16];
+  const char *ids[] = {"snes", "snes-2", "snes-3"};
+  if (count + sizeof(ids) / sizeof(*ids) > sizeof(catalog) / sizeof(*catalog)) {
+    return EXIT_FAILURE;
+  }
+  memcpy(catalog, entries, count * sizeof(*entries));
+  entries = catalog;
+  const char *core = getenv("VULTITAP_SNES_CORE");
+  const char *roms[] = {
+      getenv("VULTITAP_SNES_ROM"),
+      getenv("VULTITAP_SNES_ROM_2"),
+      getenv("VULTITAP_SNES_ROM_3"),
+  };
+  const char *states[] = {
+      getenv("VULTITAP_SNES_STATE"),
+      getenv("VULTITAP_SNES_STATE_2"),
+      getenv("VULTITAP_SNES_STATE_3"),
+  };
+  for (size_t i = 0; i < sizeof(roms) / sizeof(*roms); i++) {
+    if (core && *core && roms[i] && *roms[i]) {
+      catalog[count++] = (vt_catalog_entry){
+          .id = ids[i],
+          .ops = &vt_snes_ops,
+          .config = {.width = 256,
+                     .height = 224,
+                     .core_path = core,
+                     .rom_path = roms[i],
+                     .state_path = states[i]},
+      };
     }
-    memcpy(catalog, entries, count * sizeof(*entries));
-    entries = catalog;
-    const char *core = getenv("VULTITAP_SNES_CORE");
-    const char *roms[] = {
-        getenv("VULTITAP_SNES_ROM"), getenv("VULTITAP_SNES_ROM_2"), getenv("VULTITAP_SNES_ROM_3"),
-    };
-    const char *states[] = {
-        getenv("VULTITAP_SNES_STATE"), getenv("VULTITAP_SNES_STATE_2"), getenv("VULTITAP_SNES_STATE_3"),
-    };
-    for (size_t i = 0; i < sizeof(roms) / sizeof(*roms); i++) {
-        if (core && *core && roms[i] && *roms[i]) {
-            catalog[count++] = (vt_catalog_entry){
-                .id = ids[i], .ops = &vt_snes_ops,
-                .config = {.width = 256, .height = 224, .core_path = core,
-                           .rom_path = roms[i], .state_path = states[i]},
-            };
-        }
-    }
+  }
 #endif
-    vt_session *session = vt_session_create(entries, count);
-    if (!session) {
-        fputs("could not allocate session\n", stderr);
-        return EXIT_FAILURE;
-    }
-    host.session = session;
-    int status = EXIT_FAILURE;
+  vt_session *session = vt_session_create(entries, count);
+  if (!session) {
+    fputs("could not allocate session\n", stderr);
+    return EXIT_FAILURE;
+  }
+  host.session = session;
+  int status = EXIT_FAILURE;
 #ifdef VT_WITH_QLINQ
-    if (config.port) {
-        if (!configure_app_thread(&host)) {
-            goto done;
-        }
-        host.context = qlinq_context_create(NULL);
-        if (host.context) {
-            host.network = invite_mode
-                ? vt_net_host_open_invites(host.context, &config, session, &host.invites)
-                : vt_net_host_open(host.context, &config, session);
-        }
-        if (!host.network) {
-            fputs("could not open QLINQ listener\n", stderr);
-            goto done;
-        }
-        const char *trace = getenv("VULTITAP_TRACE_FILE");
-        if (trace && *trace) {
-            host.trace = fopen(trace, "w");
-            if (!host.trace) {
-                perror(trace);
-                goto done;
-            }
-            vt_net_host_set_trace(host.network, host.trace);
-        }
-        const char *video_fps = getenv("VULTITAP_VIDEO_FPS");
-        if (video_fps && *video_fps && !set_video_fps(host.network, video_fps)) {
-            goto done;
-        }
+  if (config.port) {
+    if (!configure_app_thread(&host)) {
+      goto done;
+    }
+    host.context = qlinq_context_create(NULL);
+    if (host.context) {
+      host.network = invite_mode
+                         ? vt_net_host_open_invites(host.context, &config,
+                                                    session, &host.invites)
+                         : vt_net_host_open(host.context, &config, session);
+    }
+    if (!host.network) {
+      fputs("could not open QLINQ listener\n", stderr);
+      goto done;
+    }
+    const char *trace = getenv("VULTITAP_TRACE_FILE");
+    if (trace && *trace) {
+      host.trace = fopen(trace, "w");
+      if (!host.trace) {
+        perror(trace);
+        goto done;
+      }
+      vt_net_host_set_trace(host.network, host.trace);
+    }
+    const char *video_fps = getenv("VULTITAP_VIDEO_FPS");
+    if (video_fps && *video_fps && !set_video_fps(host.network, video_fps)) {
+      goto done;
+    }
+  }
+#endif
+  if (!startup_app || select_app(session, startup_app)) {
+#ifdef VT_WITH_QLINQ
+    if (host.network && !no_tui) {
+      vt_host_tui_config tui_cfg = {
+          .session = session,
+          .network = host.network,
+          .invites = invite_mode ? &host.invites : NULL,
+          .address = display_address,
+          .port = config.port,
+          .invite_mode = invite_mode,
+          .start_checkpoint = tui_start_checkpoint,
+          .context = &host,
+      };
+      host.tui = vt_host_tui_open(&tui_cfg);
     }
 #endif
-    if (!startup || select_app(session, argv[argument + 1])) {
-        status = run(&host);
-    }
+    status = run(&host);
+  }
 #ifdef VT_WITH_QLINQ
 done:
-    vt_net_host_close(host.network);
-    if (host.trace) {
-        fclose(host.trace);
-    }
-    if (host.context) {
-        qlinq_context_destroy(host.context);
-    }
-    vt_invites_clear(&host.invites);
+  vt_host_tui_close(host.tui);
+  vt_net_host_close(host.network);
+  if (host.trace) {
+    fclose(host.trace);
+  }
+  if (host.context) {
+    qlinq_context_destroy(host.context);
+  }
+  vt_invites_clear(&host.invites);
 #endif
-    vt_session_destroy(session);
+  vt_session_destroy(session);
 #ifdef VT_WITH_QLINQ
-    if (host.poll_fd >= 0) {
-        close(host.poll_fd);
-    }
-    if (host.app_wake_fd >= 0) {
-        close(host.app_wake_fd);
-    }
+  if (host.poll_fd >= 0) {
+    close(host.poll_fd);
+  }
+  if (host.app_wake_fd >= 0) {
+    close(host.app_wake_fd);
+  }
 #endif
-    return status;
+  return status;
 }

@@ -14,52 +14,97 @@ enum { VT_NET_KEY_BYTES = 32 };
 
 #define VT_NET_INPUT_INTERVAL_NS UINT64_C(25000000)
 
-enum { VT_NET_H264_KIND = 0x8002, VT_NET_OPUS_KIND = 0x8003, VT_NET_ZMBV_KIND = 0x8004 };
+enum {
+  VT_NET_H264_KIND = 0x8002,
+  VT_NET_OPUS_KIND = 0x8003,
+  VT_NET_ZMBV_KIND = 0x8004
+};
 
-enum { VT_NET_VIDEO_PAYLOAD_MAX = 28 + 12 * VT_MAX_ENDPOINTS + 2 * VT_VIDEO_PIXELS };
+enum {
+  VT_NET_VIDEO_PAYLOAD_MAX = 28 + 12 * VT_MAX_ENDPOINTS + 2 * VT_VIDEO_PIXELS
+};
 
-enum { VT_NET_REQUEST_SIZE = 40, VT_NET_INPUT_SIZE = 56, VT_NET_DECISION_SIZE = 44, VT_NET_CATALOG_MAX = 16 };
+enum {
+  VT_NET_REQUEST_SIZE = 40,
+  VT_NET_INPUT_SIZE = 56,
+  VT_NET_DECISION_SIZE = 44,
+  VT_NET_CATALOG_MAX = 16
+};
+enum {
+  VT_NET_ROSTER_MAX = VT_MEMBERSHIP_CAPACITY,
+  VT_NET_NICK_MAX = VT_INVITE_NICK_SIZE - 1
+};
+
+typedef struct {
+  uint32_t member_id, peer_id;
+  uint8_t seat;
+  bool online, player, observer;
+  int32_t rtt_ms;
+  char nickname[VT_INVITE_NICK_SIZE];
+} vt_net_participant;
+
+typedef struct {
+  size_t count;
+  vt_net_participant entries[VT_NET_ROSTER_MAX];
+} vt_net_roster;
+
+typedef struct {
+  char codec[16];
+  unsigned video_fps_cap;
+  double video_fps, bitrate_mbps;
+  size_t online_count;
+  vt_net_roster roster;
+} vt_net_host_info;
 
 typedef enum { VT_NET_CLAIM = 1, VT_NET_RELEASE = 3 } vt_net_operation;
 
 typedef struct {
-    vt_net_operation operation;
-    uint64_t participant, id;
-    vt_grant grant;
+  vt_net_operation operation;
+  uint64_t participant, id;
+  vt_grant grant;
 } vt_net_request;
 
 typedef struct {
-    uint64_t participant, id;
-    vt_grant grant;
-    bool accepted;
+  uint64_t participant, id;
+  vt_grant grant;
+  bool accepted;
 } vt_net_decision;
 
 typedef struct {
-    uint64_t generation, revision;
-    uint32_t occupied_endpoints;
-    uint64_t leases[VT_MAX_ENDPOINTS];
-    char app_id[VT_NET_APP_ID_MAX + 1];
-    vt_manifest manifest;
+  uint64_t generation, revision;
+  uint32_t occupied_endpoints;
+  uint64_t leases[VT_MAX_ENDPOINTS];
+  char app_id[VT_NET_APP_ID_MAX + 1];
+  vt_manifest manifest;
 } vt_net_state;
 
 typedef struct {
-    size_t count;
-    char entries[VT_NET_CATALOG_MAX][VT_NET_APP_ID_MAX + 1];
+  size_t count;
+  char entries[VT_NET_CATALOG_MAX][VT_NET_APP_ID_MAX + 1];
 } vt_net_catalog;
 
 typedef struct vt_net_host vt_net_host;
 
 extern const qlinq_stream_config_t vt_net_state_stream, vt_net_request_stream;
 extern const qlinq_stream_config_t vt_net_pad_stream, vt_net_events_stream;
-extern const qlinq_stream_config_t vt_net_video_stream, vt_net_compact_video_stream;
-extern const qlinq_stream_config_t vt_net_audio_stream, vt_net_h264_stream, vt_net_zmbv_stream, vt_net_opus_stream;
+extern const qlinq_stream_config_t vt_net_video_stream,
+    vt_net_compact_video_stream;
+extern const qlinq_stream_config_t vt_net_audio_stream, vt_net_h264_stream,
+    vt_net_zmbv_stream, vt_net_opus_stream;
 
 /* QLINQ context and app session are borrowed and must outlive the host */
-vt_net_host *vt_net_host_open(qlinq_context_t *, const qlinq_endpoint_config_t *, vt_session *);
+vt_net_host *vt_net_host_open(qlinq_context_t *,
+                              const qlinq_endpoint_config_t *, vt_session *);
 /* invite membership storage is borrowed for the lifetime of the listener */
-vt_net_host *vt_net_host_open_invites(qlinq_context_t *, const qlinq_endpoint_config_t *,
-                                     vt_session *, vt_invites *);
+vt_net_host *vt_net_host_open_invites(qlinq_context_t *,
+                                      const qlinq_endpoint_config_t *,
+                                      vt_session *, vt_invites *);
 bool vt_net_host_remove_member(vt_net_host *, uint32_t member_id);
+bool vt_net_host_release_seat(vt_net_host *, uint32_t seat);
+bool vt_net_host_release_member_seat(vt_net_host *, uint32_t member_id);
+bool vt_net_host_set_nickname(vt_net_host *, uint32_t member_id,
+                              const char *nickname);
+void vt_net_host_get_info(const vt_net_host *, vt_net_host_info *);
 void vt_net_host_close(vt_net_host *);
 void vt_net_host_event(vt_net_host *, const qlinq_event_t *);
 /* apply due seat deadlines and return the next monotonic wake time */
@@ -71,22 +116,33 @@ void vt_net_host_set_video_fps(vt_net_host *, unsigned fps);
 void vt_net_host_checkpoint_loaded(vt_net_host *, uint64_t floor_ns);
 bool vt_net_host_video_pending(vt_net_host *);
 
-void vt_net_encode_request(uint8_t [VT_NET_REQUEST_SIZE], const vt_net_request *);
-qlinq_send_result_t vt_net_send_input(qlinq_stream_t *, const vt_grant *, const vt_input *);
-qlinq_send_result_t vt_net_send_refresh(qlinq_stream_t *, const vt_grant *, uint64_t sequence);
-qlinq_send_result_t vt_net_send_desktop_state(qlinq_stream_t *, const vt_grant *, uint64_t sequence,
-                                              const uint8_t keys[VT_NET_KEY_BYTES], uint16_t buttons);
+void vt_net_encode_request(uint8_t[VT_NET_REQUEST_SIZE],
+                           const vt_net_request *);
+qlinq_send_result_t vt_net_send_input(qlinq_stream_t *, const vt_grant *,
+                                      const vt_input *);
+qlinq_send_result_t vt_net_send_refresh(qlinq_stream_t *, const vt_grant *,
+                                        uint64_t sequence);
+qlinq_send_result_t
+vt_net_send_desktop_state(qlinq_stream_t *, const vt_grant *, uint64_t sequence,
+                          const uint8_t keys[VT_NET_KEY_BYTES],
+                          uint16_t buttons);
+qlinq_send_result_t vt_net_send_hello(qlinq_stream_t *, uint64_t sequence,
+                                      uint64_t participant, bool observer,
+                                      const char *nickname);
 bool vt_net_decode_decision(const qlinq_record_t *, vt_net_decision *);
 bool vt_net_decode_catalog(const qlinq_record_t *, vt_net_catalog *);
+bool vt_net_decode_roster(const qlinq_record_t *, vt_net_roster *);
 bool vt_net_advertises_compact_video(const qlinq_record_t *);
 vt_video_codec vt_net_advertised_codec(const qlinq_record_t *);
-qlinq_send_result_t vt_net_request_keyframe(qlinq_stream_t *, uint64_t sequence, uint64_t generation);
-bool vt_net_predictive_payload(const vt_net_state *, const uint8_t *, size_t, vt_video *,
-                         const uint8_t **, size_t *, bool *);
+qlinq_send_result_t vt_net_request_keyframe(qlinq_stream_t *, uint64_t sequence,
+                                            uint64_t generation);
+bool vt_net_predictive_payload(const vt_net_state *, const uint8_t *, size_t,
+                               vt_video *, const uint8_t **, size_t *, bool *);
 bool vt_net_decode_state(const qlinq_record_t *, vt_net_state *);
 /* participant displays media only after it has the matching app snapshot */
 bool vt_net_media_current(const vt_net_state *, const qlinq_event_t *);
 bool vt_net_decode_video(const vt_net_state *, const qlinq_event_t *,
-                         uint8_t scratch[VT_NET_VIDEO_PAYLOAD_MAX], uint16_t *, vt_video *);
+                         uint8_t scratch[VT_NET_VIDEO_PAYLOAD_MAX], uint16_t *,
+                         vt_video *);
 
 #endif

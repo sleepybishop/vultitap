@@ -14,7 +14,7 @@ IPC_TEST = $(BUILD_DIR)/ipc-test
 SESSION_SOURCES = $(PATTERN_SOURCE) src/apps/checkpoint.c src/host/session.c src/host/app_runner.c src/host/catalog.c src/fabric/router.c src/ipc/adapter.c $(IPC_SOURCES)
 SESSION_HEADERS = $(PATTERN_HEADERS) src/apps/checkpoint.h src/host/session.h src/host/app_runner.h src/fabric/router.h src/ipc/adapter.h $(IPC_HEADERS)
 
-.PHONY: all check clean
+.PHONY: all check clean indent
 all: $(HOST) $(PATTERN_HELPER) $(PATTERN_SMOKE) $(SESSION_TEST) $(IPC_TEST)
 
 check: all
@@ -25,6 +25,11 @@ check: all
 
 clean:
 	rm -rf -- $(BUILD_DIR)
+
+FORMAT_SOURCES = $(shell find src t -type f \( -name '*.c' -o -name '*.h' \) | sort)
+
+indent:
+	clang-format -style=LLVM -i $(FORMAT_SOURCES)
 
 $(PATTERN_SMOKE): $(PATTERN_SOURCE) t/pattern_smoke.c $(PATTERN_HEADERS) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Isrc $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
@@ -72,7 +77,7 @@ qlinq: $(QLINQ_HOST) $(QLINQ_LOOPBACK) $(PATTERN_HELPER)
 check-qlinq: qlinq $(IPC_TEST)
 	sh t/qlinq_loopback.sh $(QLINQ_LOOPBACK) $(IPC_TEST)
 
-$(QLINQ_HOST): src/host/main.c $(SNES_SOURCES) $(SNES_HEADERS) $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)
+$(QLINQ_HOST): src/host/main.c src/host/tui.c src/host/tui.h $(SNES_SOURCES) $(SNES_HEADERS) $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)
 	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) -DVT_WITH_QLINQ $(SNES_CPPFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(QLINQ_LOOPBACK): t/qlinq_loopback.c src/client/pad_latch.h $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(IPC_TEST) $(PATTERN_HELPER)

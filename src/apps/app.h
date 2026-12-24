@@ -7,128 +7,135 @@
 
 typedef struct vt_app vt_app;
 
-enum { VT_APP_VERSION = 1, VT_MAX_ENDPOINTS = 2, VT_VIDEO_PIXELS = 524288, VT_AUDIO_FRAMES = 2048 };
+enum {
+  VT_APP_VERSION = 1,
+  VT_MAX_ENDPOINTS = 2,
+  VT_VIDEO_PIXELS = 524288,
+  VT_AUDIO_FRAMES = 2048
+};
 
 typedef enum {
-    VT_LAYOUT_DUAL_PAD,
-    VT_LAYOUT_KEYBOARD_POINTER,
+  VT_LAYOUT_DUAL_PAD,
+  VT_LAYOUT_KEYBOARD_POINTER,
 } vt_layout;
 
 typedef struct {
-    uint32_t width;
-    uint32_t height;
-    vt_layout layout;
-    const char *helper_path; /* NULL uses the sibling vultitap-pattern executable */
-    const char *core_path, *rom_path, *state_path; /* native libretro app */
-    bool manual_clock;      /* deterministic replay instead of live UTC */
+  uint32_t width;
+  uint32_t height;
+  vt_layout layout;
+  const char
+      *helper_path; /* NULL uses the sibling vultitap-pattern executable */
+  const char *core_path, *rom_path, *state_path; /* native libretro app */
+  bool manual_clock; /* deterministic replay instead of live UTC */
 } vt_config;
 
 typedef enum {
-    VT_DEVICE_GAMEPAD = 1,
-    VT_DEVICE_KEYBOARD,
-    VT_DEVICE_POINTER,
+  VT_DEVICE_GAMEPAD = 1,
+  VT_DEVICE_KEYBOARD,
+  VT_DEVICE_POINTER,
 } vt_device_type;
 
 typedef struct {
-    uint32_t seat;
-    uint32_t endpoint;
-    vt_device_type device;
+  uint32_t seat;
+  uint32_t endpoint;
+  vt_device_type device;
 } vt_endpoint;
 
 typedef enum {
-    VT_MEDIA_CAMERA = 1,
-    VT_MEDIA_MICROPHONE = 2,
+  VT_MEDIA_CAMERA = 1,
+  VT_MEDIA_MICROPHONE = 2,
 } vt_media_endpoint;
 
 /* initial profile has one tightly defined video and audio stream */
 typedef struct {
-    uint32_t width;
-    uint32_t height;
-    uint32_t ticks_per_second;
-    uint32_t audio_rate;
-    size_t endpoint_count;
-    vt_endpoint endpoints[VT_MAX_ENDPOINTS];
-    bool camera;     /* packed RGB565 at the declared width and height */
-    bool microphone; /* stereo PCM16 at the declared audio rate */
+  uint32_t width;
+  uint32_t height;
+  uint32_t ticks_per_second;
+  uint32_t audio_rate;
+  size_t endpoint_count;
+  vt_endpoint endpoints[VT_MAX_ENDPOINTS];
+  bool camera;     /* packed RGB565 at the declared width and height */
+  bool microphone; /* stereo PCM16 at the declared audio rate */
 } vt_manifest;
 
 typedef struct {
-    uint32_t seat;
-    uint32_t endpoint;
-    vt_device_type device;
-    uint64_t sequence; /* nonzero; router validates ordering and authorization */
-    union {
-        uint16_t pad_buttons;
-        struct {
-            uint8_t code;
-            bool pressed;
-        } key;
-        struct {
-            int32_t dx;
-            int32_t dy;
-            uint16_t buttons;
-        } pointer;
-    } state;
+  uint32_t seat;
+  uint32_t endpoint;
+  vt_device_type device;
+  uint64_t sequence; /* nonzero; router validates ordering and authorization */
+  union {
+    uint16_t pad_buttons;
+    struct {
+      uint8_t code;
+      bool pressed;
+    } key;
+    struct {
+      int32_t dx;
+      int32_t dy;
+      uint16_t buttons;
+    } pointer;
+  } state;
 } vt_input;
 
 /* most recent applied input for an endpoint; zero means none since reset */
 typedef struct {
-    uint32_t endpoint;
-    uint64_t sequence;
+  uint32_t endpoint;
+  uint64_t sequence;
 } vt_input_echo;
 
 typedef struct {
-    const uint16_t *pixels; /* tightly packed native-endian RGB565 */
-    uint32_t width;
-    uint32_t height;
-    size_t pitch_bytes;
-    uint64_t index;
-    uint64_t pts_ns;
-    uint64_t captured_ns; /* host handoff timestamp, never serialized */
-    size_t echo_count;
-    vt_input_echo echoes[VT_MAX_ENDPOINTS];
+  const uint16_t *pixels; /* tightly packed native-endian RGB565 */
+  uint32_t width;
+  uint32_t height;
+  size_t pitch_bytes;
+  uint64_t index;
+  uint64_t pts_ns;
+  uint64_t captured_ns; /* host handoff timestamp, never serialized */
+  size_t echo_count;
+  vt_input_echo echoes[VT_MAX_ENDPOINTS];
 } vt_video;
 
 typedef struct {
-    const int16_t *samples; /* native-endian signed PCM, interleaved stereo */
-    size_t frame_count;
-    uint64_t first_sample;
-    uint64_t pts_ns;
+  const int16_t *samples; /* native-endian signed PCM, interleaved stereo */
+  size_t frame_count;
+  uint64_t first_sample;
+  uint64_t pts_ns;
 } vt_audio;
 
 typedef struct {
-    vt_media_endpoint endpoint;
-    union {
-        vt_video video;
-        vt_audio audio;
-    } data;
+  vt_media_endpoint endpoint;
+  union {
+    vt_video video;
+    vt_audio audio;
+  } data;
 } vt_media_input;
 
 /* pass sink generation back unchanged; sinks copy any retained buffers */
 typedef struct {
-    void *context;
-    void (*video)(void *context, uint64_t generation, const vt_video *frame);
-    void (*audio)(void *context, uint64_t generation, const vt_audio *block);
-    uint64_t generation;
+  void *context;
+  void (*video)(void *context, uint64_t generation, const vt_video *frame);
+  void (*audio)(void *context, uint64_t generation, const vt_audio *block);
+  uint64_t generation;
 } vt_outputs;
 
 /* calls run on the app thread using a monotonic clock in nanoseconds;
- * open, describe, reset_seat and step return zero on success; a failed open releases
- * acquired resources; the host authorizes input before calling input */
+ * open, describe, reset_seat and step return zero on success; a failed open
+ * releases acquired resources; the host authorizes input before calling input
+ */
 typedef struct {
-    uint32_t version;
-    int (*open)(const vt_config *, const vt_outputs *, vt_app **);
-    int (*describe)(vt_app *, vt_manifest *);
-    bool (*input)(vt_app *, const vt_input *);
-    int (*reset_seat)(vt_app *, uint32_t seat);
-    /* lease zero revokes the endpoint and clears retained input */
-    int (*bind_media)(vt_app *, vt_media_endpoint, uint64_t lease);
-    bool (*media)(vt_app *, uint64_t lease, const vt_media_input *);
-    int (*step)(vt_app *, uint64_t now_ns, uint64_t *next_wake_ns);
-    void (*close)(vt_app *);
-    /* optional checkpoint operations; snapshot returns an owned buffer */
-    void *(*snapshot)(vt_app *, size_t *length);
-    bool (*restore)(vt_app *, const void *, size_t length);
+  uint32_t version;
+  int (*open)(const vt_config *, const vt_outputs *, vt_app **);
+  int (*describe)(vt_app *, vt_manifest *);
+  bool (*input)(vt_app *, const vt_input *);
+  int (*reset_seat)(vt_app *, uint32_t seat);
+  /* lease zero revokes the endpoint and clears retained input */
+  int (*bind_media)(vt_app *, vt_media_endpoint, uint64_t lease);
+  bool (*media)(vt_app *, uint64_t lease, const vt_media_input *);
+  int (*step)(vt_app *, uint64_t now_ns, uint64_t *next_wake_ns);
+  void (*close)(vt_app *);
+  /* optional checkpoint operations; snapshot returns an owned buffer */
+  void *(*snapshot)(vt_app *, size_t *length);
+  bool (*restore)(vt_app *, const void *, size_t length);
 } vt_app_ops_v1;
 
 #endif
