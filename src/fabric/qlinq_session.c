@@ -1693,7 +1693,7 @@ static void trace_video(const vt_net_host *host, const encoded_video *frame,
           ",\"capture_ns\":%" PRIu64 ",\"queued_ns\":%" PRIu64
           ",\"encode_start_ns\":%" PRIu64 ",\"encode_end_ns\":%" PRIu64
           ",\"publish_ns\":%" PRIu64 ",\"raw_bytes\":%zu,\"compact_bytes\":%zu,"
-                                     "\"raw_send\":%d,\"compact_send\":%d"
+          "\"raw_send\":%d,\"compact_send\":%d"
           ",\"h264_sequence\":%" PRIu64
           ",\"h264_bytes\":%zu,\"h264_send\":%d,\"keyframe\":%s"
           ",\"cap_skips\":%" PRIu64 ",\"audio_video_skips\":%" PRIu64

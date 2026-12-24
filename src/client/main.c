@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 
 #include "client/pad_latch.h"
+#include "client/prefs.h"
+#include "client/ui_state.h"
 #include "fabric/frame_worker.h"
 #include "fabric/invite.h"
 #include "fabric/qlinq_session.h"
@@ -17,27 +19,22 @@
 #include <sys/random.h>
 #include <unistd.h>
 
-enum { INPUT_QUEUE = 64, AUDIO_QUEUE_MS = 100, PREDICTIVE_QUEUE = 8 };
-
-static const struct {
-  SDL_GamepadButton button;
-  SDL_Scancode key;
-} pad_bindings[] = {
-    {SDL_GAMEPAD_BUTTON_SOUTH, SDL_SCANCODE_Z},
-    {SDL_GAMEPAD_BUTTON_EAST, SDL_SCANCODE_X},
-    {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_SCANCODE_C},
-    {SDL_GAMEPAD_BUTTON_WEST, SDL_SCANCODE_A},
-    {SDL_GAMEPAD_BUTTON_NORTH, SDL_SCANCODE_S},
-    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_SCANCODE_D},
-    {SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_SCANCODE_UP},
-    {SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_SCANCODE_DOWN},
-    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_SCANCODE_LEFT},
-    {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_SCANCODE_RIGHT},
-    {SDL_GAMEPAD_BUTTON_START, SDL_SCANCODE_RETURN},
-    {SDL_GAMEPAD_BUTTON_BACK, SDL_SCANCODE_RSHIFT},
+enum {
+  INPUT_QUEUE = 64,
+  AUDIO_QUEUE_MS = 100,
+  PREDICTIVE_QUEUE = 8,
+  UI_CANVAS_W = 768,
+  UI_CANVAS_H = 672,
 };
 
-enum { PAD_BUTTONS = sizeof(pad_bindings) / sizeof(*pad_bindings) };
+typedef enum {
+  OVERLAY_NONE = 0,
+  OVERLAY_MAIN,
+  OVERLAY_PARTICIPANTS,
+  OVERLAY_CONTROLLER,
+  OVERLAY_AV,
+  OVERLAY_STATS,
+} overlay_screen;
 
 typedef struct {
   vt_net_state state;
@@ -76,14 +73,24 @@ typedef struct {
   SDL_Texture *texture;
   SDL_AudioStream *audio;
   SDL_Gamepad *pad;
+  SDL_Mutex *dialog_lock;
+  char dialog_path[512];
+  bool dialog_ready;
+
   qlinq_context_t *context;
   qlinq_endpoint_t *endpoint;
   qlinq_stream_t *requests, *pad_stream, *events_stream;
   qlinq_stream_t *video_stream, *audio_stream;
+
   vt_net_state state;
   vt_net_catalog catalog;
+  vt_net_roster roster;
+  bool have_roster;
   size_t catalog_cursor;
   char target_app[VT_INVITE_APP_SIZE];
+  char remote_host[64];
+  uint16_t remote_port;
+
   vt_grant grant;
   vt_net_request pending;
   uint64_t id, request_id, send_id, sequence;
@@ -100,11 +107,28 @@ typedef struct {
     bool changed;
   } samples[INPUT_QUEUE];
   double latency_ms;
+
   bool have_latency, have_video, new_frame, have_state, dirty, ready, focused,
       release;
   bool invited, joined, show_catalog, catalog_announced;
+  bool reconnecting, can_play, hello_sent, occupied_notified;
+  uint64_t reconnect_since_ns, last_ui_tick_ns;
   uint32_t seat;
   bool observe, follow, mute, compact_video, pixel_art;
+  bool from_launch, in_launch, launch_settings, return_to_launch;
+  bool cli_mute_override, cli_pixel_override;
+  char launch_error[160];
+  int launch_cursor;
+
+  overlay_screen overlay;
+  int overlay_cursor;
+  int rebind_slot; /* -1 when not capturing */
+  bool editing_nick;
+
+  vt_client_prefs prefs;
+  vt_toast_queue toasts;
+  vt_client_perf perf;
+
   vt_video_codec codec_mode;
   uint64_t last_key_request, predictive_epoch, predictive_last_decoded;
   vt_predictive *predictive_decoder;
@@ -146,6 +170,16 @@ static const qlinq_stream_config_t *video_stream_config(const client *viewer) {
                                : &vt_net_video_stream;
 }
 
+static const char *active_codec_label(const client *viewer) {
+  if (uses_predictive(viewer)) {
+    if (viewer->codec_mode == VT_VIDEO_ZMBV) {
+      return "ZMBV";
+    }
+    return viewer->codec_mode == VT_VIDEO_H264_444 ? "H.264 4:4:4" : "H.264";
+  }
+  return viewer->compact_video ? "Zstd" : "Raw";
+}
+
 static bool uses_opus(const client *viewer) {
   unsigned rate = viewer->state.manifest.audio_rate;
   return viewer->codec_mode != VT_VIDEO_RAW && rate >= 8000 && rate <= 192000;
@@ -155,6 +189,38 @@ static bool wants_app(const client *viewer) {
   return viewer->state.app_id[0] && !viewer->show_catalog &&
          (!viewer->target_app[0] ||
           !strcmp(viewer->target_app, viewer->state.app_id));
+}
+
+static bool gameplay_paused(const client *viewer) {
+  return viewer->in_launch || viewer->show_catalog ||
+         viewer->overlay != OVERLAY_NONE;
+}
+
+static void push_toast(client *viewer, vt_toast_level level, const char *text) {
+  if (!viewer->observe) {
+    vt_toasts_push(&viewer->toasts, vt_ipc_now(), 0, level, text);
+    viewer->dirty = true;
+  }
+}
+
+static void save_prefs(const client *viewer) {
+  if (!viewer->observe) {
+    vt_client_prefs_save(&viewer->prefs, NULL);
+  }
+}
+
+static void apply_audio_gain(client *viewer) {
+  if (viewer->audio) {
+    float gain = viewer->mute ? 0.0f : (float)viewer->prefs.volume / 100.0f;
+    SDL_SetAudioStreamGain(viewer->audio, gain);
+  }
+}
+
+static bool apply_logical_presentation(client *viewer, int w, int h) {
+  SDL_RendererLogicalPresentation mode =
+      viewer->prefs.integer_scale ? SDL_LOGICAL_PRESENTATION_INTEGER_SCALE
+                                  : SDL_LOGICAL_PRESENTATION_LETTERBOX;
+  return SDL_SetRenderLogicalPresentation(viewer->renderer, w, h, mode);
 }
 
 static void json_string(const char *value) {
@@ -250,6 +316,22 @@ static bool subscribe_video(client *viewer) {
   return viewer->video_stream != NULL;
 }
 
+static bool subscribe_audio_if_needed(client *viewer) {
+  if (viewer->observe || viewer->mute || viewer->audio_stream ||
+      !viewer->endpoint || !wants_app(viewer)) {
+    return true;
+  }
+  if (!(SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO)) {
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+      return false;
+    }
+  }
+  const qlinq_stream_config_t *config =
+      uses_opus(viewer) ? &vt_net_opus_stream : &vt_net_audio_stream;
+  viewer->audio_stream = qlinq_subscribe(viewer->endpoint, config);
+  return viewer->audio_stream != NULL;
+}
+
 static bool apply_texture_scale(client *viewer) {
   SDL_ScaleMode mode = SDL_SCALEMODE_NEAREST;
 #if SDL_VERSION_ATLEAST(3, 4, 0)
@@ -282,7 +364,10 @@ static void clear_predictive_queue(client *viewer) {
 }
 
 static bool refresh_playback(client *viewer) {
-  viewer->have_latency = viewer->have_video = viewer->new_frame = false;
+  viewer->have_latency = viewer->new_frame = false;
+  if (!viewer->reconnecting) {
+    viewer->have_video = false;
+  }
   viewer->video_epoch++;
   clear_predictive_queue(viewer);
   viewer->last_received_sequence = 0;
@@ -294,7 +379,7 @@ static bool refresh_playback(client *viewer) {
     return viewer->video_stream || subscribe_video(viewer);
   }
   memset(viewer->echo, 0, sizeof(viewer->echo));
-  if (viewer->texture) {
+  if (!viewer->reconnecting && viewer->texture) {
     SDL_DestroyTexture(viewer->texture);
     viewer->texture = NULL;
   }
@@ -312,24 +397,27 @@ static bool refresh_playback(client *viewer) {
       qlinq_stream_close(viewer->audio_stream);
       viewer->audio_stream = NULL;
     }
-    return SDL_SetRenderLogicalPresentation(viewer->renderer, 768, 672,
-                                            SDL_LOGICAL_PRESENTATION_LETTERBOX);
+    if (!viewer->reconnecting) {
+      return SDL_SetRenderLogicalPresentation(
+          viewer->renderer, UI_CANVAS_W, UI_CANVAS_H,
+          SDL_LOGICAL_PRESENTATION_LETTERBOX);
+    }
+    return true;
   }
+  if (viewer->texture) {
+    SDL_DestroyTexture(viewer->texture);
+    viewer->texture = NULL;
+  }
+  viewer->have_video = false;
   if (!viewer->video_stream && !subscribe_video(viewer)) {
     return false;
   }
-  if (!viewer->mute && !viewer->audio_stream) {
-    const qlinq_stream_config_t *config =
-        uses_opus(viewer) ? &vt_net_opus_stream : &vt_net_audio_stream;
-    viewer->audio_stream = qlinq_subscribe(viewer->endpoint, config);
-    if (!viewer->audio_stream) {
-      return false;
-    }
+  if (!subscribe_audio_if_needed(viewer)) {
+    return false;
   }
   const vt_manifest *manifest = &viewer->state.manifest;
-  if (!SDL_SetRenderLogicalPresentation(viewer->renderer, (int)manifest->width,
-                                        (int)manifest->height,
-                                        SDL_LOGICAL_PRESENTATION_LETTERBOX)) {
+  if (!apply_logical_presentation(viewer, (int)manifest->width,
+                                  (int)manifest->height)) {
     return false;
   }
   viewer->texture = SDL_CreateTexture(
@@ -349,7 +437,28 @@ static const vt_endpoint *input_endpoint(const client *viewer,
   return NULL;
 }
 
+static bool seat_exists(const vt_net_state *state, uint32_t seat) {
+  for (size_t i = 0; i < state->manifest.endpoint_count; i++) {
+    if (state->manifest.endpoints[i].seat == seat) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static uint64_t seat_lease(const vt_net_state *state, uint32_t seat) {
+  for (size_t i = 0; i < state->manifest.endpoint_count; i++) {
+    if (state->manifest.endpoints[i].seat == seat) {
+      return state->leases[i];
+    }
+  }
+  return 0;
+}
+
 static void queue_input(client *viewer, vt_input input) {
+  if (gameplay_paused(viewer)) {
+    return;
+  }
   const vt_endpoint *endpoint = input_endpoint(viewer, input.device);
   if (!endpoint || !viewer->grant.lease || !viewer->focused ||
       viewer->release) {
@@ -385,12 +494,17 @@ static void queue_input(client *viewer, vt_input input) {
 }
 
 static uint16_t gamepad_mask(const client *viewer, uint64_t now) {
+  if (gameplay_paused(viewer)) {
+    return 0;
+  }
   const bool *keyboard = SDL_GetKeyboardState(NULL);
   uint16_t held = 0;
-  for (size_t i = 0; i < PAD_BUTTONS; i++) {
-    if (keyboard[pad_bindings[i].key] ||
-        (viewer->pad &&
-         SDL_GetGamepadButton(viewer->pad, pad_bindings[i].button))) {
+  for (size_t i = 0; i < VT_PAD_BUTTON_COUNT; i++) {
+    uint16_t key = viewer->prefs.pad_keys[i];
+    int8_t btn = viewer->prefs.pad_buttons[i];
+    if ((key && key < SDL_SCANCODE_COUNT && keyboard[key]) ||
+        (viewer->pad && btn >= 0 &&
+         SDL_GetGamepadButton(viewer->pad, (SDL_GamepadButton)btn))) {
       held |= (uint16_t)(1u << i);
     }
   }
@@ -399,11 +513,17 @@ static uint16_t gamepad_mask(const client *viewer, uint64_t now) {
 
 static void latch_pad_press(client *viewer, SDL_Scancode key,
                             SDL_GamepadButton button) {
-  if (!viewer->focused || !viewer->grant.lease || viewer->release) {
+  if (gameplay_paused(viewer) || !viewer->focused || !viewer->grant.lease ||
+      viewer->release) {
     return;
   }
-  for (size_t i = 0; i < PAD_BUTTONS; i++) {
-    if (pad_bindings[i].key == key || pad_bindings[i].button == button) {
+  for (size_t i = 0; i < VT_PAD_BUTTON_COUNT; i++) {
+    bool key_match = key != SDL_SCANCODE_UNKNOWN &&
+                     (uint16_t)key == viewer->prefs.pad_keys[i];
+    bool btn_match = button != SDL_GAMEPAD_BUTTON_INVALID &&
+                     viewer->prefs.pad_buttons[i] >= 0 &&
+                     (int)button == (int)viewer->prefs.pad_buttons[i];
+    if (key_match || btn_match) {
       viewer->pad_latch.pressed |= (uint16_t)(1u << i);
       break;
     }
@@ -421,9 +541,570 @@ static void clear_grant(client *viewer) {
   viewer->pad_latch = (vt_pad_latch){0};
 }
 
+static void neutralize_local_input(client *viewer) {
+  viewer->count = 0;
+  viewer->pointer_buttons = 0;
+  memset(viewer->keys, 0, sizeof(viewer->keys));
+  viewer->pad_latch = (vt_pad_latch){0};
+  viewer->pad_at = 0;
+}
+
 static int32_t pointer_delta(float delta) {
   /* SDL reports floating point motion; clamp before converting to wire type */
   return (int32_t)SDL_clamp(delta, -32767.0f, 32767.0f);
+}
+
+static void toggle_overlay(client *viewer) {
+  if (viewer->in_launch) {
+    if (viewer->launch_settings) {
+      if (viewer->editing_nick) {
+        viewer->editing_nick = false;
+        SDL_StopTextInput(viewer->window);
+      } else if (viewer->rebind_slot >= 0) {
+        viewer->rebind_slot = -1;
+      } else {
+        viewer->launch_settings = false;
+        viewer->overlay = OVERLAY_NONE;
+      }
+      viewer->dirty = true;
+    }
+    return;
+  }
+  if (viewer->overlay == OVERLAY_NONE) {
+    neutralize_local_input(viewer);
+    viewer->overlay = OVERLAY_MAIN;
+    viewer->overlay_cursor = 0;
+    viewer->rebind_slot = -1;
+    viewer->editing_nick = false;
+  } else if (viewer->editing_nick) {
+    viewer->editing_nick = false;
+    SDL_StopTextInput(viewer->window);
+  } else if (viewer->rebind_slot >= 0) {
+    viewer->rebind_slot = -1;
+  } else if (viewer->overlay != OVERLAY_MAIN) {
+    viewer->overlay = OVERLAY_MAIN;
+    viewer->overlay_cursor = 0;
+  } else {
+    viewer->overlay = OVERLAY_NONE;
+  }
+  viewer->dirty = true;
+}
+
+static bool fill_random(uint8_t *bytes, size_t size) {
+  size_t filled = 0;
+  while (filled < size) {
+    ssize_t count = getrandom(bytes + filled, size - filled, 0);
+    if (count > 0) {
+      filled += (size_t)count;
+    } else if (count < 0 && errno != EINTR) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool random_id(uint64_t *id) {
+  if (!fill_random((uint8_t *)id, sizeof(*id))) {
+    return false;
+  }
+  if (!*id) {
+    *id = 1;
+  }
+  return true;
+}
+
+static bool connect_qlinq(client *viewer,
+                          const qlinq_endpoint_config_t *config) {
+  viewer->context = qlinq_context_create(NULL);
+  if (!viewer->context ||
+      !(viewer->endpoint = qlinq_connect(viewer->context, config))) {
+    return false;
+  }
+  viewer->requests = qlinq_publish(viewer->endpoint, &vt_net_request_stream);
+  if (viewer->observe) {
+    return viewer->requests &&
+           qlinq_subscribe(viewer->endpoint, &vt_net_state_stream) != NULL;
+  }
+  viewer->pad_stream = qlinq_publish(viewer->endpoint, &vt_net_pad_stream);
+  viewer->events_stream =
+      qlinq_publish(viewer->endpoint, &vt_net_events_stream);
+  return viewer->requests && viewer->pad_stream && viewer->events_stream &&
+         qlinq_subscribe(viewer->endpoint, &vt_net_state_stream);
+}
+
+static void disconnect_session(client *viewer) {
+  if (viewer->endpoint && viewer->ready &&
+      qlinq_endpoint_shutdown(viewer->endpoint, "client closed") ==
+          QLINQ_STATUS_OK) {
+    uint64_t deadline = vt_ipc_now() + 500000000;
+    while (!qlinq_endpoint_is_drained(viewer->endpoint) &&
+           vt_ipc_now() < deadline) {
+      if (qlinq_service(viewer->context, 5) < QLINQ_STATUS_OK) {
+        break;
+      }
+      qlinq_event_t event;
+      while (qlinq_next_event(viewer->context, &event)) {
+        qlinq_event_release(&event);
+      }
+    }
+  }
+  if (viewer->context) {
+    qlinq_context_destroy(viewer->context);
+    viewer->context = NULL;
+  }
+  viewer->endpoint = NULL;
+  viewer->requests = viewer->pad_stream = viewer->events_stream = NULL;
+  viewer->video_stream = viewer->audio_stream = NULL;
+  if (viewer->texture) {
+    SDL_DestroyTexture(viewer->texture);
+    viewer->texture = NULL;
+  }
+  if (viewer->audio) {
+    SDL_DestroyAudioStream(viewer->audio);
+    viewer->audio = NULL;
+  }
+  clear_predictive_queue(viewer);
+  vt_opus_close(&viewer->opus_decoder);
+  clear_grant(viewer);
+  viewer->state = (vt_net_state){0};
+  viewer->catalog = (vt_net_catalog){0};
+  viewer->roster = (vt_net_roster){0};
+  viewer->perf = (vt_client_perf){0};
+  viewer->have_roster = viewer->have_state = viewer->have_video = false;
+  viewer->ready = viewer->joined = viewer->reconnecting = false;
+  viewer->hello_sent = viewer->occupied_notified = false;
+  viewer->show_catalog = viewer->catalog_announced = false;
+  viewer->compact_video = false;
+  viewer->codec_mode = VT_VIDEO_RAW;
+  viewer->overlay = OVERLAY_NONE;
+  viewer->video_epoch++;
+}
+
+static bool start_invite_session(client *viewer, const vt_invite *invite) {
+  uint8_t authorization[VT_INVITE_AUTH_SIZE] = {0};
+  memcpy(authorization, invite->credential, VT_INVITE_KEY_SIZE);
+  if (!fill_random(authorization + VT_INVITE_KEY_SIZE, VT_INVITE_KEY_SIZE)) {
+    explicit_bzero(authorization, sizeof(authorization));
+    snprintf(viewer->launch_error, sizeof(viewer->launch_error),
+             "Could not generate reconnect credential.");
+    return false;
+  }
+  const char *bind_address = getenv("VULTITAP_BIND_ADDRESS");
+  qlinq_endpoint_config_t config = {
+      .bind_addresses = {bind_address && *bind_address ? bind_address
+                                                       : "0.0.0.0"},
+      .bind_address_count = 1,
+      .remote_addresses = {invite->address},
+      .remote_address_count = 1,
+      .port = invite->port,
+      .reconnect_enabled = true,
+      .idle_timeout_ms = 5000,
+      .security =
+          {
+              .trust_store_pem = {invite->trust, invite->trust_size},
+              .tls_server_name = invite->tls_name,
+              .verify_peer = true,
+              .shared_secret = authorization,
+              .shared_secret_size = sizeof(authorization),
+          },
+  };
+  bool ok = connect_qlinq(viewer, &config);
+  explicit_bzero(authorization, sizeof(authorization));
+  if (!ok) {
+    snprintf(viewer->launch_error, sizeof(viewer->launch_error),
+             "Could not open network socket to %s:%u.", invite->address,
+             (unsigned)invite->port);
+    return false;
+  }
+  viewer->invited = true;
+  viewer->can_play = true;
+  viewer->seat = invite->seat_hint;
+  snprintf(viewer->remote_host, sizeof(viewer->remote_host), "%s",
+           invite->address);
+  viewer->remote_port = invite->port;
+  viewer->show_catalog = !invite->app_id[0] && !viewer->follow;
+  viewer->target_app[0] = '\0';
+  if (!viewer->follow) {
+    memcpy(viewer->target_app, invite->app_id, sizeof(viewer->target_app));
+  }
+  viewer->in_launch = false;
+  viewer->launch_settings = false;
+  viewer->launch_error[0] = '\0';
+  viewer->connect_deadline = vt_ipc_now() + UINT64_C(10000000000);
+  viewer->dirty = true;
+  return true;
+}
+
+static bool try_open_invite_file(client *viewer, const char *path) {
+  vt_invite invite;
+  if (!vt_invite_read(path, &invite)) {
+    snprintf(viewer->launch_error, sizeof(viewer->launch_error),
+             "That file is not a valid VT1 invitation.");
+    viewer->dirty = true;
+    return false;
+  }
+  bool ok = start_invite_session(viewer, &invite);
+  explicit_bzero(&invite, sizeof(invite));
+  return ok;
+}
+
+static bool try_paste_invite(client *viewer) {
+  char *clip = SDL_GetClipboardText();
+  if (!clip || !*clip) {
+    SDL_free(clip);
+    snprintf(viewer->launch_error, sizeof(viewer->launch_error),
+             "Clipboard is empty. Copy a VT1-... token first.");
+    viewer->dirty = true;
+    return false;
+  }
+  size_t clip_len = strlen(clip);
+  char *text = clip;
+  while (*text == ' ' || *text == '\t' || *text == '\r' || *text == '\n') {
+    text++;
+  }
+  size_t len = strlen(text);
+  while (len && (text[len - 1] == ' ' || text[len - 1] == '\t' ||
+                 text[len - 1] == '\r' || text[len - 1] == '\n')) {
+    text[--len] = '\0';
+  }
+  vt_invite invite;
+  bool parsed = vt_invite_decode(text, &invite);
+  explicit_bzero(clip, clip_len);
+  SDL_free(clip);
+  if (!parsed) {
+    snprintf(viewer->launch_error, sizeof(viewer->launch_error),
+             "Clipboard does not contain a valid VT1-... invitation token.");
+    viewer->dirty = true;
+    return false;
+  }
+  bool ok = start_invite_session(viewer, &invite);
+  explicit_bzero(&invite, sizeof(invite));
+  return ok;
+}
+
+static void SDLCALL file_dialog_done(void *userdata,
+                                     const char *const *filelist, int filter) {
+  (void)filter;
+  client *viewer = userdata;
+  if (!viewer || !viewer->dialog_lock || !filelist || !filelist[0]) {
+    return;
+  }
+  SDL_LockMutex(viewer->dialog_lock);
+  snprintf(viewer->dialog_path, sizeof(viewer->dialog_path), "%s", filelist[0]);
+  viewer->dialog_ready = true;
+  SDL_UnlockMutex(viewer->dialog_lock);
+}
+
+static void open_invite_dialog(client *viewer) {
+  static const SDL_DialogFileFilter filters[] = {
+      {"Vultitap Invites", "vti"},
+      {"All Files", "*"},
+  };
+  SDL_ShowOpenFileDialog(file_dialog_done, viewer, viewer->window, filters, 2,
+                         NULL, false);
+}
+
+static bool build_current_menu(const client *viewer,
+                               vt_overlay_item items[VT_OVERLAY_MENU_MAX],
+                               size_t *count_out) {
+  bool s1 = seat_exists(&viewer->state, 1);
+  bool s2 = seat_exists(&viewer->state, 2);
+  bool s1_occ = seat_lease(&viewer->state, 1) != 0;
+  bool s2_occ = seat_lease(&viewer->state, 2) != 0;
+  *count_out = vt_overlay_build_menu(
+      items, viewer->can_play, viewer->grant.lease != 0, s1, s2, s1_occ, s2_occ,
+      viewer->invited && viewer->catalog.count > 0);
+  return true;
+}
+
+static bool handle_av_adjust(client *viewer, int delta) {
+  bool changed = false;
+  switch (viewer->overlay_cursor) {
+  case 0: /* volume */
+    viewer->prefs.volume += delta * 5;
+    if (viewer->prefs.volume < 0) {
+      viewer->prefs.volume = 0;
+    }
+    if (viewer->prefs.volume > 100) {
+      viewer->prefs.volume = 100;
+    }
+    if (viewer->prefs.volume > 0 && viewer->mute) {
+      viewer->mute = false;
+      viewer->prefs.mute = false;
+      subscribe_audio_if_needed(viewer);
+    }
+    apply_audio_gain(viewer);
+    changed = true;
+    break;
+  case 1: /* mute */
+    viewer->mute = !viewer->mute;
+    viewer->prefs.mute = viewer->mute;
+    if (!viewer->mute) {
+      subscribe_audio_if_needed(viewer);
+    }
+    apply_audio_gain(viewer);
+    push_toast(viewer, VT_TOAST_INFO,
+               viewer->mute ? "Audio muted" : "Audio unmuted");
+    changed = true;
+    break;
+  case 2: /* fullscreen */
+    viewer->prefs.fullscreen = !viewer->prefs.fullscreen;
+    SDL_SetWindowFullscreen(viewer->window, viewer->prefs.fullscreen);
+    changed = true;
+    break;
+  case 3: /* integer scaling */
+    viewer->prefs.integer_scale = !viewer->prefs.integer_scale;
+    if (viewer->state.manifest.width && wants_app(viewer)) {
+      apply_logical_presentation(viewer, (int)viewer->state.manifest.width,
+                                 (int)viewer->state.manifest.height);
+    }
+    changed = true;
+    break;
+  case 4: { /* pixel art */
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+    if (SDL_GetVersion() >= SDL_VERSIONNUM(3, 4, 0)) {
+      bool prev = viewer->pixel_art;
+      viewer->pixel_art = !prev;
+      if (viewer->texture && !apply_texture_scale(viewer)) {
+        push_toast(viewer, VT_TOAST_WARN,
+                   "Renderer does not support PixelArt scaling");
+        viewer->pixel_art = prev;
+        SDL_ClearError();
+      } else {
+        viewer->prefs.pixel_art = viewer->pixel_art;
+        changed = true;
+      }
+    } else
+#endif
+    {
+      push_toast(viewer, VT_TOAST_WARN, "PixelArt requires SDL 3.4 or newer");
+    }
+    break;
+  }
+  case 5: /* perf hud */
+    viewer->prefs.perf_hud = !viewer->prefs.perf_hud;
+    changed = true;
+    break;
+  case 6: /* nickname */
+    viewer->editing_nick = !viewer->editing_nick;
+    if (viewer->editing_nick) {
+      SDL_StartTextInput(viewer->window);
+    } else {
+      SDL_StopTextInput(viewer->window);
+      changed = true;
+      if (viewer->ready && viewer->requests) {
+        vt_net_send_hello(viewer->requests, ++viewer->send_id, viewer->id,
+                          viewer->observe, viewer->prefs.nickname);
+      }
+    }
+    break;
+  default:
+    break;
+  }
+  if (changed) {
+    save_prefs(viewer);
+  }
+  viewer->dirty = true;
+  return true;
+}
+
+static bool handle_menu_nav(client *viewer, int dir, bool confirm, bool back,
+                            bool *quit) {
+  if (viewer->in_launch && !viewer->launch_settings) {
+    enum { LAUNCH_ITEMS = 4 };
+    if (back) {
+      *quit = true;
+      return true;
+    }
+    if (dir != 0) {
+      viewer->launch_cursor =
+          (viewer->launch_cursor + LAUNCH_ITEMS + dir) % LAUNCH_ITEMS;
+      viewer->dirty = true;
+    } else if (confirm) {
+      if (viewer->launch_cursor == 0) {
+        try_paste_invite(viewer);
+      } else if (viewer->launch_cursor == 1) {
+        open_invite_dialog(viewer);
+      } else if (viewer->launch_cursor == 2) {
+        viewer->launch_settings = true;
+        viewer->overlay = OVERLAY_AV;
+        viewer->overlay_cursor = 0;
+        viewer->dirty = true;
+      } else {
+        *quit = true;
+      }
+    }
+    return true;
+  }
+
+  if (viewer->overlay == OVERLAY_MAIN) {
+    vt_overlay_item items[VT_OVERLAY_MENU_MAX];
+    size_t count = 0;
+    build_current_menu(viewer, items, &count);
+    if (back) {
+      viewer->overlay = OVERLAY_NONE;
+      viewer->dirty = true;
+      return true;
+    }
+    if (dir != 0 && count) {
+      viewer->overlay_cursor =
+          (viewer->overlay_cursor + (int)count + dir) % (int)count;
+      viewer->dirty = true;
+    } else if (confirm && count) {
+      if (viewer->overlay_cursor >= (int)count) {
+        viewer->overlay_cursor = 0;
+      }
+      vt_overlay_action action = items[viewer->overlay_cursor].action;
+      switch (action) {
+      case VT_OVERLAY_RESUME:
+        viewer->overlay = OVERLAY_NONE;
+        break;
+      case VT_OVERLAY_PARTICIPANTS:
+        viewer->overlay = OVERLAY_PARTICIPANTS;
+        viewer->overlay_cursor = 0;
+        break;
+      case VT_OVERLAY_RELEASE_SEAT:
+        viewer->seat = 0;
+        viewer->release = viewer->grant.lease != 0;
+        viewer->overlay = OVERLAY_NONE;
+        push_toast(viewer, VT_TOAST_INFO, "Controller released - now watching");
+        break;
+      case VT_OVERLAY_CLAIM_SEAT_1:
+      case VT_OVERLAY_CLAIM_SEAT_2: {
+        uint32_t target = action == VT_OVERLAY_CLAIM_SEAT_1 ? 1 : 2;
+        viewer->seat = target;
+        viewer->claim_at = 0;
+        viewer->occupied_notified = false;
+        viewer->overlay = OVERLAY_NONE;
+        if (seat_lease(&viewer->state, target)) {
+          char msg[96];
+          snprintf(msg, sizeof(msg),
+                   "Player %u is occupied - will claim when free", target);
+          push_toast(viewer, VT_TOAST_WARN, msg);
+        }
+        break;
+      }
+      case VT_OVERLAY_BROWSE_APPS:
+        viewer->overlay = OVERLAY_NONE;
+        viewer->show_catalog = true;
+        viewer->catalog_announced = false;
+        viewer->release = viewer->grant.lease != 0;
+        viewer->count = 0;
+        if (!refresh_playback(viewer)) {
+          return false;
+        }
+        break;
+      case VT_OVERLAY_CONTROLLER:
+        viewer->overlay = OVERLAY_CONTROLLER;
+        viewer->overlay_cursor = 0;
+        viewer->rebind_slot = -1;
+        break;
+      case VT_OVERLAY_AUDIO_VIDEO:
+        viewer->overlay = OVERLAY_AV;
+        viewer->overlay_cursor = 0;
+        break;
+      case VT_OVERLAY_STATS:
+        viewer->overlay = OVERLAY_STATS;
+        viewer->overlay_cursor = 0;
+        break;
+      case VT_OVERLAY_LEAVE:
+        if (viewer->from_launch) {
+          viewer->return_to_launch = true;
+          viewer->launch_error[0] = '\0';
+        } else {
+          *quit = true;
+        }
+        break;
+      }
+      viewer->dirty = true;
+    }
+    return true;
+  }
+
+  if (viewer->overlay == OVERLAY_AV) {
+    enum { AV_ITEMS = 8 }; /* 7 settings + Back/Controller */
+    if (back) {
+      if (viewer->in_launch) {
+        viewer->launch_settings = false;
+        viewer->overlay = OVERLAY_NONE;
+      } else {
+        viewer->overlay = OVERLAY_MAIN;
+        viewer->overlay_cursor = 0;
+      }
+      viewer->dirty = true;
+      return true;
+    }
+    if (dir != 0) {
+      viewer->overlay_cursor =
+          (viewer->overlay_cursor + AV_ITEMS + dir) % AV_ITEMS;
+      viewer->dirty = true;
+    } else if (confirm) {
+      if (viewer->overlay_cursor == 7) {
+        if (viewer->in_launch) {
+          viewer->overlay = OVERLAY_CONTROLLER;
+          viewer->overlay_cursor = 0;
+          viewer->rebind_slot = -1;
+        } else {
+          viewer->overlay = OVERLAY_MAIN;
+          viewer->overlay_cursor = 0;
+        }
+        viewer->dirty = true;
+      } else {
+        handle_av_adjust(viewer, 1);
+      }
+    }
+    return true;
+  }
+
+  if (viewer->overlay == OVERLAY_CONTROLLER) {
+    enum {
+      CTRL_ITEMS = VT_PAD_BUTTON_COUNT + 2
+    }; /* 12 buttons + Reset + Back */
+    if (back) {
+      if (viewer->in_launch) {
+        viewer->overlay = OVERLAY_AV;
+        viewer->overlay_cursor = 0;
+      } else {
+        viewer->overlay = OVERLAY_MAIN;
+        viewer->overlay_cursor = 0;
+      }
+      viewer->dirty = true;
+      return true;
+    }
+    if (dir != 0) {
+      viewer->overlay_cursor =
+          (viewer->overlay_cursor + CTRL_ITEMS + dir) % CTRL_ITEMS;
+      viewer->dirty = true;
+    } else if (confirm) {
+      if (viewer->overlay_cursor < VT_PAD_BUTTON_COUNT) {
+        viewer->rebind_slot = viewer->overlay_cursor;
+      } else if (viewer->overlay_cursor == VT_PAD_BUTTON_COUNT) {
+        vt_client_prefs_reset_bindings(&viewer->prefs);
+        save_prefs(viewer);
+        push_toast(viewer, VT_TOAST_INFO, "Controller bindings reset");
+      } else if (viewer->in_launch) {
+        viewer->overlay = OVERLAY_AV;
+        viewer->overlay_cursor = 0;
+      } else {
+        viewer->overlay = OVERLAY_MAIN;
+        viewer->overlay_cursor = 0;
+      }
+      viewer->dirty = true;
+    }
+    return true;
+  }
+
+  if (viewer->overlay == OVERLAY_PARTICIPANTS ||
+      viewer->overlay == OVERLAY_STATS) {
+    if (back || confirm) {
+      viewer->overlay = OVERLAY_MAIN;
+      viewer->overlay_cursor = 0;
+      viewer->dirty = true;
+    }
+    return true;
+  }
+
+  return true;
 }
 
 static bool local_events(client *viewer, bool *quit) {
@@ -433,14 +1114,20 @@ static bool local_events(client *viewer, bool *quit) {
     case SDL_EVENT_QUIT:
       *quit = true;
       return true;
+    case SDL_EVENT_DROP_FILE:
+      if (viewer->in_launch && event.drop.data) {
+        try_open_invite_file(viewer, event.drop.data);
+      }
+      break;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
       viewer->focused = true;
       break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
       viewer->focused = false;
-      viewer->release = true;
-      viewer->count = 0;
-      viewer->pointer_buttons = 0;
+      if (!viewer->in_launch) {
+        viewer->release = true;
+        neutralize_local_input(viewer);
+      }
       break;
     case SDL_EVENT_WINDOW_EXPOSED:
     case SDL_EVENT_WINDOW_RESIZED:
@@ -449,28 +1136,190 @@ static bool local_events(client *viewer, bool *quit) {
     case SDL_EVENT_GAMEPAD_ADDED:
       if (!viewer->pad) {
         viewer->pad = SDL_OpenGamepad(event.gdevice.which);
-      }
-      break;
-    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-      if (viewer->pad && SDL_GetGamepadID(viewer->pad) == event.gbutton.which) {
-        latch_pad_press(viewer, SDL_SCANCODE_UNKNOWN,
-                        (SDL_GamepadButton)event.gbutton.button);
+        if (viewer->pad) {
+          char msg[128];
+          const char *name = SDL_GetGamepadName(viewer->pad);
+          snprintf(msg, sizeof(msg), "Controller connected: %s",
+                   name ? name : "Gamepad");
+          push_toast(viewer, VT_TOAST_INFO, msg);
+          viewer->dirty = true;
+        }
       }
       break;
     case SDL_EVENT_GAMEPAD_REMOVED:
       if (viewer->pad && SDL_GetGamepadID(viewer->pad) == event.gdevice.which) {
         SDL_CloseGamepad(viewer->pad);
         viewer->pad = NULL;
+        push_toast(viewer, VT_TOAST_WARN, "Controller disconnected");
+        viewer->dirty = true;
+      }
+      break;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+      if (!viewer->pad ||
+          SDL_GetGamepadID(viewer->pad) != event.gbutton.which) {
+        break;
+      }
+      {
+        SDL_GamepadButton btn = (SDL_GamepadButton)event.gbutton.button;
+        if (viewer->rebind_slot >= 0) {
+          viewer->prefs.pad_buttons[viewer->rebind_slot] = (int8_t)btn;
+          viewer->rebind_slot = -1;
+          save_prefs(viewer);
+          push_toast(viewer, VT_TOAST_INFO, "Button binding updated");
+          viewer->dirty = true;
+          break;
+        }
+        bool combo =
+            (btn == SDL_GAMEPAD_BUTTON_GUIDE) ||
+            (btn == SDL_GAMEPAD_BUTTON_START &&
+             SDL_GetGamepadButton(viewer->pad, SDL_GAMEPAD_BUTTON_BACK)) ||
+            (btn == SDL_GAMEPAD_BUTTON_BACK &&
+             SDL_GetGamepadButton(viewer->pad, SDL_GAMEPAD_BUTTON_START));
+        if (combo && !viewer->in_launch) {
+          toggle_overlay(viewer);
+          break;
+        }
+        if (viewer->in_launch || viewer->overlay != OVERLAY_NONE) {
+          if (btn == SDL_GAMEPAD_BUTTON_DPAD_UP) {
+            handle_menu_nav(viewer, -1, false, false, quit);
+          } else if (btn == SDL_GAMEPAD_BUTTON_DPAD_DOWN) {
+            handle_menu_nav(viewer, 1, false, false, quit);
+          } else if (btn == SDL_GAMEPAD_BUTTON_DPAD_LEFT &&
+                     viewer->overlay == OVERLAY_AV) {
+            handle_av_adjust(viewer, -1);
+          } else if (btn == SDL_GAMEPAD_BUTTON_DPAD_RIGHT &&
+                     viewer->overlay == OVERLAY_AV) {
+            handle_av_adjust(viewer, 1);
+          } else if (btn == SDL_GAMEPAD_BUTTON_SOUTH) {
+            if (!handle_menu_nav(viewer, 0, true, false, quit)) {
+              return false;
+            }
+          } else if (btn == SDL_GAMEPAD_BUTTON_EAST) {
+            handle_menu_nav(viewer, 0, false, true, quit);
+          }
+          break;
+        }
+        if (viewer->show_catalog) {
+          if (btn == SDL_GAMEPAD_BUTTON_DPAD_UP && viewer->catalog_cursor) {
+            viewer->catalog_cursor--;
+            viewer->dirty = true;
+          } else if (btn == SDL_GAMEPAD_BUTTON_DPAD_DOWN &&
+                     viewer->catalog_cursor + 1 < viewer->catalog.count) {
+            viewer->catalog_cursor++;
+            viewer->dirty = true;
+          } else if (btn == SDL_GAMEPAD_BUTTON_SOUTH && viewer->catalog.count) {
+            strcpy(viewer->target_app,
+                   viewer->catalog.entries[viewer->catalog_cursor]);
+            viewer->show_catalog = false;
+            viewer->catalog_announced = false;
+            if (!refresh_playback(viewer)) {
+              return false;
+            }
+          } else if (btn == SDL_GAMEPAD_BUTTON_EAST &&
+                     viewer->state.app_id[0]) {
+            viewer->show_catalog = false;
+            if (!refresh_playback(viewer)) {
+              return false;
+            }
+          }
+          break;
+        }
+        latch_pad_press(viewer, SDL_SCANCODE_UNKNOWN, btn);
+      }
+      break;
+    case SDL_EVENT_TEXT_INPUT:
+      if (viewer->editing_nick) {
+        size_t len = strlen(viewer->prefs.nickname);
+        for (const char *c = event.text.text; *c && len < VT_NET_NICK_MAX;
+             c++) {
+          unsigned char ch = (unsigned char)*c;
+          if (ch >= 32 && ch != 127) {
+            viewer->prefs.nickname[len++] = (char)ch;
+            viewer->prefs.nickname[len] = '\0';
+          }
+        }
+        viewer->dirty = true;
       }
       break;
     case SDL_EVENT_KEY_DOWN:
-    case SDL_EVENT_KEY_UP:
-      if (event.key.scancode == SDL_SCANCODE_ESCAPE && event.key.down) {
-        *quit = true;
-        return true;
+    case SDL_EVENT_KEY_UP: {
+      SDL_Scancode sc = event.key.scancode;
+      if (viewer->rebind_slot >= 0) {
+        if (event.key.down && !event.key.repeat) {
+          if (sc == SDL_SCANCODE_ESCAPE) {
+            viewer->rebind_slot = -1;
+          } else if ((unsigned)sc < SDL_SCANCODE_COUNT) {
+            viewer->prefs.pad_keys[viewer->rebind_slot] = (uint16_t)sc;
+            viewer->rebind_slot = -1;
+            save_prefs(viewer);
+            push_toast(viewer, VT_TOAST_INFO, "Key binding updated");
+          }
+          viewer->dirty = true;
+        }
+        break;
+      }
+      if (viewer->editing_nick) {
+        if (event.key.down) {
+          if (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_RETURN) {
+            viewer->editing_nick = false;
+            SDL_StopTextInput(viewer->window);
+            save_prefs(viewer);
+            if (viewer->ready && viewer->requests) {
+              vt_net_send_hello(viewer->requests, ++viewer->send_id, viewer->id,
+                                viewer->observe, viewer->prefs.nickname);
+            }
+            viewer->dirty = true;
+          } else if (sc == SDL_SCANCODE_BACKSPACE) {
+            size_t len = strlen(viewer->prefs.nickname);
+            if (len) {
+              viewer->prefs.nickname[len - 1] = '\0';
+              viewer->dirty = true;
+            }
+          }
+        }
+        break;
+      }
+      if (sc == SDL_SCANCODE_ESCAPE && event.key.down && !event.key.repeat) {
+        if (viewer->show_catalog && viewer->state.app_id[0]) {
+          viewer->show_catalog = false;
+          if (!refresh_playback(viewer)) {
+            return false;
+          }
+          break;
+        }
+        if (viewer->in_launch && !viewer->launch_settings) {
+          *quit = true;
+          return true;
+        }
+        toggle_overlay(viewer);
+        break;
+      }
+      if (viewer->in_launch || viewer->overlay != OVERLAY_NONE) {
+        if (!event.key.down) {
+          break;
+        }
+        if (viewer->in_launch && !viewer->launch_settings &&
+            sc == SDL_SCANCODE_V && (event.key.mod & SDL_KMOD_CTRL)) {
+          try_paste_invite(viewer);
+          break;
+        }
+        if (sc == SDL_SCANCODE_UP) {
+          handle_menu_nav(viewer, -1, false, false, quit);
+        } else if (sc == SDL_SCANCODE_DOWN) {
+          handle_menu_nav(viewer, 1, false, false, quit);
+        } else if (sc == SDL_SCANCODE_LEFT && viewer->overlay == OVERLAY_AV) {
+          handle_av_adjust(viewer, -1);
+        } else if (sc == SDL_SCANCODE_RIGHT && viewer->overlay == OVERLAY_AV) {
+          handle_av_adjust(viewer, 1);
+        } else if (sc == SDL_SCANCODE_RETURN && !event.key.repeat) {
+          if (!handle_menu_nav(viewer, 0, true, false, quit)) {
+            return false;
+          }
+        }
+        break;
       }
 #if SDL_VERSION_ATLEAST(3, 4, 0)
-      if (event.key.scancode == SDL_SCANCODE_F4 &&
+      if (sc == SDL_SCANCODE_F4 &&
           SDL_GetVersion() >= SDL_VERSIONNUM(3, 4, 0)) {
         if (event.key.down && !event.key.repeat) {
           bool previous = viewer->pixel_art;
@@ -480,16 +1329,25 @@ static bool local_events(client *viewer, bool *quit) {
                     SDL_GetError());
             viewer->pixel_art = previous;
             SDL_ClearError();
+          } else {
+            viewer->prefs.pixel_art = viewer->pixel_art;
+            save_prefs(viewer);
           }
           viewer->dirty = true;
         }
         break;
       }
 #endif
-      if (viewer->invited && event.key.scancode >= SDL_SCANCODE_F1 &&
-          event.key.scancode <= SDL_SCANCODE_F3) {
+      if (sc == SDL_SCANCODE_F11 && event.key.down && !event.key.repeat) {
+        viewer->prefs.fullscreen = !viewer->prefs.fullscreen;
+        SDL_SetWindowFullscreen(viewer->window, viewer->prefs.fullscreen);
+        save_prefs(viewer);
+        viewer->dirty = true;
+        break;
+      }
+      if (viewer->invited && sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F3) {
         if (event.key.down && !event.key.repeat) {
-          if (event.key.scancode == SDL_SCANCODE_F1) {
+          if (sc == SDL_SCANCODE_F1) {
             viewer->show_catalog = true;
             viewer->catalog_announced = false;
             viewer->release = true;
@@ -498,7 +1356,7 @@ static bool local_events(client *viewer, bool *quit) {
               return false;
             }
           } else {
-            uint32_t seat = event.key.scancode == SDL_SCANCODE_F2 ? 1 : 2;
+            uint32_t seat = sc == SDL_SCANCODE_F2 ? 1 : 2;
             if (viewer->seat != seat) {
               viewer->release =
                   viewer->grant.lease != 0 || viewer->pending.id != 0;
@@ -506,6 +1364,7 @@ static bool local_events(client *viewer, bool *quit) {
               viewer->seat = seat;
             }
             viewer->claim_at = 0;
+            viewer->occupied_notified = false;
             viewer->dirty = true;
           }
         }
@@ -515,13 +1374,12 @@ static bool local_events(client *viewer, bool *quit) {
         if (!event.key.down || !viewer->catalog.count) {
           break;
         }
-        if (event.key.scancode == SDL_SCANCODE_UP && viewer->catalog_cursor) {
+        if (sc == SDL_SCANCODE_UP && viewer->catalog_cursor) {
           viewer->catalog_cursor--;
-        } else if (event.key.scancode == SDL_SCANCODE_DOWN &&
+        } else if (sc == SDL_SCANCODE_DOWN &&
                    viewer->catalog_cursor + 1 < viewer->catalog.count) {
           viewer->catalog_cursor++;
-        } else if (event.key.scancode == SDL_SCANCODE_RETURN &&
-                   !event.key.repeat) {
+        } else if (sc == SDL_SCANCODE_RETURN && !event.key.repeat) {
           strcpy(viewer->target_app,
                  viewer->catalog.entries[viewer->catalog_cursor]);
           viewer->show_catalog = false;
@@ -534,10 +1392,10 @@ static bool local_events(client *viewer, bool *quit) {
         break;
       }
       if (event.key.down && !event.key.repeat) {
-        latch_pad_press(viewer, event.key.scancode, SDL_GAMEPAD_BUTTON_INVALID);
+        latch_pad_press(viewer, sc, SDL_GAMEPAD_BUTTON_INVALID);
       }
-      if (!event.key.repeat && (unsigned)event.key.scancode <= UINT8_MAX) {
-        unsigned code = (unsigned)event.key.scancode;
+      if (!event.key.repeat && (unsigned)sc <= UINT8_MAX) {
+        unsigned code = (unsigned)sc;
         if (viewer->focused && viewer->grant.lease && !viewer->release &&
             input_endpoint(viewer, VT_DEVICE_KEYBOARD)) {
           uint8_t bit = (uint8_t)(1u << (code % 8));
@@ -549,12 +1407,13 @@ static bool local_events(client *viewer, bool *quit) {
         }
         queue_input(viewer,
                     (vt_input){.device = VT_DEVICE_KEYBOARD,
-                               .state.key = {(uint8_t)event.key.scancode,
-                                             event.key.down}});
+                               .state.key = {(uint8_t)sc, event.key.down}});
       }
       break;
+    }
     case SDL_EVENT_MOUSE_MOTION:
-      if (SDL_GetWindowRelativeMouseMode(viewer->window) &&
+      if (!gameplay_paused(viewer) &&
+          SDL_GetWindowRelativeMouseMode(viewer->window) &&
           SDL_ConvertEventToRenderCoordinates(viewer->renderer, &event)) {
         queue_input(viewer, (vt_input){.device = VT_DEVICE_POINTER,
                                        .state.pointer = {
@@ -565,7 +1424,8 @@ static bool local_events(client *viewer, bool *quit) {
       break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
-      if (SDL_GetWindowRelativeMouseMode(viewer->window) &&
+      if (!gameplay_paused(viewer) &&
+          SDL_GetWindowRelativeMouseMode(viewer->window) &&
           event.button.button >= 1 && event.button.button <= 16) {
         uint16_t bit = (uint16_t)SDL_BUTTON_MASK(event.button.button);
         if (event.button.down) {
@@ -593,19 +1453,18 @@ static void begin_request(client *viewer, vt_net_request request,
   viewer->retry_at = now;
 }
 
-static uint64_t seat_lease(const vt_net_state *state, uint32_t seat) {
-  for (size_t i = 0; i < state->manifest.endpoint_count; i++) {
-    if (state->manifest.endpoints[i].seat == seat) {
-      return state->leases[i];
-    }
-  }
-  return 0;
-}
-
 static bool service_requests(client *viewer) {
   uint64_t now = vt_ipc_now();
   if (!viewer->ready) {
     return true;
+  }
+  if (!viewer->hello_sent && viewer->requests) {
+    qlinq_send_result_t res =
+        vt_net_send_hello(viewer->requests, ++viewer->send_id, viewer->id,
+                          viewer->observe, viewer->prefs.nickname);
+    if (res != QLINQ_SEND_WOULD_BLOCK && res != QLINQ_SEND_NO_SUBSCRIBERS) {
+      viewer->hello_sent = true;
+    }
   }
   if (!viewer->pending.id) {
     if (viewer->release && viewer->grant.lease) {
@@ -614,15 +1473,25 @@ static bool service_requests(client *viewer) {
           (vt_net_request){.operation = VT_NET_RELEASE, .grant = viewer->grant},
           now);
     } else if (!viewer->grant.lease && viewer->focused && viewer->seat &&
-               wants_app(viewer) && !seat_lease(&viewer->state, viewer->seat) &&
-               now >= viewer->claim_at) {
-      viewer->release = false;
-      begin_request(
-          viewer,
-          (vt_net_request){.operation = VT_NET_CLAIM,
-                           .grant = {.generation = viewer->state.generation,
-                                     .seat = viewer->seat}},
-          now);
+               wants_app(viewer) && now >= viewer->claim_at) {
+      if (seat_lease(&viewer->state, viewer->seat)) {
+        if (!viewer->occupied_notified) {
+          char msg[96];
+          snprintf(msg, sizeof(msg),
+                   "Player %u is occupied - watching until available",
+                   viewer->seat);
+          push_toast(viewer, VT_TOAST_WARN, msg);
+          viewer->occupied_notified = true;
+        }
+      } else {
+        viewer->release = false;
+        begin_request(
+            viewer,
+            (vt_net_request){.operation = VT_NET_CLAIM,
+                             .grant = {.generation = viewer->state.generation,
+                                       .seat = viewer->seat}},
+            now);
+      }
     }
   }
   if (!viewer->pending.id) {
@@ -732,14 +1601,26 @@ static void apply_decision(client *viewer, const vt_net_decision *decision) {
         decision->grant.lease ==
             seat_lease(&viewer->state, decision->grant.seat)) {
       viewer->grant = decision->grant;
+      viewer->can_play = true;
+      viewer->occupied_notified = false;
       if (viewer->seat != viewer->grant.seat || !wants_app(viewer)) {
         viewer->release = true;
       }
       viewer->pad_at = 0;
       printf("Claimed seat %u in generation %" PRIu64 "\n", viewer->grant.seat,
              viewer->grant.generation);
+      char msg[64];
+      snprintf(msg, sizeof(msg), "Playing as Player %u", viewer->grant.seat);
+      push_toast(viewer, VT_TOAST_INFO, msg);
     } else {
-      viewer->claim_at = vt_ipc_now() + UINT64_C(750000000);
+      if (!seat_lease(&viewer->state, viewer->pending.grant.seat)) {
+        viewer->can_play = false;
+        viewer->seat = 0;
+        push_toast(viewer, VT_TOAST_WARN,
+                   "Spectator invitation - watching only");
+      } else {
+        viewer->claim_at = vt_ipc_now() + UINT64_C(750000000);
+      }
     }
   } else if (viewer->pending.operation == VT_NET_RELEASE) {
     clear_grant(viewer);
@@ -758,12 +1639,19 @@ static bool apply_state(client *viewer, const vt_net_state *state) {
       if (seat_lease(&viewer->state, viewer->seat) &&
           !seat_lease(state, viewer->seat)) {
         viewer->claim_at = 0;
+        viewer->occupied_notified = false;
       }
       if (viewer->grant.lease &&
           viewer->grant.lease != seat_lease(state, viewer->grant.seat)) {
+        bool host_released = !viewer->release && !viewer->pending.id;
         clear_grant(viewer);
         if (viewer->pending.operation == VT_NET_RELEASE) {
           viewer->pending.id = 0;
+        }
+        if (host_released) {
+          viewer->seat = 0;
+          push_toast(viewer, VT_TOAST_WARN,
+                     "Your controller seat was released");
         }
       }
       viewer->state = *state;
@@ -774,6 +1662,9 @@ static bool apply_state(client *viewer, const vt_net_state *state) {
       return true;
     }
   }
+  bool had_app = viewer->have_state && viewer->state.app_id[0] != '\0';
+  bool app_changed = had_app && state->app_id[0] &&
+                     strcmp(viewer->state.app_id, state->app_id) != 0;
   bool was_predictive = uses_predictive(viewer);
   bool was_opus = uses_opus(viewer);
   viewer->state = *state;
@@ -787,11 +1678,16 @@ static bool apply_state(client *viewer, const vt_net_state *state) {
   }
   if (viewer->observe) {
     observe_state(state);
+  } else if (app_changed) {
+    char msg[96];
+    snprintf(msg, sizeof(msg), "Switched to %s", state->app_id);
+    push_toast(viewer, VT_TOAST_INFO, msg);
   }
   viewer->have_state = true;
   clear_grant(viewer);
   viewer->pending.id = 0;
   viewer->claim_at = 0;
+  viewer->occupied_notified = false;
   return refresh_playback(viewer);
 }
 
@@ -921,6 +1817,11 @@ static bool present_decoded_video(client *viewer) {
     trace_presentation(viewer, &decoded->timing);
     return observe_frame(viewer, frame, decoded->timing.sequence);
   }
+  double dec_ms = (double)(decoded->timing.decode_end_ns -
+                           decoded->timing.decode_start_ns) /
+                  1000000.0;
+  vt_client_perf_note_video(&viewer->perf, vt_ipc_now(),
+                            decoded->timing.payload_bytes, dec_ms);
   viewer->video_index = frame->index;
   viewer->presentation = decoded->timing;
   viewer->have_video = viewer->new_frame = viewer->dirty = true;
@@ -1081,6 +1982,7 @@ static bool receive_media(client *viewer, const qlinq_event_t *event) {
     if (!viewer->audio || !SDL_ResumeAudioStreamDevice(viewer->audio)) {
       return false;
     }
+    apply_audio_gain(viewer);
   }
   int queued = SDL_GetAudioStreamQueued(viewer->audio);
   uint64_t max_queued = (uint64_t)audio_rate * 4 * AUDIO_QUEUE_MS / 1000;
@@ -1105,6 +2007,7 @@ static bool receive_media(client *viewer, const qlinq_event_t *event) {
       return false;
     }
   }
+  vt_client_perf_note_audio(&viewer->perf, vt_ipc_now(), event->record.size);
   viewer->blocks++;
   viewer->audio_missing_samples += missing;
   viewer->have_audio_sample = true;
@@ -1129,9 +2032,15 @@ static bool receive_media(client *viewer, const qlinq_event_t *event) {
 
 static bool receive(client *viewer, const qlinq_event_t *event) {
   if (event->type == QLINQ_EVENT_PEER_READY) {
+    bool was_reconnecting = viewer->reconnecting;
     viewer->ready = viewer->joined = viewer->dirty = true;
+    viewer->reconnecting = false;
+    viewer->hello_sent = false;
     puts(viewer->observe ? "{\"v\":1,\"event\":\"connected\"}"
                          : "QLINQ connected");
+    if (was_reconnecting) {
+      push_toast(viewer, VT_TOAST_INFO, "Reconnected to session");
+    }
   } else if (event->type == QLINQ_EVENT_PEER_DISCONNECTED && viewer->invited &&
              viewer->joined &&
              (!event->disconnect.reason ||
@@ -1139,7 +2048,10 @@ static bool receive(client *viewer, const qlinq_event_t *event) {
                strcmp(event->disconnect.reason, "membership reattached")))) {
     if (viewer->ready) {
       viewer->ready = viewer->have_state = false;
-      viewer->connect_deadline = vt_ipc_now() + UINT64_C(15000000000);
+      viewer->reconnecting = true;
+      viewer->reconnect_since_ns = vt_ipc_now();
+      viewer->connect_deadline =
+          viewer->reconnect_since_ns + UINT64_C(15000000000);
       if (viewer->frame_deadline &&
           viewer->frame_deadline < viewer->connect_deadline) {
         viewer->frame_deadline = viewer->connect_deadline;
@@ -1154,13 +2066,23 @@ static bool receive(client *viewer, const qlinq_event_t *event) {
   } else if (event->type == QLINQ_EVENT_PEER_REJECTED ||
              event->type == QLINQ_EVENT_PEER_DISCONNECTED ||
              event->type == QLINQ_EVENT_ERROR) {
-    fprintf(stderr, "QLINQ connection ended%s%s\n", event->message ? ": " : "",
-            event->message ? event->message : "");
+    char friendly[160];
+    vt_friendly_disconnect_error(
+        viewer->invited, viewer->joined || event->disconnect.was_ready,
+        event->disconnect.reason, event->message, friendly, sizeof(friendly));
+    fprintf(stderr, "%s\n", friendly);
+    if (viewer->from_launch) {
+      snprintf(viewer->launch_error, sizeof(viewer->launch_error), "%s",
+               friendly);
+      viewer->return_to_launch = true;
+      return true;
+    }
     return false;
   } else if (event->type == QLINQ_EVENT_RECORD) {
     if (event->content_type == QLINQ_CONTENT_DATA) {
       vt_net_state state;
       vt_net_decision decision;
+      vt_net_roster roster;
       vt_video_codec mode = vt_net_advertised_codec(&event->record);
       if (mode != VT_VIDEO_RAW) {
         if (viewer->codec_mode != mode && vt_predictive_can_decode(mode)) {
@@ -1194,6 +2116,16 @@ static bool receive(client *viewer, const qlinq_event_t *event) {
       if (vt_net_decode_state(&event->record, &state)) {
         return apply_state(viewer, &state);
       }
+      if (vt_net_decode_roster(&event->record, &roster)) {
+        if (viewer->have_roster && !viewer->observe) {
+          vt_roster_diff_notify(&viewer->toasts, &viewer->roster, &roster,
+                                vt_ipc_now());
+        }
+        viewer->roster = roster;
+        viewer->have_roster = true;
+        viewer->dirty = true;
+        return true;
+      }
       if (vt_net_decode_decision(&event->record, &decision)) {
         apply_decision(viewer, &decision);
       } else if (vt_net_decode_catalog(&event->record, &viewer->catalog)) {
@@ -1214,6 +2146,39 @@ static bool receive(client *viewer, const qlinq_event_t *event) {
     }
   }
   return true;
+}
+
+static bool begin_ui_layer(client *viewer) {
+  int w = 0, h = 0;
+  SDL_GetRenderOutputSize(viewer->renderer, &w, &h);
+  if (w < 320 || h < 240) {
+    w = UI_CANVAS_W;
+    h = UI_CANVAS_H;
+  }
+  return SDL_SetRenderDrawBlendMode(viewer->renderer, SDL_BLENDMODE_BLEND) &&
+         SDL_SetRenderLogicalPresentation(viewer->renderer, UI_CANVAS_W,
+                                          UI_CANVAS_H,
+                                          SDL_LOGICAL_PRESENTATION_LETTERBOX) &&
+         SDL_SetRenderScale(viewer->renderer, 2.0f, 2.0f);
+}
+
+static void end_ui_layer(client *viewer) {
+  SDL_SetRenderScale(viewer->renderer, 1.0f, 1.0f);
+  if (!viewer->in_launch && wants_app(viewer) && viewer->state.manifest.width &&
+      viewer->state.manifest.height) {
+    apply_logical_presentation(viewer, (int)viewer->state.manifest.width,
+                               (int)viewer->state.manifest.height);
+  }
+}
+
+static bool paint_box(SDL_Renderer *r, SDL_FRect rect, uint8_t br, uint8_t bg,
+                      uint8_t bb, uint8_t ba) {
+  SDL_SetRenderDrawColor(r, br, bg, bb, ba);
+  if (!SDL_RenderFillRect(r, &rect)) {
+    return false;
+  }
+  SDL_SetRenderDrawColor(r, 94, 129, 172, ba);
+  return SDL_RenderRect(r, &rect);
 }
 
 static bool paint_catalog(client *viewer) {
@@ -1249,15 +2214,451 @@ static bool paint_catalog(client *viewer) {
   return SDL_SetRenderScale(renderer, 1.0f, 1.0f) && ok;
 }
 
+static bool paint_launch(client *viewer) {
+  SDL_Renderer *r = viewer->renderer;
+  if (!begin_ui_layer(viewer)) {
+    return false;
+  }
+  SDL_SetRenderDrawColor(r, 236, 239, 244, 255);
+  SDL_RenderDebugText(r, 156, 36, "VULTITAP");
+  SDL_SetRenderDrawColor(r, 143, 188, 187, 255);
+  SDL_RenderDebugText(r, 86, 52, "Pass a controller across the internet");
+
+  static const char *const buttons[] = {
+      "Paste invitation (Ctrl+V)",
+      "Open invite file (.vti)",
+      "Settings",
+      "Quit",
+  };
+  for (int i = 0; i < 4; i++) {
+    float y = 84.0f + (float)i * 28.0f;
+    SDL_FRect box = {80, y, 224, 22};
+    bool sel = viewer->launch_cursor == i;
+    paint_box(r, box, sel ? 67 : 52, sel ? 76 : 60, sel ? 94 : 74, 255);
+    SDL_SetRenderDrawColor(r, sel ? 136 : 229, sel ? 192 : 233, sel ? 208 : 240,
+                           255);
+    SDL_RenderDebugText(r, 94, y + 7.0f, buttons[i]);
+  }
+
+  SDL_SetRenderDrawColor(r, 94, 129, 172, 180);
+  SDL_RenderLine(r, 80, 206, 304, 206);
+
+  if (viewer->pad) {
+    const char *name = SDL_GetGamepadName(viewer->pad);
+    SDL_SetRenderDrawColor(r, 163, 190, 140, 255);
+    SDL_RenderDebugText(r, 84, 218, "Controller connected");
+    SDL_SetRenderDrawColor(r, 216, 222, 233, 255);
+    SDL_RenderDebugTextFormat(r, 84, 232, "%.32s", name ? name : "Gamepad");
+  } else {
+    SDL_SetRenderDrawColor(r, 180, 186, 198, 255);
+    SDL_RenderDebugText(r, 84, 218, "No controller detected");
+    SDL_RenderDebugText(r, 84, 232, "Keyboard ready (drop .vti to join)");
+  }
+
+  if (viewer->launch_error[0]) {
+    SDL_FRect err = {32, 260, 320, 28};
+    paint_box(r, err, 84, 42, 48, 240);
+    SDL_SetRenderDrawColor(r, 240, 180, 180, 255);
+    SDL_RenderDebugTextFormat(r, 40, 270, "%.38s", viewer->launch_error);
+  }
+
+  SDL_SetRenderDrawColor(r, 160, 170, 185, 255);
+  SDL_RenderDebugText(r, 64, 308, "Up/Down + Enter or D-Pad + A");
+  end_ui_layer(viewer);
+  return true;
+}
+
+static bool paint_connecting(client *viewer) {
+  SDL_Renderer *r = viewer->renderer;
+  if (!begin_ui_layer(viewer)) {
+    return false;
+  }
+  SDL_FRect card = {52, 68, 280, 184};
+  paint_box(r, card, 40, 46, 58, 235);
+  SDL_SetRenderDrawColor(r, 236, 239, 244, 255);
+  SDL_RenderDebugText(r, 68, 84, "Joining session");
+  if (viewer->remote_host[0]) {
+    SDL_SetRenderDrawColor(r, 143, 188, 187, 255);
+    SDL_RenderDebugTextFormat(r, 68, 100, "%s:%u", viewer->remote_host,
+                              (unsigned)viewer->remote_port);
+  }
+  const char *s1 = viewer->ready ? "[ok]" : "[..]";
+  const char *s2 = viewer->have_state && wants_app(viewer) ? "[ok]" : "[..]";
+  const char *s3 = viewer->grant.lease ? "[ok]"
+                   : viewer->seat      ? "[..]"
+                                       : "[ok]";
+  SDL_SetRenderDrawColor(r, viewer->ready ? 163 : 216,
+                         viewer->ready ? 190 : 222, viewer->ready ? 140 : 233,
+                         255);
+  SDL_RenderDebugTextFormat(r, 68, 126, "%s Host verified", s1);
+  SDL_RenderDebugTextFormat(r, 68, 142, "%s Invitation accepted", s1);
+  SDL_SetRenderDrawColor(r, viewer->have_state ? 163 : 216,
+                         viewer->have_state ? 190 : 222,
+                         viewer->have_state ? 140 : 233, 255);
+  SDL_RenderDebugTextFormat(r, 68, 158, "%s Connected to %.18s", s2,
+                            viewer->state.app_id[0] ? viewer->state.app_id
+                                                    : "session");
+  char seat_line[48];
+  if (viewer->grant.lease) {
+    snprintf(seat_line, sizeof(seat_line), "%s Player %u assigned", s3,
+             viewer->grant.seat);
+  } else if (viewer->seat && seat_lease(&viewer->state, viewer->seat)) {
+    snprintf(seat_line, sizeof(seat_line), "[..] Player %u occupied (watching)",
+             viewer->seat);
+  } else if (viewer->seat) {
+    snprintf(seat_line, sizeof(seat_line), "%s Claiming Player %u", s3,
+             viewer->seat);
+  } else {
+    snprintf(seat_line, sizeof(seat_line), "[ok] Spectating");
+  }
+  SDL_SetRenderDrawColor(r, 216, 222, 233, 255);
+  SDL_RenderDebugText(r, 68, 174, seat_line);
+  SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
+  SDL_RenderDebugText(r, 112, 212, "Starting playback...");
+  SDL_SetRenderDrawColor(r, 160, 170, 185, 255);
+  SDL_RenderDebugText(r, 112, 232, "Press Esc for menu");
+  end_ui_layer(viewer);
+  return true;
+}
+
+static bool paint_reconnecting(client *viewer) {
+  SDL_Renderer *r = viewer->renderer;
+  if (!begin_ui_layer(viewer)) {
+    return false;
+  }
+  SDL_FRect card = {62, 116, 260, 86};
+  paint_box(r, card, 38, 43, 54, 225);
+  uint64_t secs =
+      (vt_ipc_now() - viewer->reconnect_since_ns) / UINT64_C(1000000000);
+  SDL_SetRenderDrawColor(r, 235, 203, 139, 255);
+  SDL_RenderDebugText(r, 84, 132, "Connection interrupted");
+  SDL_SetRenderDrawColor(r, 216, 222, 233, 255);
+  SDL_RenderDebugTextFormat(r, 84, 152, "Reconnecting... (%" PRIu64 "s)", secs);
+  SDL_SetRenderDrawColor(r, 160, 170, 185, 255);
+  SDL_RenderDebugText(r, 84, 178, "Press Esc for menu / leave");
+  end_ui_layer(viewer);
+  return true;
+}
+
+static bool paint_overlay(client *viewer) {
+  SDL_Renderer *r = viewer->renderer;
+  if (!begin_ui_layer(viewer)) {
+    return false;
+  }
+  SDL_FRect backdrop = {0, 0, UI_CANVAS_W / 2.0f, UI_CANVAS_H / 2.0f};
+  SDL_SetRenderDrawColor(r, 18, 22, 28, viewer->in_launch ? 255 : 165);
+  SDL_RenderFillRect(r, &backdrop);
+
+  SDL_FRect card = {36, 24, 312, 288};
+  paint_box(r, card, 42, 48, 60, 245);
+
+  SDL_SetRenderDrawColor(r, 236, 239, 244, 255);
+  SDL_RenderDebugText(r, 50, 36, "VULTITAP");
+  if (!viewer->in_launch) {
+    SDL_SetRenderDrawColor(r, viewer->ready ? 163 : 235,
+                           viewer->ready ? 190 : 203, viewer->ready ? 140 : 139,
+                           255);
+    SDL_RenderDebugText(r, 242, 36,
+                        viewer->ready ? "* Connected" : "* Reconnecting");
+  }
+
+  if (viewer->overlay == OVERLAY_MAIN) {
+    SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
+    SDL_RenderDebugTextFormat(r, 50, 56, "%.28s",
+                              viewer->state.app_id[0] ? viewer->state.app_id
+                                                      : "Session idle");
+    SDL_SetRenderDrawColor(r, 180, 188, 200, 255);
+    if (viewer->grant.lease) {
+      SDL_RenderDebugTextFormat(r, 50, 70, "Playing as Player %u",
+                                viewer->grant.seat);
+    } else if (viewer->seat) {
+      SDL_RenderDebugTextFormat(r, 50, 70, "Watching (Player %u)",
+                                viewer->seat);
+    } else {
+      SDL_RenderDebugText(r, 50, 70, "Spectating");
+    }
+
+    vt_overlay_item items[VT_OVERLAY_MENU_MAX];
+    size_t count = 0;
+    build_current_menu(viewer, items, &count);
+    for (size_t i = 0; i < count; i++) {
+      float y = 94.0f + (float)i * 20.0f;
+      if ((int)i == viewer->overlay_cursor) {
+        SDL_FRect hi = {46, y - 3, 292, 16};
+        SDL_SetRenderDrawColor(r, 67, 76, 94, 255);
+        SDL_RenderFillRect(r, &hi);
+        SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
+      } else {
+        SDL_SetRenderDrawColor(r, 216, 222, 233, 255);
+      }
+      SDL_RenderDebugText(r, 56, y, items[i].label);
+    }
+  } else if (viewer->overlay == OVERLAY_PARTICIPANTS) {
+    SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
+    SDL_RenderDebugText(r, 50, 56, "Participants");
+    if (!viewer->roster.count) {
+      SDL_SetRenderDrawColor(r, 180, 188, 200, 255);
+      SDL_RenderDebugText(r, 54, 84, "No participant list received yet.");
+    } else {
+      for (size_t i = 0; i < viewer->roster.count && i < 10; i++) {
+        const vt_net_participant *p = &viewer->roster.entries[i];
+        float y = 80.0f + (float)i * 18.0f;
+        char role[12];
+        if (p->seat) {
+          snprintf(role, sizeof(role), "P%u", (unsigned)p->seat);
+        } else if (p->observer) {
+          strcpy(role, "Obs");
+        } else {
+          strcpy(role, "Watch");
+        }
+        char name[20];
+        if (p->nickname[0]) {
+          snprintf(name, sizeof(name), "%.16s", p->nickname);
+        } else {
+          snprintf(name, sizeof(name), "Guest #%" PRIu32, p->member_id);
+        }
+        SDL_SetRenderDrawColor(r, p->online ? 216 : 130, p->online ? 222 : 135,
+                               p->online ? 233 : 145, 255);
+        SDL_RenderDebugTextFormat(r, 52, y, "%-5s %-16s %s", role, name,
+                                  !p->online ? "Offline"
+                                  : p->seat  ? "Playing"
+                                             : "Watching");
+      }
+    }
+    SDL_SetRenderDrawColor(r, 160, 170, 185, 255);
+    SDL_RenderDebugText(r, 50, 290, "Esc / B to return");
+  } else if (viewer->overlay == OVERLAY_AV) {
+    SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
+    SDL_RenderDebugText(r, 50, 56,
+                        viewer->in_launch ? "Settings" : "Audio & video");
+    char rows[8][48];
+    snprintf(rows[0], sizeof(rows[0]), "Volume          < %3d%% >",
+             viewer->prefs.volume);
+    snprintf(rows[1], sizeof(rows[1]), "Mute            %s",
+             viewer->mute ? "On" : "Off");
+    snprintf(rows[2], sizeof(rows[2]), "Fullscreen      %s",
+             viewer->prefs.fullscreen ? "On" : "Off");
+    snprintf(rows[3], sizeof(rows[3]), "Integer scale   %s",
+             viewer->prefs.integer_scale ? "On" : "Off");
+    snprintf(rows[4], sizeof(rows[4]), "PixelArt scale  %s",
+             viewer->pixel_art ? "On" : "Off");
+    snprintf(rows[5], sizeof(rows[5]), "Perf overlay    %s",
+             viewer->prefs.perf_hud ? "On" : "Off");
+    snprintf(rows[6], sizeof(rows[6]), "Nickname        %.16s%s",
+             viewer->prefs.nickname[0] ? viewer->prefs.nickname : "(none)",
+             viewer->editing_nick ? "_" : "");
+    snprintf(rows[7], sizeof(rows[7]), "%s",
+             viewer->in_launch ? "Controller settings..." : "Back");
+    for (int i = 0; i < 8; i++) {
+      float y = 84.0f + (float)i * 22.0f;
+      if (i == viewer->overlay_cursor) {
+        SDL_FRect hi = {46, y - 3, 292, 16};
+        SDL_SetRenderDrawColor(r, 67, 76, 94, 255);
+        SDL_RenderFillRect(r, &hi);
+        SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
+      } else {
+        SDL_SetRenderDrawColor(r, 216, 222, 233, 255);
+      }
+      SDL_RenderDebugText(r, 54, y, rows[i]);
+    }
+    SDL_SetRenderDrawColor(r, 160, 170, 185, 255);
+    SDL_RenderDebugText(r, 50, 290,
+                        viewer->editing_nick ? "Type name, Enter to save"
+                                             : "Left/Right/Enter  Esc: Back");
+  } else if (viewer->overlay == OVERLAY_CONTROLLER) {
+    SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
+    SDL_RenderDebugText(r, 50, 52, "Controller settings");
+    const char *pad_name =
+        viewer->pad ? SDL_GetGamepadName(viewer->pad) : "None (keyboard)";
+    SDL_SetRenderDrawColor(r, 163, 190, 140, 255);
+    SDL_RenderDebugTextFormat(r, 50, 66, "Pad: %.28s",
+                              pad_name ? pad_name : "Gamepad");
+    int total = VT_PAD_BUTTON_COUNT + 2;
+    int start = viewer->overlay_cursor > 7 ? viewer->overlay_cursor - 7 : 0;
+    for (int i = start; i < total && i < start + 10; i++) {
+      float y = 86.0f + (float)(i - start) * 18.0f;
+      if (i == viewer->overlay_cursor) {
+        SDL_FRect hi = {46, y - 3, 292, 15};
+        SDL_SetRenderDrawColor(r, 67, 76, 94, 255);
+        SDL_RenderFillRect(r, &hi);
+        SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
+      } else {
+        SDL_SetRenderDrawColor(r, 216, 222, 233, 255);
+      }
+      if (i < VT_PAD_BUTTON_COUNT) {
+        if (viewer->rebind_slot == i) {
+          SDL_SetRenderDrawColor(r, 235, 203, 139, 255);
+          SDL_RenderDebugTextFormat(r, 52, y, "%-11s Press key or button...",
+                                    vt_pad_button_label((size_t)i));
+        } else {
+          const char *kname =
+              SDL_GetScancodeName((SDL_Scancode)viewer->prefs.pad_keys[i]);
+          const char *bname =
+              viewer->prefs.pad_buttons[i] >= 0
+                  ? SDL_GetGamepadStringForButton(
+                        (SDL_GamepadButton)viewer->prefs.pad_buttons[i])
+                  : "-";
+          SDL_RenderDebugTextFormat(r, 52, y, "%-11s %-8.8s / %-10.10s",
+                                    vt_pad_button_label((size_t)i),
+                                    kname && *kname ? kname : "-",
+                                    bname && *bname ? bname : "-");
+        }
+      } else if (i == VT_PAD_BUTTON_COUNT) {
+        SDL_RenderDebugText(r, 52, y, "Reset default bindings");
+      } else {
+        SDL_RenderDebugText(r, 52, y, "Back");
+      }
+    }
+    SDL_SetRenderDrawColor(r, 160, 170, 185, 255);
+    SDL_RenderDebugText(r, 50, 290, "Enter/A: Rebind   Esc/B: Back");
+  } else if (viewer->overlay == OVERLAY_STATS) {
+    SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
+    SDL_RenderDebugText(r, 50, 56, "Connection statistics");
+    qlinq_path_info_t path = {0};
+    bool have_rtt = viewer->endpoint &&
+                    qlinq_endpoint_get_path(viewer->endpoint, 0, &path) &&
+                    path.smoothed_rtt_ms > 0;
+    SDL_SetRenderDrawColor(r, 216, 222, 233, 255);
+    SDL_RenderDebugTextFormat(r, 54, 84, "Codec         %s",
+                              active_codec_label(viewer));
+    SDL_RenderDebugTextFormat(r, 54, 102, "Frame rate    %.1f FPS",
+                              viewer->perf.fps);
+    SDL_RenderDebugTextFormat(r, 54, 120, "Bitrate       %.2f Mbps",
+                              viewer->perf.bitrate_mbps);
+    SDL_RenderDebugTextFormat(r, 54, 138, "Decode time   %.2f ms",
+                              viewer->perf.decode_ms);
+    if (viewer->have_latency) {
+      SDL_RenderDebugTextFormat(r, 54, 156, "Input->frame  %.1f ms",
+                                viewer->latency_ms);
+    } else {
+      SDL_RenderDebugText(r, 54, 156, "Input->frame  -");
+    }
+    if (have_rtt) {
+      SDL_RenderDebugTextFormat(r, 54, 174, "Path RTT      %u ms",
+                                path.smoothed_rtt_ms);
+    } else {
+      SDL_RenderDebugText(r, 54, 174, "Path RTT      -");
+    }
+    SDL_RenderDebugTextFormat(r, 54, 192,
+                              "Video rx/drop %" PRIu64 " / %" PRIu64,
+                              viewer->video_received, viewer->video_missing);
+    SDL_RenderDebugTextFormat(r, 54, 210, "Audio blocks  %" PRIu64 " (%s)",
+                              viewer->blocks,
+                              uses_opus(viewer) ? "Opus" : "PCM");
+    SDL_RenderDebugTextFormat(r, 54, 228, "Audio clears  %" PRIu64,
+                              viewer->audio_clears);
+    SDL_SetRenderDrawColor(r, 160, 170, 185, 255);
+    SDL_RenderDebugText(r, 50, 290, "Esc / B to return");
+  }
+
+  end_ui_layer(viewer);
+  return true;
+}
+
+static bool paint_hud_and_toasts(client *viewer, uint64_t now_ns) {
+  vt_toasts_prune(&viewer->toasts, now_ns);
+  bool show_perf = viewer->prefs.perf_hud && !viewer->in_launch &&
+                   viewer->overlay == OVERLAY_NONE && viewer->have_video;
+  if (!show_perf && !viewer->toasts.count) {
+    return true;
+  }
+  SDL_Renderer *r = viewer->renderer;
+  if (!begin_ui_layer(viewer)) {
+    return false;
+  }
+  if (show_perf) {
+    SDL_FRect pill = {8, 8, 256, 20};
+    SDL_SetRenderDrawColor(r, 24, 28, 36, 185);
+    SDL_RenderFillRect(r, &pill);
+    SDL_SetRenderDrawColor(r, 163, 190, 140, 255);
+    if (viewer->have_latency) {
+      SDL_RenderDebugTextFormat(r, 14, 14, "%s %.0fFPS %.2fM %.0fms d:%" PRIu64,
+                                active_codec_label(viewer), viewer->perf.fps,
+                                viewer->perf.bitrate_mbps, viewer->latency_ms,
+                                viewer->video_missing);
+    } else {
+      SDL_RenderDebugTextFormat(r, 14, 14, "%s %.0fFPS %.2fM drop:%" PRIu64,
+                                active_codec_label(viewer), viewer->perf.fps,
+                                viewer->perf.bitrate_mbps,
+                                viewer->video_missing);
+    }
+  }
+  for (size_t i = 0; i < viewer->toasts.count; i++) {
+    const vt_toast *t = &viewer->toasts.items[i];
+    uint8_t alpha = vt_toast_alpha(t, now_ns);
+    if (!alpha) {
+      continue;
+    }
+    float y = 8.0f + (float)i * 22.0f;
+    float w = (float)strlen(t->text) * 8.0f + 16.0f;
+    if (w > 340.0f) {
+      w = 340.0f;
+    }
+    float x = (UI_CANVAS_W / 2.0f) - w - 8.0f;
+    SDL_FRect bg = {x, y, w, 18};
+    uint8_t bg_a = (uint8_t)((alpha * 215) / 255);
+    SDL_SetRenderDrawColor(r, 34, 40, 52, bg_a);
+    SDL_RenderFillRect(r, &bg);
+    SDL_FRect accent = {x, y, 3, 18};
+    if (t->level == VT_TOAST_ERROR) {
+      SDL_SetRenderDrawColor(r, 191, 97, 106, alpha);
+    } else if (t->level == VT_TOAST_WARN) {
+      SDL_SetRenderDrawColor(r, 235, 203, 139, alpha);
+    } else {
+      SDL_SetRenderDrawColor(r, 136, 192, 208, alpha);
+    }
+    SDL_RenderFillRect(r, &accent);
+    SDL_SetRenderDrawColor(r, 236, 239, 244, alpha);
+    SDL_RenderDebugTextFormat(r, x + 8.0f, y + 5.0f, "%.40s", t->text);
+  }
+  end_ui_layer(viewer);
+  return true;
+}
+
 static bool present(client *viewer) {
+  uint64_t now_ns = vt_ipc_now();
   SDL_SetRenderDrawColor(viewer->renderer, 46, 52, 64, 255);
-  if (!SDL_RenderClear(viewer->renderer) ||
-      (viewer->show_catalog && !paint_catalog(viewer)) ||
-      (viewer->have_video &&
-       !SDL_RenderTexture(viewer->renderer, viewer->texture, NULL, NULL)) ||
+  if (!SDL_RenderClear(viewer->renderer)) {
+    return false;
+  }
+  if (viewer->in_launch) {
+    if (viewer->launch_settings) {
+      if (!paint_overlay(viewer)) {
+        return false;
+      }
+    } else if (!paint_launch(viewer)) {
+      return false;
+    }
+  } else {
+    if (viewer->show_catalog) {
+      if (!paint_catalog(viewer)) {
+        return false;
+      }
+    } else if (viewer->have_video && viewer->texture) {
+      if (!SDL_RenderTexture(viewer->renderer, viewer->texture, NULL, NULL)) {
+        return false;
+      }
+    } else if (!viewer->reconnecting) {
+      if (!paint_connecting(viewer)) {
+        return false;
+      }
+    }
+    if (viewer->reconnecting && viewer->overlay == OVERLAY_NONE) {
+      if (!paint_reconnecting(viewer)) {
+        return false;
+      }
+    }
+    if (viewer->overlay != OVERLAY_NONE) {
+      if (!paint_overlay(viewer)) {
+        return false;
+      }
+    }
+  }
+  if (!paint_hud_and_toasts(viewer, now_ns) ||
       !SDL_RenderPresent(viewer->renderer)) {
     return false;
   }
+
   if (viewer->new_frame) {
     trace_presentation(viewer, &viewer->presentation);
     viewer->frames++;
@@ -1279,7 +2680,7 @@ static bool present(client *viewer) {
     size_t slot = echo % INPUT_QUEUE;
     if (echo && viewer->samples[slot].sequence == echo) {
       double elapsed =
-          (vt_ipc_now() - viewer->samples[slot].queued_ns) / 1000000.0;
+          (double)(vt_ipc_now() - viewer->samples[slot].queued_ns) / 1000000.0;
       bool changed = viewer->samples[slot].changed;
       if (changed) {
         viewer->latency_ms = elapsed;
@@ -1297,52 +2698,35 @@ static bool present(client *viewer) {
     }
   }
   char title[192];
-  const char *app = viewer->show_catalog    ? "Session apps"
-                    : wants_app(viewer)     ? viewer->state.app_id
-                    : viewer->target_app[0] ? viewer->target_app
-                                            : "Waiting for app";
-  char mode[80] = "Spectator";
-  if (!viewer->ready) {
-    strcpy(mode, "Connecting");
-  } else if (!viewer->show_catalog && !wants_app(viewer)) {
-    strcpy(mode, "Waiting for app (F1: catalog)");
-  } else if (viewer->seat) {
-    snprintf(mode, sizeof(mode), "Seat %u%s", viewer->seat,
-             viewer->grant.lease                        ? ""
-             : seat_lease(&viewer->state, viewer->seat) ? " (occupied)"
-                                                        : " (available)");
-  } else if (viewer->state.manifest.endpoint_count) {
-    size_t used = strlen(mode);
-    bool listed = false;
-    for (size_t i = 0; i < viewer->state.manifest.endpoint_count; i++) {
-      uint32_t seat = viewer->state.manifest.endpoints[i].seat;
-      size_t j = 0;
-      while (j < i && viewer->state.manifest.endpoints[j].seat != seat) {
-        j++;
-      }
-      if (j == i && !(viewer->state.occupied_endpoints & (UINT32_C(1) << i)) &&
-          used < sizeof(mode)) {
-        int written = snprintf(mode + used, sizeof(mode) - used, "%s%u",
-                               listed ? ", " : " | Free seats ", seat);
-        if (written > 0) {
-          used += (size_t)written < sizeof(mode) - used
-                      ? (size_t)written
-                      : sizeof(mode) - used - 1;
-        }
-        listed = true;
-      }
-    }
-    if (!listed && used < sizeof(mode)) {
-      snprintf(mode + used, sizeof(mode) - used, " | No free seats");
-    }
-  }
-  const char *scaling = viewer->pixel_art ? " | PixelArt" : "";
-  if (viewer->have_latency) {
-    snprintf(title, sizeof(title),
-             "Vultitap | %s | %s%s | input to frame %.1f ms", app, mode,
-             scaling, viewer->latency_ms);
+  if (viewer->in_launch) {
+    strcpy(title, "Vultitap");
   } else {
-    snprintf(title, sizeof(title), "Vultitap | %s | %s%s", app, mode, scaling);
+    const char *app = viewer->show_catalog    ? "Session apps"
+                      : wants_app(viewer)     ? viewer->state.app_id
+                      : viewer->target_app[0] ? viewer->target_app
+                                              : "Connecting";
+    char mode[80] = "Spectator";
+    if (viewer->reconnecting) {
+      strcpy(mode, "Reconnecting");
+    } else if (!viewer->ready) {
+      strcpy(mode, "Connecting");
+    } else if (!viewer->show_catalog && !wants_app(viewer)) {
+      strcpy(mode, "Waiting for app (Esc: menu)");
+    } else if (viewer->seat) {
+      snprintf(mode, sizeof(mode), "Player %u%s", viewer->seat,
+               viewer->grant.lease                        ? ""
+               : seat_lease(&viewer->state, viewer->seat) ? " (occupied)"
+                                                          : " (available)");
+    }
+    const char *scaling = viewer->pixel_art ? " | PixelArt" : "";
+    if (viewer->have_latency) {
+      snprintf(title, sizeof(title),
+               "Vultitap | %s | %s%s | %.1f ms (Esc: menu)", app, mode, scaling,
+               viewer->latency_ms);
+    } else {
+      snprintf(title, sizeof(title), "Vultitap | %s | %s%s (Esc: menu)", app,
+               mode, scaling);
+    }
   }
   SDL_SetWindowTitle(viewer->window, title);
   viewer->dirty = false;
@@ -1351,8 +2735,10 @@ static bool present(client *viewer) {
 
 static bool run(client *viewer, uint64_t frame_limit) {
   uint64_t deadline = vt_ipc_now() + UINT64_C(10000000000);
-  viewer->connect_deadline = deadline;
-  viewer->frame_deadline = frame_limit ? deadline : 0;
+  if (!viewer->in_launch) {
+    viewer->connect_deadline = deadline;
+    viewer->frame_deadline = frame_limit ? deadline : 0;
+  }
   while (!stop_requested) {
     bool quit = false;
     if (!viewer->observe && !local_events(viewer, &quit)) {
@@ -1360,6 +2746,39 @@ static bool run(client *viewer, uint64_t frame_limit) {
     }
     if (quit) {
       return frame_limit == 0;
+    }
+    if (viewer->dialog_lock) {
+      char selected[512] = {0};
+      SDL_LockMutex(viewer->dialog_lock);
+      if (viewer->dialog_ready) {
+        strcpy(selected, viewer->dialog_path);
+        viewer->dialog_ready = false;
+      }
+      SDL_UnlockMutex(viewer->dialog_lock);
+      if (selected[0] && viewer->in_launch) {
+        try_open_invite_file(viewer, selected);
+      }
+    }
+    if (viewer->return_to_launch) {
+      viewer->return_to_launch = false;
+      disconnect_session(viewer);
+      viewer->in_launch = true;
+      viewer->launch_settings = false;
+      viewer->dirty = true;
+    }
+
+    uint64_t now = vt_ipc_now();
+    if (viewer->in_launch) {
+      if (viewer->toasts.count ||
+          now - viewer->last_ui_tick_ns >= UINT64_C(100000000)) {
+        viewer->last_ui_tick_ns = now;
+        viewer->dirty = true;
+      }
+      if (viewer->dirty && !present(viewer)) {
+        return false;
+      }
+      SDL_Delay(12);
+      continue;
     }
 
     if (!service_input(viewer)) {
@@ -1382,14 +2801,25 @@ static bool run(client *viewer, uint64_t frame_limit) {
         return false;
       }
     }
+    if (viewer->return_to_launch) {
+      continue;
+    }
     pump_predictive_queue(viewer);
     if (!present_decoded_video(viewer)) {
       return false;
     }
     pump_predictive_queue(viewer);
     if (!viewer->observe) {
-      bool relative = viewer->focused && viewer->grant.lease &&
-                      !viewer->release &&
+      vt_client_perf_tick(&viewer->perf, now);
+      if (viewer->toasts.count || viewer->reconnecting ||
+          viewer->overlay == OVERLAY_STATS ||
+          (!viewer->have_video &&
+           now - viewer->last_ui_tick_ns >= UINT64_C(100000000))) {
+        viewer->last_ui_tick_ns = now;
+        viewer->dirty = true;
+      }
+      bool relative = !gameplay_paused(viewer) && viewer->focused &&
+                      viewer->grant.lease && !viewer->release &&
                       input_endpoint(viewer, VT_DEVICE_POINTER);
       if (relative != SDL_GetWindowRelativeMouseMode(viewer->window)) {
         SDL_SetWindowRelativeMouseMode(viewer->window, relative);
@@ -1410,53 +2840,20 @@ static bool run(client *viewer, uint64_t frame_limit) {
     }
     if ((!viewer->ready && vt_ipc_now() >= viewer->connect_deadline) ||
         (frame_limit && vt_ipc_now() >= viewer->frame_deadline)) {
-      fputs("Timed out waiting for QLINQ playback.\n", stderr);
+      const char *msg =
+          viewer->reconnecting
+              ? "Could not reconnect to host. Check your connection."
+              : "Host unreachable. Check address, port, and firewall.";
+      fprintf(stderr, "%s\n", msg);
+      if (viewer->from_launch) {
+        snprintf(viewer->launch_error, sizeof(viewer->launch_error), "%s", msg);
+        viewer->return_to_launch = true;
+        continue;
+      }
       return false;
     }
   }
   return frame_limit == 0;
-}
-
-static bool connect_qlinq(client *viewer,
-                          const qlinq_endpoint_config_t *config) {
-  viewer->context = qlinq_context_create(NULL);
-  if (!viewer->context ||
-      !(viewer->endpoint = qlinq_connect(viewer->context, config))) {
-    return false;
-  }
-  viewer->requests = qlinq_publish(viewer->endpoint, &vt_net_request_stream);
-  if (viewer->observe) {
-    return viewer->requests &&
-           qlinq_subscribe(viewer->endpoint, &vt_net_state_stream) != NULL;
-  }
-  viewer->pad_stream = qlinq_publish(viewer->endpoint, &vt_net_pad_stream);
-  viewer->events_stream =
-      qlinq_publish(viewer->endpoint, &vt_net_events_stream);
-  return viewer->requests && viewer->pad_stream && viewer->events_stream &&
-         qlinq_subscribe(viewer->endpoint, &vt_net_state_stream);
-}
-
-static bool fill_random(uint8_t *bytes, size_t size) {
-  size_t filled = 0;
-  while (filled < size) {
-    ssize_t count = getrandom(bytes + filled, size - filled, 0);
-    if (count > 0) {
-      filled += (size_t)count;
-    } else if (count < 0 && errno != EINTR) {
-      return false;
-    }
-  }
-  return true;
-}
-
-static bool random_id(uint64_t *id) {
-  if (!fill_random((uint8_t *)id, sizeof(*id))) {
-    return false;
-  }
-  if (!*id) {
-    *id = 1;
-  }
-  return true;
 }
 
 static unsigned long number(const char *text) {
@@ -1466,13 +2863,28 @@ static unsigned long number(const char *text) {
                                                                      : 0;
 }
 
+static bool looks_like_vti_path(const char *arg) {
+  if (!arg || !*arg || arg[0] == '-') {
+    return false;
+  }
+  size_t len = strlen(arg);
+  if (len >= 4 && !strcmp(arg + len - 4, ".vti")) {
+    return true;
+  }
+  return access(arg, R_OK) == 0;
+}
+
 int main(int argc, char **argv) {
   vt_invite invite = {0};
   uint8_t authorization[VT_INVITE_AUTH_SIZE] = {0};
-  int options = 6;
+  int options = 1;
+  bool launch_screen = argc == 1;
   bool from_file = argc > 1 && !strcmp(argv[1], "--invite-file");
   bool from_token = argc > 1 && !strncmp(argv[1], "VT1-", 4);
-  bool invited = from_file || from_token;
+  bool from_bare_file = !launch_screen && !from_file && !from_token &&
+                        (argc == 2 || (argc > 2 && argv[2][0] == '-')) &&
+                        looks_like_vti_path(argv[1]);
+  bool invited = from_file || from_token || from_bare_file;
   const char *bind_address = getenv("VULTITAP_BIND_ADDRESS");
   qlinq_endpoint_config_t config = {
       .bind_addresses = {bind_address && *bind_address ? bind_address
@@ -1480,9 +2892,12 @@ int main(int argc, char **argv) {
       .bind_address_count = 1,
       .remote_address_count = 1,
   };
-  if (invited) {
+  if (launch_screen) {
+    options = argc;
+  } else if (invited) {
     bool parsed = from_file ? argc > 2 && vt_invite_read(argv[2], &invite)
-                            : vt_invite_decode(argv[1], &invite);
+                  : from_bare_file ? vt_invite_read(argv[1], &invite)
+                                   : vt_invite_decode(argv[1], &invite);
     if (!parsed) {
       fputs("Invalid VT1 invite.\n", stderr);
       return EXIT_FAILURE;
@@ -1513,6 +2928,7 @@ int main(int argc, char **argv) {
     if (!port || port > UINT16_MAX || !secret || !*secret) {
       goto usage;
     }
+    options = 6;
     config.remote_addresses[0] = argv[1];
     config.port = (uint16_t)port;
     config.security = (qlinq_security_config_t){
@@ -1531,15 +2947,17 @@ int main(int argc, char **argv) {
   uint64_t frame_limit = 0;
   uint32_t seat = invite.seat_hint;
   bool mute = false, observe = false, follow = false, pixel_art = false;
+  bool cli_mute = false, cli_pixel = false;
   unsigned long sample_hz = 0;
   const char *sample_file = NULL;
+  const char *cli_name = NULL;
   for (int i = options; i < argc; i++) {
     if (!strcmp(argv[i], "--observe")) {
       observe = true;
     } else if (!strcmp(argv[i], "--follow")) {
       follow = true;
     } else if (!strcmp(argv[i], "--pixel-art")) {
-      pixel_art = true;
+      pixel_art = cli_pixel = true;
     } else if (!strcmp(argv[i], "--sample-file") && i + 1 < argc) {
       sample_file = argv[++i];
     } else if (!strcmp(argv[i], "--sample-hz") && i + 1 < argc) {
@@ -1548,7 +2966,9 @@ int main(int argc, char **argv) {
         goto usage;
       }
     } else if (!strcmp(argv[i], "--mute")) {
-      mute = true;
+      mute = cli_mute = true;
+    } else if (!strcmp(argv[i], "--name") && i + 1 < argc) {
+      cli_name = argv[++i];
     } else if (!strcmp(argv[i], "--seat") && i + 1 < argc) {
       unsigned long choice = number(argv[++i]);
       seat = choice <= 2 ? (uint32_t)choice : 0;
@@ -1579,34 +2999,68 @@ int main(int argc, char **argv) {
     explicit_bzero(&invite, sizeof(invite));
     return EXIT_FAILURE;
   }
+  vt_client_prefs_defaults(&viewer->prefs);
+  if (!observe && !frame_limit) {
+    vt_client_prefs_load(&viewer->prefs, NULL);
+  }
+  if (cli_name) {
+    snprintf(viewer->prefs.nickname, sizeof(viewer->prefs.nickname), "%s",
+             cli_name);
+  }
+  if (!cli_mute && !frame_limit) {
+    mute = viewer->prefs.mute;
+  }
+  if (!cli_pixel && !frame_limit && SDL_VERSION_ATLEAST(3, 4, 0) &&
+      SDL_GetVersion() >= SDL_VERSIONNUM(3, 4, 0)) {
+    pixel_art = viewer->prefs.pixel_art;
+  }
   viewer->seat = seat;
   viewer->invited = invited;
+  viewer->can_play = true;
   viewer->observe = observe;
   viewer->mute = mute;
   viewer->follow = follow;
   viewer->pixel_art = pixel_art;
+  viewer->cli_mute_override = cli_mute;
+  viewer->cli_pixel_override = cli_pixel;
+  viewer->from_launch = launch_screen;
+  viewer->in_launch = launch_screen;
+  viewer->rebind_slot = -1;
+  viewer->dirty = true;
   viewer->sample_file = sample_file;
   viewer->sample_interval = UINT64_C(1000000000) / (sample_hz ? sample_hz : 2);
   viewer->show_catalog = invited && !invite.app_id[0] && !follow && !observe;
-  if (!follow && !observe) {
+  if (!follow && !observe && invited) {
     memcpy(viewer->target_app, invite.app_id, sizeof(viewer->target_app));
+  }
+  if (!launch_screen && config.remote_addresses[0]) {
+    snprintf(viewer->remote_host, sizeof(viewer->remote_host), "%s",
+             config.remote_addresses[0]);
+    viewer->remote_port = config.port;
   }
   if (observe) {
     setvbuf(stdout, NULL, _IOLBF, 0);
   }
   struct sigaction action = {.sa_handler = stop_client};
-  bool ok =
-      sigemptyset(&action.sa_mask) == 0 &&
-      sigaction(SIGINT, &action, NULL) == 0 &&
-      sigaction(SIGTERM, &action, NULL) == 0 && random_id(&viewer->id) &&
-      (observe ||
-       (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD |
-                 (mute ? 0 : SDL_INIT_AUDIO)) &&
-        SDL_CreateWindowAndRenderer("Vultitap", 768, 672, SDL_WINDOW_RESIZABLE,
-                                    &viewer->window, &viewer->renderer)));
-  if (ok) {
-    viewer->focused = !observe && (SDL_GetWindowFlags(viewer->window) &
-                                   SDL_WINDOW_INPUT_FOCUS) != 0;
+  bool ok = sigemptyset(&action.sa_mask) == 0 &&
+            sigaction(SIGINT, &action, NULL) == 0 &&
+            sigaction(SIGTERM, &action, NULL) == 0 && random_id(&viewer->id) &&
+            (observe ||
+             (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD |
+                       (mute ? 0 : SDL_INIT_AUDIO)) &&
+              SDL_CreateWindowAndRenderer("Vultitap", UI_CANVAS_W, UI_CANVAS_H,
+                                          SDL_WINDOW_RESIZABLE, &viewer->window,
+                                          &viewer->renderer)));
+  if (ok && !observe) {
+    viewer->dialog_lock = SDL_CreateMutex();
+    ok = viewer->dialog_lock != NULL;
+    viewer->focused =
+        (SDL_GetWindowFlags(viewer->window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+    if (viewer->prefs.fullscreen && !frame_limit) {
+      SDL_SetWindowFullscreen(viewer->window, true);
+    }
+  }
+  if (ok && !launch_screen) {
     ok = connect_qlinq(viewer, &config);
   }
   explicit_bzero(authorization, sizeof(authorization));
@@ -1629,39 +3083,19 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Vultitap client stopped%s%s\n", *detail ? ": " : "",
             detail);
   }
-  if (viewer->endpoint && viewer->ready &&
-      qlinq_endpoint_shutdown(viewer->endpoint, "client closed") ==
-          QLINQ_STATUS_OK) {
-    uint64_t deadline = vt_ipc_now() + 500000000;
-    while (!qlinq_endpoint_is_drained(viewer->endpoint) &&
-           vt_ipc_now() < deadline) {
-      if (qlinq_service(viewer->context, 5) < QLINQ_STATUS_OK) {
-        break;
-      }
-      qlinq_event_t event;
-      while (qlinq_next_event(viewer->context, &event)) {
-        qlinq_event_release(&event);
-      }
-    }
-  }
-  if (viewer->context) {
-    qlinq_context_destroy(viewer->context);
-  }
+  disconnect_session(viewer);
   vt_frame_worker_close(viewer->decoder);
-  clear_predictive_queue(viewer);
   vt_predictive_close(&viewer->predictive_decoder);
-  vt_opus_close(&viewer->opus_decoder);
   if (viewer->trace) {
     fclose(viewer->trace);
   }
   if (viewer->pad) {
     SDL_CloseGamepad(viewer->pad);
   }
-  if (viewer->audio) {
-    SDL_DestroyAudioStream(viewer->audio);
+  if (viewer->dialog_lock) {
+    SDL_DestroyMutex(viewer->dialog_lock);
   }
   if (!observe) {
-    SDL_DestroyTexture(viewer->texture);
     SDL_DestroyRenderer(viewer->renderer);
     SDL_DestroyWindow(viewer->window);
     SDL_Quit();
@@ -1673,13 +3107,15 @@ usage:
   explicit_bzero(authorization, sizeof(authorization));
   explicit_bzero(&invite, sizeof(invite));
   fprintf(stderr,
-          "usage: %s VT1-... | --invite-file <path> [--seat 1|2] [--mute] "
-          "[--follow] [--pixel-art] [--frames N]\n"
+          "usage: %s [VT1-... | <file.vti> | --invite-file <path>] [--name "
+          "<nick>] [--seat 1|2] [--mute] [--follow] [--pixel-art] [--frames "
+          "N]\n"
           "observer: use a watch invite with --observe [--sample-hz N] "
           "[--sample-file PATH]\n"
           "legacy: set VULTITAP_SESSION_SECRET and run %s <IPv4 host> <port> "
           "<cert> <key>"
-          " <trust> [--seat 1|2] [--mute] [--pixel-art] [--frames N]\n",
+          " <trust> [--name <nick>] [--seat 1|2] [--mute] [--pixel-art] "
+          "[--frames N]\n",
           argv[0], argv[0]);
   return EXIT_FAILURE;
 }

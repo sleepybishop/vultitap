@@ -1,0 +1,229 @@
+#include "client/ui_state.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+
+static const uint64_t toast_fade_ns = UINT64_C(700000000);
+static const uint64_t default_toast_ns = UINT64_C(3500000000);
+
+void vt_toasts_push(vt_toast_queue *queue, uint64_t now_ns,
+                    uint64_t duration_ns, vt_toast_level level,
+                    const char *text) {
+  if (!queue || !text || !*text) {
+    return;
+  }
+  uint64_t dur = duration_ns ? duration_ns : default_toast_ns;
+  vt_toasts_prune(queue, now_ns);
+  if (queue->count == VT_TOAST_CAPACITY) {
+    memmove(&queue->items[0], &queue->items[1],
+            (VT_TOAST_CAPACITY - 1) * sizeof(*queue->items));
+    queue->count--;
+  }
+  vt_toast *slot = &queue->items[queue->count++];
+  snprintf(slot->text, sizeof(slot->text), "%s", text);
+  slot->level = level;
+  slot->created_ns = now_ns;
+  slot->expires_ns = now_ns + dur;
+}
+
+void vt_toasts_prune(vt_toast_queue *queue, uint64_t now_ns) {
+  if (!queue) {
+    return;
+  }
+  size_t kept = 0;
+  for (size_t i = 0; i < queue->count; i++) {
+    if (now_ns < queue->items[i].expires_ns) {
+      if (kept != i) {
+        queue->items[kept] = queue->items[i];
+      }
+      kept++;
+    }
+  }
+  queue->count = kept;
+}
+
+uint8_t vt_toast_alpha(const vt_toast *toast, uint64_t now_ns) {
+  if (!toast || now_ns >= toast->expires_ns) {
+    return 0;
+  }
+  uint64_t rem = toast->expires_ns - now_ns;
+  if (rem >= toast_fade_ns) {
+    return 255;
+  }
+  return (uint8_t)((rem * 255) / toast_fade_ns);
+}
+
+static const vt_net_participant *find_member(const vt_net_roster *roster,
+                                             uint32_t member_id) {
+  for (size_t i = 0; i < roster->count; i++) {
+    if (roster->entries[i].member_id == member_id) {
+      return &roster->entries[i];
+    }
+  }
+  return NULL;
+}
+
+static void display_name(const vt_net_participant *p,
+                         char out[VT_INVITE_NICK_SIZE]) {
+  if (p->nickname[0]) {
+    snprintf(out, VT_INVITE_NICK_SIZE, "%s", p->nickname);
+  } else if (p->observer) {
+    snprintf(out, VT_INVITE_NICK_SIZE, "Observer #%" PRIu32, p->member_id);
+  } else {
+    snprintf(out, VT_INVITE_NICK_SIZE, "Guest #%" PRIu32, p->member_id);
+  }
+}
+
+void vt_roster_diff_notify(vt_toast_queue *toasts, const vt_net_roster *prev,
+                           const vt_net_roster *next, uint64_t now_ns) {
+  if (!toasts || !prev || !next) {
+    return;
+  }
+  char msg[VT_TOAST_TEXT_MAX];
+  char name[VT_INVITE_NICK_SIZE];
+  for (size_t i = 0; i < next->count; i++) {
+    const vt_net_participant *cur = &next->entries[i];
+    const vt_net_participant *old = find_member(prev, cur->member_id);
+    display_name(cur, name);
+    if ((!old || !old->online) && cur->online) {
+      snprintf(msg, sizeof(msg), "%s joined", name);
+      vt_toasts_push(toasts, now_ns, default_toast_ns, VT_TOAST_INFO, msg);
+    } else if (old && old->seat != cur->seat) {
+      if (cur->seat) {
+        snprintf(msg, sizeof(msg), "%s took Player %u", name,
+                 (unsigned)cur->seat);
+        vt_toasts_push(toasts, now_ns, default_toast_ns, VT_TOAST_INFO, msg);
+      } else if (old->seat) {
+        snprintf(msg, sizeof(msg), "Player %u is now available",
+                 (unsigned)old->seat);
+        vt_toasts_push(toasts, now_ns, default_toast_ns, VT_TOAST_INFO, msg);
+      }
+    }
+  }
+  for (size_t i = 0; i < prev->count; i++) {
+    const vt_net_participant *old = &prev->entries[i];
+    if (!old->online) {
+      continue;
+    }
+    const vt_net_participant *cur = find_member(next, old->member_id);
+    if (!cur || !cur->online) {
+      display_name(old, name);
+      snprintf(msg, sizeof(msg), "%s left", name);
+      vt_toasts_push(toasts, now_ns, default_toast_ns, VT_TOAST_INFO, msg);
+    }
+  }
+}
+
+void vt_friendly_disconnect_error(bool invited, bool was_ready,
+                                  const char *reason, const char *message,
+                                  char *out, size_t capacity) {
+  if (!out || !capacity) {
+    return;
+  }
+  if (reason && !strcmp(reason, "membership removed")) {
+    snprintf(out, capacity, "Removed from the session by the host.");
+  } else if (reason && !strcmp(reason, "membership reattached")) {
+    snprintf(out, capacity, "Session moved to another client window.");
+  } else if (invited && !was_ready) {
+    snprintf(
+        out, capacity,
+        "Invitation expired, revoked, or already used. Ask for a new one.");
+  } else if (!was_ready) {
+    snprintf(out, capacity,
+             "Could not reach host. Check address, port, and credentials.");
+  } else if (reason && *reason) {
+    snprintf(out, capacity, "Disconnected: %s", reason);
+  } else if (message && *message) {
+    snprintf(out, capacity, "Connection error: %s", message);
+  } else {
+    snprintf(out, capacity, "Disconnected from host.");
+  }
+}
+
+void vt_client_perf_tick(vt_client_perf *perf, uint64_t now_ns) {
+  if (!perf) {
+    return;
+  }
+  if (!perf->window_start_ns) {
+    perf->window_start_ns = now_ns;
+    return;
+  }
+  uint64_t elapsed = now_ns - perf->window_start_ns;
+  if (elapsed >= UINT64_C(1000000000)) {
+    double secs = (double)elapsed / 1000000000.0;
+    perf->fps = (double)perf->window_frames / secs;
+    perf->bitrate_mbps =
+        ((double)perf->window_bytes * 8.0) / (secs * 1000000.0);
+    perf->window_start_ns = now_ns;
+    perf->window_frames = 0;
+    perf->window_bytes = 0;
+  }
+}
+
+void vt_client_perf_note_video(vt_client_perf *perf, uint64_t now_ns,
+                               size_t payload_bytes, double decode_ms) {
+  if (!perf) {
+    return;
+  }
+  if (!perf->window_start_ns) {
+    perf->window_start_ns = now_ns;
+  }
+  perf->window_frames++;
+  perf->window_bytes += payload_bytes;
+  perf->decode_ms = perf->decode_ms > 0.0
+                        ? perf->decode_ms * 0.8 + decode_ms * 0.2
+                        : decode_ms;
+  vt_client_perf_tick(perf, now_ns);
+}
+
+void vt_client_perf_note_audio(vt_client_perf *perf, uint64_t now_ns,
+                               size_t payload_bytes) {
+  if (!perf) {
+    return;
+  }
+  if (!perf->window_start_ns) {
+    perf->window_start_ns = now_ns;
+  }
+  perf->window_bytes += payload_bytes;
+  vt_client_perf_tick(perf, now_ns);
+}
+
+size_t vt_overlay_build_menu(vt_overlay_item items[VT_OVERLAY_MENU_MAX],
+                             bool can_play, bool has_seat, bool has_seat_1,
+                             bool has_seat_2, bool seat_1_occupied,
+                             bool seat_2_occupied, bool has_catalog) {
+  size_t count = 0;
+  items[count++] = (vt_overlay_item){VT_OVERLAY_RESUME, "Resume"};
+  items[count++] = (vt_overlay_item){VT_OVERLAY_PARTICIPANTS, "Participants"};
+  if (can_play) {
+    if (has_seat) {
+      items[count++] =
+          (vt_overlay_item){VT_OVERLAY_RELEASE_SEAT, "Release controller"};
+    } else {
+      if (has_seat_1) {
+        items[count++] = (vt_overlay_item){
+            VT_OVERLAY_CLAIM_SEAT_1,
+            seat_1_occupied ? "Request Player 1 (occupied)" : "Take Player 1",
+        };
+      }
+      if (has_seat_2) {
+        items[count++] = (vt_overlay_item){
+            VT_OVERLAY_CLAIM_SEAT_2,
+            seat_2_occupied ? "Request Player 2 (occupied)" : "Take Player 2",
+        };
+      }
+    }
+  }
+  if (has_catalog) {
+    items[count++] = (vt_overlay_item){VT_OVERLAY_BROWSE_APPS, "Browse apps"};
+  }
+  if (can_play) {
+    items[count++] =
+        (vt_overlay_item){VT_OVERLAY_CONTROLLER, "Controller settings"};
+  }
+  items[count++] = (vt_overlay_item){VT_OVERLAY_AUDIO_VIDEO, "Audio & video"};
+  items[count++] = (vt_overlay_item){VT_OVERLAY_STATS, "Connection statistics"};
+  items[count++] = (vt_overlay_item){VT_OVERLAY_LEAVE, "Leave session"};
+  return count;
+}
