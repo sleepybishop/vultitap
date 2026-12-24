@@ -15,6 +15,8 @@
 typedef struct {
   uint64_t first_sample;
   uint64_t received_at;
+  uint64_t playout_expires_ns;
+  bool has_deadline;
   size_t length;
   uint8_t bytes[VT_IPC_HEADER + 8 + VT_OPUS_PACKET_MAX];
 } pending_audio;
@@ -1036,8 +1038,10 @@ static bool service_requests(vt_client_runtime *rt, uint64_t now) {
   if (now >= p->retry_at) {
     uint8_t bytes[VT_NET_REQUEST_SIZE];
     vt_net_encode_request(bytes, &p->pending);
-    qlinq_record_t record = {
-        .sequence = ++p->send_id, .data = bytes, .size = sizeof(bytes)};
+    qlinq_record_t record = {.sequence = ++p->send_id,
+                             .data = bytes,
+                             .size = sizeof(bytes),
+                             .priority = VT_NET_PRIO_HIGH};
     qlinq_send_result_t result = qlinq_stream_send(rt->requests, &record);
     if (result == QLINQ_SEND_INVALID || result == QLINQ_SEND_FAILED) {
       fputs("Could not send Vultitap seat request.\n", stderr);
@@ -1495,7 +1499,8 @@ static bool play_audio(vt_client_runtime *rt, const uint8_t *bytes,
 }
 
 static bool queue_protected_audio(vt_client_runtime *rt, const uint8_t *bytes,
-                                  size_t length) {
+                                  size_t length, bool has_deadline,
+                                  uint64_t playout_expires_ns) {
   vt_client_priv *p = rt->priv;
   if (length <= VT_IPC_HEADER + 8 ||
       length > sizeof(p->audio_reorder[0].bytes)) {
@@ -1531,6 +1536,8 @@ static bool queue_protected_audio(vt_client_runtime *rt, const uint8_t *bytes,
   pending_audio *packet = &p->audio_reorder[at];
   packet->first_sample = first;
   packet->received_at = vt_ipc_now();
+  packet->has_deadline = has_deadline;
+  packet->playout_expires_ns = playout_expires_ns;
   packet->length = length;
   memcpy(packet->bytes, bytes, length);
   p->audio_reorder_count = count + 1;
@@ -1546,7 +1553,8 @@ static bool pump_protected_audio(vt_client_runtime *rt) {
     pending_audio *packet = &p->audio_reorder[0];
     bool in_order =
         p->have_audio_sample && packet->first_sample == p->next_audio_sample;
-    if (!in_order && now - packet->received_at < hold_ns &&
+    bool expired = packet->has_deadline && now >= packet->playout_expires_ns;
+    if (!in_order && !expired && now - packet->received_at < hold_ns &&
         p->audio_reorder_count < VT_CLIENT_PROTECTED_AUDIO_QUEUE) {
       break;
     }
@@ -1625,15 +1633,36 @@ static bool receive_media(vt_client_runtime *rt, const qlinq_event_t *event) {
       };
       return true;
     }
+    if (event->record.has_playout_deadline &&
+        arrival > event->record.playout_expires_ns && rt->have_video) {
+      /* drop expired standalone video frame before wasting decode work */
+      rt->video_missing++;
+      return true;
+    }
     submit_video(rt, &rt->state, VT_VIDEO_RAW, p->video_epoch, sequence,
                  arrival, bytes, event->record.size);
     return true;
   }
   const uint8_t *bytes = event->record.data;
   if (rt->protected_audio && vt_get16(bytes + 6) == VT_NET_OPUS_KIND) {
-    return queue_protected_audio(rt, bytes, event->record.size);
+    return queue_protected_audio(rt, bytes, event->record.size,
+                                 event->record.has_playout_deadline,
+                                 event->record.playout_expires_ns);
   }
   return play_audio(rt, bytes, event->record.size);
+}
+
+static bool is_terminal_disconnect(const qlinq_disconnect_t *d) {
+  if (!d) {
+    return false;
+  }
+  if (d->application_error &&
+      (d->error_code == VT_NET_ERR_MEMBERSHIP_REMOVED ||
+       d->error_code == VT_NET_ERR_MEMBERSHIP_REATTACHED)) {
+    return true;
+  }
+  return d->reason && (!strcmp(d->reason, "membership removed") ||
+                       !strcmp(d->reason, "membership reattached"));
 }
 
 static bool receive(vt_client_runtime *rt, const qlinq_event_t *event) {
@@ -1652,10 +1681,7 @@ static bool receive(vt_client_runtime *rt, const qlinq_event_t *event) {
     }
     notify_dirty(rt);
   } else if (event->type == QLINQ_EVENT_PEER_DISCONNECTED && rt->invited &&
-             rt->joined &&
-             (!event->disconnect.reason ||
-              (strcmp(event->disconnect.reason, "membership removed") &&
-               strcmp(event->disconnect.reason, "membership reattached")))) {
+             rt->joined && !is_terminal_disconnect(&event->disconnect)) {
     if (rt->ready) {
       rt->ready = rt->have_state = false;
       rt->reconnecting = true;
@@ -1691,10 +1717,20 @@ static bool receive(vt_client_runtime *rt, const qlinq_event_t *event) {
   } else if (event->type == QLINQ_EVENT_PEER_REJECTED ||
              event->type == QLINQ_EVENT_PEER_DISCONNECTED ||
              event->type == QLINQ_EVENT_ERROR) {
+    qlinq_disconnect_t close_info = event->disconnect;
+    char close_reason[160] = {0};
+    const char *reason = close_info.reason;
+    if ((!reason || !*reason) && !close_info.application_error &&
+        rt->endpoint &&
+        qlinq_endpoint_get_client_close(rt->endpoint, &close_info, close_reason,
+                                        sizeof(close_reason))) {
+      reason = close_reason[0] ? close_reason : close_info.reason;
+    }
     char friendly[160], safe_msg[160] = {0};
     vt_friendly_disconnect_error(
-        rt->invited, rt->joined || event->disconnect.was_ready,
-        event->disconnect.reason, event->message, friendly, sizeof(friendly));
+        rt->invited, rt->joined || close_info.was_ready,
+        close_info.application_error, close_info.error_code, reason,
+        event->message, friendly, sizeof(friendly));
     for (size_t i = 0; friendly[i]; i++) {
       unsigned char c = (unsigned char)friendly[i];
       if (c < 32 || c > 126) {

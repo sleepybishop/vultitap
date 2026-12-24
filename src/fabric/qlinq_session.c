@@ -559,6 +559,7 @@ qlinq_send_result_t vt_net_send_input(qlinq_stream_t *stream,
       .group_id = grant->generation,
       .data = bytes,
       .size = sizeof(bytes),
+      .priority = VT_NET_PRIO_HIGH,
   };
   return qlinq_stream_send(stream, &record);
 }
@@ -576,6 +577,7 @@ qlinq_send_result_t vt_net_send_refresh(qlinq_stream_t *stream,
       .group_id = grant->generation,
       .data = bytes,
       .size = sizeof(bytes),
+      .priority = VT_NET_PRIO_HIGH,
   };
   return qlinq_stream_send(stream, &record);
 }
@@ -595,6 +597,7 @@ qlinq_send_result_t vt_net_send_desktop_state(
       .group_id = grant->generation,
       .data = bytes,
       .size = sizeof(bytes),
+      .priority = VT_NET_PRIO_HIGH,
   };
   return qlinq_stream_send(stream, &record);
 }
@@ -648,6 +651,7 @@ qlinq_send_result_t vt_net_send_hello(qlinq_stream_t *stream, uint64_t sequence,
       .sequence = sequence,
       .data = bytes,
       .size = 14 + name_len,
+      .priority = VT_NET_PRIO_HIGH,
   };
   return qlinq_stream_send(stream, &record);
 }
@@ -677,6 +681,7 @@ qlinq_send_result_t vt_net_send_report(qlinq_stream_t *stream,
       .sequence = sequence,
       .data = bytes,
       .size = sizeof(bytes),
+      .priority = VT_NET_PRIO_HIGH,
   };
   return qlinq_stream_send(stream, &record);
 }
@@ -820,8 +825,10 @@ qlinq_send_result_t vt_net_request_keyframe(qlinq_stream_t *stream,
   vt_put16(bytes, VERSION);
   vt_put16(bytes + 2, KEYFRAME_REQUEST);
   vt_put64(bytes + 4, generation);
-  qlinq_record_t record = {
-      .sequence = sequence, .data = bytes, .size = sizeof(bytes)};
+  qlinq_record_t record = {.sequence = sequence,
+                           .data = bytes,
+                           .size = sizeof(bytes),
+                           .priority = VT_NET_PRIO_HIGH};
   return qlinq_stream_send(stream, &record);
 }
 
@@ -971,9 +978,10 @@ static participant *find_peer(vt_net_host *host, uint32_t id) {
 }
 
 static void close_peer(vt_net_host *host, uint32_t peer_id,
-                       const char *reason) {
+                       vt_net_close_error code, const char *reason) {
   if (peer_id) {
-    qlinq_endpoint_disconnect_peer(host->listener, peer_id, reason);
+    qlinq_endpoint_disconnect_peer_with_error(host->listener, peer_id,
+                                              (uint64_t)code, reason);
     vt_session_disconnect(host->session, peer_id);
     participant *peer = find_peer(host, peer_id);
     if (peer) {
@@ -987,7 +995,8 @@ static void close_displaced_peers(vt_net_host *host) {
     for (size_t i = 0; i < VT_MEMBERSHIP_CAPACITY; i++) {
       vt_membership *member = &host->invites->members[i];
       if (member->displaced_peer) {
-        close_peer(host, member->displaced_peer, "membership reattached");
+        close_peer(host, member->displaced_peer,
+                   VT_NET_ERR_MEMBERSHIP_REATTACHED, "membership reattached");
         member->displaced_peer = 0;
       }
     }
@@ -1003,7 +1012,8 @@ bool vt_net_host_remove_member(vt_net_host *host, uint32_t member_id) {
   if (!vt_invites_remove(host->invites, member_id, &peer_id)) {
     return false;
   }
-  close_peer(host, peer_id, "membership removed");
+  close_peer(host, peer_id, VT_NET_ERR_MEMBERSHIP_REMOVED,
+             "membership removed");
   host->roster_pending = true;
   return true;
 }
@@ -1236,6 +1246,15 @@ void vt_net_host_get_info(const vt_net_host *host, vt_net_host_info *info) {
   }
   build_roster(host, &info->roster, &info->online_count);
   vt_net_host_get_delivery_stats(host, &info->delivery);
+}
+
+uint16_t vt_net_host_local_port(const vt_net_host *host) {
+  if (!host || !host->listener) {
+    return 0;
+  }
+  qlinq_path_info_t path = {0};
+  return qlinq_endpoint_get_path(host->listener, 0, &path) ? path.local_port
+                                                           : 0;
 }
 
 static int address_family_of(const char *address, struct in_addr *v4,
@@ -1896,6 +1915,7 @@ static int send_control(vt_net_host *host, const uint8_t *bytes, size_t length,
       .group_id = generation,
       .data = bytes,
       .size = length,
+      .priority = VT_NET_PRIO_HIGH,
   };
   switch (qlinq_stream_send_independent(host->state, &record)) {
   case QLINQ_SEND_SENT:
@@ -2033,6 +2053,7 @@ static qlinq_send_result_t send_pcm(qlinq_stream_t *stream,
       .data = bytes,
       .size = length,
       .keyframe = true,
+      .priority = VT_NET_PRIO_HIGH,
   };
   return qlinq_stream_send_independent(stream, &record);
 }
@@ -2421,6 +2442,7 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
         .group_id = generation,
         .data = frame->raw,
         .size = frame->raw_size,
+        .priority = VT_NET_PRIO_STANDARD,
     };
     host->raw_send = send_video(host->video, record, expires_ns);
   }
@@ -2434,6 +2456,7 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
         .group_id = generation,
         .data = bytes,
         .size = size,
+        .priority = VT_NET_PRIO_STANDARD,
     };
     host->compact_send = send_video(host->compact_video, record, expires_ns);
   }
@@ -2444,6 +2467,7 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
         .data = frame->predictive,
         .size = frame->predictive_size,
         .keyframe = frame->keyframe,
+        .priority = frame->keyframe ? VT_NET_PRIO_HIGH : VT_NET_PRIO_DELTA,
     };
     host->predictive_send = send_video(host->predictive, record, expires_ns);
   }
@@ -2514,6 +2538,7 @@ static bool publish_opus(void *context, uint64_t first_sample,
       .group_id = host->opus_generation,
       .data = bytes,
       .size = VT_IPC_HEADER + 8 + length,
+      .priority = VT_NET_PRIO_HIGH,
   };
   if (host->audio_fec) {
     record.deadline_mode = QLINQ_DEADLINE_FINITE;

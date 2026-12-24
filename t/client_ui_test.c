@@ -126,11 +126,22 @@ static void test_overlay_and_errors(void) {
   CHECK(saw_release);
 
   char err[160];
-  vt_friendly_disconnect_error(true, false, NULL, NULL, err, sizeof(err));
-  CHECK(strstr(err, "expired") != NULL);
-  vt_friendly_disconnect_error(true, true, "membership removed", NULL, err,
+  vt_friendly_disconnect_error(true, false, false, 0, NULL, NULL, err,
                                sizeof(err));
+  CHECK(strstr(err, "expired") != NULL);
+  vt_friendly_disconnect_error(true, true, false, 0, "membership removed", NULL,
+                               err, sizeof(err));
   CHECK(strstr(err, "Removed") != NULL);
+  vt_friendly_disconnect_error(true, true, true, VT_NET_ERR_MEMBERSHIP_REMOVED,
+                               NULL, NULL, err, sizeof(err));
+  CHECK(strstr(err, "Removed") != NULL);
+  vt_friendly_disconnect_error(true, true, true,
+                               VT_NET_ERR_MEMBERSHIP_REATTACHED, NULL, NULL,
+                               err, sizeof(err));
+  CHECK(strstr(err, "another client") != NULL);
+  vt_friendly_disconnect_error(true, true, true, VT_NET_ERR_HOST_SHUTDOWN, NULL,
+                               NULL, err, sizeof(err));
+  CHECK(strstr(err, "ended the session") != NULL);
 
   vt_client_perf perf = {0};
   uint64_t t = UINT64_C(1000000000);

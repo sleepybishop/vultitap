@@ -58,6 +58,9 @@ QLINQ_DIR ?= deps/qlinq
 QLINQ_LIB ?= $(QLINQ_DIR)/libqlinq.a
 QLINQ_LDLIBS ?= -lpthread -lrt -ldl -lm -lssl -lcrypto
 ZSTD_LDLIBS ?= -lzstd
+
+$(QLINQ_LIB):
+	$(MAKE) -C $(QLINQ_DIR) WITH_FLEXICAST=1 libqlinq.a
 CODEC_PACKAGES = libavcodec libavutil libswscale libswresample opus
 CODECS := $(shell pkg-config --exists $(CODEC_PACKAGES) && echo 1 || echo 0)
 ifeq ($(CODECS),1)

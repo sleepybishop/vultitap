@@ -39,6 +39,8 @@ typedef struct {
   uint64_t latency_samples;
   bool saw_app_switch;
   bool disconnected;
+  bool reconnecting;
+  char disconnect_friendly[160];
 } test_client;
 
 static bool cb_video(void *opaque, const vt_video *frame,
@@ -85,13 +87,19 @@ static void cb_latency(void *opaque, uint64_t seq, uint64_t frame_index,
   }
 }
 
+static void cb_reconnecting(void *opaque) {
+  test_client *c = opaque;
+  c->reconnecting = true;
+}
+
 static bool cb_disconnected(void *opaque, const char *friendly,
                             const char *detail) {
+  (void)detail;
   test_client *c = opaque;
-  fprintf(stderr, "test client disconnected: %s (%s)\n", friendly,
-          detail ? detail : "");
+  snprintf(c->disconnect_friendly, sizeof(c->disconnect_friendly), "%s",
+           friendly ? friendly : "");
   c->disconnected = true;
-  return false;
+  return true;
 }
 
 static void pump_host(qlinq_context_t *ctx, vt_net_host *host,
@@ -133,6 +141,7 @@ static bool init_client(test_client *tc, const char *nick, bool observe,
               .on_video_frame = cb_video,
               .on_audio_block = cb_audio,
               .on_input_latency = cb_latency,
+              .on_reconnecting = cb_reconnecting,
               .on_disconnected = cb_disconnected,
           },
   };
@@ -178,6 +187,7 @@ static void test_runtime_and_reports(const char *cert, const char *key) {
   };
   vt_net_host *host = vt_net_host_open_invites(hctx, &hcfg, session, &invites);
   assert(host);
+  assert(vt_net_host_local_port(host) == port);
 
   uint64_t now = vt_ipc_now();
   char tok1[VT_INVITE_TEXT_SIZE], tok2[VT_INVITE_TEXT_SIZE],
@@ -388,6 +398,20 @@ static void test_runtime_and_reports(const char *cert, const char *key) {
   vt_net_host_get_info(host, &info);
   assert(info.adapt_level == 0 && info.adapt_recoveries >= 1 &&
          info.video_fps_cap == 0);
+
+  /* host member removal sends typed close error and suppresses reconnect */
+  uint32_t obs_member = obs.rt->member_id;
+  assert(obs_member != 0);
+  qlinq_path_info_t obs_path = {0};
+  assert(qlinq_endpoint_get_path(obs.rt->endpoint, 0, &obs_path) &&
+         obs_path.local_port > 0);
+  assert(vt_net_host_remove_member(host, obs_member));
+  deadline = vt_ipc_now() + UINT64_C(3000000000);
+  while (vt_ipc_now() < deadline && !obs.disconnected) {
+    pump_all(hctx, host, session, all, 3);
+  }
+  assert(obs.disconnected && !obs.reconnecting);
+  assert(strstr(obs.disconnect_friendly, "Removed from the session") != NULL);
 
   vt_client_destroy(p1.rt);
   vt_client_destroy(p2.rt);

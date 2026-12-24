@@ -38,6 +38,19 @@ typedef enum {
   VT_NET_DELIVERY_FALLBACK = 2
 } vt_net_delivery_mode;
 
+typedef enum {
+  VT_NET_ERR_NONE = 0,
+  VT_NET_ERR_MEMBERSHIP_REMOVED = 0x56540001,
+  VT_NET_ERR_MEMBERSHIP_REATTACHED = 0x56540002,
+  VT_NET_ERR_HOST_SHUTDOWN = 0x56540003
+} vt_net_close_error;
+
+typedef enum {
+  VT_NET_PRIO_DELTA = 0,
+  VT_NET_PRIO_STANDARD = 1,
+  VT_NET_PRIO_HIGH = 2
+} vt_net_priority;
+
 typedef struct {
   uint64_t participant;
   uint16_t fps_tenths;
@@ -164,6 +177,7 @@ bool vt_net_host_release_member_seat(vt_net_host *, uint32_t member_id);
 bool vt_net_host_set_nickname(vt_net_host *, uint32_t member_id,
                               const char *nickname);
 void vt_net_host_get_info(const vt_net_host *, vt_net_host_info *);
+uint16_t vt_net_host_local_port(const vt_net_host *);
 bool vt_net_host_get_delivery_stats(const vt_net_host *,
                                     vt_net_delivery_stats *);
 bool vt_net_delivery_stats_snapshot(qlinq_endpoint_t *,
