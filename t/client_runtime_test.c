@@ -245,6 +245,16 @@ static void test_runtime_and_reports(const char *cert, const char *key) {
   assert(p1.rt->reports_sent >= 1 && p2.rt->reports_sent >= 1 &&
          obs.rt->reports_sent >= 1);
 
+  /* verify zero-copy record_callback receive path across all clients */
+  for (size_t i = 0; i < 3; i++) {
+    qlinq_endpoint_stats_t estats = {0};
+    assert(qlinq_endpoint_get_stats(all[i]->rt->endpoint, &estats));
+    assert(estats.record_callbacks_accepted > 0);
+    assert(estats.record_callbacks_rejected == 0);
+    assert(estats.record_events_queued == 0);
+    assert(estats.record_payload_bytes_copied == 0);
+  }
+
   vt_net_host_info info;
   vt_net_host_get_info(host, &info);
   assert(info.online_count == 3 && info.roster.count == 3);
