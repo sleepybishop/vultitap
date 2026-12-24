@@ -192,6 +192,9 @@ bool vt_invite_read(const char *path, vt_invite *invite) {
 
 bool vt_invites_init(vt_invites *invites, const char *address, uint16_t port,
                      const char *tls_name, const char *trust_file) {
+  if (!invites || !address || !tls_name || !trust_file) {
+    return false;
+  }
   *invites = (vt_invites){0};
   vt_invite *profile = &invites->profile;
   if (strlen(address) >= sizeof(profile->address) ||
@@ -218,7 +221,11 @@ bool vt_invites_init(vt_invites *invites, const char *address, uint16_t port,
   X509_free(cert);
   BIO_free(pem);
   BIO_free(file);
-  return valid_profile(profile);
+  if (!valid_profile(profile)) {
+    OPENSSL_cleanse(invites, sizeof(*invites));
+    return false;
+  }
+  return true;
 }
 
 static bool copy_nickname(char dest[VT_INVITE_NICK_SIZE], const char *src) {
@@ -294,11 +301,30 @@ bool vt_invites_create(vt_invites *invites, const char *app_id, bool player,
       invites->next_invite == UINT32_MAX) {
     return false;
   }
+  bool has_member_slot = false;
+  for (size_t i = 0; i < VT_MEMBERSHIP_CAPACITY; i++) {
+    if (!invites->members[i].id) {
+      has_member_slot = true;
+      break;
+    }
+  }
+  if (!has_member_slot) {
+    return false;
+  }
+  /* cleanse expired secrets opportunistically */
+  vt_invite_entry *target = NULL;
   for (size_t i = 0; i < VT_INVITE_CAPACITY; i++) {
     vt_invite_entry *entry = &invites->entries[i];
-    if (entry->expires_ns > now_ns) {
-      continue;
+    if (entry->expires_ns <= now_ns) {
+      if (entry->id) {
+        OPENSSL_cleanse(entry, sizeof(*entry));
+      }
+      if (!target) {
+        target = entry;
+      }
     }
+  }
+  if (target) {
     vt_invite invite = invites->profile;
     strcpy(invite.app_id, app_id);
     invite.seat_hint = seat_hint;
@@ -308,16 +334,16 @@ bool vt_invites_create(vt_invites *invites, const char *app_id, bool player,
       return false;
     }
     encode(&invite, text);
-    OPENSSL_cleanse(entry, sizeof(*entry));
-    entry->id = ++invites->next_invite;
-    entry->expires_ns = now_ns + ttl;
-    entry->player = player;
-    entry->seat_hint = seat_hint;
-    strcpy(entry->app_id, app_id);
-    strcpy(entry->nickname, clean_nick);
-    memcpy(entry->credential, invite.credential, VT_INVITE_KEY_SIZE);
+    OPENSSL_cleanse(target, sizeof(*target));
+    target->id = ++invites->next_invite;
+    target->expires_ns = now_ns + ttl;
+    target->player = player;
+    target->seat_hint = seat_hint;
+    strcpy(target->app_id, app_id);
+    strcpy(target->nickname, clean_nick);
+    memcpy(target->credential, invite.credential, VT_INVITE_KEY_SIZE);
     if (invite_id) {
-      *invite_id = entry->id;
+      *invite_id = target->id;
     }
     OPENSSL_cleanse(&invite, sizeof(invite));
     return true;

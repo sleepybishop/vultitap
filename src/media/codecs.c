@@ -34,6 +34,9 @@ static const AVCodec *video_decoder(vt_video_codec mode) {
   if (mode == VT_VIDEO_ZMBV) {
     return avcodec_find_decoder(AV_CODEC_ID_ZMBV);
   }
+  if (mode != VT_VIDEO_H264 && mode != VT_VIDEO_H264_444) {
+    return NULL;
+  }
   const AVCodec *native = avcodec_find_decoder_by_name("h264");
   return native || mode == VT_VIDEO_H264_444
              ? native
@@ -46,6 +49,9 @@ static const AVCodec *video_encoder(vt_video_codec mode) {
   }
   if (mode == VT_VIDEO_H264_444) {
     return avcodec_find_encoder_by_name("libx264");
+  }
+  if (mode != VT_VIDEO_H264) {
+    return NULL;
   }
   const AVCodec *openh264 = avcodec_find_encoder_by_name("libopenh264");
   return openh264 ? openh264 : avcodec_find_encoder_by_name("libx264");
@@ -165,6 +171,8 @@ size_t vt_predictive_encode(vt_predictive **slot, vt_video_codec mode,
   if (!slot || !frame || !frame->pixels || !bytes || !key || !fps ||
       fps > (unsigned)INT_MAX - 3 ||
       !vt_predictive_dimensions_supported(mode, frame->width, frame->height) ||
+      frame->pitch_bytes < 2 * (size_t)frame->width ||
+      (frame->pitch_bytes & 1u) != 0 || frame->pitch_bytes > (size_t)INT_MAX ||
       (mode != VT_VIDEO_ZMBV && (!bitrate_kbps || bitrate_kbps > 50000))) {
     return 0;
   }
@@ -224,7 +232,8 @@ size_t vt_predictive_encode(vt_predictive **slot, vt_video_codec mode,
 bool vt_predictive_decode(vt_predictive **slot, vt_video_codec mode,
                           uint32_t width, uint32_t height, const uint8_t *bytes,
                           size_t size, uint16_t *pixels) {
-  if (!slot || !bytes || !pixels || !size || size > INT_MAX) {
+  if (!slot || !bytes || !pixels || !size || size > INT_MAX ||
+      !vt_predictive_dimensions_supported(mode, width, height)) {
     return false;
   }
   if (*slot &&
@@ -247,33 +256,40 @@ bool vt_predictive_decode(vt_predictive **slot, vt_video_codec mode,
   if (result < 0 || avcodec_receive_frame(codec->context, picture) < 0 ||
       picture->width != (int)width || picture->height != (int)height ||
       (picture->flags & AV_FRAME_FLAG_CORRUPT)) {
+    avcodec_flush_buffers(codec->context);
     return false;
   }
+  bool decoded = false;
   if (mode == VT_VIDEO_ZMBV) {
-    if (picture->format != AV_PIX_FMT_BGR0) {
-      return false;
-    }
-    for (uint32_t y = 0; y < height; y++) {
-      const uint8_t *row =
-          picture->data[0] + (ptrdiff_t)y * picture->linesize[0];
-      for (uint32_t x = 0; x < width; x++, row += 4) {
-        pixels[y * width + x] = (uint16_t)(((unsigned)(row[2] >> 3) << 11) |
-                                           ((unsigned)(row[1] >> 2) << 5) |
-                                           (unsigned)(row[0] >> 3));
+    if (picture->format == AV_PIX_FMT_BGR0) {
+      for (uint32_t y = 0; y < height; y++) {
+        const uint8_t *row =
+            picture->data[0] + (ptrdiff_t)y * picture->linesize[0];
+        for (uint32_t x = 0; x < width; x++, row += 4) {
+          pixels[y * width + x] = (uint16_t)(((unsigned)(row[2] >> 3) << 11) |
+                                             ((unsigned)(row[1] >> 2) << 5) |
+                                             (unsigned)(row[0] >> 3));
+        }
       }
+      decoded = true;
     }
-    return true;
+  } else {
+    codec->scale = sws_getCachedContext(
+        codec->scale, picture->width, picture->height, picture->format,
+        picture->width, picture->height, AV_PIX_FMT_RGB565,
+        SWS_BILINEAR | SWS_ACCURATE_RND, NULL, NULL, NULL);
+    uint8_t *target[4] = {(uint8_t *)pixels};
+    int stride[4] = {(int)(width * 2)};
+    decoded = codec->scale &&
+              sws_scale(codec->scale, (const uint8_t *const *)picture->data,
+                        picture->linesize, 0, (int)height, target,
+                        stride) == (int)height;
   }
-  codec->scale = sws_getCachedContext(
-      codec->scale, picture->width, picture->height, picture->format,
-      picture->width, picture->height, AV_PIX_FMT_RGB565,
-      SWS_BILINEAR | SWS_ACCURATE_RND, NULL, NULL, NULL);
-  uint8_t *target[4] = {(uint8_t *)pixels};
-  int stride[4] = {(int)(width * 2)};
-  return codec->scale &&
-         sws_scale(codec->scale, (const uint8_t *const *)picture->data,
-                   picture->linesize, 0, (int)height, target,
-                   stride) == (int)height;
+  /* drain any trailing frames from multi-frame access units */
+  while (avcodec_receive_frame(codec->context, picture) == 0) {
+    av_frame_unref(picture);
+  }
+  return decoded;
 }
 
 struct vt_opus {
@@ -334,8 +350,12 @@ static vt_opus *open_opus_encoder(unsigned rate, uint64_t first_sample) {
 
 bool vt_opus_encode(vt_opus **slot, unsigned rate, const vt_audio *audio,
                     vt_opus_packet send, void *context) {
-  if (*slot &&
-      ((*slot)->rate != rate || (*slot)->next_input != audio->first_sample)) {
+  if (!slot || !audio || !audio->samples || !send ||
+      audio->frame_count > (size_t)INT_MAX) {
+    return false;
+  }
+  if (*slot && (!(*slot)->encoder || (*slot)->rate != rate ||
+                (*slot)->next_input != audio->first_sample)) {
     vt_opus_close(slot);
   }
   if (!*slot) {
@@ -356,6 +376,7 @@ bool vt_opus_encode(vt_opus **slot, unsigned rate, const vt_audio *audio,
     int count =
         swr_convert(codec->resample, target, capacity, source, input_count);
     if (count < 0) {
+      codec->pending = 0;
       return false;
     }
     input_count = 0;
@@ -366,10 +387,10 @@ bool vt_opus_encode(vt_opus **slot, unsigned rate, const vt_audio *audio,
     uint8_t bytes[VT_OPUS_PACKET_MAX];
     int size = opus_encode(codec->encoder, codec->samples, VT_OPUS_SAMPLES,
                            bytes, sizeof(bytes));
+    codec->pending = 0;
     if (size <= 0 || !send(context, codec->next_output, bytes, (size_t)size)) {
       return false;
     }
-    codec->pending = 0;
     codec->next_output += VT_OPUS_SAMPLES;
   }
 }
@@ -378,6 +399,9 @@ bool vt_opus_decode(vt_opus **slot, const uint8_t *bytes, size_t length,
                     int16_t *pcm) {
   if (!slot || !pcm || length > VT_OPUS_PACKET_MAX || (!bytes && length != 0)) {
     return false;
+  }
+  if (*slot && !(*slot)->decoder) {
+    vt_opus_close(slot);
   }
   if (!*slot) {
     vt_opus *codec = calloc(1, sizeof(*codec));

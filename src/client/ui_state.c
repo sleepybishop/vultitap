@@ -24,7 +24,7 @@ void vt_toasts_push(vt_toast_queue *queue, uint64_t now_ns,
   snprintf(slot->text, sizeof(slot->text), "%s", text);
   slot->level = level;
   slot->created_ns = now_ns;
-  slot->expires_ns = now_ns + dur;
+  slot->expires_ns = now_ns > UINT64_MAX - dur ? UINT64_MAX : now_ns + dur;
 }
 
 void vt_toasts_prune(vt_toast_queue *queue, uint64_t now_ns) {
@@ -145,7 +145,7 @@ void vt_client_perf_tick(vt_client_perf *perf, uint64_t now_ns) {
   if (!perf) {
     return;
   }
-  if (!perf->window_start_ns) {
+  if (!perf->window_start_ns || now_ns < perf->window_start_ns) {
     perf->window_start_ns = now_ns;
     return;
   }
@@ -230,13 +230,16 @@ uint32_t vt_find_open_seat(const vt_net_state *state) {
     return 0;
   }
   const vt_manifest *manifest = &state->manifest;
-  for (size_t i = 0; i < manifest->endpoint_count; i++) {
+  size_t count = manifest->endpoint_count <= VT_MAX_ENDPOINTS
+                     ? manifest->endpoint_count
+                     : VT_MAX_ENDPOINTS;
+  for (size_t i = 0; i < count; i++) {
     uint32_t seat = manifest->endpoints[i].seat;
     if (!seat) {
       continue;
     }
     bool occupied = false;
-    for (size_t j = 0; j < manifest->endpoint_count; j++) {
+    for (size_t j = 0; j < count; j++) {
       if (manifest->endpoints[j].seat == seat && state->leases[j]) {
         occupied = true;
         break;

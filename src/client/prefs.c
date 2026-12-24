@@ -68,7 +68,7 @@ bool vt_client_prefs_default_path(char *buffer, size_t capacity) {
   }
   const char *xdg = getenv("XDG_CONFIG_HOME");
   int written;
-  if (xdg && *xdg) {
+  if (xdg && xdg[0] == '/') {
     written = snprintf(buffer, capacity, "%s/vultitap/client.conf", xdg);
   } else {
     const char *home = getenv("HOME");
@@ -103,20 +103,15 @@ static void clean_nickname(char dest[VT_INVITE_NICK_SIZE], const char *src) {
   while (*src == ' ' || *src == '\t') {
     src++;
   }
-  size_t len = strlen(src);
-  while (len && (src[len - 1] == ' ' || src[len - 1] == '\t' ||
-                 src[len - 1] == '\r' || src[len - 1] == '\n')) {
-    len--;
-  }
-  if (len >= VT_INVITE_NICK_SIZE) {
-    len = VT_INVITE_NICK_SIZE - 1;
-  }
   size_t out = 0;
-  for (size_t i = 0; i < len; i++) {
-    unsigned char c = (unsigned char)src[i];
-    if (c >= 32 && c != 127) {
-      dest[out++] = (char)c;
+  for (const unsigned char *p = (const unsigned char *)src;
+       *p && out < VT_INVITE_NICK_SIZE - 1; p++) {
+    if (*p >= 32 && *p <= 126) {
+      dest[out++] = (char)*p;
     }
+  }
+  while (out && dest[out - 1] == ' ') {
+    out--;
   }
   dest[out] = '\0';
 }
@@ -138,6 +133,13 @@ bool vt_client_prefs_load(vt_client_prefs *prefs, const char *path_override) {
   char line[256];
   while (fgets(line, sizeof(line), file)) {
     size_t len = strlen(line);
+    if (len == sizeof(line) - 1 && line[len - 1] != '\n') {
+      /* discard overlong line instead of parsing its tail as a new directive */
+      int ch;
+      while ((ch = fgetc(file)) != EOF && ch != '\n') {
+      }
+      continue;
+    }
     while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
       line[--len] = '\0';
     }

@@ -136,7 +136,9 @@ bool vt_net_host_get_delivery_stats(const vt_net_host *,
 bool vt_net_delivery_stats_snapshot(qlinq_endpoint_t *,
                                     vt_net_delivery_stats *);
 bool vt_net_valid_ip_address(const char *address);
+bool vt_net_valid_interface_address(const char *address);
 bool vt_net_valid_multicast_address(const char *address);
+bool vt_net_same_address_family(const char *a, const char *b);
 void vt_net_host_close(vt_net_host *);
 void vt_net_host_event(vt_net_host *, const qlinq_event_t *);
 /* apply due seat deadlines and return the next monotonic wake time */

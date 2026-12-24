@@ -115,6 +115,10 @@ typedef struct {
   bool pending;
   bool welcome_pending;
   bool observer;
+  bool client_nick_set;
+  uint64_t last_hello_ns;
+  uint64_t last_dup_request_ns;
+  uint64_t last_key_request_ns;
   char nickname[VT_INVITE_NICK_SIZE];
   vt_net_decision decision;
 } participant;
@@ -308,6 +312,8 @@ static vt_net_host *open_host(qlinq_context_t *context,
   qlinq_endpoint_config_t transport = *config;
   if (host->loss_tolerant) {
     transport.congestion_control = QLINQ_CC_BBR;
+    transport.pacing = QLINQ_PACING_DEFAULT;
+    transport.experimental_cuback = false;
   }
   if (transport.group_delivery.enabled) {
     host->multicast_enabled = true;
@@ -390,6 +396,13 @@ void vt_net_host_close(vt_net_host *host) {
         vt_session_disconnect(host->session, host->peers[i].peer_id);
         if (host->invites) {
           vt_invites_detach(host->invites, host->peers[i].peer_id);
+        }
+      }
+      if (host->invites) {
+        for (size_t i = 0; i < VT_MEMBERSHIP_CAPACITY; i++) {
+          if (host->invites->members[i].peer_id) {
+            vt_invites_detach(host->invites, host->invites->members[i].peer_id);
+          }
         }
       }
       qlinq_endpoint_close(host->listener);
@@ -889,6 +902,7 @@ bool vt_net_host_release_member_seat(vt_net_host *host, uint32_t member_id) {
   if (!host || !member_id) {
     return false;
   }
+  close_displaced_peers(host);
   uint32_t peer_id = 0;
   if (host->invites) {
     for (size_t i = 0; i < VT_MEMBERSHIP_CAPACITY; i++) {
@@ -935,6 +949,7 @@ bool vt_net_host_set_nickname(vt_net_host *host, uint32_t member_id,
         participant *peer = find_peer(host, member->peer_id);
         if (peer) {
           strcpy(peer->nickname, member->nickname);
+          peer->client_nick_set = false;
         }
         break;
       }
@@ -1003,13 +1018,15 @@ static void build_roster(const vt_net_host *host, vt_net_roster *roster,
       }
     }
   } else {
-    for (size_t i = 0;
-         i < QLINQ_MAX_CONNECTIONS && roster->count < VT_NET_ROSTER_MAX; i++) {
+    for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
       const participant *peer = &host->peers[i];
       if (!peer->peer_id) {
         continue;
       }
       online++;
+      if (roster->count >= VT_NET_ROSTER_MAX) {
+        continue;
+      }
       vt_net_participant *entry = &roster->entries[roster->count++];
       entry->member_id = peer->peer_id;
       entry->peer_id = peer->peer_id;
@@ -1061,30 +1078,77 @@ void vt_net_host_get_info(const vt_net_host *host, vt_net_host_info *info) {
   vt_net_host_get_delivery_stats(host, &info->delivery);
 }
 
-bool vt_net_valid_ip_address(const char *address) {
+static int address_family_of(const char *address, struct in_addr *v4,
+                             struct in6_addr *v6) {
   if (!address || !*address) {
-    return false;
+    return 0;
   }
+  if (inet_pton(AF_INET, address, v4) == 1) {
+    return AF_INET;
+  }
+  if (inet_pton(AF_INET6, address, v6) == 1) {
+    return AF_INET6;
+  }
+  return 0;
+}
+
+bool vt_net_valid_ip_address(const char *address) {
   struct in_addr v4;
   struct in6_addr v6;
-  return inet_pton(AF_INET, address, &v4) == 1 ||
-         inet_pton(AF_INET6, address, &v6) == 1;
+  return address_family_of(address, &v4, &v6) != 0;
+}
+
+bool vt_net_valid_interface_address(const char *address) {
+  struct in_addr v4;
+  struct in6_addr v6;
+  int family = address_family_of(address, &v4, &v6);
+  if (family == AF_INET) {
+    uint32_t h = ntohl(v4.s_addr);
+    return h != 0 && (h & 0xF0000000U) != 0xE0000000U;
+  }
+  if (family == AF_INET6) {
+    if (IN6_IS_ADDR_UNSPECIFIED(&v6) || IN6_IS_ADDR_MULTICAST(&v6) ||
+        IN6_IS_ADDR_V4MAPPED(&v6)) {
+      return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 bool vt_net_valid_multicast_address(const char *address) {
-  if (!address || !*address) {
-    return false;
-  }
   struct in_addr v4;
-  if (inet_pton(AF_INET, address, &v4) == 1) {
-    uint32_t host_order = ntohl(v4.s_addr);
-    return (host_order & 0xF0000000U) == 0xE0000000U;
-  }
   struct in6_addr v6;
-  if (inet_pton(AF_INET6, address, &v6) == 1) {
-    return v6.s6_addr[0] == 0xFFU;
+  int family = address_family_of(address, &v4, &v6);
+  if (family == AF_INET) {
+    /* QLINQ Flexicast requires IPv4 SSM (232.0.0.0/8) */
+    uint32_t host_order = ntohl(v4.s_addr);
+    return (host_order & 0xFF000000U) == 0xE8000000U;
+  }
+  if (family == AF_INET6) {
+    /* QLINQ Flexicast requires IPv6 RFC 4607 SSM (ff3x::/96) */
+    uint8_t scope = v6.s6_addr[1] & 0x0FU;
+    bool valid_scope = (scope >= 1 && scope <= 5) || scope == 8 || scope == 14;
+    if (v6.s6_addr[0] != 0xFFU || (v6.s6_addr[1] & 0xF0U) != 0x30U ||
+        !valid_scope) {
+      return false;
+    }
+    for (size_t i = 2; i < 12; i++) {
+      if (v6.s6_addr[i] != 0) {
+        return false;
+      }
+    }
+    return true;
   }
   return false;
+}
+
+bool vt_net_same_address_family(const char *a, const char *b) {
+  struct in_addr v4a, v4b;
+  struct in6_addr v6a, v6b;
+  int fa = address_family_of(a, &v4a, &v6a);
+  int fb = address_family_of(b, &v4b, &v6b);
+  return fa != 0 && fa == fb;
 }
 
 bool vt_net_delivery_stats_snapshot(qlinq_endpoint_t *endpoint,
@@ -1092,6 +1156,7 @@ bool vt_net_delivery_stats_snapshot(qlinq_endpoint_t *endpoint,
   if (!out) {
     return false;
   }
+  *out = (vt_net_delivery_stats){0};
   qlinq_endpoint_stats_t stats = {0};
   if (!endpoint || !qlinq_endpoint_get_stats(endpoint, &stats)) {
     return false;
@@ -1121,7 +1186,8 @@ bool vt_net_host_get_delivery_stats(const vt_net_host *host,
     return false;
   }
   *out = (vt_net_delivery_stats){0};
-  if (!host || !host->listener) {
+  if (!host || !host->listener ||
+      !vt_net_delivery_stats_snapshot(host->listener, out)) {
     return false;
   }
   out->multicast_enabled = host->multicast_enabled;
@@ -1130,7 +1196,7 @@ bool vt_net_host_get_delivery_stats(const vt_net_host *host,
   out->group_port = host->multicast_port;
   snprintf(out->interface_address, sizeof(out->interface_address), "%s",
            host->multicast_interface);
-  return vt_net_delivery_stats_snapshot(host->listener, out);
+  return true;
 }
 
 static bool membership_can_play(const vt_net_host *host, uint32_t peer_id) {
@@ -1354,32 +1420,52 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
       }
     }
     char raw[VT_INVITE_NICK_SIZE];
+    char clean[VT_INVITE_NICK_SIZE];
     memcpy(raw, bytes + 14, name_len);
     raw[name_len] = '\0';
-    bool had_client_nick = peer->nickname[0] != '\0';
+    sanitize_nickname(raw, clean);
+    bool first_hello = peer->participant == 0;
+    bool new_obs = peer->observer;
+    if (!peer_seat(host, event->peer_id)) {
+      new_obs = bytes[12] != 0;
+    }
+    bool nick_update = clean[0] != '\0' || peer->client_nick_set;
+    bool changed = first_hello || new_obs != peer->observer ||
+                   (nick_update && strcmp(peer->nickname, clean) != 0);
+    if (!changed && peer->last_hello_ns &&
+        now_ns - peer->last_hello_ns < UINT64_C(200000000)) {
+      return;
+    }
+    peer->last_hello_ns = now_ns;
     peer->participant = participant_id;
     peer->welcome_pending = true;
-    /* reject observer flag while peer already holds a seat */
-    if (!peer_seat(host, event->peer_id)) {
-      peer->observer = bytes[12] != 0;
-    }
-    sanitize_nickname(raw, peer->nickname);
-    if (host->invites && (peer->nickname[0] || had_client_nick)) {
-      const vt_membership *member =
-          vt_invites_member(host->invites, event->peer_id);
-      if (member) {
-        vt_invites_set_nickname(host->invites, member->id, peer->nickname);
+    peer->observer = new_obs;
+    if (nick_update) {
+      strcpy(peer->nickname, clean);
+      peer->client_nick_set = clean[0] != '\0';
+      if (host->invites) {
+        const vt_membership *member =
+            vt_invites_member(host->invites, event->peer_id);
+        if (member) {
+          vt_invites_set_nickname(host->invites, member->id, peer->nickname);
+        }
       }
     }
-    host->roster_pending = true;
+    if (changed) {
+      host->roster_pending = true;
+    }
     return;
   }
   if (host->predictive && bytes && event->record.size == 12 &&
       vt_get16(bytes) == VERSION && vt_get16(bytes + 2) == KEYFRAME_REQUEST) {
-    if (find_peer(host, event->peer_id) &&
+    participant *peer = find_peer(host, event->peer_id);
+    if (peer && has_subscribers(host->predictive) &&
+        (!peer->last_key_request_ns ||
+         now_ns - peer->last_key_request_ns >= UINT64_C(200000000)) &&
         (!host->last_key_request ||
          now_ns - host->last_key_request >= 80000000) &&
         vt_get64(bytes + 4) == vt_session_status(host->session).generation) {
+      peer->last_key_request_ns = now_ns;
       host->last_key_request = now_ns;
       atomic_store(&host->force_key, true);
     }
@@ -1398,7 +1484,11 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
     return;
   }
   if (request.id == peer->decision.id) {
-    peer->pending = true;
+    if (!peer->last_dup_request_ns ||
+        now_ns - peer->last_dup_request_ns >= UINT64_C(100000000)) {
+      peer->last_dup_request_ns = now_ns;
+      peer->pending = true;
+    }
     return;
   }
   if (peer->pending) {
@@ -1537,6 +1627,8 @@ static int send_control(vt_net_host *host, const uint8_t *bytes, size_t length,
 }
 
 static int publish_state(vt_net_host *host, vt_session_view view) {
+  _Static_assert(24 + 12 * VT_MAX_ENDPOINTS <= VT_IPC_CONTROL_MAX,
+                 "manifest fits in control buffer");
   uint8_t bytes[STATE_PREFIX + VT_NET_APP_ID_MAX + VT_IPC_CONTROL_MAX] = {0};
   size_t length = view.app_id ? strlen(view.app_id) : 0;
   if (length > VT_NET_APP_ID_MAX) {
@@ -1754,7 +1846,9 @@ static bool encode_video(void *opaque, const void *input, void *output) {
     return true;
   }
   if (job->predictive && !encode_predictive(host, job, frame)) {
-    return false;
+    /* treat transient predictive encode failure as skipped frame */
+    atomic_store(&host->force_key, true);
+    frame->predictive_size = 0;
   }
   if (!job->raw && !job->compact) {
     frame->encode_end_ns = vt_ipc_now();
@@ -2082,19 +2176,15 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
     atomic_store(&host->force_key, true);
   }
   size_t sent_bytes = 0;
-  if (host->predictive_send == QLINQ_SEND_SENT ||
-      host->predictive_send == QLINQ_SEND_BUFFERED ||
-      host->predictive_send == QLINQ_SEND_PARTIAL) {
-    sent_bytes = frame->predictive_size;
-  } else if (host->compact_send == QLINQ_SEND_SENT ||
-             host->compact_send == QLINQ_SEND_BUFFERED ||
-             host->compact_send == QLINQ_SEND_PARTIAL) {
-    sent_bytes =
+  if (predictive_sent) {
+    sent_bytes += frame->predictive_size;
+  }
+  if (compact_sent) {
+    sent_bytes +=
         frame->compressed_size ? frame->compressed_size : frame->raw_size;
-  } else if (host->raw_send == QLINQ_SEND_SENT ||
-             host->raw_send == QLINQ_SEND_BUFFERED ||
-             host->raw_send == QLINQ_SEND_PARTIAL) {
-    sent_bytes = frame->raw_size;
+  }
+  if (raw_sent) {
+    sent_bytes += frame->raw_size;
   }
   if (sent_bytes) {
     note_media_tx(host, sent_bytes, true, vt_ipc_now());

@@ -45,6 +45,7 @@ typedef enum {
 struct vt_host_tui {
   vt_host_tui_config config;
   struct termios saved_termios;
+  struct sigaction saved_winch;
   bool active;
   bool dirty;
   uint64_t last_draw_ns;
@@ -253,16 +254,18 @@ static bool copy_to_clipboard(const char *text) {
   bool copied =
       pipe_to_command(wl, text, len) || pipe_to_command(xclip, text, len) ||
       pipe_to_command(xsel, text, len) || pipe_to_command(pb, text, len);
-  /* also emit OSC 52 so remote/SSH terminals can update their clipboard */
-  size_t b64_cap = 4 * ((len + 2) / 3) + 1;
-  char *b64 = malloc(b64_cap);
-  if (b64) {
-    size_t b64_len = base64_encode((const uint8_t *)text, len, b64, b64_cap);
-    write_all(STDOUT_FILENO, "\033]52;c;", 7);
-    write_all(STDOUT_FILENO, b64, b64_len);
-    write_all(STDOUT_FILENO, "\007", 1);
-    explicit_bzero(b64, b64_cap);
-    free(b64);
+  /* fall back to OSC 52 only when no local clipboard utility succeeded */
+  if (!copied) {
+    size_t b64_cap = 4 * ((len + 2) / 3) + 1;
+    char *b64 = malloc(b64_cap);
+    if (b64) {
+      size_t b64_len = base64_encode((const uint8_t *)text, len, b64, b64_cap);
+      write_all(STDOUT_FILENO, "\033]52;c;", 7);
+      write_all(STDOUT_FILENO, b64, b64_len);
+      write_all(STDOUT_FILENO, "\007", 1);
+      explicit_bzero(b64, b64_cap);
+      free(b64);
+    }
   }
   return copied;
 }
@@ -295,7 +298,7 @@ vt_host_tui *vt_host_tui_open(const vt_host_tui_config *config) {
   }
   struct sigaction sa = {.sa_handler = handle_winch};
   sigemptyset(&sa.sa_mask);
-  sigaction(SIGWINCH, &sa, NULL);
+  sigaction(SIGWINCH, &sa, &tui->saved_winch);
   tui->active = true;
   tui->dirty = true;
   update_size(tui);
@@ -313,6 +316,7 @@ void vt_host_tui_close(vt_host_tui *tui) {
     const char leave[] = "\033[0m\033[?25h\033[?1049l";
     write_all(STDOUT_FILENO, leave, sizeof(leave) - 1);
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &tui->saved_termios);
+    sigaction(SIGWINCH, &tui->saved_winch, NULL);
     tui->active = false;
   }
   free(tui);
@@ -458,21 +462,47 @@ static int next_key(const unsigned char *buf, size_t len, size_t *pos) {
   }
   unsigned char c = buf[(*pos)++];
   if (c == '\033') {
-    if (*pos + 1 < len && buf[*pos] == '[') {
-      unsigned char code = buf[*pos + 1];
-      *pos += 2;
-      switch (code) {
-      case 'A':
-        return KEY_UP;
-      case 'B':
-        return KEY_DOWN;
-      case 'C':
-        return KEY_RIGHT;
-      case 'D':
-        return KEY_LEFT;
-      default:
+    if (*pos < len && (buf[*pos] == '[' || buf[*pos] == 'O')) {
+      unsigned char lead = buf[(*pos)++];
+      if (lead == 'O' && *pos < len) {
+        unsigned char code = buf[(*pos)++];
+        switch (code) {
+        case 'A':
+          return KEY_UP;
+        case 'B':
+          return KEY_DOWN;
+        case 'C':
+          return KEY_RIGHT;
+        case 'D':
+          return KEY_LEFT;
+        default:
+          return KEY_NONE;
+        }
+      }
+      /* consume full CSI sequence through final byte 0x40..0x7E */
+      size_t start = *pos;
+      while (*pos < len && (buf[*pos] < 0x40 || buf[*pos] > 0x7E)) {
+        (*pos)++;
+      }
+      if (*pos >= len) {
         return KEY_NONE;
       }
+      unsigned char final_byte = buf[(*pos)++];
+      if (*pos - start == 1) {
+        switch (final_byte) {
+        case 'A':
+          return KEY_UP;
+        case 'B':
+          return KEY_DOWN;
+        case 'C':
+          return KEY_RIGHT;
+        case 'D':
+          return KEY_LEFT;
+        default:
+          return KEY_NONE;
+        }
+      }
+      return KEY_NONE;
     }
     return KEY_ESC;
   }
@@ -1145,6 +1175,9 @@ uint64_t vt_host_tui_draw(vt_host_tui *tui, uint64_t now_ns) {
     break;
   }
   write_all(STDOUT_FILENO, sb.data, sb.len);
+  if (tui->view == VIEW_TOKEN) {
+    explicit_bzero(sb.data, sb.len);
+  }
   tui->dirty = false;
   tui->last_draw_ns = now_ns;
   return now_ns + tui_refresh_ns;

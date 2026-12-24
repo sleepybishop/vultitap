@@ -65,6 +65,7 @@ static bool select_app(vt_session *session, const char *id) {
 typedef struct {
   vt_session *session;
   char checkpoint_path[256];
+  char fatal_error[160];
   bool checkpoint_load;
 #ifdef VT_WITH_QLINQ
   qlinq_context_t *context;
@@ -75,6 +76,37 @@ typedef struct {
   FILE *trace;
 #endif
 } runtime;
+
+#ifdef VT_WITH_QLINQ
+static void print_json_string(const char *text) {
+  putchar('"');
+  for (const unsigned char *p = (const unsigned char *)(text ? text : ""); *p;
+       p++) {
+    if (*p == '"' || *p == '\\') {
+      putchar('\\');
+    }
+    if (*p < 32 || *p > 126) {
+      printf("\\u%04x", *p);
+    } else {
+      putchar(*p);
+    }
+  }
+  putchar('"');
+}
+
+static bool parse_port_arg(const char *text, uint16_t *out) {
+  if (!text || text[0] < '0' || text[0] > '9') {
+    return false;
+  }
+  char *end;
+  unsigned long parsed = strtoul(text, &end, 10);
+  if (*end || !parsed || parsed > UINT16_MAX) {
+    return false;
+  }
+  *out = (uint16_t)parsed;
+  return true;
+}
+#endif
 
 static uint64_t monotonic_ns(void);
 
@@ -271,8 +303,12 @@ static bool run_command(runtime *host, char *line) {
   } else if (host->network && strcmp(command, "stats") == 0 && !argument) {
     vt_net_delivery_stats stats;
     if (vt_net_host_get_delivery_stats(host->network, &stats)) {
-      printf("{\"multicast\":%s,\"group\":\"%s\",\"port\":%u,\"interface\":"
-             "\"%s\",\"group_packets_sent\":%" PRIu64
+      printf("{\"multicast\":%s,\"group\":",
+             stats.multicast_enabled ? "true" : "false");
+      print_json_string(stats.group_address);
+      printf(",\"port\":%u,\"interface\":", (unsigned)stats.group_port);
+      print_json_string(stats.interface_address);
+      printf(",\"group_packets_sent\":%" PRIu64
              ",\"group_native_packets_sent\":%" PRIu64
              ",\"group_fallbacks\":%" PRIu64 ",\"group_rekeys\":%" PRIu64
              ",\"active_group_flows\":%zu,\"active_group_members\":%zu"
@@ -281,8 +317,6 @@ static bool run_command(runtime *host, char *line) {
              ",\"proactive_source_bytes_sent\":%" PRIu64
              ",\"proactive_parity_bytes_sent\":%" PRIu64
              ",\"publish_expired_before_wire\":%" PRIu64 "}\n",
-             stats.multicast_enabled ? "true" : "false", stats.group_address,
-             (unsigned)stats.group_port, stats.interface_address,
              stats.group_packets_sent, stats.group_native_packets_sent,
              stats.group_fallbacks, stats.group_rekeys,
              stats.active_group_flows, stats.active_group_members,
@@ -494,7 +528,8 @@ static int run(runtime *host) {
     if (host->network) {
       short events = 0;
       if (vt_net_host_publish(host->network) < 0) {
-        fputs("QLINQ publish failed\n", stderr);
+        snprintf(host->fatal_error, sizeof(host->fatal_error),
+                 "QLINQ publish failed");
         return EXIT_FAILURE;
       }
       int timeout = poll_timeout(monotonic_ns(), wake_ns);
@@ -515,7 +550,8 @@ static int run(runtime *host) {
         return EXIT_SUCCESS;
       }
       if (service_status < QLINQ_STATUS_OK) {
-        fputs("QLINQ service failed\n", stderr);
+        snprintf(host->fatal_error, sizeof(host->fatal_error),
+                 "QLINQ service failed");
         return EXIT_FAILURE;
       }
       qlinq_event_t event;
@@ -601,10 +637,9 @@ int main(int argc, char *argv[]) {
   bool invite_mode =
       argc >= 6 && strcmp(argv[argument], "--listen-invites") == 0;
   if (invite_mode || (argc >= 6 && strcmp(argv[argument], "--listen") == 0)) {
-    char *end;
-    unsigned long port = strtoul(argv[2], &end, 10);
+    uint16_t port = 0;
     const char *secret = getenv("VULTITAP_SESSION_SECRET");
-    if (end == argv[2] || *end || !port || port > UINT16_MAX ||
+    if (!parse_port_arg(argv[2], &port) ||
         (!invite_mode && (!secret || !*secret))) {
       fputs("use a port from 1 to 65535 and set VULTITAP_SESSION_SECRET for "
             "--listen\n",
@@ -615,10 +650,14 @@ int main(int argc, char *argv[]) {
     if (!bind_address || !*bind_address) {
       bind_address = "127.0.0.1";
     }
+    if (!vt_net_valid_ip_address(bind_address)) {
+      fprintf(stderr, "invalid VULTITAP_BIND_ADDRESS: %s\n", bind_address);
+      return EXIT_FAILURE;
+    }
     config = (qlinq_endpoint_config_t){
         .bind_addresses = {bind_address},
         .bind_address_count = 1,
-        .port = (uint16_t)port,
+        .port = port,
         .security = {.certificate_file = argv[3], .private_key_file = argv[4]},
     };
     if (invite_mode) {
@@ -721,20 +760,19 @@ int main(int argc, char *argv[]) {
             stderr);
       return EXIT_FAILURE;
     }
-    if (!vt_net_valid_multicast_address(multicast_group)) {
-      fprintf(stderr, "invalid multicast group address: %s\n", multicast_group);
+    if (!*multicast_group || !vt_net_valid_multicast_address(multicast_group)) {
+      fprintf(stderr, "invalid SSM multicast group address: %s\n",
+              multicast_group);
       return EXIT_FAILURE;
     }
-    unsigned long mport = 0;
+    uint16_t mport = 0;
     if (multicast_port_str) {
-      char *mend;
-      mport = strtoul(multicast_port_str, &mend, 10);
-      if (mend == multicast_port_str || *mend || !mport || mport > UINT16_MAX) {
+      if (!parse_port_arg(multicast_port_str, &mport)) {
         fprintf(stderr, "invalid multicast port: %s\n", multicast_port_str);
         return EXIT_FAILURE;
       }
     } else if (config.port < UINT16_MAX) {
-      mport = (unsigned long)config.port + 1;
+      mport = (uint16_t)(config.port + 1);
     } else {
       fputs("specify --multicast-port when listener port is 65535\n", stderr);
       return EXIT_FAILURE;
@@ -745,14 +783,22 @@ int main(int argc, char *argv[]) {
     }
     const char *miface =
         multicast_iface ? multicast_iface : config.bind_addresses[0];
-    if (!vt_net_valid_ip_address(miface)) {
+    if (!*miface || !vt_net_valid_interface_address(miface)) {
       fprintf(stderr, "invalid multicast interface address: %s\n", miface);
+      return EXIT_FAILURE;
+    }
+    if (!vt_net_same_address_family(multicast_group, miface) ||
+        !vt_net_same_address_family(multicast_group,
+                                    config.bind_addresses[0])) {
+      fputs("multicast group, interface, and bind address must use the same "
+            "IP version\n",
+            stderr);
       return EXIT_FAILURE;
     }
     config.group_delivery = (qlinq_group_delivery_config_t){
         .enabled = true,
         .group_address = multicast_group,
-        .port = (uint16_t)mport,
+        .port = mport,
         .interface_address = miface,
     };
   } else if (multicast_port_str || multicast_iface) {
@@ -867,6 +913,9 @@ int main(int argc, char *argv[]) {
 #ifdef VT_WITH_QLINQ
 done:
   vt_host_tui_close(host.tui);
+  if (host.fatal_error[0]) {
+    fprintf(stderr, "%s\n", host.fatal_error);
+  }
   vt_net_host_close(host.network);
   if (host.trace) {
     fclose(host.trace);

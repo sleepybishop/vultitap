@@ -529,6 +529,9 @@ static int pattern_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
   if (now_ns >= app->next_wake_ns) {
     /* 60 Hz advances by 50 ms every three ticks without rounding drift */
     uint64_t interval_ns = 16666666 + (app->tick % 3 != 0);
+    if (!app->manual_clock && now_ns > app->next_wake_ns + interval_ns) {
+      app->next_wake_ns = now_ns;
+    }
     if (app->next_wake_ns > UINT64_MAX - interval_ns) {
       return -1;
     }

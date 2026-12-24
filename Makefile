@@ -1,5 +1,10 @@
 BUILD_DIR ?= build
 CFLAGS ?= -O2 -g
+ifeq ($(SANITIZE),1)
+SANITIZE_FLAGS = -fsanitize=address,undefined -fno-omit-frame-pointer
+CFLAGS := -O1 -g $(SANITIZE_FLAGS)
+LDFLAGS += $(SANITIZE_FLAGS)
+endif
 VULTITAP_CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -pthread
 
 PATTERN_SMOKE = $(BUILD_DIR)/pattern-smoke
@@ -54,11 +59,11 @@ QLINQ_LIB ?= $(QLINQ_DIR)/libqlinq.a
 QLINQ_LDLIBS ?= -lpthread -lrt -ldl -lm -lssl -lcrypto
 ZSTD_LDLIBS ?= -lzstd
 CODEC_PACKAGES = libavcodec libavutil libswscale libswresample opus
-CODECS ?= $(shell pkg-config --exists $(CODEC_PACKAGES) && echo 1 || echo 0)
+CODECS := $(shell pkg-config --exists $(CODEC_PACKAGES) && echo 1 || echo 0)
 ifeq ($(CODECS),1)
 CODEC_CPPFLAGS = -DVT_WITH_CODECS
-CODEC_CFLAGS ?= $(shell pkg-config --cflags $(CODEC_PACKAGES))
-CODEC_LDLIBS ?= $(shell pkg-config --libs $(CODEC_PACKAGES))
+CODEC_CFLAGS := $(shell pkg-config --cflags $(CODEC_PACKAGES))
+CODEC_LDLIBS := $(shell pkg-config --libs $(CODEC_PACKAGES))
 endif
 ifneq ($(LIBRETRO_INCLUDE),)
 SNES_SOURCES = src/apps/snes/snes.c
@@ -72,16 +77,16 @@ CLIENT_SOURCES = src/client/prefs.c src/client/ui_state.c
 CLIENT_HEADERS = src/client/pad_latch.h src/client/prefs.h src/client/ui_state.h
 QLINQ_HOST = $(BUILD_DIR)/vultitap-host-qlinq
 QLINQ_SOURCES = src/fabric/qlinq_session.c src/fabric/invite.c src/fabric/frame_worker.c src/media/codecs.c
-QLINQ_HEADERS = src/fabric/qlinq_session.h src/fabric/invite.h src/fabric/frame_worker.h src/media/codecs.h $(QLINQ_DIR)/src/common/qlinq.h
+QLINQ_HEADERS = src/fabric/qlinq_session.h src/fabric/invite.h src/fabric/frame_worker.h src/media/codecs.h $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/repair_policy.h $(QLINQ_DIR)/src/common/qlinq_scheduler.h
 
 .PHONY: qlinq check-qlinq
 qlinq: $(QLINQ_HOST) $(QLINQ_LOOPBACK) $(PATTERN_HELPER)
 
-check-qlinq: qlinq $(IPC_TEST) $(CLIENT_UI_TEST)
+check-qlinq: qlinq $(IPC_TEST) $(CLIENT_UI_TEST) $(PATTERN_HELPER)
 	$(CLIENT_UI_TEST)
 	sh t/qlinq_loopback.sh $(QLINQ_LOOPBACK) $(IPC_TEST)
 
-$(CLIENT_UI_TEST): t/client_ui_test.c $(CLIENT_SOURCES) $(CLIENT_HEADERS) $(QLINQ_HEADERS) | $(BUILD_DIR)
+$(CLIENT_UI_TEST): t/client_ui_test.c $(CLIENT_SOURCES) $(CLIENT_HEADERS) $(QLINQ_HEADERS) $(SESSION_HEADERS) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 $(QLINQ_HOST): src/host/main.c src/host/tui.c src/host/tui.h $(SNES_SOURCES) $(SNES_HEADERS) $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)
@@ -111,7 +116,7 @@ INVITE_PROBE = $(BUILD_DIR)/invite-probe
 MULTICAST_TEST = $(BUILD_DIR)/multicast-test
 
 .PHONY: check-invite check-multicast check-multicast-client
-check-invite: $(QLINQ_CLIENT) $(QLINQ_HOST) $(INVITE_PROBE)
+check-invite: $(QLINQ_CLIENT) $(QLINQ_HOST) $(INVITE_PROBE) $(PATTERN_HELPER)
 	python3 t/invite_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) $(INVITE_PROBE)
 
 check-multicast: $(MULTICAST_TEST) $(QLINQ_HOST) $(PATTERN_HELPER)

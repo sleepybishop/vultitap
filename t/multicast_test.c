@@ -70,6 +70,7 @@ typedef struct {
   uint64_t pad_records_rx;
   uint8_t scratch[VT_NET_VIDEO_PAYLOAD_MAX];
   uint16_t pixels[VT_VIDEO_PIXELS];
+  int16_t samples[VT_AUDIO_FRAMES * 2];
 } harness;
 
 static uint64_t fnv1a_pixels(const uint16_t *pixels, size_t count) {
@@ -148,6 +149,14 @@ static void handle_peer_event(harness *h, test_peer *peer,
           peer->saw_frame[video.index] = true;
         }
       } else if (event->content_type == QLINQ_CONTENT_AUDIO) {
+        const uint8_t *bytes = event->record.data;
+        vt_ipc_rx rx = {
+            .header = {.kind = VT_IPC_AUDIO, .length = vt_get32(bytes)},
+            .payload = (uint8_t *)bytes + VT_IPC_HEADER,
+        };
+        vt_audio audio;
+        CHECK(vt_ipc_decode_audio(&rx, h->samples, &audio));
+        CHECK(audio.frame_count == 800);
         peer->audio_blocks++;
       }
     }
@@ -194,18 +203,31 @@ static harness *open_harness(const char *cert, const char *key,
                              const char *group_addr, uint16_t *out_port) {
   harness *h = calloc(1, sizeof(*h));
   CHECK(h != NULL);
-  static const vt_catalog_entry catalog[] = {{
-      .id = "dual-pad",
-      .ops = &vt_pattern_ops,
-      .config =
-          {
-              .width = 256,
-              .height = 224,
-              .layout = VT_LAYOUT_DUAL_PAD,
-              .manual_clock = true,
-          },
-  }};
-  h->session = vt_session_create(catalog, 1);
+  static const vt_catalog_entry catalog[] = {
+      {
+          .id = "dual-pad",
+          .ops = &vt_pattern_ops,
+          .config =
+              {
+                  .width = 256,
+                  .height = 224,
+                  .layout = VT_LAYOUT_DUAL_PAD,
+                  .manual_clock = true,
+              },
+      },
+      {
+          .id = "keyboard-pointer",
+          .ops = &vt_pattern_ops,
+          .config =
+              {
+                  .width = 256,
+                  .height = 224,
+                  .layout = VT_LAYOUT_KEYBOARD_POINTER,
+                  .manual_clock = true,
+              },
+      },
+  };
+  h->session = vt_session_create(catalog, 2);
   CHECK(h->session != NULL);
   CHECK(vt_session_select(h->session, "dual-pad") == VT_SELECT_OK);
 
@@ -278,9 +300,10 @@ static void join_peer(harness *h, size_t idx, const char *role, bool player,
 
   char token[VT_INVITE_TEXT_SIZE];
   uint32_t inv_id = 0;
-  CHECK(vt_invites_create(
-      &h->invites, "dual-pad", player, player ? (uint8_t)(idx + 1) : 0, role,
-      UINT64_C(900000000000), vt_ipc_now(), token, &inv_id));
+  CHECK(vt_invites_create(&h->invites, "dual-pad", player,
+                          player && idx < 2 ? (uint8_t)(idx + 1) : 0, role,
+                          UINT64_C(900000000000), vt_ipc_now(), token,
+                          &inv_id));
   vt_invite decoded;
   CHECK(vt_invite_decode(token, &decoded));
 
@@ -433,6 +456,7 @@ static void send_pad_buttons(harness *h, test_peer *p, vt_grant grant,
 
 static void step_and_deliver(harness *h, uint64_t frame_idx, size_t active_mask,
                              uint64_t wait_echo1, uint64_t wait_echo2) {
+  CHECK(frame_idx < 64);
   CHECK(vt_session_step(h->session, h->next_tick, &h->next_tick) == 0);
   uint64_t deadline = vt_ipc_now() + UINT64_C(5000000000);
   for (;;) {
@@ -768,6 +792,10 @@ static void test_lossy_observer_experiment(const char *cert, const char *key) {
       run_lossy_observer(cert, key, "232.42.42.16", false);
 
   CHECK(native_obs.obs_frames > 0 && unicast_obs.obs_frames > 0);
+  CHECK(native_obs.host_stats.publish_expired_before_wire == 0);
+  CHECK(unicast_obs.host_stats.publish_expired_before_wire == 0);
+  CHECK(native_obs.host_stats.proactive_parity_bytes_sent <=
+        unicast_obs.host_stats.proactive_parity_bytes_sent);
   printf("Lossy observer (15%% loss) comparison:\n"
          "  observer native SSM: players=%" PRIu64 "/%" PRIu64
          " frames, obs=%" PRIu64 " frames, parity=%" PRIu64
@@ -785,6 +813,67 @@ static void test_lossy_observer_experiment(const char *cert, const char *key) {
          unicast_obs.obs_stats.fec_objects_decoded);
 }
 
+static void test_app_switch_and_zero_members(const char *cert,
+                                             const char *key) {
+  uint16_t port = 0;
+  harness *h = open_harness(cert, key, "232.42.42.17", &port);
+  h->allow_disconnect = true;
+
+  join_peer(h, 0, "Player 1", true, false, true, "127.0.0.1", 0, port);
+  join_peer(h, 1, "Player 2", true, false, true, "127.0.0.1", 0, port);
+  wait_peers_ready(h, 0, 2, 4);
+  wait_group_members(h, 2);
+
+  vt_net_decision d1 = claim_seat(h, &h->peers[0], 1);
+  CHECK(d1.accepted && d1.grant.seat == 1);
+  for (uint64_t f = 0; f < 6; f++) {
+    step_and_deliver(h, f, 0x03u, 0, 0);
+  }
+
+  /* switch app mid-stream while native SSM is active */
+  vt_net_delivery_stats p1_before, p2_before;
+  CHECK(vt_net_delivery_stats_snapshot(h->peers[0].endpoint, &p1_before));
+  CHECK(vt_net_delivery_stats_snapshot(h->peers[1].endpoint, &p2_before));
+  CHECK(vt_session_select(h->session, "keyboard-pointer") == VT_SELECT_OK);
+  h->next_tick = 0;
+  for (size_t i = 0; i < 2; i++) {
+    memset(h->peers[i].saw_frame, 0, sizeof(h->peers[i].saw_frame));
+  }
+  uint64_t deadline = vt_ipc_now() + UINT64_C(5000000000);
+  while (h->peers[0].state.generation != 2 ||
+         h->peers[1].state.generation != 2) {
+    CHECK(vt_ipc_now() < deadline);
+    pump(h);
+  }
+  CHECK(!strcmp(h->peers[0].state.app_id, "keyboard-pointer") &&
+        h->peers[0].state.occupied_endpoints == 0);
+  for (uint64_t f = 0; f < 6; f++) {
+    step_and_deliver(h, f, 0x03u, 0, 0);
+  }
+  vt_net_delivery_stats p1_after, p2_after;
+  CHECK(vt_net_delivery_stats_snapshot(h->peers[0].endpoint, &p1_after));
+  CHECK(vt_net_delivery_stats_snapshot(h->peers[1].endpoint, &p2_after));
+  CHECK(p1_after.group_packets_received > p1_before.group_packets_received);
+  CHECK(p2_after.group_packets_received > p2_before.group_packets_received);
+
+  /* remove both members (2 -> 0) then add a fresh native viewer (0 -> 1) */
+  CHECK(vt_net_host_remove_member(h->host, h->peers[0].member_id));
+  CHECK(vt_net_host_remove_member(h->host, h->peers[1].member_id));
+  wait_group_members(h, 0);
+
+  join_peer(h, 2, "Late Player", true, false, true, "127.0.0.1", 0, port);
+  wait_peers_ready(h, 2, 1, 6);
+  wait_group_members(h, 1);
+  for (uint64_t f = 6; f < 10; f++) {
+    step_and_deliver(h, f, 0x04u, 0, 0);
+  }
+  vt_net_delivery_stats p3_stats;
+  CHECK(vt_net_delivery_stats_snapshot(h->peers[2].endpoint, &p3_stats));
+  CHECK(p3_stats.group_packets_received > 0);
+  puts("App switch over native SSM and 2->0->1 member lifecycle passed.");
+  close_harness(h);
+}
+
 int main(int argc, char **argv) {
   if (argc != 3) {
     fprintf(stderr, "usage: %s <cert.pem> <key.pem>\n", argv[0]);
@@ -794,6 +883,7 @@ int main(int argc, char **argv) {
   test_late_join_leave_and_rekey(argv[1], argv[2]);
   test_unavailable_multicast_fallback(argv[1], argv[2]);
   test_lossy_observer_experiment(argv[1], argv[2]);
+  test_app_switch_and_zero_members(argv[1], argv[2]);
   puts("Milestone 4 native multicast and mixed delivery checks passed.");
   return EXIT_SUCCESS;
 }

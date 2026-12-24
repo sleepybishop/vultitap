@@ -315,7 +315,9 @@ static bool observe_frame(client *viewer, const vt_video *frame,
   if (frame->pts_ns < viewer->next_sample) {
     return true;
   }
-  viewer->next_sample = frame->pts_ns + viewer->sample_interval;
+  viewer->next_sample = frame->pts_ns > UINT64_MAX - viewer->sample_interval
+                            ? UINT64_MAX
+                            : frame->pts_ns + viewer->sample_interval;
   if (viewer->sample_file && !save_sample(viewer->sample_file, frame)) {
     perror("Write observer image");
     return false;
@@ -1296,12 +1298,28 @@ static bool local_events(client *viewer, bool *quit) {
       }
       {
         SDL_GamepadButton btn = (SDL_GamepadButton)event.gbutton.button;
+        if (viewer->editing_nick) {
+          if (btn == SDL_GAMEPAD_BUTTON_SOUTH ||
+              btn == SDL_GAMEPAD_BUTTON_EAST) {
+            viewer->editing_nick = false;
+            SDL_StopTextInput(viewer->window);
+            if (btn == SDL_GAMEPAD_BUTTON_SOUTH) {
+              save_prefs(viewer);
+              viewer->hello_dirty = true;
+              viewer->hello_retry_at = 0;
+            }
+            viewer->dirty = true;
+          }
+          break;
+        }
         if (viewer->rebind_slot >= 0) {
-          viewer->prefs.pad_buttons[viewer->rebind_slot] = (int8_t)btn;
-          viewer->rebind_slot = -1;
-          save_prefs(viewer);
-          push_toast(viewer, VT_TOAST_INFO, "Button binding updated");
-          viewer->dirty = true;
+          if (btn >= 0 && btn < 32) {
+            viewer->prefs.pad_buttons[viewer->rebind_slot] = (int8_t)btn;
+            viewer->rebind_slot = -1;
+            save_prefs(viewer);
+            push_toast(viewer, VT_TOAST_INFO, "Button binding updated");
+            viewer->dirty = true;
+          }
           break;
         }
         bool combo =
@@ -1716,7 +1734,8 @@ static void apply_decision(client *viewer, const vt_net_decision *decision) {
     return;
   }
   if (viewer->pending.operation == VT_NET_CLAIM) {
-    if (decision->accepted &&
+    if (decision->accepted && decision->grant.lease != 0 &&
+        decision->grant.seat == viewer->pending.grant.seat &&
         decision->grant.generation == viewer->state.generation &&
         decision->grant.lease ==
             seat_lease(&viewer->state, decision->grant.seat)) {
@@ -1740,7 +1759,7 @@ static void apply_decision(client *viewer, const vt_net_decision *decision) {
       if (viewer->want_any_seat && viewer->can_play &&
           seat_lease(&viewer->state, viewer->pending.grant.seat)) {
         viewer->claim_at = vt_ipc_now() + UINT64_C(50000000);
-      } else if (!viewer->have_welcome &&
+      } else if (viewer->invited && !viewer->have_welcome &&
                  seat_exists(&viewer->state, viewer->pending.grant.seat) &&
                  !seat_lease(&viewer->state, viewer->pending.grant.seat)) {
         viewer->can_play = false;
@@ -1954,7 +1973,8 @@ static bool present_decoded_video(client *viewer) {
     return true;
   }
   if (!ok) {
-    return false;
+    /* drop malformed decoded video frame instead of killing the client */
+    return true;
   }
   if (decoded->waiting_for_keyframe) {
     uint64_t now = vt_ipc_now();
@@ -2202,7 +2222,7 @@ static bool play_audio(client *viewer, const uint8_t *bytes, size_t length) {
     };
     if (rx.header.length < 20 ||
         !vt_ipc_decode_audio(&rx, viewer->pcm, &block)) {
-      return false;
+      return true;
     }
     if (viewer->have_audio_sample &&
         block.first_sample > viewer->next_audio_sample) {
@@ -2257,7 +2277,7 @@ static bool play_audio(client *viewer, const uint8_t *bytes, size_t length) {
     }
     if (!vt_opus_decode(&viewer->opus_decoder, bytes + VT_IPC_HEADER + 8,
                         length - VT_IPC_HEADER - 8, viewer->pcm)) {
-      return false;
+      return true;
     }
   }
   vt_client_perf_note_audio(&viewer->perf, vt_ipc_now(), length);
@@ -2318,10 +2338,30 @@ static bool receive(client *viewer, const qlinq_event_t *event) {
           viewer->frame_deadline < viewer->connect_deadline) {
         viewer->frame_deadline = viewer->connect_deadline;
       }
-      if (!apply_state(viewer, &(vt_net_state){0})) {
-        return false;
+      if (viewer->video_stream) {
+        qlinq_stream_close(viewer->video_stream);
+        viewer->video_stream = NULL;
       }
-      viewer->have_state = false;
+      if (viewer->audio_stream) {
+        qlinq_stream_close(viewer->audio_stream);
+        viewer->audio_stream = NULL;
+      }
+      if (viewer->audio) {
+        SDL_DestroyAudioStream(viewer->audio);
+        viewer->audio = NULL;
+      }
+      clear_predictive_queue(viewer);
+      vt_opus_close(&viewer->opus_decoder);
+      clear_grant(viewer);
+      viewer->pending = (vt_net_request){0};
+      viewer->claim_at = 0;
+      viewer->compact_video = false;
+      viewer->codec_mode = VT_VIDEO_RAW;
+      viewer->protected_audio = viewer->audio_started = false;
+      viewer->audio_reorder_count = 0;
+      viewer->have_audio_sample = false;
+      viewer->video_epoch++;
+      viewer->dirty = true;
       puts(viewer->observe ? "{\"v\":1,\"event\":\"reconnecting\"}"
                            : "QLINQ reconnecting");
     }
@@ -3184,14 +3224,20 @@ int main(int argc, char **argv) {
   vt_invite invite = {0};
   uint8_t authorization[VT_INVITE_AUTH_SIZE] = {0};
   int options = 1;
-  bool launch_screen = argc == 1;
-  bool from_file = argc > 1 && !strcmp(argv[1], "--invite-file");
-  bool from_token = argc > 1 && !strncmp(argv[1], "VT1-", 4);
+  bool launch_screen =
+      argc == 1 || (argv[1][0] == '-' && strcmp(argv[1], "--invite-file") != 0);
+  bool from_file =
+      !launch_screen && argc > 1 && !strcmp(argv[1], "--invite-file");
+  bool from_token = !launch_screen && argc > 1 && !strncmp(argv[1], "VT1-", 4);
   bool from_bare_file = !launch_screen && !from_file && !from_token &&
                         (argc == 2 || (argc > 2 && argv[2][0] == '-')) &&
                         looks_like_vti_path(argv[1]);
   bool invited = from_file || from_token || from_bare_file;
   const char *bind_address = getenv("VULTITAP_BIND_ADDRESS");
+  if (bind_address && *bind_address && !vt_net_valid_ip_address(bind_address)) {
+    fprintf(stderr, "Invalid VULTITAP_BIND_ADDRESS: %s\n", bind_address);
+    return EXIT_FAILURE;
+  }
   qlinq_endpoint_config_t config = {
       .bind_addresses = {bind_address && *bind_address ? bind_address
                                                        : "0.0.0.0"},
@@ -3199,7 +3245,7 @@ int main(int argc, char **argv) {
       .remote_address_count = 1,
   };
   if (launch_screen) {
-    options = argc;
+    options = 1;
   } else if (invited) {
     bool parsed = from_file ? argc > 2 && vt_invite_read(argv[2], &invite)
                   : from_bare_file ? vt_invite_read(argv[1], &invite)
@@ -3257,16 +3303,21 @@ int main(int argc, char **argv) {
   const char *multicast_env = getenv("VULTITAP_MULTICAST");
   const char *multicast_iface = getenv("VULTITAP_MULTICAST_INTERFACE");
   bool multicast = false;
+  bool multicast_disabled = false;
   if (multicast_env && *multicast_env) {
     if (!strcmp(multicast_env, "1")) {
       multicast = true;
-    } else if (strcmp(multicast_env, "0") != 0) {
+    } else if (!strcmp(multicast_env, "0")) {
+      multicast_disabled = true;
+    } else {
       fputs("VULTITAP_MULTICAST must be 0 or 1.\n", stderr);
       goto usage;
     }
   }
   if (multicast_iface && *multicast_iface) {
-    multicast = true;
+    if (!multicast_disabled) {
+      multicast = true;
+    }
   } else {
     multicast_iface = NULL;
   }
@@ -3312,21 +3363,41 @@ int main(int argc, char **argv) {
     }
   }
   if ((observe && (!invited || seat || pixel_art)) ||
-      (!observe && (sample_file || sample_hz))) {
+      (!observe && (sample_file || sample_hz)) ||
+      (launch_screen && (observe || seat || frame_limit))) {
     goto usage;
   }
-  if (multicast_iface && !vt_net_valid_ip_address(multicast_iface)) {
+  if (!launch_screen && config.remote_addresses[0] &&
+      (!bind_address || !*bind_address) &&
+      vt_net_same_address_family(config.remote_addresses[0], "::1")) {
+    config.bind_addresses[0] = "::";
+  }
+  if (multicast_iface && !vt_net_valid_interface_address(multicast_iface)) {
     fprintf(stderr, "Invalid multicast interface address: %s\n",
             multicast_iface);
+    goto usage;
+  }
+  if (!launch_screen && config.remote_addresses[0] &&
+      !vt_net_same_address_family(config.bind_addresses[0],
+                                  config.remote_addresses[0])) {
+    fputs("Bind address and remote host must use the same IP version.\n",
+          stderr);
     goto usage;
   }
   if (multicast) {
     config.group_delivery.enabled = true;
     if (multicast_iface) {
+      if (!launch_screen && config.remote_addresses[0] &&
+          !vt_net_same_address_family(multicast_iface,
+                                      config.remote_addresses[0])) {
+        fputs("Multicast interface and remote host must use the same IP "
+              "version.\n",
+              stderr);
+        goto usage;
+      }
       config.group_delivery.interface_address = multicast_iface;
     } else if (bind_address && *bind_address &&
-               strcmp(bind_address, "0.0.0.0") != 0 &&
-               strcmp(bind_address, "::") != 0) {
+               vt_net_valid_interface_address(bind_address)) {
       config.group_delivery.interface_address = bind_address;
     }
   }
@@ -3390,9 +3461,7 @@ int main(int argc, char **argv) {
              config.remote_addresses[0]);
     viewer->remote_port = config.port;
   }
-  if (observe) {
-    setvbuf(stdout, NULL, _IOLBF, 0);
-  }
+  setvbuf(stdout, NULL, _IOLBF, 0);
   struct sigaction action = {.sa_handler = stop_client};
   bool ok = sigemptyset(&action.sa_mask) == 0 &&
             sigaction(SIGINT, &action, NULL) == 0 &&
