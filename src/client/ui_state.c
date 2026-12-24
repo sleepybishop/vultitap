@@ -192,7 +192,7 @@ void vt_client_perf_note_audio(vt_client_perf *perf, uint64_t now_ns,
 size_t vt_overlay_build_menu(vt_overlay_item items[VT_OVERLAY_MENU_MAX],
                              bool can_play, bool has_seat, bool has_seat_1,
                              bool has_seat_2, bool seat_1_occupied,
-                             bool seat_2_occupied, bool has_catalog) {
+                             bool seat_2_occupied) {
   size_t count = 0;
   items[count++] = (vt_overlay_item){VT_OVERLAY_RESUME, "Resume"};
   items[count++] = (vt_overlay_item){VT_OVERLAY_PARTICIPANTS, "Participants"};
@@ -214,9 +214,6 @@ size_t vt_overlay_build_menu(vt_overlay_item items[VT_OVERLAY_MENU_MAX],
         };
       }
     }
-  }
-  if (has_catalog) {
-    items[count++] = (vt_overlay_item){VT_OVERLAY_BROWSE_APPS, "Browse apps"};
   }
   if (can_play) {
     items[count++] =

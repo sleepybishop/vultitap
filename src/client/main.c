@@ -95,10 +95,8 @@ typedef struct {
   qlinq_stream_t *video_stream, *audio_stream;
 
   vt_net_state state;
-  vt_net_catalog catalog;
   vt_net_roster roster;
   bool have_roster;
-  size_t catalog_cursor;
   char target_app[VT_INVITE_APP_SIZE];
   char remote_host[64];
   uint16_t remote_port;
@@ -124,7 +122,7 @@ typedef struct {
 
   bool have_latency, have_video, new_frame, have_state, dirty, ready, focused,
       release;
-  bool invited, joined, show_catalog, catalog_announced;
+  bool invited, joined;
   bool reconnecting, can_play, have_welcome, hello_dirty, want_any_seat,
       occupied_notified;
   uint32_t member_id;
@@ -204,14 +202,13 @@ static bool uses_opus(const client *viewer) {
 }
 
 static bool wants_app(const client *viewer) {
-  return viewer->state.app_id[0] && !viewer->show_catalog &&
+  return viewer->state.app_id[0] &&
          (!viewer->target_app[0] ||
           !strcmp(viewer->target_app, viewer->state.app_id));
 }
 
 static bool gameplay_paused(const client *viewer) {
-  return viewer->in_launch || viewer->show_catalog ||
-         viewer->overlay != OVERLAY_NONE;
+  return viewer->in_launch || viewer->overlay != OVERLAY_NONE;
 }
 
 static void push_toast(client *viewer, vt_toast_level level, const char *text) {
@@ -691,7 +688,6 @@ static void disconnect_session(client *viewer) {
   vt_opus_close(&viewer->opus_decoder);
   clear_grant(viewer);
   viewer->state = (vt_net_state){0};
-  viewer->catalog = (vt_net_catalog){0};
   viewer->roster = (vt_net_roster){0};
   viewer->perf = (vt_client_perf){0};
   viewer->have_roster = viewer->have_state = viewer->have_video = false;
@@ -700,7 +696,6 @@ static void disconnect_session(client *viewer) {
       viewer->occupied_notified = false;
   viewer->member_id = 0;
   viewer->hello_retry_at = 0;
-  viewer->show_catalog = viewer->catalog_announced = false;
   viewer->compact_video = false;
   viewer->protected_audio = viewer->audio_started = false;
   viewer->audio_reorder_count = 0;
@@ -756,7 +751,6 @@ static bool start_invite_session(client *viewer, const vt_invite *invite) {
   snprintf(viewer->remote_host, sizeof(viewer->remote_host), "%s",
            invite->address);
   viewer->remote_port = invite->port;
-  viewer->show_catalog = !invite->app_id[0] && !viewer->follow;
   viewer->target_app[0] = '\0';
   if (!viewer->follow) {
     memcpy(viewer->target_app, invite->app_id, sizeof(viewer->target_app));
@@ -845,9 +839,9 @@ static bool build_current_menu(const client *viewer,
   bool s2 = seat_exists(&viewer->state, 2);
   bool s1_occ = seat_lease(&viewer->state, 1) != 0;
   bool s2_occ = seat_lease(&viewer->state, 2) != 0;
-  *count_out = vt_overlay_build_menu(
-      items, viewer->can_play, viewer->grant.lease != 0, s1, s2, s1_occ, s2_occ,
-      viewer->invited && viewer->catalog.count > 0);
+  *count_out =
+      vt_overlay_build_menu(items, viewer->can_play, viewer->grant.lease != 0,
+                            s1, s2, s1_occ, s2_occ);
   return true;
 }
 
@@ -1018,16 +1012,6 @@ static bool handle_menu_nav(client *viewer, int dir, bool confirm, bool back,
         }
         break;
       }
-      case VT_OVERLAY_BROWSE_APPS:
-        viewer->overlay = OVERLAY_NONE;
-        viewer->show_catalog = true;
-        viewer->catalog_announced = false;
-        viewer->release = viewer->grant.lease != 0;
-        viewer->count = 0;
-        if (!refresh_playback(viewer)) {
-          return false;
-        }
-        break;
       case VT_OVERLAY_CONTROLLER:
         viewer->overlay = OVERLAY_CONTROLLER;
         viewer->overlay_cursor = 0;
@@ -1233,31 +1217,6 @@ static bool local_events(client *viewer, bool *quit) {
           }
           break;
         }
-        if (viewer->show_catalog) {
-          if (btn == SDL_GAMEPAD_BUTTON_DPAD_UP && viewer->catalog_cursor) {
-            viewer->catalog_cursor--;
-            viewer->dirty = true;
-          } else if (btn == SDL_GAMEPAD_BUTTON_DPAD_DOWN &&
-                     viewer->catalog_cursor + 1 < viewer->catalog.count) {
-            viewer->catalog_cursor++;
-            viewer->dirty = true;
-          } else if (btn == SDL_GAMEPAD_BUTTON_SOUTH && viewer->catalog.count) {
-            strcpy(viewer->target_app,
-                   viewer->catalog.entries[viewer->catalog_cursor]);
-            viewer->show_catalog = false;
-            viewer->catalog_announced = false;
-            if (!refresh_playback(viewer)) {
-              return false;
-            }
-          } else if (btn == SDL_GAMEPAD_BUTTON_EAST &&
-                     viewer->state.app_id[0]) {
-            viewer->show_catalog = false;
-            if (!refresh_playback(viewer)) {
-              return false;
-            }
-          }
-          break;
-        }
         latch_pad_press(viewer, SDL_SCANCODE_UNKNOWN, btn);
       }
       break;
@@ -1321,13 +1280,6 @@ static bool local_events(client *viewer, bool *quit) {
         break;
       }
       if (sc == SDL_SCANCODE_ESCAPE && event.key.down && !event.key.repeat) {
-        if (viewer->show_catalog && viewer->state.app_id[0]) {
-          viewer->show_catalog = false;
-          if (!refresh_playback(viewer)) {
-            return false;
-          }
-          break;
-        }
         if (viewer->in_launch && !viewer->launch_settings) {
           *quit = true;
           return true;
@@ -1386,51 +1338,20 @@ static bool local_events(client *viewer, bool *quit) {
         viewer->dirty = true;
         break;
       }
-      if (viewer->invited && sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F3) {
-        if (event.key.down && !event.key.repeat) {
-          if (sc == SDL_SCANCODE_F1) {
-            viewer->show_catalog = true;
-            viewer->catalog_announced = false;
-            viewer->release = true;
+      if (viewer->invited && (sc == SDL_SCANCODE_F2 || sc == SDL_SCANCODE_F3)) {
+        if (event.key.down && !event.key.repeat && viewer->can_play) {
+          uint32_t seat = sc == SDL_SCANCODE_F2 ? 1 : 2;
+          if (viewer->seat != seat) {
+            viewer->release =
+                viewer->grant.lease != 0 || viewer->pending.id != 0;
             viewer->count = 0;
-            if (!refresh_playback(viewer)) {
-              return false;
-            }
-          } else if (viewer->can_play) {
-            uint32_t seat = sc == SDL_SCANCODE_F2 ? 1 : 2;
-            if (viewer->seat != seat) {
-              viewer->release =
-                  viewer->grant.lease != 0 || viewer->pending.id != 0;
-              viewer->count = 0;
-              viewer->seat = seat;
-            }
-            viewer->want_any_seat = false;
-            viewer->claim_at = 0;
-            viewer->occupied_notified = false;
-            viewer->dirty = true;
+            viewer->seat = seat;
           }
+          viewer->want_any_seat = false;
+          viewer->claim_at = 0;
+          viewer->occupied_notified = false;
+          viewer->dirty = true;
         }
-        break;
-      }
-      if (viewer->show_catalog) {
-        if (!event.key.down || !viewer->catalog.count) {
-          break;
-        }
-        if (sc == SDL_SCANCODE_UP && viewer->catalog_cursor) {
-          viewer->catalog_cursor--;
-        } else if (sc == SDL_SCANCODE_DOWN &&
-                   viewer->catalog_cursor + 1 < viewer->catalog.count) {
-          viewer->catalog_cursor++;
-        } else if (sc == SDL_SCANCODE_RETURN && !event.key.repeat) {
-          strcpy(viewer->target_app,
-                 viewer->catalog.entries[viewer->catalog_cursor]);
-          viewer->show_catalog = false;
-          viewer->catalog_announced = false;
-          if (!refresh_playback(viewer)) {
-            return false;
-          }
-        }
-        viewer->dirty = true;
         break;
       }
       if (event.key.down && !event.key.repeat) {
@@ -2334,15 +2255,6 @@ static bool receive(client *viewer, const qlinq_event_t *event) {
       }
       if (vt_net_decode_decision(&event->record, &decision)) {
         apply_decision(viewer, &decision);
-      } else if (vt_net_decode_catalog(&event->record, &viewer->catalog)) {
-        if (viewer->catalog_cursor >= viewer->catalog.count) {
-          viewer->catalog_cursor = 0;
-        }
-        viewer->dirty = true;
-        if (viewer->show_catalog && !viewer->catalog_announced) {
-          viewer->catalog_announced = true;
-          puts("App catalog opened");
-        }
       }
     } else if ((event->stream == viewer->video_stream ||
                 event->stream == viewer->audio_stream) &&
@@ -2385,39 +2297,6 @@ static bool paint_box(SDL_Renderer *r, SDL_FRect rect, uint8_t br, uint8_t bg,
   }
   SDL_SetRenderDrawColor(r, 94, 129, 172, ba);
   return SDL_RenderRect(r, &rect);
-}
-
-static bool paint_catalog(client *viewer) {
-  SDL_Renderer *renderer = viewer->renderer;
-  SDL_SetRenderDrawColor(renderer, 236, 239, 244, 255);
-  if (!SDL_SetRenderScale(renderer, 2.0f, 2.0f) ||
-      !SDL_RenderDebugText(renderer, 24, 24, "Session apps")) {
-    return false;
-  }
-  for (size_t i = 0; i < viewer->catalog.count; i++) {
-    bool active = !strcmp(viewer->catalog.entries[i], viewer->state.app_id);
-    float row = 48.0f + (float)i * 15.0f;
-    if (i == viewer->catalog_cursor) {
-      SDL_FRect box = {20, row - 3, 345, 14};
-      SDL_SetRenderDrawColor(renderer, 59, 66, 82, 255);
-      if (!SDL_RenderFillRect(renderer, &box)) {
-        return false;
-      }
-    }
-    SDL_SetRenderDrawColor(renderer, active ? 136 : 216, active ? 192 : 222,
-                           active ? 208 : 233, 255);
-    if (!SDL_RenderDebugTextFormat(renderer, 24, row, "%.31s%s",
-                                   viewer->catalog.entries[i],
-                                   active ? "  LIVE" : "")) {
-      return false;
-    }
-  }
-  SDL_SetRenderDrawColor(renderer, 216, 222, 233, 255);
-  bool ok =
-      SDL_RenderDebugText(renderer, 24, 304,
-                          viewer->catalog.count ? "Up/Down and Enter to open"
-                                                : "Waiting for catalog");
-  return SDL_SetRenderScale(renderer, 1.0f, 1.0f) && ok;
 }
 
 static bool paint_launch(client *viewer) {
@@ -2852,11 +2731,7 @@ static bool present(client *viewer) {
       return false;
     }
   } else {
-    if (viewer->show_catalog) {
-      if (!paint_catalog(viewer)) {
-        return false;
-      }
-    } else if (viewer->have_video && viewer->texture) {
+    if (viewer->have_video && viewer->texture) {
       if (!SDL_RenderTexture(viewer->renderer, viewer->texture, NULL, NULL)) {
         return false;
       }
@@ -2923,8 +2798,7 @@ static bool present(client *viewer) {
   if (viewer->in_launch) {
     strcpy(title, "Vultitap");
   } else {
-    const char *app = viewer->show_catalog    ? "Session apps"
-                      : wants_app(viewer)     ? viewer->state.app_id
+    const char *app = wants_app(viewer)       ? viewer->state.app_id
                       : viewer->target_app[0] ? viewer->target_app
                                               : "Connecting";
     char mode[80] = "Spectator";
@@ -2932,7 +2806,7 @@ static bool present(client *viewer) {
       strcpy(mode, "Reconnecting");
     } else if (!viewer->ready) {
       strcpy(mode, "Connecting");
-    } else if (!viewer->show_catalog && !wants_app(viewer)) {
+    } else if (!wants_app(viewer)) {
       strcpy(mode, "Waiting for app (Esc or ;: menu)");
     } else if (viewer->seat) {
       snprintf(mode, sizeof(mode), "Player %u%s", viewer->seat,
@@ -3254,7 +3128,6 @@ int main(int argc, char **argv) {
   viewer->dirty = true;
   viewer->sample_file = sample_file;
   viewer->sample_interval = UINT64_C(1000000000) / (sample_hz ? sample_hz : 2);
-  viewer->show_catalog = invited && !invite.app_id[0] && !follow && !observe;
   if (!follow && !observe && invited) {
     memcpy(viewer->target_app, invite.app_id, sizeof(viewer->target_app));
   }

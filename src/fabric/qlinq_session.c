@@ -13,7 +13,6 @@ enum {
   VERSION = 3,
   STATE = 1,
   DECISION = 2,
-  CATALOG = 3,
   INPUT = 4,
   REFRESH = 5,
   COMPACT_VIDEO = 6,
@@ -168,7 +167,7 @@ struct vt_net_host {
   uint64_t published_revision;
   uint64_t state_sequence, video_sequence, audio_sequence;
   bool state_pending;
-  bool catalog_pending, compact_pending, roster_pending;
+  bool compact_pending, roster_pending;
   vt_invites *invites;
   vt_ipc_tx media;
   vt_frame_worker *encoder;
@@ -293,7 +292,6 @@ static vt_net_host *open_host(qlinq_context_t *context,
   host->session = session;
   host->state_pending = true;
   host->invites = invites;
-  host->catalog_pending = invites != NULL;
   host->compact_pending = true;
   host->roster_pending = true;
   host->encoder = vt_frame_worker_open(sizeof(video_job), sizeof(encoded_video),
@@ -619,39 +617,6 @@ bool vt_net_decode_welcome(const qlinq_record_t *record,
       .can_play = (bytes[16] & 1u) != 0,
       .invited = (bytes[16] & 2u) != 0,
   };
-  return true;
-}
-
-bool vt_net_decode_catalog(const qlinq_record_t *record,
-                           vt_net_catalog *catalog) {
-  const uint8_t *bytes = record->data;
-  if (!bytes || record->size < 5 || vt_get16(bytes) != VERSION ||
-      vt_get16(bytes + 2) != CATALOG || bytes[4] > VT_NET_CATALOG_MAX) {
-    return false;
-  }
-  vt_net_catalog decoded = {.count = bytes[4]};
-  size_t offset = 5;
-  for (size_t i = 0; i < decoded.count; i++) {
-    if (offset == record->size) {
-      return false;
-    }
-    size_t length = bytes[offset++];
-    if (!length || length > VT_NET_APP_ID_MAX ||
-        length > record->size - offset || memchr(bytes + offset, 0, length)) {
-      return false;
-    }
-    for (size_t j = 0; j < length; j++) {
-      if (bytes[offset + j] < 32 || bytes[offset + j] > 126) {
-        return false;
-      }
-    }
-    memcpy(decoded.entries[i], bytes + offset, length);
-    offset += length;
-  }
-  if (offset != record->size) {
-    return false;
-  }
-  *catalog = decoded;
   return true;
 }
 
@@ -1388,7 +1353,6 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event) {
   } else if (event->type == QLINQ_EVENT_SUBSCRIBER_JOINED &&
              event->stream == host->state) {
     host->state_pending = true;
-    host->catalog_pending = host->invites != NULL;
     host->compact_pending = true;
     host->codec_pending = host->opus != NULL;
     host->roster_pending = true;
@@ -1455,27 +1419,6 @@ static int publish_state(vt_net_host *host, vt_session_view view) {
     size += vt_ipc_encode_manifest(bytes + size, view.manifest);
   }
   return send_control(host, bytes, size, view.generation);
-}
-
-static int publish_catalog(vt_net_host *host, uint64_t generation) {
-  uint8_t bytes[5 + (1 + VT_NET_APP_ID_MAX) * VT_NET_CATALOG_MAX];
-  size_t count;
-  const vt_catalog_entry *entries = vt_session_catalog(host->session, &count);
-  vt_put16(bytes, VERSION);
-  vt_put16(bytes + 2, CATALOG);
-  bytes[4] = 0;
-  size_t size = 5;
-  for (size_t i = 0; i < count && bytes[4] < VT_NET_CATALOG_MAX; i++) {
-    const char *id = entries[i].id;
-    size_t length = id ? strlen(id) : 0;
-    if (length && length <= VT_NET_APP_ID_MAX) {
-      bytes[size++] = (uint8_t)length;
-      memcpy(bytes + size, id, length);
-      size += length;
-      bytes[4]++;
-    }
-  }
-  return send_control(host, bytes, size, generation);
 }
 
 static int publish_roster(vt_net_host *host, uint64_t generation) {
@@ -2069,15 +2012,6 @@ int vt_net_host_publish(vt_net_host *host) {
     if (sent) {
       host->published_revision = view.revision;
       host->state_pending = false;
-    }
-  }
-  if (host->catalog_pending) {
-    int sent = publish_catalog(host, view.generation);
-    if (sent < 0) {
-      return -1;
-    }
-    if (sent) {
-      host->catalog_pending = false;
     }
   }
   if (host->roster_pending) {

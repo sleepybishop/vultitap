@@ -28,8 +28,7 @@ enum {
   VT_NET_REQUEST_SIZE = 40,
   VT_NET_INPUT_SIZE = 56,
   VT_NET_DECISION_SIZE = 44,
-  VT_NET_WELCOME_SIZE = 17,
-  VT_NET_CATALOG_MAX = 16
+  VT_NET_WELCOME_SIZE = 17
 };
 
 typedef struct {
@@ -86,11 +85,6 @@ typedef struct {
   vt_manifest manifest;
 } vt_net_state;
 
-typedef struct {
-  size_t count;
-  char entries[VT_NET_CATALOG_MAX][VT_NET_APP_ID_MAX + 1];
-} vt_net_catalog;
-
 typedef struct vt_net_host vt_net_host;
 
 extern const qlinq_stream_config_t vt_net_state_stream, vt_net_request_stream;
@@ -139,7 +133,6 @@ qlinq_send_result_t vt_net_send_hello(qlinq_stream_t *, uint64_t sequence,
                                       const char *nickname);
 bool vt_net_decode_decision(const qlinq_record_t *, vt_net_decision *);
 bool vt_net_decode_welcome(const qlinq_record_t *, vt_net_welcome *);
-bool vt_net_decode_catalog(const qlinq_record_t *, vt_net_catalog *);
 bool vt_net_decode_roster(const qlinq_record_t *, vt_net_roster *);
 bool vt_net_advertises_compact_video(const qlinq_record_t *);
 bool vt_net_advertises_protected_audio(const qlinq_record_t *);

@@ -62,7 +62,6 @@ typedef enum {
   VT_OVERLAY_RELEASE_SEAT,
   VT_OVERLAY_CLAIM_SEAT_1,
   VT_OVERLAY_CLAIM_SEAT_2,
-  VT_OVERLAY_BROWSE_APPS,
   VT_OVERLAY_CONTROLLER,
   VT_OVERLAY_AUDIO_VIDEO,
   VT_OVERLAY_STATS,
@@ -79,7 +78,7 @@ typedef struct {
 size_t vt_overlay_build_menu(vt_overlay_item items[VT_OVERLAY_MENU_MAX],
                              bool can_play, bool has_seat, bool has_seat_1,
                              bool has_seat_2, bool seat_1_occupied,
-                             bool seat_2_occupied, bool has_catalog);
+                             bool seat_2_occupied);
 /* return the first unoccupied seat in manifest order, or zero if none */
 uint32_t vt_find_open_seat(const vt_net_state *state);
 

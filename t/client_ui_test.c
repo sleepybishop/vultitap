@@ -105,8 +105,8 @@ static void test_toasts_and_roster(void) {
 static void test_overlay_and_errors(void) {
   vt_overlay_item items[VT_OVERLAY_MENU_MAX];
   /* spectator sees no claim/release or controller settings */
-  size_t spec_n = vt_overlay_build_menu(items, false, false, true, true, false,
-                                        false, true);
+  size_t spec_n =
+      vt_overlay_build_menu(items, false, false, true, true, false, false);
   for (size_t i = 0; i < spec_n; i++) {
     CHECK(items[i].action != VT_OVERLAY_RELEASE_SEAT &&
           items[i].action != VT_OVERLAY_CLAIM_SEAT_1 &&
@@ -115,7 +115,7 @@ static void test_overlay_and_errors(void) {
   }
   /* player holding seat sees Release controller */
   size_t play_n =
-      vt_overlay_build_menu(items, true, true, true, true, true, false, true);
+      vt_overlay_build_menu(items, true, true, true, true, true, false);
   bool saw_release = false;
   for (size_t i = 0; i < play_n; i++) {
     if (items[i].action == VT_OVERLAY_RELEASE_SEAT) {

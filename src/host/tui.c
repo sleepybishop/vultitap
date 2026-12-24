@@ -893,7 +893,7 @@ static void draw_invite(const vt_host_tui *tui, screen_buf *sb,
     snprintf(app_label, sizeof(app_label), "Current app (%s)",
              view.app_id ? view.app_id : "none");
   } else if (tui->inv_app_index == 1) {
-    strcpy(app_label, "Any app (catalog)");
+    strcpy(app_label, "Any app");
   } else {
     size_t idx = (size_t)(tui->inv_app_index - 2);
     snprintf(app_label, sizeof(app_label), "%s",

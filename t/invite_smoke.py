@@ -211,7 +211,6 @@ def run_test(host_binary, client_binary, probe):
                     assert sum("Presented 12 frames" in out for out, _ in messages) == 1
                     assert sum("authentication failed" in err for _, err in messages) == 1
 
-                menu = issue("catalog.vti", app="-")
                 spectator = issue("spectator.vti")
                 player = issue("player.vti", "player", seat=2)
 
@@ -225,14 +224,6 @@ def run_test(host_binary, client_binary, probe):
                         ["stdbuf", "-oL", client_binary, "--invite-file", str(invite), "--mute"],
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
                     )
-
-                with start_client(menu) as menu_client:
-                    try:
-                        wait_line(menu_client, "QLINQ connected")
-                        # stdout can have buffered the next line in the same read.
-                        assert menu_client.stdout.readline().strip() == "App catalog opened"
-                    finally:
-                        menu_client.terminate()
 
                 with start_client(spectator) as watcher, subprocess.Popen(
                     [probe, "player", str(player)], stdout=subprocess.PIPE, text=True, env=env,
@@ -272,7 +263,7 @@ def run_test(host_binary, client_binary, probe):
                 if host.returncode and test_error is None:
                     raise RuntimeError(out + err)
         check_media_traces(host_trace, client_trace)
-    print("VT1 checks passed: admission, catalog, Seat 2 input, busy seat, reconnect and member removal.")
+    print("VT1 checks passed: admission, Seat 2 input, busy seat, reconnect and member removal.")
 
 
 if __name__ == "__main__":
