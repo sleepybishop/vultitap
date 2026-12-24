@@ -151,9 +151,11 @@ static void issue_invite(runtime *host, const char *role, const char *space) {
   const char *path = strtok(NULL, space);
   const char *hint = strtok(NULL, space);
   bool player = role && !strcmp(role, "player");
-  uint8_t seat = hint && !strcmp(hint, "1")   ? 1
-                 : hint && !strcmp(hint, "2") ? 2
-                                              : 0;
+  uint8_t seat = 0;
+  if (hint && hint[0] >= '1' && hint[0] <= '0' + VT_MAX_ENDPOINTS &&
+      hint[1] == '\0') {
+    seat = (uint8_t)(hint[0] - '0');
+  }
   if (!role || (!player && strcmp(role, "watch")) || !app || !path ||
       (hint && (!player || !seat || strtok(NULL, space)))) {
     fputs("usage: invite watch|player <app-or-> <new-file.vti> [player-seat]\n",
@@ -831,7 +833,22 @@ int main(int argc, char *argv[]) {
       getenv("VULTITAP_SNES_STATE_2"),
       getenv("VULTITAP_SNES_STATE_3"),
   };
+  const char *multitap_names[] = {
+      "VULTITAP_SNES_MULTITAP",
+      "VULTITAP_SNES_MULTITAP_2",
+      "VULTITAP_SNES_MULTITAP_3",
+  };
   for (size_t i = 0; i < sizeof(roms) / sizeof(*roms); i++) {
+    bool multitap = false;
+    const char *mt = getenv(multitap_names[i]);
+    if (mt && *mt) {
+      if (strcmp(mt, "1") == 0) {
+        multitap = true;
+      } else if (strcmp(mt, "0") != 0) {
+        fprintf(stderr, "%s must be 0 or 1\n", multitap_names[i]);
+        return EXIT_FAILURE;
+      }
+    }
     if (core && *core && roms[i] && *roms[i]) {
       catalog[count++] = (vt_catalog_entry){
           .id = ids[i],
@@ -840,7 +857,8 @@ int main(int argc, char *argv[]) {
                      .height = 224,
                      .core_path = core,
                      .rom_path = roms[i],
-                     .state_path = states[i]},
+                     .state_path = states[i],
+                     .multitap = multitap},
       };
     }
   }

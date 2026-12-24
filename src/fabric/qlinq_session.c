@@ -11,7 +11,7 @@
 #include <zstd.h>
 
 enum {
-  VERSION = 3,
+  VERSION = 4,
   STATE = 1,
   DECISION = 2,
   INPUT = 4,

@@ -25,14 +25,44 @@ struct vt_app {
   double frame_ns, next_ns;
   uint64_t origin_ns, frame, first_sample;
   size_t samples;
-  uint16_t buttons[2];
-  uint64_t sequence[2];
+  unsigned players;
+  unsigned multitap_device;
+  uint16_t buttons[VT_MAX_ENDPOINTS];
+  uint64_t sequence[VT_MAX_ENDPOINTS];
   uint16_t pixels[VT_VIDEO_PIXELS];
   int16_t pcm[VT_AUDIO_FRAMES * 2];
 };
 
 /* libretro callbacks have no context and the host runs one active app. */
 static vt_app *active;
+
+static bool contains_ci(const char *haystack, const char *needle) {
+  if (!haystack || !needle || !*needle) {
+    return false;
+  }
+  size_t needle_len = strlen(needle);
+  for (; *haystack; haystack++) {
+    size_t i = 0;
+    while (i < needle_len && haystack[i]) {
+      unsigned char a = (unsigned char)haystack[i];
+      unsigned char b = (unsigned char)needle[i];
+      if (a >= 'A' && a <= 'Z') {
+        a = (unsigned char)(a - 'A' + 'a');
+      }
+      if (b >= 'A' && b <= 'Z') {
+        b = (unsigned char)(b - 'A' + 'a');
+      }
+      if (a != b) {
+        break;
+      }
+      i++;
+    }
+    if (i == needle_len) {
+      return true;
+    }
+  }
+  return false;
+}
 
 static bool environment(unsigned command, void *data) {
   if (!data || !active) {
@@ -50,6 +80,21 @@ static bool environment(unsigned command, void *data) {
       return false;
     }
     active->pixel_format = format;
+    return true;
+  }
+  case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO: {
+    const struct retro_controller_info *info = data;
+    if (!info[0].types || !info[1].types) {
+      return true;
+    }
+    for (unsigned i = 0; i < info[1].num_types; i++) {
+      const struct retro_controller_description *desc = &info[1].types[i];
+      if (desc->desc && contains_ci(desc->desc, "multitap") &&
+          (desc->id & RETRO_DEVICE_MASK) == RETRO_DEVICE_JOYPAD) {
+        active->multitap_device = desc->id;
+        break;
+      }
+    }
     return true;
   }
   default:
@@ -161,7 +206,7 @@ static int16_t input_state(unsigned port, unsigned device, unsigned index,
       RETRO_DEVICE_ID_JOYPAD_LEFT,  RETRO_DEVICE_ID_JOYPAD_RIGHT,
       RETRO_DEVICE_ID_JOYPAD_START, RETRO_DEVICE_ID_JOYPAD_SELECT,
   };
-  if (port < 2 && device == RETRO_DEVICE_JOYPAD && !index) {
+  if (port < active->players && device == RETRO_DEVICE_JOYPAD && !index) {
     for (size_t i = 0; i < sizeof(ids) / sizeof(*ids); i++) {
       if (id == ids[i]) {
         return (int16_t)((active->buttons[port] >> i) & 1);
@@ -244,6 +289,8 @@ static int open_snes(const vt_config *config, const vt_outputs *outputs,
   }
   active = app;
   app->outputs = *outputs;
+  app->players = config->multitap ? VT_MAX_ENDPOINTS : 2;
+  app->multitap_device = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0);
   app->library = dlopen(config->core_path, RTLD_NOW | RTLD_LOCAL);
   if (!app->library) {
     fprintf(stderr, "SNES core load failed: %s\n", dlerror());
@@ -328,12 +375,21 @@ static int open_snes(const vt_config *config, const vt_outputs *outputs,
       .height = av.geometry.base_height,
       .ticks_per_second = (uint32_t)(av.timing.fps + 0.5),
       .audio_rate = (uint32_t)(av.timing.sample_rate + 0.5),
-      .endpoint_count = 2,
-      .endpoints = {{1, 1, VT_DEVICE_GAMEPAD}, {2, 2, VT_DEVICE_GAMEPAD}},
+      .endpoint_count = app->players,
   };
+  for (unsigned i = 0; i < app->players; i++) {
+    app->manifest.endpoints[i] = (vt_endpoint){i + 1, i + 1, VT_DEVICE_GAMEPAD};
+  }
   app->frame_ns = 1000000000.0 / av.timing.fps;
   set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
-  set_controller_port_device(1, RETRO_DEVICE_JOYPAD);
+  if (app->players > 2) {
+    set_controller_port_device(1, app->multitap_device);
+    for (unsigned port = 2; port < app->players; port++) {
+      set_controller_port_device(port, RETRO_DEVICE_JOYPAD);
+    }
+  } else {
+    set_controller_port_device(1, RETRO_DEVICE_JOYPAD);
+  }
   if (config->state_path && *config->state_path) {
     size_t length;
     void *state =
@@ -363,7 +419,7 @@ static int describe(vt_app *app, vt_manifest *manifest) {
 
 static bool input(vt_app *app, const vt_input *event) {
   if (event->device != VT_DEVICE_GAMEPAD || event->seat < 1 ||
-      event->seat > 2) {
+      event->seat > app->players) {
     return false;
   }
   app->buttons[event->seat - 1] = event->state.pad_buttons;
@@ -372,7 +428,7 @@ static bool input(vt_app *app, const vt_input *event) {
 }
 
 static int reset_seat(vt_app *app, uint32_t seat) {
-  if (seat < 1 || seat > 2) {
+  if (seat < 1 || seat > app->players) {
     return -1;
   }
   app->buttons[seat - 1] = 0;
@@ -411,9 +467,11 @@ static int step(vt_app *app, uint64_t now, uint64_t *wake) {
         .pitch_bytes = app->manifest.width * sizeof(*app->pixels),
         .index = app->frame,
         .pts_ns = (uint64_t)app->next_ns,
-        .echo_count = 2,
-        .echoes = {{1, app->sequence[0]}, {2, app->sequence[1]}},
+        .echo_count = app->players,
     };
+    for (unsigned i = 0; i < app->players; i++) {
+      frame.echoes[i] = (vt_input_echo){i + 1, app->sequence[i]};
+    }
     app->outputs.video(app->outputs.context, app->outputs.generation, &frame);
   }
   flush_audio(app);

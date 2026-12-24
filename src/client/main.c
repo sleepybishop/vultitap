@@ -724,12 +724,14 @@ static bool build_current_menu(const client *viewer,
                                vt_overlay_item items[VT_OVERLAY_MENU_MAX],
                                size_t *count_out) {
   const vt_client_runtime *rt = viewer->rt;
-  bool s1 = vt_client_seat_exists(&rt->state, 1);
-  bool s2 = vt_client_seat_exists(&rt->state, 2);
-  bool s1_occ = vt_client_seat_lease(&rt->state, 1) != 0;
-  bool s2_occ = vt_client_seat_lease(&rt->state, 2) != 0;
+  bool exists[VT_MAX_ENDPOINTS];
+  bool occupied[VT_MAX_ENDPOINTS];
+  for (uint32_t i = 0; i < VT_MAX_ENDPOINTS; i++) {
+    exists[i] = vt_client_seat_exists(&rt->state, i + 1);
+    occupied[i] = vt_client_seat_lease(&rt->state, i + 1) != 0;
+  }
   *count_out = vt_overlay_build_menu(items, rt->can_play, rt->grant.lease != 0,
-                                     s1, s2, s1_occ, s2_occ);
+                                     exists, occupied);
   return true;
 }
 
@@ -883,8 +885,10 @@ static bool handle_menu_nav(client *viewer, int dir, bool confirm, bool back,
         push_toast(viewer, VT_TOAST_INFO, "Controller released - now watching");
         break;
       case VT_OVERLAY_CLAIM_SEAT_1:
-      case VT_OVERLAY_CLAIM_SEAT_2: {
-        uint32_t target = action == VT_OVERLAY_CLAIM_SEAT_1 ? 1 : 2;
+      case VT_OVERLAY_CLAIM_SEAT_2:
+      case VT_OVERLAY_CLAIM_SEAT_3:
+      case VT_OVERLAY_CLAIM_SEAT_4: {
+        uint32_t target = (uint32_t)(action - VT_OVERLAY_CLAIM_SEAT_1) + 1;
         vt_client_request_seat(rt, target);
         viewer->overlay = OVERLAY_NONE;
         vt_client_set_paused(rt, false);
@@ -2069,7 +2073,7 @@ int main(int argc, char **argv) {
       cli_name = argv[++i];
     } else if (!strcmp(argv[i], "--seat") && i + 1 < argc) {
       unsigned long choice = number(argv[++i]);
-      seat = choice <= 2 ? (uint32_t)choice : 0;
+      seat = choice <= VT_MAX_ENDPOINTS ? (uint32_t)choice : 0;
       if (!seat) {
         goto usage;
       }
@@ -2277,12 +2281,12 @@ usage:
   explicit_bzero(&invite, sizeof(invite));
   fprintf(stderr,
           "usage: %s [VT1-... | <file.vti> | --invite-file <path>] [--name "
-          "<nick>] [--seat 1|2] [--mute] [--follow] [--multicast] "
+          "<nick>] [--seat 1..4] [--mute] [--follow] [--multicast] "
           "[--multicast-interface <ip>] [--pixel-art] [--frames N]\n"
           "observer: use a watch invite with --observe [--multicast] "
           "[--multicast-interface <ip>] [--sample-hz N] [--sample-file PATH]\n"
           "legacy: set VULTITAP_SESSION_SECRET and run %s <IPv4 host> <port> "
-          "<cert> <key> <trust> [--name <nick>] [--seat 1|2] [--mute] "
+          "<cert> <key> <trust> [--name <nick>] [--seat 1..4] [--mute] "
           "[--multicast] [--multicast-interface <ip>] [--pixel-art] "
           "[--frames N]\n",
           argv[0], argv[0]);

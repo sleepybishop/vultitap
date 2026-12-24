@@ -476,6 +476,101 @@ static void test_decoupled_env_knobs(const char *cert, const char *key) {
   puts("Decoupled loss-tolerant environment knobs passed.");
 }
 
+static void test_four_players(const char *cert, const char *key) {
+  vt_session *session =
+      vt_session_create(vt_builtin_catalog, vt_builtin_catalog_count);
+  assert(session);
+  assert(vt_session_select(session, "quad-pad") == VT_SELECT_OK);
+
+  uint16_t port = pick_udp_port();
+  vt_invites invites;
+  assert(vt_invites_init(&invites, "127.0.0.1", port, "127.0.0.1", cert));
+
+  qlinq_context_t *hctx = qlinq_context_create(NULL);
+  assert(hctx);
+  qlinq_endpoint_config_t hcfg = {
+      .bind_addresses = {"127.0.0.1"},
+      .bind_address_count = 1,
+      .port = port,
+      .security =
+          {
+              .certificate_file = cert,
+              .private_key_file = key,
+              .allow_insecure_peer = true,
+          },
+  };
+  vt_net_host *host = vt_net_host_open_invites(hctx, &hcfg, session, &invites);
+  assert(host);
+
+  uint64_t now = vt_ipc_now();
+  const char *names[4] = {"P1", "P2", "P3", "P4"};
+  const uint8_t hints[4] = {1, 2, 3, 4};
+  test_client players[4];
+  test_client *ptrs[4];
+  for (size_t i = 0; i < 4; i++) {
+    char tok[VT_INVITE_TEXT_SIZE];
+    vt_invite inv;
+    assert(vt_invites_create(&invites, "quad-pad", true, hints[i], names[i],
+                             UINT64_C(600000000000), now, tok, NULL));
+    assert(vt_invite_decode(tok, &inv) && inv.seat_hint == hints[i]);
+    assert(init_client(&players[i], names[i], false, true, &inv));
+    ptrs[i] = &players[i];
+  }
+
+  uint64_t deadline = vt_ipc_now() + UINT64_C(6000000000);
+  bool tapped = false;
+  while (vt_ipc_now() < deadline) {
+    pump_all(hctx, host, session, ptrs, 4);
+    bool all_seated = true;
+    bool all_ready = true;
+    for (size_t i = 0; i < 4; i++) {
+      if (!players[i].rt->grant.lease ||
+          players[i].rt->grant.seat != (uint32_t)(i + 1)) {
+        all_seated = false;
+      }
+      if (players[i].video_frames < 10 || players[i].latency_samples < 1) {
+        all_ready = false;
+      }
+    }
+    if (all_seated && !tapped) {
+      for (size_t i = 0; i < 4; i++) {
+        uint16_t mask = (uint16_t)(1u << i);
+        vt_client_latch_pad_bits(players[i].rt, mask);
+        vt_client_set_pad_held(players[i].rt, mask);
+      }
+      tapped = true;
+    }
+    if (all_seated && all_ready) {
+      break;
+    }
+  }
+
+  for (size_t i = 0; i < 4; i++) {
+    assert(players[i].rt->grant.lease != 0 &&
+           players[i].rt->grant.seat == (uint32_t)(i + 1));
+    assert(players[i].video_frames >= 10);
+    assert(players[i].latency_samples >= 1);
+  }
+  vt_net_host_info info;
+  vt_net_host_get_info(host, &info);
+  assert(info.online_count == 4 && info.roster.count == 4);
+  bool seen_seat[4] = {false};
+  for (size_t i = 0; i < info.roster.count; i++) {
+    uint8_t seat = info.roster.entries[i].seat;
+    assert(seat >= 1 && seat <= 4);
+    seen_seat[seat - 1] = true;
+  }
+  for (size_t i = 0; i < 4; i++) {
+    assert(seen_seat[i]);
+    vt_client_destroy(players[i].rt);
+  }
+  vt_net_host_close(host);
+  qlinq_context_destroy(hctx);
+  vt_invites_clear(&invites);
+  vt_session_destroy(session);
+  puts("Four-player quad-pad runtime test passed.");
+}
+
 int main(int argc, char **argv) {
   if (argc != 3) {
     fprintf(stderr, "usage: %s <cert> <key>\n", argv[0]);
@@ -483,5 +578,6 @@ int main(int argc, char **argv) {
   }
   test_runtime_and_reports(argv[1], argv[2]);
   test_decoupled_env_knobs(argv[1], argv[2]);
+  test_four_players(argv[1], argv[2]);
   return EXIT_SUCCESS;
 }

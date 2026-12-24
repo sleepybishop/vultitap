@@ -196,9 +196,21 @@ void vt_client_perf_note_audio(vt_client_perf *perf, uint64_t now_ns,
 }
 
 size_t vt_overlay_build_menu(vt_overlay_item items[VT_OVERLAY_MENU_MAX],
-                             bool can_play, bool has_seat, bool has_seat_1,
-                             bool has_seat_2, bool seat_1_occupied,
-                             bool seat_2_occupied) {
+                             bool can_play, bool has_seat,
+                             const bool seat_exists[VT_MAX_ENDPOINTS],
+                             const bool seat_occupied[VT_MAX_ENDPOINTS]) {
+  static const char *const take_labels[VT_MAX_ENDPOINTS] = {
+      "Take Player 1",
+      "Take Player 2",
+      "Take Player 3",
+      "Take Player 4",
+  };
+  static const char *const request_labels[VT_MAX_ENDPOINTS] = {
+      "Request Player 1 (occupied)",
+      "Request Player 2 (occupied)",
+      "Request Player 3 (occupied)",
+      "Request Player 4 (occupied)",
+  };
   size_t count = 0;
   items[count++] = (vt_overlay_item){VT_OVERLAY_RESUME, "Resume"};
   items[count++] = (vt_overlay_item){VT_OVERLAY_PARTICIPANTS, "Participants"};
@@ -206,18 +218,14 @@ size_t vt_overlay_build_menu(vt_overlay_item items[VT_OVERLAY_MENU_MAX],
     if (has_seat) {
       items[count++] =
           (vt_overlay_item){VT_OVERLAY_RELEASE_SEAT, "Release controller"};
-    } else {
-      if (has_seat_1) {
-        items[count++] = (vt_overlay_item){
-            VT_OVERLAY_CLAIM_SEAT_1,
-            seat_1_occupied ? "Request Player 1 (occupied)" : "Take Player 1",
-        };
-      }
-      if (has_seat_2) {
-        items[count++] = (vt_overlay_item){
-            VT_OVERLAY_CLAIM_SEAT_2,
-            seat_2_occupied ? "Request Player 2 (occupied)" : "Take Player 2",
-        };
+    } else if (seat_exists && seat_occupied) {
+      for (size_t i = 0; i < VT_MAX_ENDPOINTS; i++) {
+        if (seat_exists[i]) {
+          items[count++] = (vt_overlay_item){
+              (vt_overlay_action)(VT_OVERLAY_CLAIM_SEAT_1 + i),
+              seat_occupied[i] ? request_labels[i] : take_labels[i],
+          };
+        }
       }
     }
   }

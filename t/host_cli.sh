@@ -9,16 +9,19 @@ dual-pad (active)
 keyboard-pointer
 pattern-uds
 keyboard-pointer-uds
+quad-pad
 unknown app: missing
 dual-pad (active)
 keyboard-pointer
 pattern-uds
 keyboard-pointer-uds
+quad-pad
 running keyboard-pointer (generation 2)
 dual-pad
 keyboard-pointer (active)
 pattern-uds
-keyboard-pointer-uds'
+keyboard-pointer-uds
+quad-pad'
 
 if [ "$output" != "$expected" ]; then
     printf 'Unexpected host output:\n%s\n' "$output" >&2
@@ -47,12 +50,14 @@ idle_expected='dual-pad
 keyboard-pointer
 pattern-uds
 keyboard-pointer-uds
+quad-pad
 invalid command line
 running dual-pad (generation 1)
 dual-pad (active)
 keyboard-pointer
 pattern-uds
-keyboard-pointer-uds'
+keyboard-pointer-uds
+quad-pad'
 
 if [ "$idle_out" != "$idle_expected" ]; then
     printf 'Unexpected idle host output:\n%s\n' "$idle_out" >&2

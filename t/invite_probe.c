@@ -43,6 +43,16 @@ static void expired(const char *trust, const char *path) {
   CHECK(vt_invites_revoke_id(&invites, id2, now + 1000));
   CHECK(!vt_invites_admit(&invites, 43, invite.credential,
                           sizeof(invite.credential), now + 2000));
+
+  /* seats 3 and 4 are valid player hints; seat 5 is rejected */
+  CHECK(vt_invites_create(&invites, "quad-pad", true, 3, "P3",
+                          UINT64_C(300000000000), now, token, NULL));
+  CHECK(vt_invite_decode(token, &invite) && invite.seat_hint == 3);
+  CHECK(vt_invites_create(&invites, "quad-pad", true, 4, "P4",
+                          UINT64_C(300000000000), now, token, NULL));
+  CHECK(vt_invite_decode(token, &invite) && invite.seat_hint == 4);
+  CHECK(!vt_invites_create(&invites, "quad-pad", true, 5, "P5",
+                           UINT64_C(300000000000), now, token, NULL));
   vt_invites_clear(&invites);
 }
 

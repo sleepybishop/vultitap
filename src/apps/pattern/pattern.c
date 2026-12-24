@@ -56,7 +56,8 @@ static int pattern_open(const vt_config *config, const vt_outputs *outputs,
   bool supported_size = (config->width == 256 && config->height == 224) ||
                         (config->width == 640 && config->height == 360);
   bool supported_layout = config->layout == VT_LAYOUT_DUAL_PAD ||
-                          config->layout == VT_LAYOUT_KEYBOARD_POINTER;
+                          config->layout == VT_LAYOUT_KEYBOARD_POINTER ||
+                          config->layout == VT_LAYOUT_QUAD_PAD;
   if (!supported_size || !supported_layout) {
     return -1;
   }
@@ -85,6 +86,12 @@ static int pattern_open(const vt_config *config, const vt_outputs *outputs,
   if (config->layout == VT_LAYOUT_KEYBOARD_POINTER) {
     app->manifest.endpoints[0] = (vt_endpoint){1, 1, VT_DEVICE_KEYBOARD};
     app->manifest.endpoints[1] = (vt_endpoint){1, 2, VT_DEVICE_POINTER};
+  } else if (config->layout == VT_LAYOUT_QUAD_PAD) {
+    app->manifest.endpoint_count = VT_MAX_ENDPOINTS;
+    for (uint32_t i = 0; i < VT_MAX_ENDPOINTS; i++) {
+      app->manifest.endpoints[i] =
+          (vt_endpoint){i + 1, i + 1, VT_DEVICE_GAMEPAD};
+    }
   }
   app->outputs = *outputs;
   app->manual_clock = config->manual_clock;
@@ -370,8 +377,12 @@ static void paint_input(vt_app *app, size_t index, uint32_t x, uint32_t y,
   uint64_t sequence = app->input_sequences[index];
   bool recent =
       sequence && app->tick - app->input_ticks[index] < INPUT_FLASH_TICKS;
-  uint16_t accent = index == 0 ? 0x07ec : 0x4e9f;
-  const char *label = index == 0 ? "PAD 1" : "PAD 2";
+  static const uint16_t accents[VT_MAX_ENDPOINTS] = {0x07ec, 0x4e9f, 0xe64b,
+                                                     0xb495};
+  static const char *const pad_labels[VT_MAX_ENDPOINTS] = {"PAD 1", "PAD 2",
+                                                           "PAD 3", "PAD 4"};
+  uint16_t accent = accents[index % VT_MAX_ENDPOINTS];
+  const char *label = pad_labels[index % VT_MAX_ENDPOINTS];
   char detail[32] = {0};
   switch (endpoint->device) {
   case VT_DEVICE_GAMEPAD:
@@ -417,13 +428,20 @@ static void paint_overlay(vt_app *app, uint64_t pts_ns, uint32_t panel_top,
   uint32_t width = app->manifest.width;
   uint32_t margin = 8 * scale;
   uint32_t card_width = (width - 3 * margin) / 2;
+  bool quad = app->manifest.endpoint_count > 2;
+  uint32_t panel_height = (quad ? 122u : 82u) * scale;
 
-  paint_rect(app, margin, panel_top, width - 2 * margin, 82 * scale, 0x0842);
+  paint_rect(app, margin, panel_top, width - 2 * margin, panel_height, 0x0842);
   paint_clock(app, pts_ns, panel_top + 8 * scale, scale);
   paint_fps(app, panel_top + 8 * scale, scale);
   paint_input(app, 0, margin, panel_top + 42 * scale, scale, card_width);
   paint_input(app, 1, 2 * margin + card_width, panel_top + 42 * scale, scale,
               card_width);
+  if (quad) {
+    paint_input(app, 2, margin, panel_top + 82 * scale, scale, card_width);
+    paint_input(app, 3, 2 * margin + card_width, panel_top + 82 * scale, scale,
+                card_width);
+  }
 }
 
 static void emit_video(vt_app *app, uint64_t pts_ns, bool flash) {
@@ -431,7 +449,8 @@ static void emit_video(vt_app *app, uint64_t pts_ns, bool flash) {
   uint32_t height = app->manifest.height;
 
   uint32_t scale = width / 256;
-  uint32_t panel_top = height - 93 * scale - 12;
+  bool quad = app->manifest.endpoint_count > 2;
+  uint32_t panel_top = height - (quad ? 133u : 93u) * scale - 12;
 
   paint_test_card(app, panel_top, scale);
   if (flash) {
@@ -439,10 +458,20 @@ static void emit_video(vt_app *app, uint64_t pts_ns, bool flash) {
   }
   if (app->manifest.endpoints[0].device == VT_DEVICE_GAMEPAD) {
     uint32_t cell = width / 32;
-    for (uint32_t pad = 0; pad < 2; pad++) {
-      for (uint32_t bit = 0; bit < 16; bit++) {
-        uint16_t color = (app->pad_buttons[pad] & (1u << bit)) ? 0x07e0 : 0;
-        paint_rect(app, (pad * 16 + bit) * cell, 0, cell, 16, color);
+    if (quad) {
+      for (uint32_t pad = 0; pad < app->manifest.endpoint_count; pad++) {
+        uint32_t y = (pad / 2) * 8;
+        for (uint32_t bit = 0; bit < 16; bit++) {
+          uint16_t color = (app->pad_buttons[pad] & (1u << bit)) ? 0x07e0 : 0;
+          paint_rect(app, ((pad % 2) * 16 + bit) * cell, y, cell, 8, color);
+        }
+      }
+    } else {
+      for (uint32_t pad = 0; pad < 2; pad++) {
+        for (uint32_t bit = 0; bit < 16; bit++) {
+          uint16_t color = (app->pad_buttons[pad] & (1u << bit)) ? 0x07e0 : 0;
+          paint_rect(app, (pad * 16 + bit) * cell, 0, cell, 16, color);
+        }
       }
     }
   } else {

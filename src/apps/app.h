@@ -9,7 +9,7 @@ typedef struct vt_app vt_app;
 
 enum {
   VT_APP_VERSION = 1,
-  VT_MAX_ENDPOINTS = 2,
+  VT_MAX_ENDPOINTS = 4,
   VT_VIDEO_PIXELS = 524288,
   VT_AUDIO_FRAMES = 2048
 };
@@ -17,6 +17,7 @@ enum {
 typedef enum {
   VT_LAYOUT_DUAL_PAD,
   VT_LAYOUT_KEYBOARD_POINTER,
+  VT_LAYOUT_QUAD_PAD,
 } vt_layout;
 
 typedef struct {
@@ -26,6 +27,7 @@ typedef struct {
   const char
       *helper_path; /* NULL uses the sibling vultitap-pattern executable */
   const char *core_path, *rom_path, *state_path; /* native libretro app */
+  bool multitap;     /* enable 4-player multitap on SNES port 2 */
   bool manual_clock; /* deterministic replay instead of live UTC */
 } vt_config;
 

@@ -591,7 +591,7 @@ int main(int argc, char **argv) {
 
   /* reject embedded NUL in app_id */
   uint8_t bad_state[23 + 8 * VT_MAX_ENDPOINTS] = {
-      [1] = 3, [3] = 1, [11] = 1, [20] = 2, [22 + 8 * VT_MAX_ENDPOINTS] = 'x',
+      [1] = 4, [3] = 1, [11] = 1, [20] = 2, [22 + 8 * VT_MAX_ENDPOINTS] = 'x',
   };
   vt_net_state parsed;
   CHECK(!vt_net_decode_state(

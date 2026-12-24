@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "fabric/invite.h"
+#include "apps/app.h"
 #include "ipc/wire.h"
 
 #include <arpa/inet.h>
@@ -35,7 +36,7 @@ static bool valid_profile(const vt_invite *invite) {
          invite->tls_name[0] &&
          valid_label(invite->tls_name, strlen(invite->tls_name)) &&
          valid_label(invite->app_id, strlen(invite->app_id)) &&
-         invite->seat_hint <= 2 && invite->trust_size &&
+         invite->seat_hint <= VT_MAX_ENDPOINTS && invite->trust_size &&
          invite->trust_size <= sizeof(invite->trust);
 }
 

@@ -60,7 +60,7 @@ struct vt_host_tui {
   /* invite wizard state */
   bool inv_player;
   int inv_app_index; /* 0 = current app, 1 = any app, 2+ = catalog[i-2] */
-  int inv_seat;      /* 0 = any, 1 = player 1, 2 = player 2 */
+  int inv_seat;      /* 0 = any, 1..4 = player 1..4 */
   int inv_ttl_index; /* 0=5m, 1=15m, 2=30m, 3=60m */
   char inv_nick[VT_INVITE_NICK_SIZE];
   char inv_token[VT_INVITE_TEXT_SIZE];
@@ -640,7 +640,8 @@ static bool handle_key(vt_host_tui *tui, int key, uint64_t now_ns) {
         tui->inv_app_index =
             (tui->inv_app_index + max_app_choice + delta) % max_app_choice;
       } else if (tui->cursor == 2 && tui->inv_player) {
-        tui->inv_seat = (tui->inv_seat + 3 + delta) % 3;
+        int seat_choices = VT_MAX_ENDPOINTS + 1;
+        tui->inv_seat = (tui->inv_seat + seat_choices + delta) % seat_choices;
       } else if (tui->cursor == 3) {
         tui->inv_ttl_index =
             (tui->inv_ttl_index + TTL_COUNT + delta) % TTL_COUNT;
@@ -1007,10 +1008,16 @@ static void draw_invite(const vt_host_tui *tui, screen_buf *sb,
     snprintf(app_label, sizeof(app_label), "%s",
              idx < app_count ? entries[idx].id : "Current app");
   }
-  const char *seat_label = !tui->inv_player ? "\033[2mN/A (spectator)\033[0m"
-                           : tui->inv_seat == 1 ? "Player 1"
-                           : tui->inv_seat == 2 ? "Player 2"
-                                                : "Any open seat";
+  char seat_buf[32];
+  const char *seat_label = "\033[2mN/A (spectator)\033[0m";
+  if (tui->inv_player) {
+    if (tui->inv_seat >= 1 && tui->inv_seat <= VT_MAX_ENDPOINTS) {
+      snprintf(seat_buf, sizeof(seat_buf), "Player %d", tui->inv_seat);
+      seat_label = seat_buf;
+    } else {
+      seat_label = "Any open seat";
+    }
+  }
 
   sb_printf(sb, " %s \033[2mPermission\033[0m       %s\r\n",
             tui->cursor == 0 ? "\033[36m>\033[0m" : " ", perm);

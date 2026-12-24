@@ -104,18 +104,24 @@ static void test_toasts_and_roster(void) {
 
 static void test_overlay_and_errors(void) {
   vt_overlay_item items[VT_OVERLAY_MENU_MAX];
+  const bool two_seats[VT_MAX_ENDPOINTS] = {true, true, false, false};
+  const bool four_seats[VT_MAX_ENDPOINTS] = {true, true, true, true};
+  const bool none_occ[VT_MAX_ENDPOINTS] = {false, false, false, false};
+  const bool p1_p3_occ[VT_MAX_ENDPOINTS] = {true, false, true, false};
   /* spectator sees no claim/release or controller settings */
   size_t spec_n =
-      vt_overlay_build_menu(items, false, false, true, true, false, false);
+      vt_overlay_build_menu(items, false, false, two_seats, none_occ);
   for (size_t i = 0; i < spec_n; i++) {
     CHECK(items[i].action != VT_OVERLAY_RELEASE_SEAT &&
           items[i].action != VT_OVERLAY_CLAIM_SEAT_1 &&
           items[i].action != VT_OVERLAY_CLAIM_SEAT_2 &&
+          items[i].action != VT_OVERLAY_CLAIM_SEAT_3 &&
+          items[i].action != VT_OVERLAY_CLAIM_SEAT_4 &&
           items[i].action != VT_OVERLAY_CONTROLLER);
   }
   /* player holding seat sees Release controller */
   size_t play_n =
-      vt_overlay_build_menu(items, true, true, true, true, true, false);
+      vt_overlay_build_menu(items, true, true, two_seats, p1_p3_occ);
   bool saw_release = false;
   for (size_t i = 0; i < play_n; i++) {
     if (items[i].action == VT_OVERLAY_RELEASE_SEAT) {
@@ -124,6 +130,22 @@ static void test_overlay_and_errors(void) {
     CHECK(items[i].action != VT_OVERLAY_CLAIM_SEAT_1);
   }
   CHECK(saw_release);
+
+  /* 4-player menu exposes seats 1..4 with occupied indicators */
+  size_t quad_n =
+      vt_overlay_build_menu(items, true, false, four_seats, p1_p3_occ);
+  bool saw_seat[VT_MAX_ENDPOINTS] = {false};
+  for (size_t i = 0; i < quad_n; i++) {
+    if (items[i].action >= VT_OVERLAY_CLAIM_SEAT_1 &&
+        items[i].action <= VT_OVERLAY_CLAIM_SEAT_4) {
+      size_t idx = (size_t)(items[i].action - VT_OVERLAY_CLAIM_SEAT_1);
+      saw_seat[idx] = true;
+      CHECK((strstr(items[i].label, "occupied") != NULL) == p1_p3_occ[idx]);
+    }
+  }
+  for (size_t i = 0; i < VT_MAX_ENDPOINTS; i++) {
+    CHECK(saw_seat[i]);
+  }
 
   char err[160];
   vt_friendly_disconnect_error(true, false, false, 0, NULL, NULL, err,
@@ -152,19 +174,23 @@ static void test_overlay_and_errors(void) {
   CHECK(perf.fps >= 55.0 && perf.fps <= 65.0 && perf.bitrate_mbps > 0.5 &&
         perf.decode_ms > 1.0);
 
-  /* open-seat selection */
+  /* open-seat selection across 4 seats */
   vt_net_state state = {0};
   CHECK(vt_find_open_seat(&state) == 0);
-  strcpy(state.app_id, "dual-pad");
-  state.manifest.endpoint_count = 2;
-  state.manifest.endpoints[0] =
-      (vt_endpoint){.seat = 1, .endpoint = 1, .device = VT_DEVICE_GAMEPAD};
-  state.manifest.endpoints[1] =
-      (vt_endpoint){.seat = 2, .endpoint = 2, .device = VT_DEVICE_GAMEPAD};
+  strcpy(state.app_id, "quad-pad");
+  state.manifest.endpoint_count = 4;
+  for (uint32_t i = 0; i < 4; i++) {
+    state.manifest.endpoints[i] = (vt_endpoint){
+        .seat = i + 1, .endpoint = i + 1, .device = VT_DEVICE_GAMEPAD};
+  }
   CHECK(vt_find_open_seat(&state) == 1);
   state.leases[0] = 100;
   CHECK(vt_find_open_seat(&state) == 2);
   state.leases[1] = 200;
+  CHECK(vt_find_open_seat(&state) == 3);
+  state.leases[2] = 300;
+  CHECK(vt_find_open_seat(&state) == 4);
+  state.leases[3] = 400;
   CHECK(vt_find_open_seat(&state) == 0);
 
   /* multi-endpoint seat (keyboard + pointer on seat 1) */
