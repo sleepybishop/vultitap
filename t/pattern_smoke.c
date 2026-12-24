@@ -32,6 +32,7 @@ typedef struct {
     uint16_t key_pixel;
     uint16_t pointer_pixel;
     uint16_t input_lights[2];
+    uint16_t joypad_status[2];
     uint64_t clock_digits;
     int16_t first_sample;
     uint64_t echoed_sequences[2];
@@ -68,6 +69,22 @@ static void capture_video(void *context, uint64_t generation, const vt_video *fr
     size_t lights = (size_t)(panel_top + 47 * scale) * frame->width;
     capture->input_lights[0] = frame->pixels[lights + 13 * scale];
     capture->input_lights[1] = frame->pixels[lights + 21 * scale + card_width];
+    CHECK(frame->pixels[70 * frame->width + frame->width * 5 / 14] == 0x8e1a);
+    if (capture->config.layout == VT_LAYOUT_DUAL_PAD) {
+        size_t row = (size_t)(panel_top + 57 * scale) * frame->width;
+        for (uint32_t pad = 0; pad < 2; pad++) {
+            uint32_t left = 13 * scale + pad * (card_width + 8 * scale);
+            uint16_t accent = pad == 0 ? 0x07ec : 0x4e9f;
+            capture->joypad_status[pad] = 0;
+            for (uint32_t bit = 0; bit < 12; bit++) {
+                uint32_t gap = (bit >= 6 ? 3u : 0u) + (bit >= 10 ? 2u : 0u);
+                uint32_t chip = (8u * bit + gap) * scale;
+                if (frame->pixels[row + left + chip] == accent) {
+                    capture->joypad_status[pad] = (uint16_t)(capture->joypad_status[pad] | (1u << bit));
+                }
+            }
+        }
+    }
     capture->clock_digits = 0;
     for (uint32_t row = 0; row < 14 * scale; row++) {
         const uint16_t *line = frame->pixels + (size_t)(panel_top + 19 * scale + row) * frame->width;
@@ -99,11 +116,12 @@ static void capture_audio(void *context, uint64_t generation, const vt_audio *bl
     capture->first_sample = block->samples[0];
 }
 
-static void pad_input(vt_app *app, uint32_t seat, uint32_t endpoint, uint64_t sequence)
+static void pad_input(vt_app *app, uint32_t seat, uint32_t endpoint, uint64_t sequence,
+                      uint16_t buttons)
 {
     vt_pattern_ops.input(app, &(vt_input){
         .seat = seat, .endpoint = endpoint, .device = VT_DEVICE_GAMEPAD,
-        .sequence = sequence, .state.pad_buttons = 1,
+        .sequence = sequence, .state.pad_buttons = buttons,
     });
 }
 
@@ -138,14 +156,14 @@ static void check_pattern(vt_config config, uint64_t start_ns, pattern_checksums
         CHECK(manifest.endpoints[0].device == VT_DEVICE_GAMEPAD);
         CHECK(manifest.endpoints[1].device == VT_DEVICE_GAMEPAD);
         CHECK(manifest.endpoints[1].seat == 2);
-        pad_input(app, 1, 1, 1);
-        pad_input(app, 2, 1, 2); /* wrong seat for endpoint 1 */
+        pad_input(app, 1, 1, 1, 0x555);
+        pad_input(app, 2, 1, 2, 0); /* wrong seat for endpoint 1 */
     } else {
         CHECK(manifest.endpoints[0].device == VT_DEVICE_KEYBOARD);
         CHECK(manifest.endpoints[1].device == VT_DEVICE_POINTER);
         CHECK(manifest.endpoints[1].seat == 1);
         keyboard_input(app, true, 1);
-        pad_input(app, 1, 1, 2); /* wrong device for endpoint 1 */
+        pad_input(app, 1, 1, 2, 0); /* wrong device for endpoint 1 */
         ops->input(app, &(vt_input){
             .seat = 1, .endpoint = 2, .device = VT_DEVICE_POINTER,
             .sequence = 3, .state.pointer = {INT32_MAX, 100, 1},
@@ -160,8 +178,9 @@ static void check_pattern(vt_config config, uint64_t start_ns, pattern_checksums
     if (dual_pad) {
         CHECK(capture.echoed_sequences[1] == 0 && capture.input_lights[1] == 0x39c7);
         CHECK(capture.seat_one_pixel == 0x07e0 && capture.seat_two_pixel == 0);
+        CHECK(capture.joypad_status[0] == 0x555 && capture.joypad_status[1] == 0);
         ops->reset_seat(app, 1);
-        pad_input(app, 2, 2, 3);
+        pad_input(app, 2, 2, 3, 0xaab);
     } else {
         CHECK(capture.echoed_sequences[1] == 3 && capture.input_lights[1] == 0x4e9f);
         CHECK(capture.key_pixel == 0x07e0 && capture.pointer_pixel == 0xf800);
@@ -184,6 +203,7 @@ static void check_pattern(vt_config config, uint64_t start_ns, pattern_checksums
         if (dual_pad) {
             CHECK(capture.echoed_sequences[0] == 0 && capture.echoed_sequences[1] == 3);
             CHECK(capture.seat_one_pixel == 0 && capture.seat_two_pixel == 0x07e0);
+            CHECK(capture.joypad_status[0] == 0 && capture.joypad_status[1] == 0xaab);
             CHECK(capture.input_lights[0] == 0x39c7);
             CHECK(capture.input_lights[1] == (tick <= 10 ? 0x4e9f : 0x39c7));
         } else if (tick == 1) {

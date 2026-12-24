@@ -214,6 +214,54 @@ static void paint_rect(vt_app *app, uint32_t x, uint32_t y, uint32_t width,
     }
 }
 
+#define RGB565(rgb) ((((rgb) >> 8) & 0xf800) | (((rgb) >> 5) & 0x07e0) | (((rgb) >> 3) & 0x001f))
+
+static void paint_bars(vt_app *app, uint32_t y, uint32_t height,
+                       const uint16_t *colors, size_t count)
+{
+    uint32_t width = app->manifest.width;
+    for (size_t i = 0; i < count; i++) {
+        uint32_t left = (uint32_t)(width * i / count);
+        uint32_t right = (uint32_t)(width * (i + 1) / count);
+        paint_rect(app, left, y, right - left, height, colors[i]);
+    }
+}
+
+static void paint_test_card(vt_app *app, uint32_t panel_top, uint32_t scale)
+{
+    /* nord snow storm, aurora and frost in classic color-bar order */
+    static const uint16_t color_bars[] = {
+        RGB565(0xeceff4), RGB565(0xebcb8b), RGB565(0x88c0d0), RGB565(0xa3be8c),
+        RGB565(0xb48ead), RGB565(0xbf616a), RGB565(0x5e81ac),
+    };
+    static const uint16_t reference_bars[] = {
+        RGB565(0x5e81ac), RGB565(0x2e3440), RGB565(0xb48ead), RGB565(0x2e3440),
+        RGB565(0x88c0d0), RGB565(0x2e3440), RGB565(0xeceff4),
+    };
+    static const uint16_t luma_bars[] = {
+        RGB565(0x2e3440), RGB565(0x3b4252), RGB565(0x434c5e), RGB565(0x4c566a),
+        RGB565(0xd8dee9), RGB565(0xe5e9f0), RGB565(0xeceff4),
+    };
+    uint32_t width = app->manifest.width;
+    uint32_t bar_end = panel_top - 20 * scale;
+    paint_bars(app, 0, bar_end, color_bars, sizeof(color_bars) / sizeof(*color_bars));
+    paint_bars(app, bar_end, 10 * scale, reference_bars,
+               sizeof(reference_bars) / sizeof(*reference_bars));
+    paint_bars(app, bar_end + 10 * scale, 10 * scale, luma_bars,
+               sizeof(luma_bars) / sizeof(*luma_bars));
+    paint_rect(app, 0, panel_top, width, app->manifest.height - panel_top, RGB565(0x2e3440));
+
+    /* moving marker makes repeated or frozen frames visible between flashes */
+    uint32_t marker_width = 8 * scale;
+    uint32_t marker_x = (uint32_t)((width - marker_width) * (app->tick % TICKS_PER_SECOND) /
+                                   (TICKS_PER_SECOND - 1));
+    paint_rect(app, marker_x, bar_end - 5 * scale, marker_width, 5 * scale, RGB565(0x2e3440));
+    paint_rect(app, marker_x + 2 * scale, bar_end - 4 * scale, 4 * scale, 3 * scale,
+               RGB565(0xeceff4));
+}
+
+#undef RGB565
+
 /* five columns by seven rows, most significant bit at the left */
 static const uint8_t glyphs[128][7] = {
     ['0'] = {14, 17, 19, 21, 25, 17, 14}, ['1'] = {4, 12, 4, 4, 4, 4, 14},
@@ -231,7 +279,7 @@ static const uint8_t glyphs[128][7] = {
     ['R'] = {30, 17, 17, 30, 20, 18, 17}, ['S'] = {15, 16, 16, 14, 1, 1, 30},
     ['T'] = {31, 4, 4, 4, 4, 4, 4}, ['U'] = {17, 17, 17, 17, 17, 17, 14},
     ['W'] = {17, 17, 17, 21, 21, 27, 17}, ['X'] = {17, 17, 10, 4, 10, 17, 17},
-    ['Y'] = {17, 17, 10, 4, 4, 4, 4},
+    ['Y'] = {17, 17, 10, 4, 4, 4, 4}, ['Z'] = {31, 1, 2, 4, 8, 16, 31},
     [':'] = {0, 4, 4, 0, 4, 4, 0}, ['.'] = {0, 0, 0, 0, 0, 4, 4},
     ['#'] = {10, 10, 31, 10, 31, 10, 10},
 };
@@ -286,6 +334,21 @@ static void paint_clock(vt_app *app, uint64_t pts_ns, uint32_t y, uint32_t scale
     paint_centered(app, y + 11 * scale, 2 * scale, 0xffff, clock);
 }
 
+static void paint_joypad(vt_app *app, uint32_t x, uint32_t y, uint32_t scale,
+                        uint16_t buttons, uint16_t accent)
+{
+    /* bit order within the pattern controller mask */
+    static const char labels[] = "ABCXYZUDLRSM";
+    for (uint32_t bit = 0; bit < sizeof(labels) - 1; bit++) {
+        bool pressed = (buttons & (1u << bit)) != 0;
+        uint32_t gap = (bit >= 6 ? 3u : 0u) + (bit >= 10 ? 2u : 0u);
+        uint32_t left = x + (8u * bit + gap) * scale;
+        const char label[] = {labels[bit], '\0'};
+        paint_rect(app, left, y, 7 * scale, 9 * scale, pressed ? accent : 0x31a8);
+        paint_text(app, left + scale, y + scale, scale, pressed ? 0x0842 : 0xc638, label);
+    }
+}
+
 static void paint_input(vt_app *app, size_t index, uint32_t x, uint32_t y, uint32_t scale,
                         uint32_t card_width)
 {
@@ -297,7 +360,6 @@ static void paint_input(vt_app *app, size_t index, uint32_t x, uint32_t y, uint3
     char detail[32] = {0};
     switch (endpoint->device) {
     case VT_DEVICE_GAMEPAD:
-        snprintf(detail, sizeof(detail), "MASK %04X", (unsigned)app->pad_buttons[index]);
         break;
     case VT_DEVICE_KEYBOARD:
         label = "KEYBOARD";
@@ -315,21 +377,27 @@ static void paint_input(vt_app *app, size_t index, uint32_t x, uint32_t y, uint3
     paint_rect(app, x + 5 * scale, y + 5 * scale, 5 * scale, 7 * scale,
                recent ? accent : 0x39c7);
     paint_text(app, x + 14 * scale, y + 5 * scale, scale, accent, label);
-    if (sequence) {
-        char receipt[18];
-        snprintf(receipt, sizeof(receipt), "#%016" PRIX64, sequence);
+    bool joypad = endpoint->device == VT_DEVICE_GAMEPAD;
+    if (joypad) {
+        uint16_t buttons = app->pad_buttons[index];
+        char mask[5];
+        snprintf(mask, sizeof(mask), "%04X", (unsigned)buttons);
+        paint_text(app, x + card_width - 28 * scale, y + 5 * scale, scale, 0x9df3, mask);
+        paint_joypad(app, x + 5 * scale, y + 15 * scale, scale, buttons, accent);
+    } else if (sequence) {
         paint_text(app, x + 5 * scale, y + 16 * scale, scale, 0xffff, detail);
-        paint_text(app, x + 5 * scale, y + 27 * scale, scale, 0x9df3, receipt);
-    } else {
-        paint_text(app, x + 5 * scale, y + 16 * scale, scale, 0x9df3, "WAITING");
     }
+
+    char receipt[18] = "WAITING";
+    if (sequence) {
+        snprintf(receipt, sizeof(receipt), "#%016" PRIX64, sequence);
+    }
+    paint_text(app, x + 5 * scale, y + 27 * scale, scale, 0x9df3, receipt);
 }
 
-static void paint_overlay(vt_app *app, uint64_t pts_ns)
+static void paint_overlay(vt_app *app, uint64_t pts_ns, uint32_t panel_top, uint32_t scale)
 {
     uint32_t width = app->manifest.width;
-    uint32_t scale = width / 256;
-    uint32_t panel_top = app->manifest.height - 93 * scale - 12;
     uint32_t margin = 8 * scale;
     uint32_t card_width = (width - 3 * margin) / 2;
 
@@ -344,12 +412,10 @@ static void emit_video(vt_app *app, uint64_t pts_ns, bool flash)
     uint32_t width = app->manifest.width;
     uint32_t height = app->manifest.height;
 
-    for (uint32_t y = 0; y < height; y++) {
-        for (uint32_t x = 0; x < width; x++) {
-            app->pixels[(size_t)y * width + x] =
-                ((x + app->tick) / 16 + y / 16) % 2 ? 0x39e7 : 0x18c3;
-        }
-    }
+    uint32_t scale = width / 256;
+    uint32_t panel_top = height - 93 * scale - 12;
+
+    paint_test_card(app, panel_top, scale);
     if (flash) {
         paint_rect(app, 0, 16, width, 16, 0xffff);
     }
@@ -368,7 +434,7 @@ static void emit_video(vt_app *app, uint64_t pts_ns, bool flash)
                        4, 4, color);
         }
     }
-    paint_overlay(app, pts_ns);
+    paint_overlay(app, pts_ns, panel_top, scale);
     if (app->pointer.visible) {
         uint16_t color = app->pointer.buttons ? 0xf800 : 0xffe0;
         paint_rect(app, app->pointer.x, app->pointer.y, 5, 5, color);
