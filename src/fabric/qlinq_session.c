@@ -33,11 +33,13 @@ struct vt_net_host {
     uint64_t published_generation;
     uint64_t state_sequence, video_sequence, audio_sequence;
     bool state_pending;
+    bool watch_only;
     vt_ipc_tx media;
 };
 
-vt_net_host *vt_net_host_open(qlinq_context_t *context, const qlinq_endpoint_config_t *config,
-                              vt_session *session)
+static vt_net_host *open_host(qlinq_context_t *context, const qlinq_endpoint_config_t *config,
+                              vt_session *session, qlinq_admission_callback_t admission,
+                              void *user_data)
 {
     vt_net_host *host = calloc(1, sizeof(*host));
     if (!host) {
@@ -45,7 +47,9 @@ vt_net_host *vt_net_host_open(qlinq_context_t *context, const qlinq_endpoint_con
     }
     host->session = session;
     host->state_pending = true;
-    host->listener = qlinq_listen(context, config);
+    host->watch_only = admission != NULL;
+    host->listener = admission ? qlinq_listen_with_admission(context, config, admission, user_data)
+                               : qlinq_listen(context, config);
     if (host->listener) {
         host->state = qlinq_publish(host->listener, &vt_net_state_stream);
         host->request = qlinq_subscribe(host->listener, &vt_net_request_stream);
@@ -57,6 +61,19 @@ vt_net_host *vt_net_host_open(qlinq_context_t *context, const qlinq_endpoint_con
         return NULL;
     }
     return host;
+}
+
+vt_net_host *vt_net_host_open(qlinq_context_t *context, const qlinq_endpoint_config_t *config,
+                              vt_session *session)
+{
+    return open_host(context, config, session, NULL, NULL);
+}
+
+vt_net_host *vt_net_host_open_invites(qlinq_context_t *context, const qlinq_endpoint_config_t *config,
+                                     vt_session *session, qlinq_admission_callback_t admission,
+                                     void *user_data)
+{
+    return admission ? open_host(context, config, session, admission, user_data) : NULL;
 }
 
 void vt_net_host_close(vt_net_host *host)
@@ -211,14 +228,14 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event)
     bool accepted = false;
     switch (request.operation) {
     case VT_NET_CLAIM:
-        accepted = grant.generation == vt_session_status(host->session).generation &&
+        accepted = !host->watch_only && grant.generation == vt_session_status(host->session).generation &&
                    vt_session_claim(host->session, event->peer_id, grant.seat, &grant);
         break;
     case VT_NET_INPUT:
-        accepted = vt_session_input(host->session, event->peer_id, &grant, &request.input);
+        accepted = !host->watch_only && vt_session_input(host->session, event->peer_id, &grant, &request.input);
         break;
     case VT_NET_RELEASE:
-        accepted = vt_session_release(host->session, event->peer_id, &grant);
+        accepted = !host->watch_only && vt_session_release(host->session, event->peer_id, &grant);
         break;
     }
     peer->decision = (vt_net_decision){

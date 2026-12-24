@@ -3,6 +3,7 @@
 #include "host/session.h"
 
 #ifdef VT_WITH_QLINQ
+#include "fabric/invite.h"
 #include "fabric/qlinq_session.h"
 #endif
 
@@ -53,8 +54,44 @@ static bool select_app(vt_session *session, const char *id)
     return false;
 }
 
-static bool run_command(vt_session *session, char *line)
+typedef struct {
+    vt_session *session;
+#ifdef VT_WITH_QLINQ
+    qlinq_context_t *context;
+    vt_net_host *network;
+    vt_invites invites;
+#endif
+} runtime;
+
+static uint64_t monotonic_ns(void);
+
+#ifdef VT_WITH_QLINQ
+static bool admit_invite(void *context, uint32_t peer_id, qlinq_bytes_t credential)
 {
+    (void)peer_id;
+    return vt_invites_redeem(context, credential.data, credential.size, monotonic_ns());
+}
+
+static void issue_invite(runtime *host, const char *role, const char *space)
+{
+    const char *app = strtok(NULL, space);
+    const char *path = strtok(NULL, space);
+    if (!role || strcmp(role, "watch") || !app || !path || strtok(NULL, space)) {
+        fputs("usage: invite watch <live-app> <new-file.vti>\n", stderr);
+        return;
+    }
+    const char *live = vt_session_status(host->session).app_id;
+    if (!live || strcmp(app, live) || !vt_invites_issue(&host->invites, app, path, monotonic_ns())) {
+        fputs("could not issue invite for the selected app or write a new file\n", stderr);
+        return;
+    }
+    printf("wrote watch invite to %s\n", path);
+}
+#endif
+
+static bool run_command(runtime *host, char *line)
+{
+    vt_session *session = host->session;
     const char *space = " \t\r\n";
     const char *command = strtok(line, space);
     const char *argument = strtok(NULL, space);
@@ -69,9 +106,27 @@ static bool run_command(vt_session *session, char *line)
         }
     } else if (strcmp(command, "select") == 0 && argument && !strtok(NULL, space)) {
         select_app(session, argument);
+#ifdef VT_WITH_QLINQ
+    } else if (host->invites.profile.port && strcmp(command, "invite") == 0) {
+        issue_invite(host, argument, space);
+    } else if (host->invites.profile.port && strcmp(command, "revoke-invite") == 0 &&
+               argument && !strtok(NULL, space)) {
+        if (vt_invites_revoke(&host->invites, argument, monotonic_ns())) {
+            puts("invite revoked");
+        } else {
+            fputs("invite is unavailable or no longer active\n", stderr);
+        }
+#endif
     } else if (strcmp(command, "stop") == 0 && !argument) {
         return false;
     } else {
+#ifdef VT_WITH_QLINQ
+        if (host->invites.profile.port) {
+            fputs("commands: list, select <id>, invite watch <app> <file>, revoke-invite <file>, stop\n",
+                  stderr);
+            return true;
+        }
+#endif
         fputs("commands: list, select <id>, stop\n", stderr);
     }
     return true;
@@ -99,14 +154,6 @@ static uint64_t monotonic_ns(void)
     }
     return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
 }
-
-typedef struct {
-    vt_session *session;
-#ifdef VT_WITH_QLINQ
-    qlinq_context_t *context;
-    vt_net_host *network;
-#endif
-} runtime;
 
 static int run(runtime *host)
 {
@@ -173,14 +220,14 @@ static int run(runtime *host)
         if (count == 0) {
             if (!bad_line && length != 0) {
                 line[length] = '\0';
-                run_command(session, line);
+                run_command(host, line);
             }
             return EXIT_SUCCESS;
         }
         for (ssize_t index = 0; index < count; index++) {
             if (bytes[index] == '\n') {
                 line[length] = '\0';
-                if (!bad_line && !run_command(session, line)) {
+                if (!bad_line && !run_command(host, line)) {
                     return EXIT_SUCCESS;
                 }
                 length = 0;
@@ -201,23 +248,46 @@ static int run(runtime *host)
 int main(int argc, char *argv[])
 {
     int argument = 1;
+    runtime host = {0};
 #ifdef VT_WITH_QLINQ
     qlinq_endpoint_config_t config = {0};
-    if (argc >= 6 && strcmp(argv[argument], "--listen") == 0) {
+    bool invite_mode = argc >= 6 && strcmp(argv[argument], "--listen-invites") == 0;
+    if (invite_mode || (argc >= 6 && strcmp(argv[argument], "--listen") == 0)) {
         char *end;
         unsigned long port = strtoul(argv[2], &end, 10);
         const char *secret = getenv("VULTITAP_SESSION_SECRET");
-        if (end == argv[2] || *end || !port || port > UINT16_MAX || !secret || !*secret) {
-            fputs("set VULTITAP_SESSION_SECRET and use a listen port from 1 to 65535\n", stderr);
+        if (end == argv[2] || *end || !port || port > UINT16_MAX ||
+            (!invite_mode && (!secret || !*secret))) {
+            fputs("use a port from 1 to 65535 and set VULTITAP_SESSION_SECRET for --listen\n", stderr);
             return EXIT_FAILURE;
         }
         const char *bind_address = getenv("VULTITAP_BIND_ADDRESS");
+        if (!bind_address || !*bind_address) {
+            bind_address = "127.0.0.1";
+        }
         config = (qlinq_endpoint_config_t){
-            .bind_addresses = {bind_address && *bind_address ? bind_address : "127.0.0.1"}, .bind_address_count = 1, .port = (uint16_t)port,
-            .security = {.certificate_file = argv[3], .private_key_file = argv[4],
-                         .trust_store_file = argv[5], .verify_peer = true,
-                         .shared_secret = secret, .shared_secret_size = strlen(secret)},
+            .bind_addresses = {bind_address}, .bind_address_count = 1, .port = (uint16_t)port,
+            .security = {.certificate_file = argv[3], .private_key_file = argv[4]},
         };
+        if (invite_mode) {
+            const char *advertise = getenv("VULTITAP_INVITE_ADDRESS");
+            const char *tls_name = getenv("VULTITAP_TLS_SERVER_NAME");
+            if (!advertise || !*advertise) {
+                advertise = bind_address;
+            }
+            if (!vt_invites_init(&host.invites, advertise, config.port,
+                                 tls_name && *tls_name ? tls_name : advertise, argv[5])) {
+                fputs("could not configure the invite address or public trust certificate\n", stderr);
+                return EXIT_FAILURE;
+            }
+            /* guests verify the server; private admission authenticates guests */
+            config.security.allow_insecure_peer = true;
+        } else {
+            config.security.trust_store_file = argv[5];
+            config.security.verify_peer = true;
+            config.security.shared_secret = secret;
+            config.security.shared_secret_size = strlen(secret);
+        }
         argument = 6;
     }
 #endif
@@ -225,7 +295,7 @@ int main(int argc, char *argv[])
     bool startup = argc - argument == 2 && strcmp(argv[argument], "--select") == 0;
     if (help || (argc != argument && !startup)) {
 #ifdef VT_WITH_QLINQ
-        fputs("usage: vultitap-host-qlinq [--listen <port> <cert> <key> <trust>] [--select <id>]\n",
+        fputs("usage: vultitap-host-qlinq [--listen|--listen-invites <port> <cert> <key> <trust>] [--select <id>]\n",
               help ? stdout : stderr);
 #else
         fputs("usage: vultitap-host [--select <id>]\n", help ? stdout : stderr);
@@ -242,13 +312,15 @@ int main(int argc, char *argv[])
         fputs("could not allocate session\n", stderr);
         return EXIT_FAILURE;
     }
-    runtime host = {.session = session};
+    host.session = session;
     int status = EXIT_FAILURE;
 #ifdef VT_WITH_QLINQ
     if (config.port) {
         host.context = qlinq_context_create(NULL);
         if (host.context) {
-            host.network = vt_net_host_open(host.context, &config, session);
+            host.network = invite_mode
+                ? vt_net_host_open_invites(host.context, &config, session, admit_invite, &host.invites)
+                : vt_net_host_open(host.context, &config, session);
         }
         if (!host.network) {
             fputs("could not open QLINQ listener\n", stderr);
@@ -265,6 +337,7 @@ done:
     if (host.context) {
         qlinq_context_destroy(host.context);
     }
+    vt_invites_clear(&host.invites);
 #endif
     vt_session_destroy(session);
     return status;

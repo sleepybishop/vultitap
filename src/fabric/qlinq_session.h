@@ -36,6 +36,9 @@ extern const qlinq_stream_config_t vt_net_video_stream, vt_net_audio_stream;
 
 /* QLINQ context and app session are borrowed and must outlive the host */
 vt_net_host *vt_net_host_open(qlinq_context_t *, const qlinq_endpoint_config_t *, vt_session *);
+/* invite listener grants playback only to every admitted peer */
+vt_net_host *vt_net_host_open_invites(qlinq_context_t *, const qlinq_endpoint_config_t *,
+                                     vt_session *, qlinq_admission_callback_t, void *user_data);
 void vt_net_host_close(vt_net_host *);
 void vt_net_host_event(vt_net_host *, const qlinq_event_t *);
 int vt_net_host_publish(vt_net_host *);

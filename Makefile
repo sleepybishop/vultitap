@@ -49,8 +49,8 @@ QLINQ_LIB ?= $(QLINQ_DIR)/libqlinq_unicast.a
 QLINQ_LDLIBS ?= -lpthread -lrt -ldl -lm -lssl -lcrypto
 QLINQ_LOOPBACK = $(BUILD_DIR)/qlinq-loopback
 QLINQ_HOST = $(BUILD_DIR)/vultitap-host-qlinq
-QLINQ_SOURCES = src/fabric/qlinq_session.c
-QLINQ_HEADERS = src/fabric/qlinq_session.h $(QLINQ_DIR)/src/common/qlinq.h
+QLINQ_SOURCES = src/fabric/qlinq_session.c src/fabric/invite.c
+QLINQ_HEADERS = src/fabric/qlinq_session.h src/fabric/invite.h $(QLINQ_DIR)/src/common/qlinq.h
 
 .PHONY: qlinq check-qlinq
 qlinq: $(QLINQ_HOST) $(QLINQ_LOOPBACK) $(PATTERN_HELPER)
@@ -77,3 +77,12 @@ $(QLINQ_CLIENT): src/client/main.c $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION
 .PHONY: check-client
 check-client: $(QLINQ_CLIENT) $(QLINQ_HOST) $(PATTERN_HELPER)
 	python3 t/client_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT)
+
+INVITE_PROBE = $(BUILD_DIR)/invite-probe
+
+.PHONY: check-invite
+check-invite: $(QLINQ_CLIENT) $(QLINQ_HOST) $(INVITE_PROBE)
+	python3 t/invite_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) $(INVITE_PROBE)
+
+$(INVITE_PROBE): t/invite_probe.c $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(LDLIBS)

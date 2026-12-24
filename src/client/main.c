@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include "fabric/invite.h"
 #include "fabric/qlinq_session.h"
 #include "ipc/codec.h"
 
@@ -23,6 +24,7 @@ typedef struct {
     qlinq_endpoint_t *endpoint;
     qlinq_stream_t *requests;
     vt_net_state state;
+    char target_app[VT_INVITE_APP_SIZE];
     vt_grant grant;
     vt_net_request pending;
     uint64_t id, request_id, send_id, sequence;
@@ -368,6 +370,9 @@ static bool receive(client *viewer, const qlinq_event_t *event, bool mute)
             vt_net_state state;
             vt_net_decision decision;
             if (vt_net_decode_state(&event->record, &state)) {
+                if (viewer->target_app[0] && strcmp(state.app_id, viewer->target_app)) {
+                    state.app_id[0] = '\0';
+                }
                 return apply_state(viewer, &state);
             }
             if (vt_net_decode_decision(&event->record, &decision)) {
@@ -498,12 +503,54 @@ static unsigned long number(const char *text)
 
 int main(int argc, char **argv)
 {
-    unsigned long port = argc > 2 ? number(argv[2]) : 0;
-    const char *secret = getenv("VULTITAP_SESSION_SECRET");
+    vt_invite invite = {0};
+    int options = 6;
+    bool from_file = argc > 1 && !strcmp(argv[1], "--invite-file");
+    bool from_token = argc > 1 && !strncmp(argv[1], "VT1-", 4);
+    bool invited = from_file || from_token;
+    const char *bind_address = getenv("VULTITAP_BIND_ADDRESS");
+    qlinq_endpoint_config_t config = {
+        .bind_addresses = {bind_address && *bind_address ? bind_address : "0.0.0.0"},
+        .bind_address_count = 1, .remote_address_count = 1,
+    };
+    if (invited) {
+        bool parsed = from_file ? argc > 2 && vt_invite_read(argv[2], &invite)
+                                : vt_invite_decode(argv[1], &invite);
+        if (!parsed) {
+            fputs("Invalid VT1 invite.\n", stderr);
+            return EXIT_FAILURE;
+        }
+        options = from_file ? 3 : 2;
+        config.remote_addresses[0] = invite.address;
+        config.port = invite.port;
+        config.security = (qlinq_security_config_t){
+            .trust_store_pem = {invite.trust, invite.trust_size},
+            .tls_server_name = invite.tls_name, .verify_peer = true,
+            .shared_secret = invite.credential, .shared_secret_size = sizeof(invite.credential),
+        };
+    } else if (argc >= 6) {
+        unsigned long port = number(argv[2]);
+        const char *secret = getenv("VULTITAP_SESSION_SECRET");
+        const char *server_name = getenv("VULTITAP_TLS_SERVER_NAME");
+        if (!port || port > UINT16_MAX || !secret || !*secret) {
+            goto usage;
+        }
+        config.remote_addresses[0] = argv[1];
+        config.port = (uint16_t)port;
+        config.security = (qlinq_security_config_t){
+            .certificate_file = argv[3], .private_key_file = argv[4],
+            .trust_store_file = argv[5], .verify_peer = true,
+            .tls_server_name = server_name && *server_name ? server_name : NULL,
+            .shared_secret = secret, .shared_secret_size = strlen(secret),
+        };
+    } else {
+        goto usage;
+    }
+
     uint64_t frame_limit = 0;
     uint32_t seat = 0;
     bool mute = false;
-    for (int i = 6; i < argc; i++) {
+    for (int i = options; i < argc; i++) {
         if (!strcmp(argv[i], "--mute")) {
             mute = true;
         } else if (!strcmp(argv[i], "--seat") && i + 1 < argc) {
@@ -521,33 +568,30 @@ int main(int argc, char **argv)
             goto usage;
         }
     }
-    if (argc < 6 || !port || port > UINT16_MAX || !secret || !*secret) {
-        goto usage;
+    if (invited && seat) {
+        fputs("VT1 invites in this build are watch-only.\n", stderr);
+        explicit_bzero(&invite, sizeof(invite));
+        return EXIT_FAILURE;
     }
 
     client *viewer = calloc(1, sizeof(*viewer));
     if (!viewer) {
+        explicit_bzero(&invite, sizeof(invite));
         return EXIT_FAILURE;
     }
     viewer->seat = seat;
+    memcpy(viewer->target_app, invite.app_id, sizeof(viewer->target_app));
     bool ok = random_id(&viewer->id) &&
               SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | (mute ? 0 : SDL_INIT_AUDIO)) &&
               SDL_CreateWindowAndRenderer("Vultitap", 768, 672, SDL_WINDOW_RESIZABLE,
                                          &viewer->window, &viewer->renderer);
     if (ok) {
         viewer->focused = (SDL_GetWindowFlags(viewer->window) & SDL_WINDOW_INPUT_FOCUS) != 0;
-        const char *bind_address = getenv("VULTITAP_BIND_ADDRESS");
-        const char *server_name = getenv("VULTITAP_TLS_SERVER_NAME");
-        qlinq_endpoint_config_t config = {
-            .bind_addresses = {bind_address && *bind_address ? bind_address : "0.0.0.0"},
-            .bind_address_count = 1,
-            .remote_addresses = {argv[1]}, .remote_address_count = 1, .port = (uint16_t)port,
-            .security = {.certificate_file = argv[3], .private_key_file = argv[4],
-                         .trust_store_file = argv[5], .verify_peer = true,
-                         .tls_server_name = server_name && *server_name ? server_name : NULL,
-                         .shared_secret = secret, .shared_secret_size = strlen(secret)},
-        };
-        ok = connect_qlinq(viewer, &config) && run(viewer, frame_limit, mute);
+        ok = connect_qlinq(viewer, &config);
+    }
+    explicit_bzero(&invite, sizeof(invite));
+    if (ok) {
+        ok = run(viewer, frame_limit, mute);
     }
     if (!ok) {
         const char *detail = SDL_GetError();
@@ -583,7 +627,9 @@ int main(int argc, char **argv)
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 
 usage:
-    fprintf(stderr, "Set VULTITAP_SESSION_SECRET and run %s <IPv4 host> <port> <cert> <key> <trust>"
-                    " [--seat 1|2] [--mute] [--frames N]\n", argv[0]);
+    explicit_bzero(&invite, sizeof(invite));
+    fprintf(stderr, "usage: %s VT1-... | --invite-file <path> [--mute] [--frames N]\n"
+                    "legacy: set VULTITAP_SESSION_SECRET and run %s <IPv4 host> <port> <cert> <key>"
+                    " <trust> [--seat 1|2] [--mute] [--frames N]\n", argv[0], argv[0]);
     return EXIT_FAILURE;
 }
