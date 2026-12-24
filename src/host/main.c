@@ -2,6 +2,10 @@
 
 #include "host/session.h"
 
+#ifdef VT_WITH_QLINQ
+#include "fabric/qlinq_session.h"
+#endif
+
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -96,8 +100,17 @@ static uint64_t monotonic_ns(void)
     return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
 }
 
-static int run(vt_session *session)
+typedef struct {
+    vt_session *session;
+#ifdef VT_WITH_QLINQ
+    qlinq_context_t *context;
+    vt_net_host *network;
+#endif
+} runtime;
+
+static int run(runtime *host)
 {
+    vt_session *session = host->session;
     char line[256];
     size_t length = 0;
     bool bad_line = false;
@@ -108,7 +121,35 @@ static int run(vt_session *session)
         if (vt_session_step(session, monotonic_ns(), &wake_ns) != 0) {
             fputs("idle: app step failed\n", stderr);
         }
-        int ready = poll(&input, 1, poll_timeout(monotonic_ns(), wake_ns));
+        int timeout = poll_timeout(monotonic_ns(), wake_ns);
+        int ready;
+#ifdef VT_WITH_QLINQ
+        if (host->network) {
+            short events = 0;
+            if (vt_net_host_publish(host->network) < 0) {
+                fputs("QLINQ publish failed\n", stderr);
+                return EXIT_FAILURE;
+            }
+            qlinq_status_t service_status =
+                qlinq_service_fd(host->context, timeout, input.fd, POLLIN, &events);
+            if (stop_requested) {
+                return EXIT_SUCCESS;
+            }
+            if (service_status < QLINQ_STATUS_OK) {
+                fputs("QLINQ service failed\n", stderr);
+                return EXIT_FAILURE;
+            }
+            qlinq_event_t event;
+            while (qlinq_next_event(host->context, &event)) {
+                vt_net_host_event(host->network, &event);
+                qlinq_event_release(&event);
+            }
+            ready = events != 0;
+        } else
+#endif
+        {
+            ready = poll(&input, 1, timeout);
+        }
         if (stop_requested) {
             return EXIT_SUCCESS;
         }
@@ -159,10 +200,35 @@ static int run(vt_session *session)
 
 int main(int argc, char *argv[])
 {
-    bool help = argc == 2 && strcmp(argv[1], "--help") == 0;
-    bool startup = argc == 3 && strcmp(argv[1], "--select") == 0;
-    if (help || (argc != 1 && !startup)) {
+    int argument = 1;
+#ifdef VT_WITH_QLINQ
+    qlinq_endpoint_config_t config = {0};
+    if (argc >= 6 && strcmp(argv[argument], "--listen") == 0) {
+        char *end;
+        unsigned long port = strtoul(argv[2], &end, 10);
+        const char *secret = getenv("VULTITAP_SESSION_SECRET");
+        if (end == argv[2] || *end || !port || port > UINT16_MAX || !secret || !*secret) {
+            fputs("set VULTITAP_SESSION_SECRET and use a listen port from 1 to 65535\n", stderr);
+            return EXIT_FAILURE;
+        }
+        config = (qlinq_endpoint_config_t){
+            .bind_addresses = {"127.0.0.1"}, .bind_address_count = 1, .port = (uint16_t)port,
+            .security = {.certificate_file = argv[3], .private_key_file = argv[4],
+                         .trust_store_file = argv[5], .verify_peer = true,
+                         .shared_secret = secret, .shared_secret_size = strlen(secret)},
+        };
+        argument = 6;
+    }
+#endif
+    bool help = argc - argument == 1 && strcmp(argv[argument], "--help") == 0;
+    bool startup = argc - argument == 2 && strcmp(argv[argument], "--select") == 0;
+    if (help || (argc != argument && !startup)) {
+#ifdef VT_WITH_QLINQ
+        fputs("usage: vultitap-host-qlinq [--listen <port> <cert> <key> <trust>] [--select <id>]\n",
+              help ? stdout : stderr);
+#else
         fputs("usage: vultitap-host [--select <id>]\n", help ? stdout : stderr);
+#endif
         return help ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     if (!install_signals()) {
@@ -175,7 +241,30 @@ int main(int argc, char *argv[])
         fputs("could not allocate session\n", stderr);
         return EXIT_FAILURE;
     }
-    int status = !startup || select_app(session, argv[2]) ? run(session) : EXIT_FAILURE;
+    runtime host = {.session = session};
+    int status = EXIT_FAILURE;
+#ifdef VT_WITH_QLINQ
+    if (config.port) {
+        host.context = qlinq_context_create(NULL);
+        if (host.context) {
+            host.network = vt_net_host_open(host.context, &config, session);
+        }
+        if (!host.network) {
+            fputs("could not open QLINQ listener\n", stderr);
+            goto done;
+        }
+    }
+#endif
+    if (!startup || select_app(session, argv[argument + 1])) {
+        status = run(&host);
+    }
+#ifdef VT_WITH_QLINQ
+done:
+    vt_net_host_close(host.network);
+    if (host.context) {
+        qlinq_context_destroy(host.context);
+    }
+#endif
     vt_session_destroy(session);
     return status;
 }

@@ -31,6 +31,8 @@ typedef struct {
     uint16_t flash_pixel;
     uint16_t key_pixel;
     uint16_t pointer_pixel;
+    uint16_t input_lights[2];
+    uint64_t clock_digits;
     int16_t first_sample;
     uint64_t echoed_sequences[2];
 } pattern_capture;
@@ -60,6 +62,18 @@ static void capture_video(void *context, uint64_t generation, const vt_video *fr
     capture->flash_pixel = frame->pixels[16 * frame->width];
     capture->key_pixel = frame->pixels[32 * frame->width + 4];
     capture->pointer_pixel = frame->pixels[100 * frame->width + frame->width - 1];
+    uint32_t scale = frame->width / 256;
+    uint32_t panel_top = frame->height - 93 * scale - 12;
+    uint32_t card_width = (frame->width - 24 * scale) / 2;
+    size_t lights = (size_t)(panel_top + 47 * scale) * frame->width;
+    capture->input_lights[0] = frame->pixels[lights + 13 * scale];
+    capture->input_lights[1] = frame->pixels[lights + 21 * scale + card_width];
+    capture->clock_digits = 0;
+    for (uint32_t row = 0; row < 14 * scale; row++) {
+        const uint16_t *line = frame->pixels + (size_t)(panel_top + 19 * scale + row) * frame->width;
+        capture->clock_digits = capture->clock_digits * 31 +
+                                checksum(line + 8 * scale, (frame->width - 16 * scale) * sizeof(*line));
+    }
     CHECK(frame->echo_count == 2);
     for (size_t index = 0; index < frame->echo_count; index++) {
         CHECK(frame->echoes[index].endpoint == index + 1);
@@ -141,14 +155,15 @@ static void check_pattern(vt_config config, uint64_t start_ns, pattern_checksums
     CHECK(capture.frame_count == 1 && capture.sample_count == 800);
     CHECK(capture.video_pts_ns == start_ns && capture.audio_pts_ns == start_ns);
     CHECK(capture.flash_pixel == 0xffff && capture.first_sample != 0);
-    CHECK(capture.echoed_sequences[0] == 1);
+    CHECK(capture.echoed_sequences[0] == 1 && capture.input_lights[0] == 0x07ec);
+    uint64_t previous_clock = capture.clock_digits;
     if (dual_pad) {
-        CHECK(capture.echoed_sequences[1] == 0);
+        CHECK(capture.echoed_sequences[1] == 0 && capture.input_lights[1] == 0x39c7);
         CHECK(capture.seat_one_pixel == 0x07e0 && capture.seat_two_pixel == 0);
         ops->reset_seat(app, 1);
         pad_input(app, 2, 2, 3);
     } else {
-        CHECK(capture.echoed_sequences[1] == 3);
+        CHECK(capture.echoed_sequences[1] == 3 && capture.input_lights[1] == 0x4e9f);
         CHECK(capture.key_pixel == 0x07e0 && capture.pointer_pixel == 0xf800);
         keyboard_input(app, false, 4);
     }
@@ -164,15 +179,21 @@ static void check_pattern(vt_config config, uint64_t start_ns, pattern_checksums
         CHECK(capture.video_pts_ns == start_ns + tick * 1000000000 / 60);
         CHECK(capture.audio_pts_ns == capture.video_pts_ns);
         CHECK(capture.flash_pixel != 0xffff && capture.first_sample == 0);
+        CHECK(capture.clock_digits != previous_clock);
+        previous_clock = capture.clock_digits;
         if (dual_pad) {
             CHECK(capture.echoed_sequences[0] == 0 && capture.echoed_sequences[1] == 3);
             CHECK(capture.seat_one_pixel == 0 && capture.seat_two_pixel == 0x07e0);
+            CHECK(capture.input_lights[0] == 0x39c7);
+            CHECK(capture.input_lights[1] == (tick <= 10 ? 0x4e9f : 0x39c7));
         } else if (tick == 1) {
             CHECK(capture.echoed_sequences[0] == 4 && capture.echoed_sequences[1] == 3);
             CHECK(capture.key_pixel == 0 && capture.pointer_pixel == 0xf800);
+            CHECK(capture.input_lights[0] == 0x07ec && capture.input_lights[1] == 0x4e9f);
         } else {
             CHECK(capture.echoed_sequences[0] == 0 && capture.echoed_sequences[1] == 0);
             CHECK(capture.key_pixel == 0 && capture.pointer_pixel != 0xf800);
+            CHECK(capture.input_lights[0] == 0x39c7 && capture.input_lights[1] == 0x39c7);
         }
     }
     CHECK(next_wake_ns == start_ns + 1000000000);
@@ -183,6 +204,7 @@ static void check_pattern(vt_config config, uint64_t start_ns, pattern_checksums
 
 static void check_replay(vt_config config)
 {
+    config.manual_clock = true;
     pattern_checksums first, second;
     check_pattern(config, 1000000000, &first);
     check_pattern(config, 8000000000, &second);

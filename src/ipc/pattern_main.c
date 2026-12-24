@@ -144,7 +144,7 @@ static int open_pattern(helper *app, const uint8_t *data)
         return -1;
     }
     vt_config config = {.width = vt_get32(data), .height = vt_get32(data + 4),
-                        .layout = (vt_layout)vt_get32(data + 8)};
+                        .layout = (vt_layout)vt_get32(data + 8), .manual_clock = mode != 0};
     vt_outputs outputs = {app, output_video, output_audio, app->generation};
     if (vt_pattern_ops.open(&config, &outputs, &app->pattern) != 0) {
         return -1;

@@ -1,8 +1,13 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "apps/pattern/pattern.h"
 
+#include <inttypes.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 enum {
     TICKS_PER_SECOND = 60,
@@ -10,6 +15,7 @@ enum {
     SAMPLES_PER_TICK = AUDIO_RATE / TICKS_PER_SECOND,
     KEY_COUNT = UINT8_MAX + 1,
     GRID_COLUMNS = 16,
+    INPUT_FLASH_TICKS = TICKS_PER_SECOND / 6,
 };
 
 struct vt_app {
@@ -17,8 +23,10 @@ struct vt_app {
     vt_outputs outputs;
     uint16_t *pixels;
     uint64_t input_sequences[VT_MAX_ENDPOINTS];
+    uint64_t input_ticks[VT_MAX_ENDPOINTS];
     uint16_t pad_buttons[VT_MAX_ENDPOINTS];
     bool keys[KEY_COUNT];
+    uint8_t last_key;
     struct {
         uint32_t x;
         uint32_t y;
@@ -27,6 +35,8 @@ struct vt_app {
     } pointer;
     uint64_t tick;
     uint64_t next_wake_ns;
+    uint64_t start_ns;
+    bool manual_clock;
     bool started;
     uint64_t camera_lease;
     uint64_t microphone_lease;
@@ -73,6 +83,7 @@ static int pattern_open(const vt_config *config, const vt_outputs *outputs,
         app->manifest.endpoints[1] = (vt_endpoint){1, 2, VT_DEVICE_POINTER};
     }
     app->outputs = *outputs;
+    app->manual_clock = config->manual_clock;
     *result = app;
     return 0;
 }
@@ -112,7 +123,8 @@ static bool pattern_input(vt_app *app, const vt_input *input)
         app->pad_buttons[index] = input->state.pad_buttons;
         break;
     case VT_DEVICE_KEYBOARD:
-        app->keys[input->state.key.code] = input->state.key.pressed;
+        app->last_key = input->state.key.code;
+        app->keys[app->last_key] = input->state.key.pressed;
         break;
     case VT_DEVICE_POINTER:
         app->pointer.x = move_pointer(app->pointer.x, input->state.pointer.dx,
@@ -124,6 +136,7 @@ static bool pattern_input(vt_app *app, const vt_input *input)
         break;
     }
     app->input_sequences[index] = input->sequence;
+    app->input_ticks[index] = app->tick;
     return true;
 }
 
@@ -201,6 +214,131 @@ static void paint_rect(vt_app *app, uint32_t x, uint32_t y, uint32_t width,
     }
 }
 
+/* five columns by seven rows, most significant bit at the left */
+static const uint8_t glyphs[128][7] = {
+    ['0'] = {14, 17, 19, 21, 25, 17, 14}, ['1'] = {4, 12, 4, 4, 4, 4, 14},
+    ['2'] = {14, 17, 1, 2, 4, 8, 31}, ['3'] = {30, 1, 1, 14, 1, 1, 30},
+    ['4'] = {2, 6, 10, 18, 31, 2, 2}, ['5'] = {31, 16, 16, 30, 1, 1, 30},
+    ['6'] = {14, 16, 16, 30, 17, 17, 14}, ['7'] = {31, 1, 2, 4, 8, 8, 8},
+    ['8'] = {14, 17, 17, 14, 17, 17, 14}, ['9'] = {14, 17, 17, 15, 1, 1, 14},
+    ['A'] = {14, 17, 17, 31, 17, 17, 17}, ['B'] = {30, 17, 17, 30, 17, 17, 30},
+    ['C'] = {15, 16, 16, 16, 16, 16, 15}, ['D'] = {30, 17, 17, 17, 17, 17, 30},
+    ['E'] = {31, 16, 16, 30, 16, 16, 31}, ['F'] = {31, 16, 16, 30, 16, 16, 16},
+    ['G'] = {14, 17, 16, 23, 17, 17, 15}, ['I'] = {14, 4, 4, 4, 4, 4, 14},
+    ['K'] = {17, 18, 20, 24, 20, 18, 17}, ['L'] = {16, 16, 16, 16, 16, 16, 31},
+    ['M'] = {17, 27, 21, 21, 17, 17, 17}, ['N'] = {17, 25, 21, 19, 17, 17, 17},
+    ['O'] = {14, 17, 17, 17, 17, 17, 14}, ['P'] = {30, 17, 17, 30, 16, 16, 16},
+    ['R'] = {30, 17, 17, 30, 20, 18, 17}, ['S'] = {15, 16, 16, 14, 1, 1, 30},
+    ['T'] = {31, 4, 4, 4, 4, 4, 4}, ['U'] = {17, 17, 17, 17, 17, 17, 14},
+    ['W'] = {17, 17, 17, 21, 21, 27, 17}, ['X'] = {17, 17, 10, 4, 10, 17, 17},
+    ['Y'] = {17, 17, 10, 4, 4, 4, 4},
+    [':'] = {0, 4, 4, 0, 4, 4, 0}, ['.'] = {0, 0, 0, 0, 0, 4, 4},
+    ['#'] = {10, 10, 31, 10, 31, 10, 10},
+};
+
+static void paint_text(vt_app *app, uint32_t x, uint32_t y, uint32_t scale,
+                       uint16_t color, const char *text)
+{
+    for (; *text; text++, x += 6 * scale) {
+        unsigned char ch = (unsigned char)*text;
+        if (ch >= sizeof(glyphs) / sizeof(*glyphs)) {
+            continue;
+        }
+        const uint8_t *glyph = glyphs[ch];
+        for (uint32_t row = 0; row < 7; row++) {
+            for (uint32_t col = 0; col < 5; col++) {
+                if (glyph[row] & (16u >> col)) {
+                    paint_rect(app, x + col * scale, y + row * scale, scale, scale, color);
+                }
+            }
+        }
+    }
+}
+
+static void paint_centered(vt_app *app, uint32_t y, uint32_t scale, uint16_t color,
+                           const char *text)
+{
+    size_t length = strlen(text);
+    if (!length) {
+        return;
+    }
+    uint32_t width = (uint32_t)(6 * length - 1) * scale;
+    uint32_t x = width < app->manifest.width ? (app->manifest.width - width) / 2 : 0;
+    paint_text(app, x, y, scale, color, text);
+}
+
+static void paint_clock(vt_app *app, uint64_t pts_ns, uint32_t y, uint32_t scale)
+{
+    const char *label = "ELAPSED";
+    uint64_t ms = (pts_ns - app->start_ns) / 1000000;
+    if (!app->manual_clock) {
+        struct timespec now;
+        if (clock_gettime(CLOCK_REALTIME, &now) == 0 && now.tv_sec >= 0) {
+            label = "UTC";
+            ms = (uint64_t)(now.tv_sec % 86400) * 1000 + (uint64_t)now.tv_nsec / 1000000;
+        }
+    }
+    char clock[13];
+    snprintf(clock, sizeof(clock), "%02u:%02u:%02u.%03u",
+             (unsigned)(ms / 3600000 % 24), (unsigned)(ms / 60000 % 60),
+             (unsigned)(ms / 1000 % 60), (unsigned)(ms % 1000));
+    paint_centered(app, y, scale, 0x9df3, label);
+    paint_centered(app, y + 11 * scale, 2 * scale, 0xffff, clock);
+}
+
+static void paint_input(vt_app *app, size_t index, uint32_t x, uint32_t y, uint32_t scale,
+                        uint32_t card_width)
+{
+    const vt_endpoint *endpoint = &app->manifest.endpoints[index];
+    uint64_t sequence = app->input_sequences[index];
+    bool recent = sequence && app->tick - app->input_ticks[index] < INPUT_FLASH_TICKS;
+    uint16_t accent = index == 0 ? 0x07ec : 0x4e9f;
+    const char *label = index == 0 ? "PAD 1" : "PAD 2";
+    char detail[32] = {0};
+    switch (endpoint->device) {
+    case VT_DEVICE_GAMEPAD:
+        snprintf(detail, sizeof(detail), "MASK %04X", (unsigned)app->pad_buttons[index]);
+        break;
+    case VT_DEVICE_KEYBOARD:
+        label = "KEYBOARD";
+        snprintf(detail, sizeof(detail), "KEY %02X %s", (unsigned)app->last_key,
+                 app->keys[app->last_key] ? "DOWN" : "UP");
+        break;
+    case VT_DEVICE_POINTER:
+        label = "POINTER";
+        snprintf(detail, sizeof(detail), "X%03u Y%03u %04X", (unsigned)app->pointer.x,
+                 (unsigned)app->pointer.y, (unsigned)app->pointer.buttons);
+        break;
+    }
+
+    paint_rect(app, x, y, card_width, 38 * scale, 0x10a4);
+    paint_rect(app, x + 5 * scale, y + 5 * scale, 5 * scale, 7 * scale,
+               recent ? accent : 0x39c7);
+    paint_text(app, x + 14 * scale, y + 5 * scale, scale, accent, label);
+    if (sequence) {
+        char receipt[18];
+        snprintf(receipt, sizeof(receipt), "#%016" PRIX64, sequence);
+        paint_text(app, x + 5 * scale, y + 16 * scale, scale, 0xffff, detail);
+        paint_text(app, x + 5 * scale, y + 27 * scale, scale, 0x9df3, receipt);
+    } else {
+        paint_text(app, x + 5 * scale, y + 16 * scale, scale, 0x9df3, "WAITING");
+    }
+}
+
+static void paint_overlay(vt_app *app, uint64_t pts_ns)
+{
+    uint32_t width = app->manifest.width;
+    uint32_t scale = width / 256;
+    uint32_t panel_top = app->manifest.height - 93 * scale - 12;
+    uint32_t margin = 8 * scale;
+    uint32_t card_width = (width - 3 * margin) / 2;
+
+    paint_rect(app, margin, panel_top, width - 2 * margin, 82 * scale, 0x0842);
+    paint_clock(app, pts_ns, panel_top + 8 * scale, scale);
+    paint_input(app, 0, margin, panel_top + 42 * scale, scale, card_width);
+    paint_input(app, 1, 2 * margin + card_width, panel_top + 42 * scale, scale, card_width);
+}
+
 static void emit_video(vt_app *app, uint64_t pts_ns, bool flash)
 {
     uint32_t width = app->manifest.width;
@@ -229,10 +367,11 @@ static void emit_video(vt_app *app, uint64_t pts_ns, bool flash)
             paint_rect(app, key % GRID_COLUMNS * 4, 32 + key / GRID_COLUMNS * 4,
                        4, 4, color);
         }
-        if (app->pointer.visible) {
-            uint16_t color = app->pointer.buttons ? 0xf800 : 0xffe0;
-            paint_rect(app, app->pointer.x, app->pointer.y, 5, 5, color);
-        }
+    }
+    paint_overlay(app, pts_ns);
+    if (app->pointer.visible) {
+        uint16_t color = app->pointer.buttons ? 0xf800 : 0xffe0;
+        paint_rect(app, app->pointer.x, app->pointer.y, 5, 5, color);
     }
     /* show the low 32 bits of the tick as a row of binary indicators */
     for (uint32_t bit = 0; bit < 32; bit++) {
@@ -283,6 +422,7 @@ static int pattern_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns)
 {
     if (!app->started) {
         app->next_wake_ns = now_ns;
+        app->start_ns = now_ns;
         app->started = true;
     }
 

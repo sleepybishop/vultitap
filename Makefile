@@ -43,3 +43,23 @@ $(IPC_TEST): t/ipc.c $(SESSION_SOURCES) $(SESSION_HEADERS) | $(BUILD_DIR) $(PATT
 
 $(BUILD_DIR):
 	mkdir -p -- $@
+
+QLINQ_DIR ?= ../qlinq
+QLINQ_LIB ?= $(QLINQ_DIR)/libqlinq_unicast.a
+QLINQ_LDLIBS ?= -lpthread -lrt -ldl -lm -lssl -lcrypto
+QLINQ_LOOPBACK = $(BUILD_DIR)/qlinq-loopback
+QLINQ_HOST = $(BUILD_DIR)/vultitap-host-qlinq
+QLINQ_SOURCES = src/fabric/qlinq_session.c
+QLINQ_HEADERS = src/fabric/qlinq_session.h $(QLINQ_DIR)/src/common/qlinq.h
+
+.PHONY: qlinq check-qlinq
+qlinq: $(QLINQ_HOST) $(QLINQ_LOOPBACK) $(PATTERN_HELPER)
+
+check-qlinq: qlinq $(IPC_TEST)
+	sh t/qlinq_loopback.sh $(QLINQ_LOOPBACK) $(IPC_TEST)
+
+$(QLINQ_HOST): src/host/main.c $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common -DVT_WITH_QLINQ $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(LDLIBS)
+
+$(QLINQ_LOOPBACK): t/qlinq_loopback.c $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(IPC_TEST) $(PATTERN_HELPER)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(LDLIBS)

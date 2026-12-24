@@ -19,7 +19,7 @@ typedef struct {
     uint32_t height;
     vt_layout layout;
     const char *helper_path; /* NULL uses the sibling vultitap-pattern executable */
-    bool manual_clock;      /* deterministic replay for a UDS app */
+    bool manual_clock;      /* deterministic replay instead of live UTC */
 } vt_config;
 
 typedef enum {
