@@ -55,6 +55,8 @@ typedef struct {
   bool assert_p1_seat_alive;
   bool assert_p1_majority_taps;
   unsigned min_p2_frames;
+  double max_p95_ms;
+  uint32_t max_freeze_ms;
 } scenario_spec;
 
 typedef struct {
@@ -684,6 +686,17 @@ static bool run_scenario(const char *cert, const char *key,
             clients[1].window_frames, spec->min_p2_frames);
     ok = false;
   }
+  if (spec->max_p95_ms > 0.0 && (p95 < 0.0 || p95 > spec->max_p95_ms)) {
+    fprintf(stderr, "FAIL [%s]: p1 p95 %.1fms > %.1fms\n", spec->name, p95,
+            spec->max_p95_ms);
+    ok = false;
+  }
+  if (spec->max_freeze_ms &&
+      clients[0].window_max_freeze_ms > spec->max_freeze_ms) {
+    fprintf(stderr, "FAIL [%s]: p1 max freeze %" PRIu32 "ms > %" PRIu32 "ms\n",
+            spec->name, clients[0].window_max_freeze_ms, spec->max_freeze_ms);
+    ok = false;
+  }
 
   for (int i = 0; i < 3; i++) {
     vt_client_destroy(clients[i].rt);
@@ -711,6 +724,8 @@ int main(int argc, char **argv) {
           .assert_p1_seat_alive = true,
           .assert_p1_majority_taps = true,
           .min_p2_frames = 35,
+          .max_p95_ms = 60.0,
+          .max_freeze_ms = 60,
       },
       {
           .name = "1% random loss",
@@ -721,6 +736,8 @@ int main(int argc, char **argv) {
           .assert_p1_seat_alive = true,
           .assert_p1_majority_taps = true,
           .min_p2_frames = 30,
+          .max_p95_ms = 120.0,
+          .max_freeze_ms = 120,
       },
       {
           .name = "3% random loss",
@@ -746,6 +763,8 @@ int main(int argc, char **argv) {
           .assert_p1_seat_alive = true,
           .assert_p1_majority_taps = true,
           .min_p2_frames = 25,
+          .max_p95_ms = 140.0,
+          .max_freeze_ms = 150,
       },
       {
           .name = "5% random loss",
@@ -781,6 +800,7 @@ int main(int argc, char **argv) {
           .assert_p1_seat_alive = true,
           .assert_p1_majority_taps = true,
           .min_p2_frames = 25,
+          .max_freeze_ms = 200,
       },
       {
           .name = "150ms burst",
@@ -820,6 +840,8 @@ int main(int argc, char **argv) {
           .assert_p1_seat_alive = true,
           .assert_p1_majority_taps = true,
           .min_p2_frames = 35,
+          .max_p95_ms = 60.0,
+          .max_freeze_ms = 60,
       },
   };
 

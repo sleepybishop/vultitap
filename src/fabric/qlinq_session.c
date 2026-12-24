@@ -34,7 +34,7 @@ enum {
   VIDEO_PARITY_PERCENT = 2,
   LOSS_TOLERANT_MIN_PARITY = 2,
 };
-static const uint64_t keyframe_interval_ns = UINT64_C(250000000);
+static const uint64_t keyframe_interval_ns = UINT64_C(80000000);
 static const uint64_t neutral_after_ns = UINT64_C(150000000);
 static const uint64_t revoke_after_ns = UINT64_C(2000000000);
 static const uint64_t audio_slack_ns = UINT64_C(6000000);
@@ -334,7 +334,7 @@ static vt_net_host *open_host(qlinq_context_t *context,
       return NULL;
     }
   }
-  host->h264_bitrate_kbps = host->codec_mode == VT_VIDEO_H264_444 ? 1000 : 500;
+  host->h264_bitrate_kbps = host->codec_mode == VT_VIDEO_H264_444 ? 2500 : 1500;
   const char *bitrate = getenv("VULTITAP_H264_BITRATE_KBPS");
   if (codecs && host->codec_mode != VT_VIDEO_ZMBV && bitrate && *bitrate) {
     unsigned long kbps;
@@ -1600,8 +1600,8 @@ static void apply_adaptation_level(vt_net_host *host) {
   host->video_due = 0;
   if (host->base_h264_bitrate_kbps) {
     unsigned kbps = (host->base_h264_bitrate_kbps * bitrate_pct[lvl]) / 100;
-    if (kbps < 200) {
-      kbps = 200;
+    if (kbps < 300) {
+      kbps = 300;
     }
     host->h264_bitrate_kbps = kbps;
   }
@@ -1783,7 +1783,7 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
     participant *peer = find_peer(host, event->peer_id);
     if (peer && has_subscribers(host->predictive) &&
         (!peer->last_key_request_ns ||
-         now_ns - peer->last_key_request_ns >= UINT64_C(200000000)) &&
+         now_ns - peer->last_key_request_ns >= UINT64_C(100000000)) &&
         (!host->last_key_request ||
          now_ns - host->last_key_request >= 80000000) &&
         vt_get64(bytes + 4) == vt_session_status(host->session).generation) {
