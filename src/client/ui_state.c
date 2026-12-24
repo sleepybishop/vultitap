@@ -115,7 +115,7 @@ void vt_roster_diff_notify(vt_toast_queue *toasts, const vt_net_roster *prev,
   }
 }
 
-void vt_friendly_disconnect_error(bool invited, bool was_ready,
+void vt_friendly_disconnect_error(bool invited, bool was_ready, bool rejected,
                                   bool application_error, uint64_t error_code,
                                   const char *reason, const char *message,
                                   char *out, size_t capacity) {
@@ -131,13 +131,20 @@ void vt_friendly_disconnect_error(bool invited, bool was_ready,
     snprintf(out, capacity, "Session moved to another client window.");
   } else if (application_error && error_code == VT_NET_ERR_HOST_SHUTDOWN) {
     snprintf(out, capacity, "The host ended the session.");
-  } else if (invited && !was_ready) {
+  } else if (invited && rejected) {
     snprintf(
         out, capacity,
         "Invitation expired, revoked, or already used. Ask for a new one.");
-  } else if (!was_ready) {
+  } else if (rejected) {
     snprintf(out, capacity,
-             "Could not reach host. Check address, port, and credentials.");
+             "Host rejected credentials. Check VULTITAP_SESSION_SECRET.");
+  } else if (!was_ready) {
+    if (reason && *reason && strcmp(reason, "unspecified") != 0) {
+      snprintf(out, capacity, "Could not connect to host: %s", reason);
+    } else {
+      snprintf(out, capacity,
+               "Could not reach host. Check address, port, and firewall.");
+    }
   } else if (reason && *reason) {
     snprintf(out, capacity, "Disconnected: %s", reason);
   } else if (message && *message) {

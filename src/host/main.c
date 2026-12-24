@@ -634,6 +634,12 @@ int main(int argc, char *argv[]) {
   qlinq_endpoint_config_t config = {0};
   bool invite_mode =
       argc >= 6 && strcmp(argv[argument], "--listen-invites") == 0;
+  const char *trust_arg = NULL;
+  const char *bind_address = getenv("VULTITAP_BIND_ADDRESS");
+  const char *advertise = getenv("VULTITAP_INVITE_ADDRESS");
+  const char *tls_name = getenv("VULTITAP_TLS_SERVER_NAME");
+  bool bind_explicit = bind_address && *bind_address;
+  bool advertise_explicit = advertise && *advertise;
   if (invite_mode || (argc >= 6 && strcmp(argv[argument], "--listen") == 0)) {
     uint16_t port = 0;
     const char *secret = getenv("VULTITAP_SESSION_SECRET");
@@ -644,34 +650,13 @@ int main(int argc, char *argv[]) {
             stderr);
       return EXIT_FAILURE;
     }
-    const char *bind_address = getenv("VULTITAP_BIND_ADDRESS");
-    if (!bind_address || !*bind_address) {
-      bind_address = "127.0.0.1";
-    }
-    if (!vt_net_valid_ip_address(bind_address)) {
-      fprintf(stderr, "invalid VULTITAP_BIND_ADDRESS: %s\n", bind_address);
-      return EXIT_FAILURE;
-    }
     config = (qlinq_endpoint_config_t){
-        .bind_addresses = {bind_address},
         .bind_address_count = 1,
         .port = port,
         .security = {.certificate_file = argv[3], .private_key_file = argv[4]},
     };
+    trust_arg = argv[5];
     if (invite_mode) {
-      const char *advertise = getenv("VULTITAP_INVITE_ADDRESS");
-      const char *tls_name = getenv("VULTITAP_TLS_SERVER_NAME");
-      if (!advertise || !*advertise) {
-        advertise = bind_address;
-      }
-      if (!vt_invites_init(&host.invites, advertise, config.port,
-                           tls_name && *tls_name ? tls_name : advertise,
-                           argv[5])) {
-        fputs("could not configure the invite address or public trust "
-              "certificate\n",
-              stderr);
-        return EXIT_FAILURE;
-      }
       /* guests verify the server; private admission authenticates guests */
       config.security.allow_insecure_peer = true;
       config.idle_timeout_ms = 5000;
@@ -700,11 +685,6 @@ int main(int argc, char *argv[]) {
     multicast_iface = NULL;
   }
   const char *multicast_port_str = multicast_port_env;
-  if (invite_mode) {
-    display_address = host.invites.profile.address;
-  } else if (config.port) {
-    display_address = config.bind_addresses[0];
-  }
   if (argument < argc && strcmp(argv[argument], "--no-tui") == 0) {
     no_tui = true;
     argument++;
@@ -722,6 +702,19 @@ int main(int argc, char *argv[]) {
       } else if (strcmp(argv[argument], "--no-tui") == 0 && !no_tui) {
         no_tui = true;
         argument++;
+      } else if (strcmp(argv[argument], "--bind") == 0 && argument + 1 < argc) {
+        bind_address = argv[argument + 1];
+        bind_explicit = true;
+        argument += 2;
+      } else if (strcmp(argv[argument], "--advertise") == 0 &&
+                 argument + 1 < argc) {
+        advertise = argv[argument + 1];
+        advertise_explicit = true;
+        argument += 2;
+      } else if (strcmp(argv[argument], "--tls-name") == 0 &&
+                 argument + 1 < argc) {
+        tls_name = argv[argument + 1];
+        argument += 2;
       } else if (strcmp(argv[argument], "--multicast-group") == 0 &&
                  argument + 1 < argc) {
         multicast_group = argv[argument + 1];
@@ -743,7 +736,8 @@ int main(int argc, char *argv[]) {
   if (help || argument != argc) {
 #ifdef VT_WITH_QLINQ
     fputs("usage: vultitap-host-qlinq [--listen|--listen-invites <port> <cert> "
-          "<key> <trust>] [--multicast-group <ip>] [--multicast-port <port>] "
+          "<key> <trust>] [--bind <ip>] [--advertise <ip>] [--tls-name <name>] "
+          "[--multicast-group <ip>] [--multicast-port <port>] "
           "[--multicast-interface <ip>] [--no-tui] [--select <id>]\n",
           help ? stdout : stderr);
 #else
@@ -752,6 +746,34 @@ int main(int argc, char *argv[]) {
     return help ? EXIT_SUCCESS : EXIT_FAILURE;
   }
 #ifdef VT_WITH_QLINQ
+  if (config.port) {
+    if (!bind_address || !*bind_address) {
+      bind_address = "127.0.0.1";
+    }
+    if (!vt_net_valid_ip_address(bind_address)) {
+      fprintf(stderr, "invalid bind address: %s\n", bind_address);
+      return EXIT_FAILURE;
+    }
+    config.bind_addresses[0] = bind_address;
+    if (invite_mode) {
+      const char *adv = advertise && *advertise ? advertise : bind_address;
+      if (!vt_invites_init(&host.invites, adv, config.port,
+                           tls_name && *tls_name ? tls_name : adv, trust_arg)) {
+        fputs("could not configure the invite address or public trust "
+              "certificate\n",
+              stderr);
+        return EXIT_FAILURE;
+      }
+      display_address = host.invites.profile.address;
+      if (!bind_explicit && !advertise_explicit && no_tui) {
+        fputs("note: invite listener bound to 127.0.0.1; pass --bind <lan-ip> "
+              "or set VULTITAP_BIND_ADDRESS for remote guests\n",
+              stderr);
+      }
+    } else {
+      display_address = config.bind_addresses[0];
+    }
+  }
   if (multicast_group) {
     if (!config.port) {
       fputs("--multicast-group requires --listen or --listen-invites\n",

@@ -832,6 +832,24 @@ qlinq_send_result_t vt_net_request_keyframe(qlinq_stream_t *stream,
   return qlinq_stream_send(stream, &record);
 }
 
+bool vt_net_record_version_mismatch(const qlinq_record_t *record,
+                                    uint16_t *found, uint16_t *expected) {
+  if (!record || !record->data || record->size < 4) {
+    return false;
+  }
+  uint16_t version = vt_get16(record->data);
+  if (version == VERSION) {
+    return false;
+  }
+  if (found) {
+    *found = version;
+  }
+  if (expected) {
+    *expected = VERSION;
+  }
+  return true;
+}
+
 bool vt_net_decode_state(const qlinq_record_t *record, vt_net_state *state) {
   const uint8_t *bytes = record ? record->data : NULL;
   if (!state || !bytes || record->size < STATE_PREFIX ||

@@ -597,6 +597,15 @@ int main(int argc, char **argv) {
   CHECK(!vt_net_decode_state(
       &(qlinq_record_t){.data = bad_state, .size = sizeof(bad_state)},
       &parsed));
+  uint16_t found_ver = 0, expected_ver = 0;
+  CHECK(!vt_net_record_version_mismatch(
+      &(qlinq_record_t){.data = bad_state, .size = sizeof(bad_state)},
+      &found_ver, &expected_ver));
+  bad_state[1] = 99;
+  CHECK(vt_net_record_version_mismatch(
+            &(qlinq_record_t){.data = bad_state, .size = sizeof(bad_state)},
+            &found_ver, &expected_ver) &&
+        found_ver == 99 && expected_ver == 1);
 
   /* leave a native frame and PCM block queued on the host as it switches */
   CHECK(vt_session_step(test.session, test.next_tick, &test.next_tick) == 0);

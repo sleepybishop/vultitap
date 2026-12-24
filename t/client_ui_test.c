@@ -148,21 +148,33 @@ static void test_overlay_and_errors(void) {
   }
 
   char err[160];
-  vt_friendly_disconnect_error(true, false, false, 0, NULL, NULL, err,
+  /* rejected invite reports expired/revoked; timeout reports unreachable */
+  vt_friendly_disconnect_error(true, false, true, false, 0, NULL, NULL, err,
                                sizeof(err));
   CHECK(strstr(err, "expired") != NULL);
-  vt_friendly_disconnect_error(true, true, false, 0, "membership removed", NULL,
+  vt_friendly_disconnect_error(true, false, false, false, 0, "unspecified",
+                               NULL, err, sizeof(err));
+  CHECK(strstr(err, "Could not reach host") != NULL);
+  vt_friendly_disconnect_error(true, false, false, false, 0, "tls verify", NULL,
                                err, sizeof(err));
+  CHECK(strstr(err, "tls verify") != NULL);
+  vt_friendly_disconnect_error(false, false, true, false, 0, NULL, NULL, err,
+                               sizeof(err));
+  CHECK(strstr(err, "credentials") != NULL);
+  vt_friendly_disconnect_error(true, true, false, false, 0,
+                               "membership removed", NULL, err, sizeof(err));
   CHECK(strstr(err, "Removed") != NULL);
-  vt_friendly_disconnect_error(true, true, true, VT_NET_ERR_MEMBERSHIP_REMOVED,
-                               NULL, NULL, err, sizeof(err));
+  vt_friendly_disconnect_error(true, true, false, true,
+                               VT_NET_ERR_MEMBERSHIP_REMOVED, NULL, NULL, err,
+                               sizeof(err));
   CHECK(strstr(err, "Removed") != NULL);
-  vt_friendly_disconnect_error(true, true, true,
+  vt_friendly_disconnect_error(true, true, false, true,
                                VT_NET_ERR_MEMBERSHIP_REATTACHED, NULL, NULL,
                                err, sizeof(err));
   CHECK(strstr(err, "another client") != NULL);
-  vt_friendly_disconnect_error(true, true, true, VT_NET_ERR_HOST_SHUTDOWN, NULL,
-                               NULL, err, sizeof(err));
+  vt_friendly_disconnect_error(true, true, false, true,
+                               VT_NET_ERR_HOST_SHUTDOWN, NULL, NULL, err,
+                               sizeof(err));
   CHECK(strstr(err, "ended the session") != NULL);
 
   vt_client_perf perf = {0};

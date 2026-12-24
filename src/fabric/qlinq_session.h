@@ -224,6 +224,8 @@ qlinq_send_result_t vt_net_request_keyframe(qlinq_stream_t *, uint64_t sequence,
                                             uint64_t generation);
 bool vt_net_predictive_payload(const vt_net_state *, const uint8_t *, size_t,
                                vt_video *, const uint8_t **, size_t *, bool *);
+bool vt_net_record_version_mismatch(const qlinq_record_t *, uint16_t *found,
+                                    uint16_t *expected);
 bool vt_net_decode_state(const qlinq_record_t *, vt_net_state *);
 /* participant displays media only after it has the matching app snapshot */
 bool vt_net_media_current(const vt_net_state *, const qlinq_event_t *);

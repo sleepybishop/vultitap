@@ -883,10 +883,13 @@ static void draw_main(const vt_host_tui *tui, screen_buf *sb, uint64_t now_ns) {
     sb_append(sb, " \033[2mNow playing\033[0m     Idle  \033[2m(press [A] to "
                   "pick an app)\033[0m\r\n");
   }
-  sb_printf(sb, " \033[2mSession\033[0m         %s:%u  \033[2m(%s)\033[0m\r\n",
-            tui->config.address ? tui->config.address : "127.0.0.1",
-            (unsigned)tui->config.port,
-            tui->config.invite_mode ? "VT1 invites" : "shared secret");
+  const char *addr = tui->config.address ? tui->config.address : "127.0.0.1";
+  bool loopback = strcmp(addr, "127.0.0.1") == 0 || strcmp(addr, "::1") == 0;
+  sb_printf(sb,
+            " \033[2mSession\033[0m         %s:%u  \033[2m(%s%s)\033[0m\r\n",
+            addr, (unsigned)tui->config.port,
+            tui->config.invite_mode ? "VT1 invites" : "shared secret",
+            loopback ? " · loopback only" : "");
   if (info.video_fps_cap) {
     sb_printf(sb,
               " \033[2mStreaming\033[0m       %s \xc2\xb7 %.0f FPS (cap %u%s) "

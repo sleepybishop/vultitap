@@ -1759,6 +1759,19 @@ static bool handle_control_record(vt_client_runtime *rt,
   vt_net_decision decision;
   vt_net_welcome welcome;
   vt_net_roster roster;
+  uint16_t found_ver = 0, expected_ver = 0;
+  if (vt_net_record_version_mismatch(rec, &found_ver, &expected_ver)) {
+    char msg[160];
+    snprintf(msg, sizeof(msg),
+             "Protocol mismatch (host v%u, client v%u). Update host and client "
+             "to matching builds.",
+             (unsigned)found_ver, (unsigned)expected_ver);
+    if (rt->callbacks.on_disconnected) {
+      return rt->callbacks.on_disconnected(rt->callbacks.opaque, msg, "");
+    }
+    fprintf(stderr, "%s\n", msg);
+    return false;
+  }
   if (vt_net_advertises_protected_audio(rec)) {
 #ifdef VT_WITH_CODECS
     if (!rt->protected_audio) {
@@ -1946,8 +1959,9 @@ static bool receive(vt_client_runtime *rt, const qlinq_event_t *event) {
     char friendly[160], safe_msg[160] = {0};
     vt_friendly_disconnect_error(
         rt->invited, rt->joined || close_info.was_ready,
-        close_info.application_error, close_info.error_code, reason,
-        event->message, friendly, sizeof(friendly));
+        event->type == QLINQ_EVENT_PEER_REJECTED, close_info.application_error,
+        close_info.error_code, reason, event->message, friendly,
+        sizeof(friendly));
     for (size_t i = 0; friendly[i]; i++) {
       unsigned char c = (unsigned char)friendly[i];
       if (c < 32 || c > 126) {

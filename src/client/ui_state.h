@@ -37,7 +37,7 @@ uint8_t vt_toast_alpha(const vt_toast *toast, uint64_t now_ns);
 void vt_roster_diff_notify(vt_toast_queue *toasts, const vt_net_roster *prev,
                            const vt_net_roster *next, uint64_t now_ns);
 
-void vt_friendly_disconnect_error(bool invited, bool was_ready,
+void vt_friendly_disconnect_error(bool invited, bool was_ready, bool rejected,
                                   bool application_error, uint64_t error_code,
                                   const char *reason, const char *message,
                                   char *out, size_t capacity);
