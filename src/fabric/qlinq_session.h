@@ -98,7 +98,7 @@ extern const qlinq_stream_config_t vt_net_pad_stream, vt_net_events_stream;
 extern const qlinq_stream_config_t vt_net_video_stream,
     vt_net_compact_video_stream;
 extern const qlinq_stream_config_t vt_net_audio_stream, vt_net_h264_stream,
-    vt_net_zmbv_stream, vt_net_opus_stream;
+    vt_net_zmbv_stream, vt_net_opus_stream, vt_net_protected_audio_stream;
 
 /* QLINQ context and app session are borrowed and must outlive the host */
 vt_net_host *vt_net_host_open(qlinq_context_t *,
@@ -142,6 +142,7 @@ bool vt_net_decode_welcome(const qlinq_record_t *, vt_net_welcome *);
 bool vt_net_decode_catalog(const qlinq_record_t *, vt_net_catalog *);
 bool vt_net_decode_roster(const qlinq_record_t *, vt_net_roster *);
 bool vt_net_advertises_compact_video(const qlinq_record_t *);
+bool vt_net_advertises_protected_audio(const qlinq_record_t *);
 vt_video_codec vt_net_advertised_codec(const qlinq_record_t *);
 qlinq_send_result_t vt_net_request_keyframe(qlinq_stream_t *, uint64_t sequence,
                                             uint64_t generation);

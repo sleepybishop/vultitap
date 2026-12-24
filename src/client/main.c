@@ -22,6 +22,12 @@
 enum {
   INPUT_QUEUE = 64,
   AUDIO_QUEUE_MS = 100,
+  PROTECTED_AUDIO_QUEUE = 16,
+  PROTECTED_AUDIO_START_MS = 80,
+  PROTECTED_AUDIO_WAIT_MS = 30,
+  PROTECTED_AUDIO_MAX_QUEUE_MS = 160,
+  PROTECTED_AUDIO_LOW_MS = 45,
+  PROTECTED_AUDIO_HIGH_MS = 75,
   PREDICTIVE_QUEUE = 8,
   UI_CANVAS_W = 768,
   UI_CANVAS_H = 672,
@@ -35,6 +41,12 @@ typedef enum {
   OVERLAY_AV,
   OVERLAY_STATS,
 } overlay_screen;
+
+typedef struct {
+  uint64_t first_sample, received_at;
+  size_t length;
+  uint8_t bytes[VT_IPC_HEADER + 8 + VT_OPUS_PACKET_MAX];
+} pending_audio;
 
 typedef struct {
   vt_net_state state;
@@ -98,7 +110,9 @@ typedef struct {
   uint64_t video_index, video_epoch, video_record_sequence, frames, blocks;
   uint64_t last_received_sequence, video_missing, video_received;
   uint64_t next_audio_sample, audio_missing_samples, audio_clears;
-  bool have_audio_sample;
+  bool have_audio_sample, protected_audio, audio_started;
+  pending_audio audio_reorder[PROTECTED_AUDIO_QUEUE];
+  size_t audio_reorder_count;
   FILE *trace;
   video_timing presentation;
   uint64_t echo[VT_MAX_ENDPOINTS];
@@ -184,7 +198,8 @@ static const char *active_codec_label(const client *viewer) {
 
 static bool uses_opus(const client *viewer) {
   unsigned rate = viewer->state.manifest.audio_rate;
-  return viewer->codec_mode != VT_VIDEO_RAW && rate >= 8000 && rate <= 192000;
+  return (viewer->codec_mode != VT_VIDEO_RAW || viewer->protected_audio) &&
+         rate >= 8000 && rate <= 192000;
 }
 
 static bool wants_app(const client *viewer) {
@@ -328,8 +343,11 @@ static bool subscribe_audio_if_needed(client *viewer) {
       return false;
     }
   }
-  const qlinq_stream_config_t *config =
-      uses_opus(viewer) ? &vt_net_opus_stream : &vt_net_audio_stream;
+  const qlinq_stream_config_t *config = &vt_net_audio_stream;
+  if (uses_opus(viewer)) {
+    config = viewer->protected_audio ? &vt_net_protected_audio_stream
+                                     : &vt_net_opus_stream;
+  }
   viewer->audio_stream = qlinq_subscribe(viewer->endpoint, config);
   return viewer->audio_stream != NULL;
 }
@@ -374,6 +392,8 @@ static bool refresh_playback(client *viewer) {
   clear_predictive_queue(viewer);
   viewer->last_received_sequence = 0;
   viewer->have_audio_sample = false;
+  viewer->audio_reorder_count = 0;
+  viewer->audio_started = false;
   viewer->last_key_request = 0;
   vt_opus_close(&viewer->opus_decoder);
   if (viewer->observe) {
@@ -681,6 +701,8 @@ static void disconnect_session(client *viewer) {
   viewer->hello_retry_at = 0;
   viewer->show_catalog = viewer->catalog_announced = false;
   viewer->compact_video = false;
+  viewer->protected_audio = viewer->audio_started = false;
+  viewer->audio_reorder_count = 0;
   viewer->codec_mode = VT_VIDEO_RAW;
   viewer->overlay = OVERLAY_NONE;
   viewer->video_epoch++;
@@ -1913,6 +1935,70 @@ static void pump_predictive_queue(client *viewer) {
   }
 }
 
+static bool play_audio(client *viewer, const uint8_t *bytes, size_t length);
+
+static bool queue_protected_audio(client *viewer, const uint8_t *bytes,
+                                  size_t length) {
+  if (length <= VT_IPC_HEADER + 8 ||
+      length > sizeof(viewer->audio_reorder[0].bytes)) {
+    return false;
+  }
+  uint64_t first = vt_get64(bytes + VT_IPC_HEADER);
+  if (viewer->have_audio_sample && first < viewer->next_audio_sample) {
+    return true;
+  }
+  size_t count = viewer->audio_reorder_count;
+  size_t at = 0;
+  while (at < count && viewer->audio_reorder[at].first_sample < first) {
+    at++;
+  }
+  if (at < count && viewer->audio_reorder[at].first_sample == first) {
+    return true;
+  }
+  if (count == PROTECTED_AUDIO_QUEUE) {
+    if (at == 0) {
+      return play_audio(viewer, bytes, length);
+    }
+    pending_audio *oldest = &viewer->audio_reorder[0];
+    if (!play_audio(viewer, oldest->bytes, oldest->length)) {
+      return false;
+    }
+    count--;
+    memmove(oldest, oldest + 1, count * sizeof(*oldest));
+    viewer->audio_reorder_count = count;
+    at--;
+  }
+  memmove(&viewer->audio_reorder[at + 1], &viewer->audio_reorder[at],
+          (count - at) * sizeof(viewer->audio_reorder[0]));
+  pending_audio *packet = &viewer->audio_reorder[at];
+  packet->first_sample = first;
+  packet->received_at = vt_ipc_now();
+  packet->length = length;
+  memcpy(packet->bytes, bytes, length);
+  viewer->audio_reorder_count = count + 1;
+  return true;
+}
+
+static bool pump_protected_audio(client *viewer) {
+  const uint64_t hold_ns = PROTECTED_AUDIO_WAIT_MS * UINT64_C(1000000);
+  uint64_t now = vt_ipc_now();
+  while (viewer->audio_reorder_count) {
+    pending_audio *packet = &viewer->audio_reorder[0];
+    bool in_order = viewer->have_audio_sample &&
+                    packet->first_sample == viewer->next_audio_sample;
+    if (!in_order && now - packet->received_at < hold_ns &&
+        viewer->audio_reorder_count < PROTECTED_AUDIO_QUEUE) {
+      break;
+    }
+    if (!play_audio(viewer, packet->bytes, packet->length)) {
+      return false;
+    }
+    viewer->audio_reorder_count--;
+    memmove(packet, packet + 1, viewer->audio_reorder_count * sizeof(*packet));
+  }
+  return true;
+}
+
 static bool receive_media(client *viewer, const qlinq_event_t *event) {
   if (event->content_type == QLINQ_CONTENT_VIDEO) {
     if (event->record.size > sizeof(((video_record *)0)->bytes)) {
@@ -1985,13 +2071,20 @@ static bool receive_media(client *viewer, const qlinq_event_t *event) {
     return true;
   }
   const uint8_t *bytes = event->record.data;
+  if (viewer->protected_audio && vt_get16(bytes + 6) == VT_NET_OPUS_KIND) {
+    return queue_protected_audio(viewer, bytes, event->record.size);
+  }
+  return play_audio(viewer, bytes, event->record.size);
+}
+
+static bool play_audio(client *viewer, const uint8_t *bytes, size_t length) {
   bool opus = vt_get16(bytes + 6) == VT_NET_OPUS_KIND;
+  bool buffered = viewer->protected_audio && opus;
   vt_audio block;
   uint64_t missing = 0;
   if (opus) {
     size_t metadata = VT_IPC_HEADER + 8;
-    if (event->record.size <= metadata ||
-        event->record.size > metadata + VT_OPUS_PACKET_MAX) {
+    if (length <= metadata || length > metadata + VT_OPUS_PACKET_MAX) {
       return false;
     }
     uint64_t first = vt_get64(bytes + VT_IPC_HEADER);
@@ -2029,16 +2122,31 @@ static bool receive_media(client *viewer, const qlinq_event_t *event) {
     SDL_AudioSpec spec = {SDL_AUDIO_S16, 2, (int)audio_rate};
     viewer->audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
                                               &spec, NULL, NULL);
-    if (!viewer->audio || !SDL_ResumeAudioStreamDevice(viewer->audio)) {
+    if (!viewer->audio ||
+        (!buffered && !SDL_ResumeAudioStreamDevice(viewer->audio))) {
       return false;
     }
+    viewer->audio_started = !buffered;
     apply_audio_gain(viewer);
   }
   int queued = SDL_GetAudioStreamQueued(viewer->audio);
-  uint64_t max_queued = (uint64_t)audio_rate * 4 * AUDIO_QUEUE_MS / 1000;
+  unsigned max_queue_ms =
+      buffered ? PROTECTED_AUDIO_MAX_QUEUE_MS : AUDIO_QUEUE_MS;
+  uint64_t max_queued = (uint64_t)audio_rate * 4 * max_queue_ms / 1000;
   if (queued > 0 && (uint64_t)queued > max_queued) {
     viewer->audio_clears++;
     SDL_ClearAudioStream(viewer->audio);
+    queued = 0;
+  }
+  if (buffered && viewer->audio_started && queued >= 0) {
+    int queued_ms = queued / (VT_OPUS_RATE * 4 / 1000);
+    /* keep a reserve for repaired packets and absorb small clock drift */
+    float ratio = queued_ms < PROTECTED_AUDIO_LOW_MS    ? 0.98f
+                  : queued_ms > PROTECTED_AUDIO_HIGH_MS ? 1.02f
+                                                        : 1.0f;
+    if (!SDL_SetAudioStreamFrequencyRatio(viewer->audio, ratio)) {
+      return false;
+    }
   }
   if (opus) {
     if (missing && missing <= 3 * VT_OPUS_SAMPLES &&
@@ -2053,11 +2161,11 @@ static bool receive_media(client *viewer, const qlinq_event_t *event) {
       }
     }
     if (!vt_opus_decode(&viewer->opus_decoder, bytes + VT_IPC_HEADER + 8,
-                        event->record.size - VT_IPC_HEADER - 8, viewer->pcm)) {
+                        length - VT_IPC_HEADER - 8, viewer->pcm)) {
       return false;
     }
   }
-  vt_client_perf_note_audio(&viewer->perf, vt_ipc_now(), event->record.size);
+  vt_client_perf_note_audio(&viewer->perf, vt_ipc_now(), length);
   viewer->blocks++;
   viewer->audio_missing_samples += missing;
   viewer->have_audio_sample = true;
@@ -2065,6 +2173,14 @@ static bool receive_media(client *viewer, const qlinq_event_t *event) {
   if (!SDL_PutAudioStreamData(viewer->audio, block.samples,
                               (int)(block.frame_count * 4))) {
     return false;
+  }
+  if (buffered && !viewer->audio_started &&
+      SDL_GetAudioStreamQueued(viewer->audio) >=
+          VT_OPUS_RATE * 4 * PROTECTED_AUDIO_START_MS / 1000) {
+    if (!SDL_ResumeAudioStreamDevice(viewer->audio)) {
+      return false;
+    }
+    viewer->audio_started = true;
   }
   if (viewer->trace) {
     fprintf(viewer->trace,
@@ -2136,6 +2252,29 @@ static bool receive(client *viewer, const qlinq_event_t *event) {
       vt_net_decision decision;
       vt_net_welcome welcome;
       vt_net_roster roster;
+      if (vt_net_advertises_protected_audio(&event->record)) {
+#ifdef VT_WITH_CODECS
+        if (!viewer->protected_audio) {
+          viewer->protected_audio = true;
+          if (viewer->audio_stream) {
+            qlinq_stream_close(viewer->audio_stream);
+            viewer->audio_stream = NULL;
+            if (viewer->audio) {
+              SDL_DestroyAudioStream(viewer->audio);
+              viewer->audio = NULL;
+            }
+            viewer->have_audio_sample = false;
+            viewer->audio_reorder_count = 0;
+            viewer->audio_started = false;
+            vt_opus_close(&viewer->opus_decoder);
+            if (viewer->have_state && !viewer->observe) {
+              return subscribe_audio_if_needed(viewer);
+            }
+          }
+        }
+#endif
+        return true;
+      }
       vt_video_codec mode = vt_net_advertised_codec(&event->record);
       if (mode != VT_VIDEO_RAW) {
         if (viewer->codec_mode != mode && vt_predictive_can_decode(mode)) {
@@ -2890,7 +3029,7 @@ static bool run(client *viewer, uint64_t frame_limit) {
       continue;
     }
     pump_predictive_queue(viewer);
-    if (!present_decoded_video(viewer)) {
+    if (!pump_protected_audio(viewer) || !present_decoded_video(viewer)) {
       return false;
     }
     pump_predictive_queue(viewer);

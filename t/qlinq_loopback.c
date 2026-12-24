@@ -64,7 +64,8 @@ static bool receive(client *viewer, qlinq_event_t *event) {
       vt_net_state state;
       vt_net_decision decision;
       vt_net_welcome welcome;
-      if (vt_net_advertises_compact_video(&event->record)) {
+      if (vt_net_advertises_compact_video(&event->record) ||
+          vt_net_advertises_protected_audio(&event->record)) {
         return false;
       }
       if (vt_net_decode_state(&event->record, &state)) {
