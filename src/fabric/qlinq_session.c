@@ -34,9 +34,9 @@ enum {
   VIDEO_PARITY_PERCENT = 2,
   LOSS_TOLERANT_MIN_PARITY = 2,
 };
-/* coalesce requests from all viewers at the encoder; allow a second recovery
- * attempt within the default 100 ms video lifetime if the first IDR is lost */
-static const uint64_t keyframe_interval_ns = UINT64_C(32000000);
+/* coalesce requests from all viewers at the encoder; 50 ms still allows a
+ * second recovery attempt inside the 100 ms deadline without IDR storms */
+static const uint64_t keyframe_interval_ns = UINT64_C(50000000);
 static const uint64_t neutral_after_ns = UINT64_C(150000000);
 static const uint64_t revoke_after_ns = UINT64_C(2000000000);
 static const uint64_t audio_slack_ns = UINT64_C(6000000);
