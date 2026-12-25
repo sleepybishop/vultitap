@@ -10,7 +10,7 @@
 #include <string.h>
 #include <time.h>
 
-enum { INPUT_SLOTS = 512, AUDIO_SLOTS = 4 };
+enum { INPUT_SLOTS = 512, AUDIO_SLOTS = 4, MIC_SLOTS = 8 };
 
 typedef struct {
   vt_video frame;
@@ -56,6 +56,14 @@ struct vt_app_runner {
   size_t input_count;
   uint32_t resets[VT_MAX_ENDPOINTS];
   size_t reset_count;
+  struct {
+    uint64_t lease;
+    vt_media_input input;
+    int16_t samples[VT_AUDIO_FRAMES * 2];
+  } media_queue[MIC_SLOTS];
+  size_t media_head, media_count;
+  uint64_t mic_lease;
+  bool mic_bind_pending;
   app_call *control;
   app_checkpoint *checkpoint;
   vt_app_thread_stats stats;
@@ -125,8 +133,20 @@ static void remove_seat_inputs(vt_app_runner *runner, uint32_t seat) {
   runner->input_count = kept;
 }
 
+static bool only_seat(const vt_app_runner *runner, uint32_t seat) {
+  for (size_t i = 0; i < runner->manifest.endpoint_count; i++) {
+    if (runner->manifest.endpoints[i].seat != seat) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static void add_reset(vt_app_runner *runner, uint32_t seat) {
   remove_seat_inputs(runner, seat);
+  if (only_seat(runner, seat)) {
+    runner->media_head = runner->media_count = 0;
+  }
   for (size_t i = 0; i < runner->reset_count; i++) {
     if (runner->resets[i] == seat) {
       return;
@@ -182,7 +202,8 @@ static void *run_app(void *opaque) {
   while (ok && !runner->stopping) {
     uint64_t now = vt_ipc_now();
     if (!runner->reset_count && !runner->input_count && !runner->control &&
-        !runner->checkpoint && now < deadline) {
+        !runner->checkpoint && !runner->media_count &&
+        !runner->mic_bind_pending && now < deadline) {
       if (deadline == UINT64_MAX) {
         vt_cond_wait(runner->wake, &runner->lock);
       } else {
@@ -196,6 +217,30 @@ static void *run_app(void *opaque) {
     memcpy(resets, runner->resets, reset_count * sizeof(*resets));
     memcpy(inputs, runner->inputs, input_count * sizeof(*inputs));
     runner->reset_count = runner->input_count = 0;
+    if (runner->mic_bind_pending) {
+      uint64_t lease = runner->mic_lease;
+      runner->mic_bind_pending = false;
+      pthread_mutex_unlock(&runner->lock);
+      ok = ops->bind_media(runner->app, VT_MEDIA_MICROPHONE, lease) == 0;
+      pthread_mutex_lock(&runner->lock);
+    }
+    size_t queued_count = runner->media_count;
+    while (ok && queued_count-- && runner->media_count &&
+           !runner->mic_bind_pending) {
+      size_t index = runner->media_head;
+      vt_media_input input = runner->media_queue[index].input;
+      int16_t samples[VT_AUDIO_FRAMES * 2];
+      memcpy(samples, runner->media_queue[index].samples,
+             input.data.audio.frame_count * 2 * sizeof(int16_t));
+      input.data.audio.samples = samples;
+      app_call queued = {.lease = runner->media_queue[index].lease,
+                         .input = &input};
+      runner->media_head = (index + 1) % MIC_SLOTS;
+      runner->media_count--;
+      pthread_mutex_unlock(&runner->lock);
+      run_control(runner, &queued);
+      pthread_mutex_lock(&runner->lock);
+    }
     app_call *call = runner->control;
     app_checkpoint *checkpoint = runner->checkpoint;
     pthread_mutex_unlock(&runner->lock);
@@ -375,12 +420,40 @@ static bool call_app(vt_app_runner *runner, app_call *call) {
 
 bool vt_app_runner_bind_media(vt_app_runner *runner, vt_media_endpoint endpoint,
                               uint64_t lease) {
-  return call_app(runner, &(app_call){.endpoint = endpoint, .lease = lease});
+  if (endpoint != VT_MEDIA_MICROPHONE)
+    return call_app(runner, &(app_call){.endpoint = endpoint, .lease = lease});
+  pthread_mutex_lock(&runner->lock);
+  runner->media_head = runner->media_count = 0;
+  runner->mic_lease = lease;
+  runner->mic_bind_pending = true;
+  bool ok = !runner->failed && !runner->stopping;
+  vt_cond_broadcast(runner->wake);
+  pthread_mutex_unlock(&runner->lock);
+  return ok;
 }
 
 bool vt_app_runner_media(vt_app_runner *runner, uint64_t lease,
                          const vt_media_input *input) {
-  return call_app(runner, &(app_call){.lease = lease, .input = input});
+  if (input && input->endpoint != VT_MEDIA_MICROPHONE)
+    return call_app(runner, &(app_call){.lease = lease, .input = input});
+  if (!input || !input->data.audio.samples || !input->data.audio.frame_count ||
+      input->data.audio.frame_count > VT_AUDIO_FRAMES)
+    return false;
+  pthread_mutex_lock(&runner->lock);
+  bool ok = !runner->failed && !runner->stopping && lease &&
+            lease == runner->mic_lease && runner->media_count < MIC_SLOTS;
+  if (ok) {
+    size_t i = (runner->media_head + runner->media_count++) % MIC_SLOTS;
+    runner->media_queue[i].lease = lease;
+    runner->media_queue[i].input = *input;
+    memcpy(runner->media_queue[i].samples, input->data.audio.samples,
+           input->data.audio.frame_count * 2 * sizeof(int16_t));
+    runner->media_queue[i].input.data.audio.samples =
+        runner->media_queue[i].samples;
+    vt_cond_broadcast(runner->wake);
+  }
+  pthread_mutex_unlock(&runner->lock);
+  return ok;
 }
 
 bool vt_app_runner_checkpoint(vt_app_runner *runner, void **data,

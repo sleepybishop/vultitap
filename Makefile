@@ -24,6 +24,7 @@ PATTERN_HELPER = $(BUILD_DIR)/vultitap-pattern
 IPC_SOURCES = src/ipc/wire.c src/ipc/codec.c $(PLATFORM_SOURCES)
 IPC_HEADERS = src/ipc/wire.h src/ipc/codec.h $(PLATFORM_HEADERS)
 SESSION_TEST = $(BUILD_DIR)/session-switch
+APP_RUNNER_TEST = $(BUILD_DIR)/app-runner-test
 IPC_TEST = $(BUILD_DIR)/ipc-test
 SESSION_SOURCES = $(PATTERN_SOURCE) src/apps/checkpoint.c src/host/session.c src/host/app_runner.c src/host/catalog.c src/fabric/router.c src/ipc/adapter.c $(IPC_SOURCES)
 SESSION_HEADERS = $(PATTERN_HEADERS) src/apps/checkpoint.h src/host/session.h src/host/app_runner.h src/fabric/router.h src/ipc/adapter.h $(IPC_HEADERS)
@@ -31,7 +32,8 @@ SESSION_HEADERS = $(PATTERN_HEADERS) src/apps/checkpoint.h src/host/session.h sr
 .PHONY: all check clean indent
 all: $(HOST) $(PATTERN_HELPER) $(PATTERN_SMOKE) $(SESSION_TEST) $(IPC_TEST)
 
-check: all
+check: all $(APP_RUNNER_TEST)
+	$(APP_RUNNER_TEST)
 	$(PATTERN_SMOKE)
 	$(SESSION_TEST)
 	$(IPC_TEST) check
@@ -52,6 +54,9 @@ $(PATTERN_HELPER): src/ipc/pattern_main.c $(IPC_SOURCES) $(PATTERN_SOURCE) $(IPC
 	$(CC) $(CPPFLAGS) -Isrc $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 $(HOST): src/host/main.c $(SESSION_SOURCES) $(SESSION_HEADERS) | $(BUILD_DIR) $(PATTERN_HELPER)
+	$(CC) $(CPPFLAGS) -Isrc $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+$(APP_RUNNER_TEST): t/app_runner_test.c src/host/app_runner.c src/ipc/wire.c $(PLATFORM_SOURCES) $(SESSION_HEADERS) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Isrc $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 $(SESSION_TEST): t/session_switch.c $(SESSION_SOURCES) $(SESSION_HEADERS) | $(BUILD_DIR)
@@ -88,7 +93,7 @@ CODEC_LDLIBS := $(shell pkg-config --libs $(CODEC_PACKAGES))
 endif
 ifneq ($(LIBRETRO_INCLUDE),)
 SNES_SOURCES = src/apps/snes/snes.c src/apps/nds/nds.c
-SNES_HEADERS = $(LIBRETRO_INCLUDE)/libretro.h
+SNES_HEADERS = $(LIBRETRO_INCLUDE)/libretro.h src/apps/nds/nds.h
 SNES_CPPFLAGS = -DVT_WITH_SNES -DVT_WITH_NDS -isystem $(LIBRETRO_INCLUDE)
 NDS_CORE_TEST = $(BUILD_DIR)/nds-core-test
 MOCK_NDS_CORE = $(BUILD_DIR)/mock-nds-core.so

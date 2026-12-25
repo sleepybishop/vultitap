@@ -4,6 +4,9 @@
 
 #ifdef VT_WITH_QLINQ
 #include "apps/nds/nds_test.h"
+#ifdef VT_WITH_NDS
+#include "apps/nds/nds.h"
+#endif
 #include "apps/rover.h"
 #include "fabric/invite.h"
 #include "fabric/qlinq_session.h"
@@ -41,8 +44,11 @@ static bool install_signals(void) {
          sigaction(SIGPIPE, &ignore, NULL) == 0;
 }
 
-static bool select_app(vt_session *session, const char *id) {
-  switch (vt_session_select(session, id)) {
+static bool report_select(vt_session *session, const char *id,
+                          vt_select_result result) {
+  switch (result) {
+  case VT_SELECT_PENDING:
+    return true;
   case VT_SELECT_OK:
     printf("running %s (generation %" PRIu64 ")\n", id,
            vt_session_status(session).generation);
@@ -54,10 +60,11 @@ static bool select_app(vt_session *session, const char *id) {
     fprintf(stderr, "invalid catalog entry: %s\n", id);
     break;
   case VT_SELECT_BUSY:
-    fputs("A checkpoint is in progress.\n", stderr);
+    fputs("A checkpoint or app switch is in progress.\n", stderr);
     break;
   case VT_SELECT_FAILED:
-    fprintf(stderr, "idle: could not start %s\n", id);
+    fprintf(stderr, "%scould not start %s\n",
+            vt_session_status(session).app_id ? "" : "idle: ", id);
     break;
   }
   return false;
@@ -74,6 +81,10 @@ typedef struct {
   vt_rover_config rover;
   vt_stream_source *rover_streams;
   vt_stream_source *nds_streams;
+#ifdef VT_WITH_NDS
+  vt_nds_status nds_status;
+  bool save_failed;
+#endif
   vt_invites invites;
   vt_host_tui *tui;
   vt_wake app_wake;
@@ -288,7 +299,8 @@ static bool run_command(runtime *host, char *line) {
     }
   } else if (strcmp(command, "select") == 0 && argument &&
              !strtok(NULL, space)) {
-    select_app(session, argument);
+    report_select(session, argument,
+                  vt_session_select_begin(session, argument));
 #ifdef VT_WITH_QLINQ
   } else if (host->network && strcmp(command, "rover") == 0) {
     if (!argument || strtok(NULL, space) ||
@@ -489,13 +501,47 @@ static int run(runtime *host) {
   ssize_t index = 0, count = 0;
   bool console_closed = false;
   while (!stop_requested) {
+    const char *id;
+    vt_select_result selected;
+    if (vt_session_select_take(session, &id, &selected)) {
+#ifdef VT_WITH_QLINQ
+      if (host->tui) {
+        char message[128];
+        snprintf(message, sizeof(message),
+                 selected == VT_SELECT_OK ? "Now playing %s"
+                                          : "Could not start %s",
+                 id);
+        vt_host_tui_toast(host->tui, selected != VT_SELECT_OK, message);
+      } else
+#endif
+        report_select(session, id, selected);
+    }
     vt_checkpoint_result result;
     if (vt_session_checkpoint_take(session, &result)) {
       report_checkpoint(host, host->checkpoint_path, host->checkpoint_load,
                         result);
       host->checkpoint_path[0] = '\0';
     }
-    while (!host->checkpoint_path[0] && index < count) {
+#if defined(VT_WITH_QLINQ) && defined(VT_WITH_NDS)
+    if (host->tui && !vt_session_status(session).switching) {
+      unsigned notices = atomic_exchange(&host->nds_status.notices, 0);
+      host->save_failed |=
+          (notices & (VT_NDS_SAVE_FAILED | VT_NDS_SAVE_RECOVERED)) != 0;
+      if (notices & VT_NDS_SAVE_FAILED)
+        vt_host_tui_toast(host->tui, true,
+                          "DS save failed. Progress could not be written.");
+      else if (notices & VT_NDS_SAVE_RECOVERED)
+        vt_host_tui_toast(host->tui, true,
+                          "DS save failed. See the .srm.recovery file in the "
+                          "save directory.");
+      else if (notices & VT_NDS_SAVE_UNAVAILABLE)
+        vt_host_tui_toast(host->tui, true,
+                          "DS saves unavailable. Check the save directory and "
+                          "existing file.");
+    }
+#endif
+    while (index < count && !host->checkpoint_path[0] &&
+           !vt_session_status(session).switching) {
       char byte = bytes[index++];
       if (byte == '\n') {
         line[length] = '\0';
@@ -513,8 +559,9 @@ static int run(runtime *host) {
         }
       }
     }
-    bool checkpoint_pending = host->checkpoint_path[0] != '\0';
-    if (console_closed && !checkpoint_pending) {
+    bool console_pending =
+        host->checkpoint_path[0] || vt_session_status(session).switching;
+    if (console_closed && !console_pending) {
       return EXIT_SUCCESS;
     }
     uint64_t now_ns = monotonic_ns();
@@ -560,7 +607,7 @@ static int run(runtime *host) {
                  (timeout < 0 || timeout > 2)) {
         timeout = 2;
       }
-      bool pause_console = checkpoint_pending && !host->tui;
+      bool pause_console = console_pending && !host->tui;
       struct pollfd fds[2];
       size_t nfds = 0;
       int app_idx = -1, in_idx = -1;
@@ -641,6 +688,9 @@ static int run(runtime *host) {
 int main(int argc, char *argv[]) {
   int argument = 1;
   runtime host = {0};
+#if defined(VT_WITH_QLINQ) && defined(VT_WITH_NDS)
+  atomic_init(&host.nds_status.notices, 0);
+#endif
 #ifdef VT_WITH_QLINQ
   host.app_wake = (vt_wake){-1, -1};
   qlinq_endpoint_config_t config = {0};
@@ -916,7 +966,6 @@ int main(int argc, char *argv[]) {
                            .ops = &vt_nds_test_ops,
                            .config = {.streams = host.nds_streams}};
 #ifdef VT_WITH_NDS
-    extern const vt_app_ops_v1 vt_nds_ops;
     const char *nds_core = getenv("VULTITAP_NDS_CORE");
     const char *nds_rom = getenv("VULTITAP_NDS_ROM");
     const char *nds_state = getenv("VULTITAP_NDS_STATE");
@@ -928,7 +977,8 @@ int main(int argc, char *argv[]) {
           .config = {.core_path = nds_core,
                      .rom_path = nds_rom,
                      .state_path = nds_state,
-                     .streams = host.nds_streams},
+                     .streams = host.nds_streams,
+                     .options = &host.nds_status},
       };
     }
 #endif
@@ -981,7 +1031,8 @@ int main(int argc, char *argv[]) {
     }
   }
 #endif
-  if (!startup_app || select_app(session, startup_app)) {
+  if (!startup_app || report_select(session, startup_app,
+                                    vt_session_select(session, startup_app))) {
 #ifdef VT_WITH_QLINQ
     if (host.network && !no_tui) {
       vt_host_tui_config tui_cfg = {
@@ -1016,6 +1067,11 @@ done:
   vt_invites_clear(&host.invites);
 #endif
   vt_session_destroy(session);
+#if defined(VT_WITH_QLINQ) && defined(VT_WITH_NDS)
+  if (host.save_failed || (atomic_load(&host.nds_status.notices) &
+                           (VT_NDS_SAVE_FAILED | VT_NDS_SAVE_RECOVERED)))
+    status = EXIT_FAILURE;
+#endif
 #ifdef VT_WITH_QLINQ
   vt_stream_source_destroy(host.rover_streams);
   vt_stream_source_destroy(host.nds_streams);

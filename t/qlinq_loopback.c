@@ -663,6 +663,16 @@ static void check_discovery(qlinq_endpoint_config_t config) {
   wait_snapshots(&test, first, 5, 5, 5);
   wait_snapshots(&test, late, 5, 5, 5);
   wait_snapshots(&test, small, 5, 5, 0);
+  /* this peer's 116-byte limit fits dual-pad but not quad-pad; skip
+   * oversized state without losing subscription or busy retrying */
+  CHECK(vt_session_select(test.session, "quad-pad") == VT_SELECT_OK);
+  wait_snapshots(&test, first, 6, 6, 6);
+  wait_snapshots(&test, late, 6, 6, 6);
+  wait_snapshots(&test, small, 5, 5, 0);
+  CHECK(vt_session_select(test.session, "dual-pad") == VT_SELECT_OK);
+  wait_snapshots(&test, first, 7, 7, 7);
+  wait_snapshots(&test, late, 7, 7, 7);
+  wait_snapshots(&test, small, 7, 6, 0);
   CHECK(!test.media_joins);
   vt_net_host_close(test.host);
   qlinq_context_destroy(test.context);

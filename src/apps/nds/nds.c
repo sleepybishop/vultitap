@@ -1,6 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "apps/app.h"
+#include "apps/nds/nds.h"
 #include "apps/checkpoint.h"
 #include "fabric/outputs.h"
 #include "ipc/wire.h"
@@ -20,6 +20,7 @@ enum {
   NDS_H = 192,
   NDS_PIXEL_BYTES = NDS_W * NDS_H * 2,
   NDS_MIC_RING = 32768,
+  NDS_VIDEO_INTERVAL = 2,
   SLOT_TOP_ZSTD = 0,
   SLOT_TOP_RAW,
   SLOT_BOT_ZSTD,
@@ -34,6 +35,7 @@ struct retro_microphone {
 };
 
 struct vt_app {
+  vt_nds_status *status;
   void *library;
   void (*deinit)(void);
   void (*unload_game)(void);
@@ -77,28 +79,39 @@ struct vt_app {
 
 static vt_app *active;
 
-static void dir_from_path(const char *path, char *out, size_t cap) {
-  const char *slash = path ? strrchr(path, '/') : NULL;
-  if (!slash || (size_t)(slash - path) >= cap) {
-    snprintf(out, cap, ".");
-    return;
-  }
-  size_t len = (size_t)(slash - path);
-  if (len == 0) {
-    snprintf(out, cap, "/");
-    return;
-  }
-  memcpy(out, path, len);
-  out[len] = '\0';
+static void notify_save(vt_app *app, unsigned notice) {
+  if (app->status)
+    atomic_fetch_or(&app->status->notices, notice);
 }
 
-static void build_srm_path(const char *save_dir, const char *rom_path,
+static bool resolve_dir(const char *override, const char *rom, char *out,
+                        size_t cap) {
+  const char *dir = override;
+  size_t length;
+  if (dir && *dir) {
+    length = strlen(dir);
+  } else {
+    const char *slash = strrchr(rom, '/');
+    dir = slash ? rom : ".";
+    length = slash && slash != rom ? (size_t)(slash - rom) : 1;
+  }
+  if (length >= cap)
+    return false;
+  memcpy(out, dir, length);
+  out[length] = '\0';
+  return true;
+}
+
+static bool build_srm_path(const char *save_dir, const char *rom_path,
                            char *out, size_t cap) {
   const char *base = strrchr(rom_path, '/');
   base = base ? base + 1 : rom_path;
   const char *dot = strrchr(base, '.');
   size_t stem = dot ? (size_t)(dot - base) : strlen(base);
-  snprintf(out, cap, "%s/%.*s.srm", save_dir, (int)stem, base);
+  if (stem >= cap)
+    return false;
+  int n = snprintf(out, cap, "%s/%.*s.srm", save_dir, (int)stem, base);
+  return n >= 0 && (size_t)n < cap;
 }
 
 #ifdef RETRO_ENVIRONMENT_GET_MICROPHONE_INTERFACE
@@ -503,14 +516,26 @@ static bool declare_screens(vt_app *app) {
 }
 
 static void save_sram(vt_app *app) {
-  if (!app || !app->loaded || !app->sram_writable || !app->frame ||
-      !app->get_memory_data || !app->get_memory_size || !app->srm_path[0]) {
+  if (!app || !app->loaded || !app->sram_writable || app->failed ||
+      !app->frame || !app->get_memory_data || !app->get_memory_size ||
+      !app->srm_path[0]) {
     return;
   }
   size_t len = app->get_memory_size(RETRO_MEMORY_SAVE_RAM);
   void *ptr = len ? app->get_memory_data(RETRO_MEMORY_SAVE_RAM) : NULL;
-  if (ptr && len) {
-    (void)vt_state_write(app->srm_path, ptr, len);
+  if (!ptr || !len) {
+    fprintf(stderr, "NDS SRAM unavailable on close: %s\n", app->srm_path);
+    notify_save(app, VT_NDS_SAVE_FAILED);
+    return;
+  }
+  char *recovery;
+  if (!vt_state_write_recoverable(app->srm_path, ptr, len, &recovery)) {
+    fprintf(stderr, "NDS SRAM save failed: %s (%s)\n", app->srm_path,
+            strerror(errno));
+    if (recovery)
+      fprintf(stderr, "NDS SRAM recovery saved: %s\n", recovery);
+    notify_save(app, recovery ? VT_NDS_SAVE_RECOVERED : VT_NDS_SAVE_FAILED);
+    free(recovery);
   }
 }
 
@@ -556,19 +581,25 @@ static int nds_open(const vt_config *config, const vt_outputs *outputs,
   app->pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
   const char *sys = getenv("VULTITAP_NDS_SYSTEM_DIR");
   const char *sav = getenv("VULTITAP_NDS_SAVE_DIR");
-  if (sys && *sys) {
-    snprintf(app->system_dir, sizeof(app->system_dir), "%s", sys);
-  } else {
-    dir_from_path(config->rom_path, app->system_dir, sizeof(app->system_dir));
+  app->status = config->options;
+  if (!resolve_dir(sys, config->rom_path, app->system_dir,
+                   sizeof(app->system_dir)) ||
+      !resolve_dir(sav, config->rom_path, app->save_dir,
+                   sizeof(app->save_dir)) ||
+      !build_srm_path(app->save_dir, config->rom_path, app->srm_path,
+                      sizeof(app->srm_path))) {
+    fputs("NDS system or save path is too long.\n", stderr);
+    notify_save(app, VT_NDS_SAVE_UNAVAILABLE);
+    nds_close(app);
+    return -1;
   }
-  if (sav && *sav) {
-    snprintf(app->save_dir, sizeof(app->save_dir), "%s", sav);
-  } else {
-    dir_from_path(config->rom_path, app->save_dir, sizeof(app->save_dir));
+  struct stat save_stat;
+  if (stat(app->save_dir, &save_stat) || !S_ISDIR(save_stat.st_mode)) {
+    notify_save(app, VT_NDS_SAVE_UNAVAILABLE);
+    fprintf(stderr, "NDS save directory is unavailable: %s\n", app->save_dir);
+    nds_close(app);
+    return -1;
   }
-  build_srm_path(app->save_dir, config->rom_path, app->srm_path,
-                 sizeof(app->srm_path));
-
   app->library = dlopen(config->core_path, RTLD_NOW | RTLD_LOCAL);
   if (!app->library) {
     fprintf(stderr, "NDS core load failed: %s\n", dlerror());
@@ -689,6 +720,10 @@ static int nds_open(const vt_config *config, const vt_outputs *outputs,
                 app->srm_path, strerror(errno));
       }
     }
+    if (sram_len && !sram_ptr)
+      fputs("NDS save memory unavailable. Saves disabled.\n", stderr);
+    if (sram_len && !app->sram_writable)
+      notify_save(app, VT_NDS_SAVE_UNAVAILABLE);
   }
 
   struct retro_system_av_info av = {0};
@@ -700,6 +735,7 @@ static int nds_open(const vt_config *config, const vt_outputs *outputs,
   app->frame_ns = 1e9 / av.timing.fps;
   app->manifest = (vt_manifest){
       .ticks_per_second = (uint32_t)(av.timing.fps + 0.5),
+      .native_video_fps = (uint32_t)(av.timing.fps / NDS_VIDEO_INTERVAL + 0.5),
       .audio_rate = (uint32_t)(av.timing.sample_rate + 0.5),
       .endpoint_count = 2,
       .endpoints =
@@ -819,6 +855,8 @@ static bool post_screen(vt_app *app, size_t zstd_slot, size_t raw_slot,
 }
 
 static int nds_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
+  if (app->failed)
+    return -1;
   if (!app->origin_ns) {
     app->origin_ns = now_ns;
     app->next_ns = 0.0;
@@ -833,7 +871,7 @@ static int nds_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
     app->run();
     flush_audio(due_ns);
     /* retain the latest valid framebuffer across duplicate-frame ticks */
-    if (app->have_video && (app->frame % 2 == 0)) {
+    if (app->have_video && (app->frame % NDS_VIDEO_INTERVAL == 0)) {
       app->video_seq++;
       if (!post_screen(app, SLOT_TOP_ZSTD, SLOT_TOP_RAW, app->top, due_ns) ||
           !post_screen(app, SLOT_BOT_ZSTD, SLOT_BOT_RAW, app->bottom, due_ns)) {
@@ -879,6 +917,7 @@ static bool nds_restore(vt_app *app, const void *data, size_t length) {
     app->samples = 0;
   } else if (!app->unserialize(prior, prior_size)) {
     app->failed = true;
+    app->sram_writable = false;
   }
   free(prior);
   return loaded;

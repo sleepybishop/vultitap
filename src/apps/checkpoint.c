@@ -2,6 +2,7 @@
 
 #include "apps/checkpoint.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -70,17 +71,25 @@ static void sync_parent_dir(const char *path) {
 }
 
 bool vt_state_write(const char *path, const void *state, size_t size) {
+  return vt_state_write_recoverable(path, state, size, NULL);
+}
+
+bool vt_state_write_recoverable(const char *path, const void *state,
+                                size_t size, char **recovery) {
+  if (recovery)
+    *recovery = NULL;
   if (!path || !*path || (size && !state)) {
     return false;
   }
-  static const char suffix[] = ".tmp.XXXXXX";
+  const char *suffix = recovery ? ".recovery.XXXXXX" : ".tmp.XXXXXX";
+  size_t suffix_size = strlen(suffix) + 1;
   size_t length = strlen(path);
-  char *temp = malloc(length + sizeof(suffix));
+  char *temp = malloc(length + suffix_size);
   if (!temp) {
     return false;
   }
   memcpy(temp, path, length);
-  memcpy(temp + length, suffix, sizeof(suffix));
+  memcpy(temp + length, suffix, suffix_size);
   int fd = mkstemp(temp);
   if (fd < 0) {
     free(temp);
@@ -92,16 +101,34 @@ bool vt_state_write(const char *path, const void *state, size_t size) {
   if (file) {
     saved = (!size || fwrite(state, 1, size, file) == size) &&
             fflush(file) == 0 && fsync(fd) == 0;
-    saved = fclose(file) == 0 && saved;
-    saved = saved && rename(temp, path) == 0;
+    int error = saved ? 0 : errno;
+    if (fclose(file) != 0 && saved) {
+      saved = false;
+      error = errno;
+    }
     if (saved) {
-      sync_parent_dir(path);
+      saved = rename(temp, path) == 0;
+      if (!saved && recovery) {
+        error = errno;
+        *recovery = temp;
+        sync_parent_dir(temp);
+        errno = error;
+        return false;
+      }
+      if (saved)
+        sync_parent_dir(path);
+      else
+        error = errno;
+    }
+    if (!saved) {
+      unlink(temp);
+      errno = error;
     }
   } else {
+    int error = errno;
     close(fd);
-  }
-  if (!saved) {
     unlink(temp);
+    errno = error;
   }
   free(temp);
   return saved;

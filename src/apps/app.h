@@ -61,6 +61,8 @@ typedef struct {
   vt_endpoint endpoints[VT_MAX_ENDPOINTS];
   bool camera;     /* packed RGB565 at the declared width and height */
   bool microphone; /* stereo PCM16 at the declared audio rate */
+  /* local scheduling hint for named displays, outside the IPC v1 profile */
+  uint32_t native_video_fps;
 } vt_manifest;
 
 typedef struct {

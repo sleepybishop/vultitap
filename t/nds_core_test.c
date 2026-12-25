@@ -1,17 +1,17 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "apps/app.h"
 #include "apps/checkpoint.h"
+#include "apps/nds/nds.h"
 #include "fabric/outputs.h"
 #include "ipc/wire.h"
 
 #include <assert.h>
+#include <glob.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
-
-extern const vt_app_ops_v1 vt_nds_ops;
 
 struct vt_stream_source {
   size_t declared;
@@ -80,6 +80,8 @@ int main(int argc, char **argv) {
   char dir_tpl[] = "/tmp/vt-nds-test-XXXXXX";
   char *dir = mkdtemp(dir_tpl);
   assert(dir);
+  assert(setenv("VULTITAP_NDS_SYSTEM_DIR", dir, 1) == 0);
+  assert(setenv("VULTITAP_NDS_SAVE_DIR", dir, 1) == 0);
 
   char rom_path[512], srm_path[512], bad_state_path[512];
   snprintf(rom_path, sizeof(rom_path), "%s/game.nds", dir);
@@ -98,11 +100,25 @@ int main(int argc, char **argv) {
   size_t existing_len = sizeof(existing_save) - 1;
   write_file_bytes(srm_path, existing_save, existing_len);
   vt_app *app = NULL;
+  vt_nds_status status = {0};
   vt_config cfg = {
+      .options = &status,
       .core_path = core_path,
       .rom_path = rom_path,
       .streams = streams,
   };
+  char missing_dir[512];
+  snprintf(missing_dir, sizeof(missing_dir), "%s/missing", dir);
+  assert(setenv("VULTITAP_NDS_SAVE_DIR", missing_dir, 1) == 0);
+  assert(vt_nds_ops.open(&cfg, &outputs, &app) != 0 && !app);
+  assert(atomic_exchange(&status.notices, 0) == VT_NDS_SAVE_UNAVAILABLE);
+  char oversized[600];
+  memset(oversized, 'a', sizeof(oversized) - 1);
+  oversized[sizeof(oversized) - 1] = 0;
+  assert(setenv("VULTITAP_NDS_SAVE_DIR", oversized, 1) == 0);
+  assert(vt_nds_ops.open(&cfg, &outputs, &app) != 0 && !app);
+  assert(atomic_exchange(&status.notices, 0) == VT_NDS_SAVE_UNAVAILABLE);
+  assert(setenv("VULTITAP_NDS_SAVE_DIR", dir, 1) == 0);
   assert(vt_nds_ops.open(&cfg, &outputs, &app) == 0 && app != NULL);
   uint64_t now = UINT64_C(1000000000), wake = 0;
   for (int i = 0; i < 4; i++) {
@@ -114,6 +130,8 @@ int main(int argc, char **argv) {
   size_t srm_len = read_file_bytes(srm_path, srm_after, sizeof(srm_after));
   assert(srm_len == existing_len);
   assert(memcmp(srm_after, existing_save, existing_len) == 0);
+
+  assert(atomic_exchange(&status.notices, 0) == VT_NDS_SAVE_UNAVAILABLE);
 
   /* 2. matching-size .srm loads, mutates, and persists cleanly */
   uint8_t good_save[16] = {10, 1, 2,  3,  4,  5,  6,  7,
@@ -179,7 +197,33 @@ int main(int argc, char **argv) {
   free(snap_before);
   free(snap_after);
 
+  uint8_t saved[64], after[64];
+  size_t saved_size = read_file_bytes(srm_path, saved, sizeof(saved));
+  assert(setenv("VT_MOCK_NDS_FAIL_RESTORE", "1", 1) == 0);
+  assert(!vt_nds_ops.restore(app, corrupt, sizeof(corrupt)));
+  assert(vt_nds_ops.step(app, now, &wake) == -1);
   vt_nds_ops.close(app);
+  assert(read_file_bytes(srm_path, after, sizeof(after)) == saved_size);
+  assert(!memcmp(saved, after, saved_size));
+  unsetenv("VT_MOCK_NDS_FAIL_RESTORE");
+  /* a directory replacing the save after startup forces atomic rename to
+   * fail while leaving room for a recoverable sibling copy */
+  app = NULL;
+  assert(vt_nds_ops.open(&cfg, &outputs, &app) == 0 && app);
+  assert(vt_nds_ops.step(app, now, &wake) == 0);
+  assert(unlink(srm_path) == 0);
+  assert(mkdir(srm_path, 0700) == 0);
+  vt_nds_ops.close(app);
+  char recovery[540];
+  assert(atomic_exchange(&status.notices, 0) == VT_NDS_SAVE_RECOVERED);
+  snprintf(recovery, sizeof(recovery), "%s.recovery.*", srm_path);
+  glob_t matches = {0};
+  assert(glob(recovery, 0, NULL, &matches) == 0 && matches.gl_pathc == 1);
+  assert(read_file_bytes(matches.gl_pathv[0], after, sizeof(after)) == 16);
+  assert(after[0] == saved[0] + 1 && !memcmp(after + 1, saved + 1, 15));
+  assert(rmdir(srm_path) == 0);
+  assert(rename(matches.gl_pathv[0], srm_path) == 0);
+  globfree(&matches);
   vt_stream_source_destroy(streams);
   unlink(bad_state_path);
   unlink(srm_path);

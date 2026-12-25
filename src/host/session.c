@@ -12,7 +12,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct {
+  pthread_t thread;
+  atomic_bool done;
+  const vt_catalog_entry *entry;
+  uint64_t generation;
+  int wake_fd;
+  vt_app_runner *previous, *next;
+  vt_manifest manifest;
+} app_switch;
+
 struct vt_session {
+  app_switch transition;
   const vt_catalog_entry *catalog;
   size_t catalog_count;
   const vt_catalog_entry *entry;
@@ -98,11 +109,8 @@ static void queue_audio(void *context, uint64_t generation,
   session->audio_pending = true;
 }
 
-static void retire_app(vt_session *session, uint64_t generation) {
-  const vt_app_ops_v1 *ops = session->entry ? session->entry->ops : NULL;
-  vt_app *app = session->app;
-  const vt_manifest manifest = session->router.manifest;
-
+static void clear_app(vt_session *session, uint64_t generation) {
+  session->runner = NULL;
   session->entry = NULL;
   session->app = NULL;
   session->router = (vt_router){.generation = generation};
@@ -110,9 +118,17 @@ static void retire_app(vt_session *session, uint64_t generation) {
   session->app_failed = false;
   session->video_pending = false;
   session->audio_pending = false;
-  if (session->runner) {
-    vt_app_runner_close(session->runner);
-    session->runner = NULL;
+}
+
+static void retire_app(vt_session *session, uint64_t generation) {
+  const vt_app_ops_v1 *ops = session->entry ? session->entry->ops : NULL;
+  vt_app *app = session->app;
+  const vt_manifest manifest = session->router.manifest;
+
+  vt_app_runner *runner = session->runner;
+  clear_app(session, generation);
+  if (runner) {
+    vt_app_runner_close(runner);
     return;
   }
   if (!ops) {
@@ -145,6 +161,7 @@ vt_session *vt_session_create(const vt_catalog_entry *catalog, size_t count) {
     session->catalog = catalog;
     session->catalog_count = count;
     session->app_wake_fd = -1;
+    atomic_init(&session->transition.done, false);
     atomic_init(&session->checkpoint_done, false);
   }
   return session;
@@ -157,6 +174,10 @@ void vt_session_destroy(vt_session *session) {
   if (session->checkpoint_path) {
     pthread_join(session->checkpoint_thread, NULL);
     free(session->checkpoint_path);
+  }
+  if (session->transition.entry) {
+    pthread_join(session->transition.thread, NULL);
+    vt_app_runner_close(session->transition.next);
   }
   retire_app(session, session->router.generation);
   free(session);
@@ -179,7 +200,8 @@ bool vt_session_audio_pending(const vt_session *session) {
 vt_session_view vt_session_status(const vt_session *session) {
   const vt_router *router = &session->router;
   vt_session_view view = {.generation = router->generation,
-                          .revision = session->revision};
+                          .revision = session->revision,
+                          .switching = session->transition.entry != NULL};
   if (session->entry) {
     view.app_id = session->entry->id;
     view.streams = session->entry->config.streams;
@@ -210,7 +232,19 @@ static bool valid_entry_manifest(const vt_catalog_entry *entry,
           (ops->bind_media && ops->media));
 }
 
-vt_select_result vt_session_select(vt_session *session, const char *id) {
+static void *run_switch(void *context) {
+  app_switch *job = context;
+  /* core callbacks and shared output source must have a single owner */
+  vt_app_runner_close(job->previous);
+  job->next = vt_app_runner_open(job->entry, job->generation, job->wake_fd,
+                                 valid_entry_manifest, &job->manifest);
+  atomic_store_explicit(&job->done, true, memory_order_release);
+  vt_wake_signal(job->wake_fd);
+  return NULL;
+}
+
+static vt_select_result select_app(vt_session *session, const char *id,
+                                   bool async) {
   if (!id) {
     return VT_SELECT_UNKNOWN;
   }
@@ -226,7 +260,7 @@ vt_select_result vt_session_select(vt_session *session, const char *id) {
     return VT_SELECT_UNKNOWN;
   }
 
-  if (session->checkpoint_path) {
+  if (session->checkpoint_path || session->transition.entry) {
     return VT_SELECT_BUSY;
   }
   const vt_app_ops_v1 *ops = entry->ops;
@@ -238,6 +272,21 @@ vt_select_result vt_session_select(vt_session *session, const char *id) {
   }
 
   uint64_t generation = session->router.generation + 1;
+  if (async && session->app_wake_fd >= 0) {
+    app_switch *job = &session->transition;
+    job->entry = entry;
+    job->previous = session->runner;
+    job->generation = generation;
+    job->wake_fd = session->app_wake_fd;
+    job->manifest = (vt_manifest){0};
+    atomic_store_explicit(&job->done, false, memory_order_relaxed);
+    if (pthread_create(&job->thread, NULL, run_switch, job) != 0) {
+      job->entry = NULL;
+      return VT_SELECT_FAILED;
+    }
+    clear_app(session, generation);
+    return VT_SELECT_PENDING;
+  }
   retire_app(session, generation);
 
   vt_manifest manifest = {0};
@@ -266,6 +315,33 @@ vt_select_result vt_session_select(vt_session *session, const char *id) {
   session->router.manifest = manifest;
   session->entry = entry;
   return VT_SELECT_OK;
+}
+
+vt_select_result vt_session_select(vt_session *session, const char *id) {
+  return select_app(session, id, false);
+}
+
+vt_select_result vt_session_select_begin(vt_session *session, const char *id) {
+  return select_app(session, id, true);
+}
+
+bool vt_session_select_take(vt_session *session, const char **id,
+                            vt_select_result *result) {
+  app_switch *job = &session->transition;
+  if (!job->entry || !atomic_load_explicit(&job->done, memory_order_acquire)) {
+    return false;
+  }
+  pthread_join(job->thread, NULL);
+  *id = job->entry->id;
+  if (job->next) {
+    session->runner = job->next;
+    session->entry = job->entry;
+    session->router.manifest = job->manifest;
+    session->revision++;
+  }
+  *result = job->next ? VT_SELECT_OK : VT_SELECT_FAILED;
+  job->entry = NULL;
+  return true;
 }
 
 static bool checkpoint(vt_session *session, const char *path, bool load) {

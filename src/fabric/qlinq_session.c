@@ -217,6 +217,7 @@ struct vt_net_host {
   participant peers[QLINQ_MAX_CONNECTIONS];
   input_lease input_leases[VT_MAX_ENDPOINTS];
   uint64_t video_sequence, audio_sequence;
+  uint64_t switch_heartbeat, rate_generation;
   bool roster_pending;
   vt_invites *invites;
   vt_ipc_tx media;
@@ -765,18 +766,23 @@ const char *vt_net_quality_label(const vt_net_participant *p) {
   if (!p || !p->online || !p->has_quality) {
     return "-";
   }
-  if (p->max_freeze_ms >= 150 || p->audio_gaps >= 3 ||
-      (p->fps_tenths > 0 && p->fps_tenths < 350) ||
+  /* compare rates and freeze floors against the declared display cadence */
+  double ratio = p->target_fps ? p->fps_tenths / (10.0 * p->target_fps) : 1.0;
+  uint32_t frame_ms =
+      p->target_fps ? (1000u + p->target_fps - 1u) / p->target_fps : 0;
+  uint32_t good_freeze = frame_ms * 2 > 35 ? frame_ms * 2 : 35;
+  uint32_t fair_freeze = frame_ms * 4 > 75 ? frame_ms * 4 : 75;
+  uint32_t poor_freeze = frame_ms * 5 > 150 ? frame_ms * 5 : 150;
+  if (ratio < 0.6 || p->max_freeze_ms >= poor_freeze || p->audio_gaps >= 3 ||
       (p->rtt_ms >= 0 && p->rtt_ms >= 150)) {
     return "Poor";
   }
-  if (p->max_freeze_ms >= 75 || p->audio_gaps > 0 ||
-      (p->fps_tenths > 0 && p->fps_tenths < 500) ||
+  if (ratio < 0.8 || p->max_freeze_ms >= fair_freeze || p->audio_gaps > 0 ||
       (p->rtt_ms >= 0 && p->rtt_ms >= 80)) {
     return "Fair";
   }
-  if (p->max_freeze_ms >= 35 || (p->rtt_ms >= 0 && p->rtt_ms >= 35) ||
-      p->video_dropped > 0) {
+  if (ratio < 0.9 || p->max_freeze_ms >= good_freeze ||
+      (p->rtt_ms >= 0 && p->rtt_ms >= 35) || p->video_dropped > 0) {
     return "Good";
   }
   return "Excellent";
@@ -1318,6 +1324,17 @@ static void build_roster(const vt_net_host *host, vt_net_roster *roster,
       copy_peer_quality(entry, peer, now_ns);
     }
   }
+  const vt_manifest *manifest = vt_session_status(host->session).manifest;
+  if (manifest) {
+    uint32_t target = manifest->native_video_fps;
+    if (manifest->width) {
+      target = manifest->ticks_per_second;
+      if (host->video_fps && host->video_fps < target)
+        target = host->video_fps;
+    }
+    for (size_t i = 0; i < roster->count; i++)
+      roster->entries[i].target_fps = target;
+  }
   if (have_path && online == 1) {
     for (size_t i = 0; i < roster->count; i++) {
       if (roster->entries[i].online && roster->entries[i].rtt_ms < 0) {
@@ -1547,7 +1564,10 @@ uint64_t vt_net_host_expire_inputs(vt_net_host *host, uint64_t now_ns) {
     vt_session_view view = vt_session_status(host->session);
     if (lease->grant.generation != view.generation ||
         lease->grant.lease != view.leases[i]) {
+      if (host->mic_owner == lease->owner)
+        release_mic_grant(host);
       *lease = (input_lease){0};
+      host->roster_pending = true;
       continue;
     }
 
@@ -1890,7 +1910,9 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
     };
     peer->has_quality = true;
     peer->quality_at_ns = now_ns;
-    evaluate_adaptation(host, now_ns);
+    /* spectator samples must not consume the next player evaluation slot */
+    if (!peer->observer && membership_can_play(host, peer->peer_id))
+      evaluate_adaptation(host, now_ns);
     return;
   }
   if (bytes && event->record.size >= 14 && vt_get16(bytes) == VERSION &&
@@ -2122,7 +2144,9 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event) {
 }
 
 uint64_t vt_net_host_retry_at(const vt_net_host *host) {
-  uint64_t next = UINT64_MAX;
+  uint64_t next = vt_outputs_net_retry_at(host->outputs);
+  if (host->switch_heartbeat && host->switch_heartbeat < next)
+    next = host->switch_heartbeat;
   for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
     const participant *peer = &host->peers[i];
     if (peer->state.retry_at && peer->state.retry_at < next) {
@@ -2353,9 +2377,24 @@ static bool send_announcements(vt_net_host *host, participant *peer,
   return true;
 }
 
+static void note_media_tx(vt_net_host *, size_t, bool, uint64_t);
 static bool publish_control(vt_net_host *host, vt_session_view view) {
   const vt_stream_catalog *catalog = NULL;
-  if (host->outputs) {
+  if (host->rate_generation != view.generation) {
+    host->rate_generation = view.generation;
+    host->rate_window_start_ns = host->rate_frames = host->rate_bytes = 0;
+    host->measured_fps = host->measured_bps = 0;
+    host->adapt_eval_at_ns = 0;
+    host->adapt_bad_streak = host->adapt_good_streak = 0;
+    for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
+      host->peers[i].has_quality = false;
+      host->peers[i].quality_at_ns = 0;
+    }
+  }
+  if (host->outputs && view.switching) {
+    /* leave catalog revision 1 for the new app, even if opening is slow */
+    vt_outputs_net_clear(host->outputs);
+  } else if (host->outputs) {
     catalog = vt_outputs_net_catalog(host->outputs);
     if ((!catalog->revision || catalog->generation != view.generation) &&
         !reset_catalog(host, view)) {
@@ -2368,17 +2407,33 @@ static bool publish_control(vt_net_host *host, vt_session_view view) {
     catalog = vt_outputs_net_catalog(host->outputs);
   }
 
+  uint64_t native_bytes = 0, native_frames = 0;
+  vt_outputs_net_take_stats(host->outputs, &native_bytes, &native_frames);
+  host->rate_frames += native_frames;
+  if (native_bytes)
+    note_media_tx(host, native_bytes, false, vt_ipc_now());
   /* encode each shared snapshot at most once; retries pick up newer revisions
    */
   uint8_t state[STATE_PREFIX + VT_NET_APP_ID_MAX + VT_IPC_CONTROL_MAX];
   uint8_t roster[5 + VT_NET_ROSTER_MAX * (9 + VT_NET_NICK_MAX)];
   size_t state_size = 0, roster_size = 0;
   uint64_t now = vt_ipc_now();
+  /* refresh idle snapshot during long core loads to keep transport alive;
+   * session revision only changes on a real state change */
+  bool refresh = view.switching && now >= host->switch_heartbeat;
+  if (refresh)
+    host->switch_heartbeat = now + UINT64_C(1000000000);
+  else if (!view.switching)
+    host->switch_heartbeat = 0;
   for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
     participant *peer = &host->peers[i];
     if (!peer->peer_id) {
       continue;
     }
+    if (view.switching)
+      peer->catalog.retry_at = peer->catalog.delay_ns = 0;
+    if (refresh)
+      peer->state.admitted = false;
     if (catalog && peer->catalog.stream && peer->catalog.retry_at <= now &&
         needs_snapshot(&peer->catalog, catalog->generation,
                        catalog->revision)) {
@@ -2398,6 +2453,11 @@ static bool publish_control(vt_net_host *host, vt_session_view view) {
         if (!state_size) {
           return false;
         }
+      }
+      if (state_size > peer->record_limit) {
+        /* this revision cannot fit; a later app may fit on the same stream */
+        peer->state.retry_at = peer->state.delay_ns = 0;
+        continue;
       }
       if (!send_snapshot(peer, &peer->state, view.generation, view.revision,
                          state, state_size)) {

@@ -89,6 +89,7 @@ typedef struct {
   bool stylus_is_finger;
   SDL_FingerID stylus_finger;
 
+  uint64_t display_generation;
   vt_stream_offer top_offer;
   vt_stream_offer bot_offer;
   uint64_t top_frames, bot_frames;
@@ -697,10 +698,23 @@ static void on_rt_connected(void *opaque, bool reconnected) {
   ds->dirty = true;
 }
 
+static void clear_displays(ds_client *ds) {
+  if (ds->main_surf.texture)
+    SDL_DestroyTexture(ds->main_surf.texture);
+  if (ds->bot_texture)
+    SDL_DestroyTexture(ds->bot_texture);
+  if (ds->bot_surf.texture)
+    SDL_DestroyTexture(ds->bot_surf.texture);
+  ds->main_surf.texture = ds->bot_texture = ds->bot_surf.texture = NULL;
+  ds->display_generation = 0;
+  ds->dirty = true;
+}
+
 static void on_rt_reconnecting(void *opaque) {
   ds_client *ds = opaque;
   release_stylus(ds);
   close_mic(ds);
+  clear_displays(ds);
   ds->connect_deadline = ds->rt->reconnect_since_ns + UINT64_C(15000000000);
   push_toast(ds, VT_TOAST_WARN, "Connection interrupted - reconnecting");
   ds->dirty = true;
@@ -742,9 +756,8 @@ static void on_rt_toast(void *opaque, vt_toast_level level, const char *text) {
 
 static void on_rt_state(void *opaque, const vt_net_state *state,
                         bool app_changed) {
-  (void)state;
   ds_client *ds = opaque;
-  if (app_changed) {
+  if (app_changed || !state->app_id[0]) {
     release_stylus(ds);
     if (ds->mic_open) {
       sync_mic_device(ds);
@@ -760,6 +773,7 @@ static void on_rt_discovery(void *opaque, vt_discovery_status status,
                             const vt_stream_selection *selections,
                             size_t count) {
   ds_client *ds = opaque;
+  vt_stream_offer old_top = ds->top_offer, old_bot = ds->bot_offer;
   ds->top_offer = (vt_stream_offer){0};
   ds->bot_offer = (vt_stream_offer){0};
   if (status == VT_DISCOVERY_READY && catalog) {
@@ -775,6 +789,13 @@ static void on_rt_discovery(void *opaque, vt_discovery_status status,
       }
     }
   }
+  if ((catalog && ds->display_generation != catalog->generation) ||
+      old_top.binding != ds->top_offer.binding ||
+      old_bot.binding != ds->bot_offer.binding ||
+      status != VT_DISCOVERY_READY) {
+    clear_displays(ds);
+  }
+  ds->display_generation = catalog ? catalog->generation : 0;
   ds->dirty = true;
 }
 
@@ -980,30 +1001,30 @@ static void paint_overlay(ds_client *ds, SDL_Renderer *r) {
     SDL_RenderDebugText(r, 50, 56, "DS connection & debug stats");
     int32_t rtt_ms = vt_client_get_rtt_ms(rt);
     SDL_SetRenderDrawColor(r, 216, 222, 233, 255);
-    SDL_RenderDebugTextFormat(r, 54, 80, "Top track     %.18s",
+    SDL_RenderDebugTextFormat(r, 54, 78, "Top track     %.18s",
                               ds->top_offer.name[0] ? ds->top_offer.name : "-");
-    SDL_RenderDebugTextFormat(r, 54, 96,
+    SDL_RenderDebugTextFormat(r, 54, 93,
                               "Top rate      %.1f FPS (#%" PRIu64 ")",
                               ds->top_fps, ds->top_frames);
-    SDL_RenderDebugTextFormat(r, 54, 114, "Bot track     %.18s",
+    SDL_RenderDebugTextFormat(r, 54, 108, "Bot track     %.18s",
                               ds->bot_offer.name[0] ? ds->bot_offer.name : "-");
-    SDL_RenderDebugTextFormat(r, 54, 130,
+    SDL_RenderDebugTextFormat(r, 54, 123,
                               "Bot rate      %.1f FPS (#%" PRIu64 ")",
                               ds->bot_fps, ds->bot_frames);
     if (rtt_ms >= 0) {
-      SDL_RenderDebugTextFormat(r, 54, 150, "Path RTT      %" PRId32 " ms",
+      SDL_RenderDebugTextFormat(r, 54, 138, "Path RTT      %" PRId32 " ms",
                                 rtt_ms);
     } else {
-      SDL_RenderDebugText(r, 54, 150, "Path RTT      -");
+      SDL_RenderDebugText(r, 54, 138, "Path RTT      -");
     }
-    SDL_RenderDebugTextFormat(r, 54, 168, "Audio blocks  %" PRIu64 " (%s %uHz)",
+    SDL_RenderDebugTextFormat(r, 54, 153, "Audio blocks  %" PRIu64 " (%s %uHz)",
                               rt->blocks,
                               vt_client_uses_opus(rt) ? "Opus" : "PCM",
                               rt->state.manifest.audio_rate);
-    SDL_RenderDebugTextFormat(r, 54, 186,
+    SDL_RenderDebugTextFormat(r, 54, 168,
                               "Audio gaps    %" PRIu64 " (clr:%" PRIu64 ")",
                               rt->audio_gaps, ds->audio.clears);
-    SDL_RenderDebugTextFormat(r, 54, 204, "Microphone    %s (#%" PRIu64 ")",
+    SDL_RenderDebugTextFormat(r, 54, 183, "Microphone    %s (#%" PRIu64 ")",
                               mic_status_label(ds), ds->mic_blocks_sent);
     vt_net_delivery_stats dstats = {0};
     vt_client_get_delivery_stats(rt, &dstats);
@@ -1011,12 +1032,26 @@ static void paint_overlay(ds_client *ds, SDL_Renderer *r) {
                            : dstats.group_packets_received > 0 ? "Native SSM"
                            : dstats.group_fallbacks > 0 ? "Fallback (unicast)"
                                                         : "Multicast pending";
-    SDL_RenderDebugTextFormat(r, 54, 222, "Delivery      %s", delivery);
+    SDL_RenderDebugTextFormat(r, 54, 198, "Delivery      %s", delivery);
     SDL_RenderDebugTextFormat(
-        r, 54, 240, "Session       gen %" PRIu64 " seat %u",
+        r, 54, 213, "Session       gen %" PRIu64 " seat %u",
         rt->state.generation, rt->grant.lease ? rt->grant.seat : 0u);
-    SDL_RenderDebugTextFormat(r, 54, 258, "Host          %.22s",
+    SDL_RenderDebugTextFormat(r, 54, 228, "Host          %.22s",
                               rt->remote_host[0] ? rt->remote_host : "-");
+    vt_client_display_health health[2];
+    size_t count = vt_client_get_display_health(rt, health, 2);
+    for (size_t i = 0; i < count && i < 2; i++) {
+      const char *name =
+          !strcmp(health[i].stream, "screen/top") ? "Top" : "Bot";
+      SDL_RenderDebugTextFormat(r, 54, 243 + (float)i * 15,
+                                "%s frame age %" PRIu64 " ms", name,
+                                health[i].age_ms);
+    }
+    if (count == 2 && health[0].have_skew)
+      SDL_RenderDebugTextFormat(r, 54, 273, "Screen skew   %" PRIu64 " ms",
+                                health[0].skew_ms);
+    else
+      SDL_RenderDebugText(r, 54, 273, "Screen skew   -");
     SDL_SetRenderDrawColor(r, 160, 170, 185, 255);
     SDL_RenderDebugText(r, 50, 290, "Esc / B to return");
   }
@@ -1815,20 +1850,12 @@ int main(int argc, char **argv) {
   if (ds->pad) {
     SDL_CloseGamepad(ds->pad);
   }
-  if (ds->bot_texture) {
-    SDL_DestroyTexture(ds->bot_texture);
-  }
-  if (ds->bot_surf.texture) {
-    SDL_DestroyTexture(ds->bot_surf.texture);
-  }
+  clear_displays(ds);
   if (ds->bot_surf.renderer) {
     SDL_DestroyRenderer(ds->bot_surf.renderer);
   }
   if (ds->bot_surf.window) {
     SDL_DestroyWindow(ds->bot_surf.window);
-  }
-  if (ds->main_surf.texture) {
-    SDL_DestroyTexture(ds->main_surf.texture);
   }
   if (ds->main_surf.renderer) {
     SDL_DestroyRenderer(ds->main_surf.renderer);

@@ -121,6 +121,10 @@ bool retro_serialize(void *data, size_t size) {
 }
 
 bool retro_unserialize(const void *data, size_t size) {
+  if (getenv("VT_MOCK_NDS_FAIL_RESTORE")) {
+    memset(sram, 0xcc, sizeof(sram));
+    return false;
+  }
   if (!data || size < MOCK_STATE_BYTES) {
     /* simulate a core that partially clobbers state before returning false */
     state_tick = 0xdeadbeefu;

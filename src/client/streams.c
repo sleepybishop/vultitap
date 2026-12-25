@@ -1,12 +1,15 @@
 #include "client/streams.h"
 #include "ipc/codec.h"
+#include "ipc/wire.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <zstd.h>
 
 typedef struct {
   qlinq_stream_t *handle;
-  uint64_t last_sequence;
+  uint64_t last_sequence, last_arrival_ns, started_ns, max_gap_ns;
+  uint64_t skew_seq, skew_ns;
   vt_predictive *decoder;
 } subscription;
 
@@ -145,6 +148,11 @@ static bool supported(const vt_client_runtime *rt, const vt_stream_offer *o) {
 static void report(vt_client_streams *s, vt_client_runtime *rt,
                    vt_discovery_status status) {
   bool ready = status == VT_DISCOVERY_READY;
+  if (ready) {
+    for (size_t i = 0; i < s->catalog.count; i++)
+      if (s->subscriptions[i].handle && !s->subscriptions[i].started_ns)
+        s->subscriptions[i].started_ns = vt_ipc_now();
+  }
   if (!ready) {
     for (size_t i = 0; i < s->catalog.count; i++)
       release(&s->subscriptions[i]);
@@ -239,7 +247,8 @@ void vt_streams_sync(vt_client_streams *s, vt_client_runtime *rt,
   if (s->invalid) {
     report(s, rt, VT_DISCOVERY_ERROR);
   } else if (!rt->have_state || !s->size ||
-             s->catalog.generation != rt->state.generation) {
+             s->catalog.generation != rt->state.generation ||
+             (!rt->state.app_id[0] && s->catalog.count)) {
     report(s, rt, VT_DISCOVERY_PENDING);
   } else if (!s->reported || s->status != VT_DISCOVERY_READY) {
     resolve(s, rt);
@@ -384,7 +393,31 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
       s->pixels[p] = vt_get16(sample.data + 2 * p);
   }
   frame.pixels = s->pixels;
+  uint64_t arrived = vt_ipc_now();
+  if (sub->last_arrival_ns && arrived - sub->last_arrival_ns > sub->max_gap_ns)
+    sub->max_gap_ns = arrived - sub->last_arrival_ns;
+  sub->last_arrival_ns = arrived;
   sub->last_sequence = sample.sequence;
+  if (sample.sequence) {
+    for (size_t j = 0; j < s->catalog.count; j++) {
+      subscription *other = &s->subscriptions[j];
+      if (i == j || !other->handle ||
+          s->catalog.tracks[j].type != QLINQ_CONTENT_VIDEO ||
+          other->last_sequence != sample.sequence || !other->last_arrival_ns)
+        continue;
+      uint64_t skew = arrived > other->last_arrival_ns
+                          ? arrived - other->last_arrival_ns
+                          : other->last_arrival_ns - arrived;
+      if (sub->skew_seq != sample.sequence || skew > sub->skew_ns) {
+        sub->skew_seq = sample.sequence;
+        sub->skew_ns = skew;
+      }
+      if (other->skew_seq != sample.sequence || skew > other->skew_ns) {
+        other->skew_seq = sample.sequence;
+        other->skew_ns = skew;
+      }
+    }
+  }
   rt->have_video = true;
   rt->video_received++;
   rt->video_index = frame.index;
@@ -447,4 +480,37 @@ bool vt_streams_receive(vt_client_streams *s, vt_client_runtime *rt,
     break;
   }
   return true;
+}
+
+size_t vt_streams_health(vt_client_streams *s, vt_client_display_health *out,
+                         size_t capacity, uint64_t now) {
+  if (!s || s->status != VT_DISCOVERY_READY)
+    return 0;
+  size_t count = 0;
+  for (size_t i = 0; i < s->catalog.count; i++) {
+    subscription *sub = &s->subscriptions[i];
+    if (!sub->handle || s->catalog.tracks[i].type != QLINQ_CONTENT_VIDEO)
+      continue;
+    uint64_t origin =
+        sub->last_arrival_ns ? sub->last_arrival_ns : sub->started_ns;
+    if (out && count < capacity) {
+      vt_client_display_health *h = &out[count];
+      *h = (vt_client_display_health){
+          .binding = s->catalog.tracks[i].binding,
+          .sequence = sub->last_sequence,
+          .age_ms = origin && now >= origin ? (now - origin) / 1000000 : 0,
+          .max_gap_ms = sub->max_gap_ns / 1000000,
+          .skew_ms = sub->skew_seq ? sub->skew_ns / 1000000 : 0,
+          .have_skew = sub->skew_seq != 0};
+      snprintf(h->stream, sizeof(h->stream), "%s", s->catalog.tracks[i].stream);
+    }
+    count++;
+  }
+  return count;
+}
+
+void vt_streams_health_reset_window(vt_client_streams *s) {
+  if (s)
+    for (size_t i = 0; i < s->catalog.count; i++)
+      s->subscriptions[i].max_gap_ns = 0;
 }

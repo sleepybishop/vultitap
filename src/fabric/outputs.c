@@ -25,6 +25,9 @@ struct vt_stream_source {
 struct vt_outputs_net {
   qlinq_endpoint_t *endpoint;
   qlinq_stream_t *publishers[VT_CATALOG_TRACKS];
+  sample_buffer pending[VT_CATALOG_TRACKS];
+  uint64_t retry_at;
+  uint64_t tx_bytes, tx_frames, last_video_sequence;
   size_t base_count;
   bool suspended;
   bool reported[VT_CATALOG_TRACKS];
@@ -205,12 +208,29 @@ void vt_outputs_net_set_video_policy(vt_outputs_net *n,
   n->video_budget_ns = budget_ns;
 }
 
+uint64_t vt_outputs_net_retry_at(const vt_outputs_net *n) {
+  return n && n->retry_at ? n->retry_at : UINT64_MAX;
+}
+
 static void close_publishers(vt_outputs_net *n) {
+  for (size_t i = 0; i < VT_CATALOG_TRACKS; i++) {
+    free(n->pending[i].bytes);
+    n->pending[i] = (sample_buffer){0};
+  }
+  n->retry_at = 0;
   for (size_t i = n->base_count; i < n->catalog.count; i++) {
     if (n->publishers[i]) {
       qlinq_stream_close(n->publishers[i]);
       n->publishers[i] = NULL;
     }
+  }
+}
+
+void vt_outputs_net_clear(vt_outputs_net *n) {
+  if (n->catalog.revision) {
+    close_publishers(n);
+    n->catalog = (vt_stream_catalog){0};
+    n->size = n->base_count = 0;
   }
 }
 
@@ -226,6 +246,7 @@ bool vt_outputs_net_reset(vt_outputs_net *n, const vt_stream_catalog *base) {
   if (!size)
     return false;
   close_publishers(n);
+  n->last_video_sequence = 0;
   n->base_count = base->count;
   n->suspended = false;
   n->catalog = *base;
@@ -323,7 +344,16 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
       ok = n->size != 0;
     }
   }
+  n->retry_at = 0;
   for (size_t i = 0; i < count; i++) {
+    if (n->pending[i].bytes) {
+      if (samples[i].bytes) {
+        free(n->pending[i].bytes);
+      } else {
+        samples[i] = n->pending[i];
+      }
+      n->pending[i] = (sample_buffer){0};
+    }
     uint8_t *bytes = samples[i].bytes;
     if (!bytes)
       continue;
@@ -355,6 +385,21 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
         qlinq_send_result_t sent =
             reliable ? qlinq_stream_send_independent(publisher, &rec)
                      : qlinq_stream_send(publisher, &rec);
+        if (sent == QLINQ_SEND_SENT || sent == QLINQ_SEND_BUFFERED ||
+            sent == QLINQ_SEND_PARTIAL) {
+          n->tx_bytes += rec.size;
+          if (offer->type == QLINQ_CONTENT_VIDEO &&
+              rec.sequence > n->last_video_sequence) {
+            n->last_video_sequence = rec.sequence;
+            n->tx_frames++;
+          }
+        }
+        if (sent == QLINQ_SEND_WOULD_BLOCK && !reliable &&
+            offer->type == QLINQ_CONTENT_VIDEO) {
+          n->pending[i] = samples[i];
+          n->retry_at = vt_ipc_now() + UINT64_C(1000000);
+          continue;
+        }
         if ((sent == QLINQ_SEND_FAILED || sent == QLINQ_SEND_INVALID) &&
             !n->reported[index]) {
           fprintf(
@@ -368,4 +413,12 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
     free(bytes);
   }
   return ok;
+}
+
+void vt_outputs_net_take_stats(vt_outputs_net *n, uint64_t *bytes,
+                               uint64_t *frames) {
+  *bytes = n ? n->tx_bytes : 0;
+  *frames = n ? n->tx_frames : 0;
+  if (n)
+    n->tx_bytes = n->tx_frames = 0;
 }

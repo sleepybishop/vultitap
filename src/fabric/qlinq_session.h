@@ -84,6 +84,7 @@ typedef struct {
   bool online, player, observer;
   int32_t rtt_ms;
   bool has_quality;
+  uint32_t target_fps; /* host-local display rate, zero if unknown */
   uint16_t fps_tenths;
   uint16_t max_freeze_ms;
   uint16_t freeze_count;

@@ -94,6 +94,7 @@ struct vt_client_priv {
   uint64_t touch_tap_release_at, touch_tap_repeat_at;
   uint64_t touch_at, mic_sample;
   uint64_t stream_fps_last_seq;
+  char last_app_id[VT_NET_APP_ID_MAX + 1];
   deferred_record ctrl_queue[VT_CLIENT_CTRL_QUEUE];
   size_t ctrl_head;
   size_t ctrl_count;
@@ -335,7 +336,7 @@ static bool subscribe_video(vt_client_runtime *rt) {
 
 static bool subscribe_audio_if_needed(vt_client_runtime *rt) {
   if ((rt->priv->streams && !rt->priv->allow_play) || rt->observe || rt->mute ||
-      rt->audio_stream || !rt->endpoint || !vt_client_wants_app(rt) ||
+      rt->audio_stream || !rt->endpoint || !vt_client_can_present(rt) ||
       !app_has_audio(rt)) {
     return true;
   }
@@ -352,6 +353,36 @@ static bool subscribe_audio_if_needed(vt_client_runtime *rt) {
   return rt->audio_stream != NULL;
 }
 
+static void reset_report_window(vt_client_priv *p) {
+  p->report_window_start_ns = 0;
+  p->report_next_at_ns = 0;
+  p->last_frame_present_ns = 0;
+  p->stream_fps_last_seq = 0;
+  p->report_window_frames = 0;
+  p->report_window_max_freeze_ms = 0;
+  p->report_window_audio_gaps = 0;
+  p->report_last_video_missing = 0;
+}
+
+/* catalog can arrive independently of state and take away or restore
+ * selected displays; discard queued audio when playback is suspended */
+static bool sync_stream_audio(vt_client_runtime *rt) {
+  vt_client_priv *p = rt->priv;
+  if (!vt_client_can_present(rt) || !app_has_audio(rt) || rt->mute) {
+    if (rt->audio_stream) {
+      qlinq_stream_close(rt->audio_stream);
+      rt->audio_stream = NULL;
+      p->have_audio_sample = false;
+      p->audio_reorder_count = 0;
+      vt_opus_close(&p->opus_decoder);
+      if (rt->callbacks.on_audio_reset)
+        rt->callbacks.on_audio_reset(rt->callbacks.opaque);
+    }
+    return true;
+  }
+  return subscribe_audio_if_needed(rt);
+}
+
 static bool refresh_playback(vt_client_runtime *rt) {
   vt_client_priv *p = rt->priv;
   rt->have_latency = false;
@@ -366,8 +397,7 @@ static bool refresh_playback(vt_client_runtime *rt) {
   p->next_key_request_ns = 0;
   p->keyframe_gap_sequence = 0;
   p->last_keyframe_sequence = 0;
-  p->last_frame_present_ns = 0;
-  p->stream_fps_last_seq = 0;
+  reset_report_window(p);
   vt_opus_close(&p->opus_decoder);
   memset(p->echo, 0, sizeof(p->echo));
   if (rt->callbacks.on_audio_reset) {
@@ -376,17 +406,7 @@ static bool refresh_playback(vt_client_runtime *rt) {
   notify_dirty(rt);
   if (p->streams) {
     vt_streams_sync(p->streams, rt, false);
-    if (p->allow_play) {
-      if (!vt_client_wants_app(rt) || !app_has_audio(rt) || rt->mute) {
-        if (rt->audio_stream) {
-          qlinq_stream_close(rt->audio_stream);
-          rt->audio_stream = NULL;
-        }
-      } else if (!subscribe_audio_if_needed(rt)) {
-        return false;
-      }
-    }
-    return true;
+    return !p->allow_play || sync_stream_audio(rt);
   }
   if (rt->observe) {
     if (!app_has_video(rt)) {
@@ -424,7 +444,7 @@ static bool refresh_playback(vt_client_runtime *rt) {
   } else if (!rt->video_stream && !subscribe_video(rt)) {
     return false;
   }
-  if (!app_has_audio(rt)) {
+  if (!app_has_audio(rt) || !app_has_video(rt)) {
     if (rt->audio_stream) {
       qlinq_stream_close(rt->audio_stream);
       rt->audio_stream = NULL;
@@ -612,14 +632,8 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   p->disconnecting = false;
   p->have_audio_sample = false;
   p->audio_reorder_count = 0;
-  p->report_window_start_ns = 0;
-  p->report_next_at_ns = 0;
-  p->last_frame_present_ns = 0;
-  p->stream_fps_last_seq = 0;
-  p->report_window_frames = 0;
-  p->report_window_max_freeze_ms = 0;
-  p->report_window_audio_gaps = 0;
-  p->report_last_video_missing = 0;
+  p->last_app_id[0] = '\0';
+  reset_report_window(p);
   p->video_epoch++;
   rt->seat = 0;
   rt->member_id = 0;
@@ -787,7 +801,8 @@ bool vt_client_connect_invite(vt_client_runtime *rt, const vt_invite *invite,
 bool vt_client_set_intents(vt_client_runtime *rt,
                            const vt_stream_intent *intents, size_t count) {
   return rt && rt->priv &&
-         vt_streams_set(rt->priv->streams, rt, intents, count);
+         vt_streams_set(rt->priv->streams, rt, intents, count) &&
+         (!rt->priv->allow_play || sync_stream_audio(rt));
 }
 
 void vt_client_set_focused(vt_client_runtime *rt, bool focused) {
@@ -1094,6 +1109,14 @@ static void begin_request(vt_client_runtime *rt, vt_net_request request,
   p->retry_at = now;
 }
 
+size_t vt_client_get_display_health(const vt_client_runtime *rt,
+                                    vt_client_display_health *out,
+                                    size_t capacity) {
+  return rt && rt->priv
+             ? vt_streams_health(rt->priv->streams, out, capacity, vt_ipc_now())
+             : 0;
+}
+
 static void service_quality_report(vt_client_runtime *rt, uint64_t now) {
   vt_client_priv *p = rt->priv;
   if (!rt->ready || !rt->requests || (rt->invited && !rt->have_welcome)) {
@@ -1113,6 +1136,15 @@ static void service_quality_report(vt_client_runtime *rt, uint64_t now) {
     elapsed_ms = 1;
   }
   uint32_t max_freeze = p->report_window_max_freeze_ms;
+  vt_client_display_health health[VT_CATALOG_TRACKS];
+  size_t displays = vt_client_get_display_health(rt, health, VT_CATALOG_TRACKS);
+  for (size_t i = 0; i < displays && i < VT_CATALOG_TRACKS; i++) {
+    uint64_t gap = health[i].age_ms > health[i].max_gap_ms
+                       ? health[i].age_ms
+                       : health[i].max_gap_ms;
+    if (gap > max_freeze)
+      max_freeze = gap > UINT16_MAX ? UINT16_MAX : (uint32_t)gap;
+  }
   if (rt->have_video && vt_client_wants_app(rt) && p->last_frame_present_ns &&
       now > p->last_frame_present_ns) {
     uint64_t stall_ms = (now - p->last_frame_present_ns) / UINT64_C(1000000);
@@ -1171,6 +1203,7 @@ static void service_quality_report(vt_client_runtime *rt, uint64_t now) {
     rt->reports_sent++;
     rt->last_report = report;
   }
+  vt_streams_health_reset_window(p->streams);
   p->report_window_start_ns = now;
   p->report_next_at_ns = now + p->report_interval_ns;
   p->report_window_frames = 0;
@@ -1201,6 +1234,8 @@ static bool service_requests(vt_client_runtime *rt, uint64_t now) {
   bool playable = vt_client_can_present(rt);
   if (playable) {
     service_quality_report(rt, now);
+  } else if (p->report_window_start_ns) {
+    reset_report_window(p);
   }
   if (rt->observe) {
     return true;
@@ -1514,9 +1549,12 @@ static bool apply_state(vt_client_runtime *rt, const vt_net_state *state) {
       return true;
     }
   }
-  bool had_app = rt->have_state && rt->state.app_id[0] != '\0';
-  bool app_changed = had_app && state->app_id[0] &&
-                     strcmp(rt->state.app_id, state->app_id) != 0;
+  bool had_app = p->last_app_id[0] != '\0';
+  bool app_changed =
+      had_app && state->app_id[0] && strcmp(p->last_app_id, state->app_id) != 0;
+  if (state->app_id[0]) {
+    snprintf(p->last_app_id, sizeof(p->last_app_id), "%s", state->app_id);
+  }
   bool was_predictive = vt_client_uses_predictive(rt);
   bool was_opus = vt_client_uses_opus(rt);
   rt->state = *state;
@@ -2276,7 +2314,8 @@ bool vt_client_step(vt_client_runtime *rt, int service_timeout_ms) {
     return true;
   }
   if (p->streams) {
-    if (p->allow_play && !pump_protected_audio(rt)) {
+    if (p->allow_play &&
+        (!sync_stream_audio(rt) || !pump_protected_audio(rt))) {
       return false;
     }
     now = vt_ipc_now();

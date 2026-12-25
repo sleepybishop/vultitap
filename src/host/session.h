@@ -17,6 +17,7 @@ typedef enum {
   VT_SELECT_INVALID,
   VT_SELECT_FAILED,
   VT_SELECT_BUSY,
+  VT_SELECT_PENDING,
 } vt_select_result;
 
 typedef enum {
@@ -32,6 +33,7 @@ typedef struct {
   const char *app_id;
   const vt_manifest *manifest;
   struct vt_stream_source *streams;
+  bool switching;
 } vt_session_view;
 
 typedef struct {
@@ -50,6 +52,10 @@ bool vt_session_audio_pending(const vt_session *);
 vt_session_view vt_session_status(const vt_session *);
 const vt_catalog_entry *vt_session_catalog(const vt_session *, size_t *count);
 vt_select_result vt_session_select(vt_session *, const char *id);
+/* interactive selection retires the old generation immediately; with a
+ * worker, close and open run in order off the service thread */
+vt_select_result vt_session_select_begin(vt_session *, const char *id);
+bool vt_session_select_take(vt_session *, const char **id, vt_select_result *);
 /* with an app worker, completion is delivered via its wake fd */
 vt_checkpoint_result vt_session_checkpoint(vt_session *, const char *path,
                                            bool load);

@@ -42,6 +42,7 @@ typedef struct {
 
 struct vt_app {
   vt_stream_source *streams;
+  const vt_nds_test_config *config;
   vt_outputs outputs;
   uint64_t generation, tick, next_wake_ns, start_ns, first_sample;
   uint64_t fps_window_ns, fps_window_tick;
@@ -421,6 +422,7 @@ static int nds_test_open(const vt_config *config, const vt_outputs *outputs,
     return -1;
   }
   app->streams = config->streams;
+  app->config = config->options;
   app->outputs = *outputs;
   app->generation = outputs->generation;
   if (!declare_screens(app)) {
@@ -435,6 +437,7 @@ static int nds_test_describe(vt_app *app, vt_manifest *manifest) {
   (void)app;
   *manifest = (vt_manifest){
       .ticks_per_second = NDS_FPS,
+      .native_video_fps = NDS_FPS,
       .audio_rate = NDS_AUDIO_RATE,
       .endpoint_count = 2,
       .endpoints =
@@ -560,7 +563,8 @@ static int nds_test_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
     paint_top_screen(app, now_ns, flash);
     paint_bottom_screen(app);
     if (!post_screen(app, SLOT_TOP_ZSTD, SLOT_TOP_RAW, app->top, now_ns) ||
-        !post_screen(app, SLOT_BOT_ZSTD, SLOT_BOT_RAW, app->bottom, now_ns)) {
+        ((!app->config || !atomic_load(&app->config->pause_bottom)) &&
+         !post_screen(app, SLOT_BOT_ZSTD, SLOT_BOT_RAW, app->bottom, now_ns))) {
       return -1;
     }
     if (app->outputs.audio) {

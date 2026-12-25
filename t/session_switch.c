@@ -1,5 +1,8 @@
 #include "apps/pattern/pattern.h"
 #include "host/session.h"
+#include "platform/platform.h"
+
+#include <poll.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -362,6 +365,27 @@ int main(void) {
   CHECK(bad_describe_closed);
 
   vt_session_destroy(session);
+  /* an asynchronous startup failure must publish idle, clear busy state
+   * and leave the session safe to switch again or destroy in flight */
+  vt_wake wake;
+  CHECK(vt_wake_open(&wake));
+  session = vt_session_create(catalog, sizeof(catalog) / sizeof(*catalog));
+  CHECK(session);
+  vt_session_use_app_thread(session, wake.write_fd);
+  CHECK(vt_session_select_begin(session, "failed-open") == VT_SELECT_PENDING);
+  const char *id;
+  vt_select_result result;
+  struct pollfd fd = {.fd = wake.read_fd, .events = POLLIN};
+  while (!vt_session_select_take(session, &id, &result)) {
+    CHECK(poll(&fd, 1, 3000) == 1);
+    vt_wake_drain(wake.read_fd);
+  }
+  CHECK(!strcmp(id, "failed-open") && result == VT_SELECT_FAILED);
+  CHECK(!vt_session_status(session).switching);
+  check_view(session, NULL, 1);
+  CHECK(vt_session_select_begin(session, "headless") == VT_SELECT_PENDING);
+  vt_session_destroy(session);
+  vt_wake_close(&wake);
   puts("Native session switch passed with held input, stale output and failed "
        "startup.");
   return EXIT_SUCCESS;

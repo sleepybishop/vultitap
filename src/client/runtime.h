@@ -136,6 +136,16 @@ typedef struct {
   vt_client_priv *priv;
 } vt_client_runtime;
 
+typedef struct {
+  char stream[64];
+  uint64_t binding, sequence, age_ms, max_gap_ms, skew_ms;
+  bool have_skew;
+} vt_client_display_health;
+/* returns total active video subscriptions; writes at most capacity entries */
+size_t vt_client_get_display_health(const vt_client_runtime *,
+                                    vt_client_display_health *,
+                                    size_t capacity);
+
 vt_client_runtime *vt_client_create(const vt_client_config *config);
 void vt_client_destroy(vt_client_runtime *rt);
 

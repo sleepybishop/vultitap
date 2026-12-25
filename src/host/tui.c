@@ -705,15 +705,17 @@ static bool handle_key(vt_host_tui *tui, int key, uint64_t now_ns) {
       }
     } else if (key == KEY_ENTER && count) {
       const char *id = entries[tui->cursor].id;
-      vt_select_result res = vt_session_select(tui->config.session, id);
-      if (res == VT_SELECT_OK) {
+      vt_select_result res = vt_session_select_begin(tui->config.session, id);
+      if (res == VT_SELECT_OK || res == VT_SELECT_PENDING) {
         char msg[128];
-        snprintf(msg, sizeof(msg), "Now playing %s", id);
+        snprintf(msg, sizeof(msg),
+                 res == VT_SELECT_OK ? "Now playing %s" : "Switching to %s",
+                 id);
         vt_host_tui_toast(tui, false, msg);
         tui->view = VIEW_MAIN;
       } else if (res == VT_SELECT_BUSY) {
-        vt_host_tui_toast(
-            tui, true, "Cannot switch apps while a checkpoint is in progress.");
+        vt_host_tui_toast(tui, true,
+                          "A checkpoint or app switch is in progress.");
       } else {
         vt_host_tui_toast(tui, true, "Could not start the selected app.");
       }
