@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include "client/intent_cli.h"
 #include "client/prefs.h"
 #include "client/runtime.h"
 #include "client/ui_state.h"
@@ -76,6 +77,11 @@ typedef struct {
 
   const char *sample_file;
   uint64_t sample_interval, next_sample, played_generation;
+  bool discover, discovery_failed;
+  uint64_t discovery_count, discovery_limit;
+  vt_discovery_status selection_status;
+  uint64_t selected_generation;
+  vt_stream_offer selected;
   uint16_t pointer_buttons;
 } client;
 
@@ -211,6 +217,17 @@ static void trace_presentation(const client *viewer,
       dstats.fec_objects_decoded, dstats.fec_objects_lost);
 }
 
+static bool sample_frame(client *viewer, const vt_video *frame) {
+  viewer->next_sample = frame->pts_ns > UINT64_MAX - viewer->sample_interval
+                            ? UINT64_MAX
+                            : frame->pts_ns + viewer->sample_interval;
+  if (viewer->sample_file && !save_sample(viewer->sample_file, frame)) {
+    perror("Write observer image");
+    return false;
+  }
+  return true;
+}
+
 static bool observe_frame(client *viewer, const vt_video *frame,
                           uint64_t sequence) {
   vt_client_runtime *rt = viewer->rt;
@@ -222,11 +239,7 @@ static bool observe_frame(client *viewer, const vt_video *frame,
   if (frame->pts_ns < viewer->next_sample) {
     return true;
   }
-  viewer->next_sample = frame->pts_ns > UINT64_MAX - viewer->sample_interval
-                            ? UINT64_MAX
-                            : frame->pts_ns + viewer->sample_interval;
-  if (viewer->sample_file && !save_sample(viewer->sample_file, frame)) {
-    perror("Write observer image");
+  if (!sample_frame(viewer, frame)) {
     return false;
   }
   printf("{\"v\":1,\"event\":\"frame\",\"generation\":%" PRIu64
@@ -275,6 +288,41 @@ static bool apply_texture_scale(client *viewer) {
   return true;
 }
 
+static void clear_texture(client *viewer) {
+  if (viewer->texture) {
+    SDL_DestroyTexture(viewer->texture);
+    viewer->texture = NULL;
+    viewer->texture_w = viewer->texture_h = 0;
+  }
+  viewer->new_frame = false;
+}
+
+static bool create_texture(client *viewer, uint32_t width, uint32_t height) {
+  clear_texture(viewer);
+  if (!apply_logical_presentation(viewer, (int)width, (int)height)) {
+    return false;
+  }
+  viewer->texture =
+      SDL_CreateTexture(viewer->renderer, SDL_PIXELFORMAT_RGB565,
+                        SDL_TEXTUREACCESS_STREAMING, (int)width, (int)height);
+  if (!viewer->texture || !apply_texture_scale(viewer)) {
+    return false;
+  }
+  viewer->texture_w = width;
+  viewer->texture_h = height;
+  return true;
+}
+
+static bool update_texture(client *viewer, const vt_video *frame) {
+  if (!viewer->texture || frame->width != viewer->texture_w ||
+      frame->height != viewer->texture_h) {
+    return true;
+  }
+  viewer->new_frame = viewer->dirty = true;
+  return SDL_UpdateTexture(viewer->texture, NULL, frame->pixels,
+                           (int)frame->pitch_bytes);
+}
+
 static void on_rt_connected(void *opaque, bool reconnected) {
   (void)reconnected;
   client *viewer = opaque;
@@ -285,6 +333,12 @@ static void on_rt_connected(void *opaque, bool reconnected) {
 
 static void on_rt_reconnecting(void *opaque) {
   client *viewer = opaque;
+  if (viewer->discover) {
+    clear_texture(viewer);
+    viewer->next_sample = 0;
+    viewer->selected = (vt_stream_offer){0};
+    viewer->selection_status = VT_DISCOVERY_PENDING;
+  }
   viewer->connect_deadline =
       viewer->rt->reconnect_since_ns + UINT64_C(15000000000);
   if (viewer->frame_deadline &&
@@ -319,38 +373,20 @@ static bool on_rt_playback_refresh(void *opaque, bool wants_app,
     viewer->next_sample = 0;
     return true;
   }
-  if (!reconnecting && viewer->texture) {
-    SDL_DestroyTexture(viewer->texture);
-    viewer->texture = NULL;
-    viewer->texture_w = viewer->texture_h = 0;
+  if (viewer->discover) {
+    return true;
   }
-  if (!wants_app) {
+  const vt_manifest *manifest = &viewer->rt->state.manifest;
+  if (!wants_app || !manifest->width || !manifest->height) {
     if (!reconnecting) {
+      clear_texture(viewer);
       return SDL_SetRenderLogicalPresentation(
           viewer->renderer, UI_CANVAS_W, UI_CANVAS_H,
           SDL_LOGICAL_PRESENTATION_LETTERBOX);
     }
     return true;
   }
-  if (viewer->texture) {
-    SDL_DestroyTexture(viewer->texture);
-    viewer->texture = NULL;
-    viewer->texture_w = viewer->texture_h = 0;
-  }
-  const vt_manifest *manifest = &viewer->rt->state.manifest;
-  if (!apply_logical_presentation(viewer, (int)manifest->width,
-                                  (int)manifest->height)) {
-    return false;
-  }
-  viewer->texture = SDL_CreateTexture(
-      viewer->renderer, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STREAMING,
-      (int)manifest->width, (int)manifest->height);
-  if (!viewer->texture || !apply_texture_scale(viewer)) {
-    return false;
-  }
-  viewer->texture_w = manifest->width;
-  viewer->texture_h = manifest->height;
-  return true;
+  return create_texture(viewer, manifest->width, manifest->height);
 }
 
 static void on_rt_state(void *opaque, const vt_net_state *state,
@@ -360,6 +396,101 @@ static void on_rt_state(void *opaque, const vt_net_state *state,
   if (viewer->rt->observe) {
     observe_state(state);
   }
+}
+
+static bool discovery_complete(const client *viewer) {
+  return viewer->discovery_limit &&
+         viewer->discovery_count >= viewer->discovery_limit;
+}
+
+/* UI metadata is supplied by the remote application */
+static void clean_display_text(char *text) {
+  for (char *p = text; *p; p++) {
+    if ((unsigned char)*p < 32 || *p == 127) {
+      *p = '?';
+    }
+  }
+}
+
+static void on_rt_discovery(void *opaque, vt_discovery_status status,
+                            const vt_stream_catalog *catalog,
+                            const vt_stream_selection *selections,
+                            size_t count) {
+  client *viewer = opaque;
+  if (viewer->discovery_failed || discovery_complete(viewer)) {
+    return;
+  }
+  /* graphical viewing and image sampling use one logical feed */
+  if (!viewer->rt->observe || viewer->sample_interval) {
+    const vt_stream_offer *selected = NULL;
+    viewer->selection_status = status;
+    if (catalog && count == 1) {
+      viewer->selection_status = selections[0].status;
+      if (selections[0].count == 1 &&
+          selections[0].tracks[0] < catalog->count) {
+        selected = &catalog->tracks[selections[0].tracks[0]];
+      }
+    }
+    if (!selected || viewer->selected_generation != catalog->generation ||
+        viewer->selected.binding != selected->binding) {
+      clear_texture(viewer);
+      viewer->next_sample = 0;
+    }
+    viewer->selected_generation = catalog ? catalog->generation : 0;
+    viewer->selected = selected ? *selected : (vt_stream_offer){0};
+    clean_display_text(viewer->selected.label);
+    clean_display_text(viewer->selected.stream);
+    clean_display_text(viewer->selected.name);
+    viewer->dirty = true;
+  }
+  if (!viewer->rt->observe) {
+    return;
+  }
+  viewer->discovery_failed =
+      !vt_cli_discovery(status, catalog, selections, count);
+  if (!count && catalog && status == VT_DISCOVERY_READY) {
+    viewer->discovery_count++;
+  }
+}
+
+static void on_rt_stream_record(void *opaque, const vt_stream_offer *offer,
+                                uint64_t sequence, uint64_t pts_ns,
+                                const uint8_t *data, size_t size) {
+  client *viewer = opaque;
+  if (viewer->discovery_failed || discovery_complete(viewer)) {
+    return;
+  }
+  viewer->discovery_failed = !vt_cli_record(viewer->rt->state.generation, offer,
+                                            sequence, pts_ns, data, size);
+  viewer->discovery_count++;
+}
+
+static bool on_rt_stream_video(void *opaque, const vt_stream_offer *offer,
+                               const vt_video *frame, uint64_t sequence) {
+  client *viewer = opaque;
+  if (viewer->discovery_failed || discovery_complete(viewer)) {
+    return true;
+  }
+  const vt_net_state *state = &viewer->rt->state;
+  if (!viewer->rt->observe) {
+    viewer->discovery_count++;
+    if (!viewer->texture &&
+        !create_texture(viewer, frame->width, frame->height)) {
+      return false;
+    }
+    return update_texture(viewer, frame);
+  }
+  if (viewer->sample_interval) {
+    if (frame->pts_ns < viewer->next_sample) {
+      return true;
+    }
+    if (!sample_frame(viewer, frame)) {
+      return false;
+    }
+  }
+  viewer->discovery_count++;
+  return vt_cli_frame(state->generation, offer, sequence, frame, state->app_id,
+                      viewer->sample_file);
 }
 
 static void on_rt_roster(void *opaque, const vt_net_roster *prev,
@@ -387,13 +518,7 @@ static bool on_rt_video_frame(void *opaque, const vt_video *frame,
     trace_presentation(viewer, timing);
     return observe_frame(viewer, frame, timing->sequence);
   }
-  viewer->new_frame = viewer->dirty = true;
-  if (!viewer->texture || frame->width != viewer->texture_w ||
-      frame->height != viewer->texture_h) {
-    return true;
-  }
-  return SDL_UpdateTexture(viewer->texture, NULL, frame->pixels,
-                           (int)frame->pitch_bytes);
+  return update_texture(viewer, frame);
 }
 
 static bool on_rt_audio_prepare(void *opaque) {
@@ -579,11 +704,7 @@ static void toggle_overlay(client *viewer) {
 
 static void disconnect_session(client *viewer) {
   vt_client_disconnect(viewer->rt);
-  if (viewer->texture) {
-    SDL_DestroyTexture(viewer->texture);
-    viewer->texture = NULL;
-    viewer->texture_w = viewer->texture_h = 0;
-  }
+  clear_texture(viewer);
   if (viewer->audio) {
     SDL_DestroyAudioStream(viewer->audio);
     viewer->audio = NULL;
@@ -738,6 +859,10 @@ static bool build_current_menu(const client *viewer,
 
 static bool handle_av_adjust(client *viewer, int delta) {
   vt_client_runtime *rt = viewer->rt;
+  if (viewer->discover && viewer->overlay_cursor <= 1) {
+    push_toast(viewer, VT_TOAST_INFO, "Watching a video-only stream");
+    return true;
+  }
   bool changed = false;
   switch (viewer->overlay_cursor) {
   case 0: /* volume */
@@ -770,9 +895,9 @@ static bool handle_av_adjust(client *viewer, int delta) {
     break;
   case 3: /* integer scaling */
     viewer->prefs.integer_scale = !viewer->prefs.integer_scale;
-    if (rt->state.manifest.width && vt_client_wants_app(rt)) {
-      apply_logical_presentation(viewer, (int)rt->state.manifest.width,
-                                 (int)rt->state.manifest.height);
+    if (viewer->texture && vt_client_wants_app(rt)) {
+      apply_logical_presentation(viewer, (int)viewer->texture_w,
+                                 (int)viewer->texture_h);
     }
     changed = true;
     break;
@@ -1302,10 +1427,9 @@ static bool begin_ui_layer(client *viewer) {
 static void end_ui_layer(client *viewer) {
   const vt_client_runtime *rt = viewer->rt;
   SDL_SetRenderScale(viewer->renderer, 1.0f, 1.0f);
-  if (!viewer->in_launch && vt_client_wants_app(rt) &&
-      rt->state.manifest.width && rt->state.manifest.height) {
-    apply_logical_presentation(viewer, (int)rt->state.manifest.width,
-                               (int)rt->state.manifest.height);
+  if (!viewer->in_launch && vt_client_wants_app(rt) && viewer->texture) {
+    apply_logical_presentation(viewer, (int)viewer->texture_w,
+                               (int)viewer->texture_h);
   }
 }
 
@@ -1387,6 +1511,21 @@ static bool paint_launch(client *viewer) {
   return true;
 }
 
+static const char *stream_status(vt_discovery_status status) {
+  switch (status) {
+  case VT_DISCOVERY_PENDING:
+    return "Waiting for catalog";
+  case VT_DISCOVERY_AMBIGUOUS:
+    return "Multiple feeds. Set stream=ID.";
+  case VT_DISCOVERY_UNAVAILABLE:
+    return "Requested video unavailable";
+  case VT_DISCOVERY_ERROR:
+    return "Stream discovery failed";
+  default:
+    return "Starting playback...";
+  }
+}
+
 static bool paint_connecting(client *viewer) {
   const vt_client_runtime *rt = viewer->rt;
   SDL_Renderer *r = viewer->renderer;
@@ -1396,7 +1535,8 @@ static bool paint_connecting(client *viewer) {
   SDL_FRect card = {52, 68, 280, 184};
   paint_box(r, card, 40, 46, 58, 235);
   SDL_SetRenderDrawColor(r, 236, 239, 244, 255);
-  SDL_RenderDebugText(r, 68, 84, "Joining session");
+  bool active = rt->have_state && vt_client_wants_app(rt);
+  SDL_RenderDebugText(r, 68, 84, active ? "Session active" : "Joining session");
   if (rt->remote_host[0]) {
     SDL_SetRenderDrawColor(r, 143, 188, 187, 255);
     SDL_RenderDebugTextFormat(r, 68, 100, "%s:%u", rt->remote_host,
@@ -1446,7 +1586,11 @@ static bool paint_connecting(client *viewer) {
   SDL_SetRenderDrawColor(r, 216, 222, 233, 255);
   SDL_RenderDebugText(r, 68, 174, seat_line);
   SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
-  SDL_RenderDebugText(r, 112, 212, "Starting playback...");
+  const char *message =
+      viewer->discover ? stream_status(viewer->selection_status)
+      : active && !rt->state.manifest.width ? "No main video"
+                                            : "Starting playback...";
+  SDL_RenderDebugText(r, 192 - 4 * (int)strlen(message), 212, message);
   SDL_SetRenderDrawColor(r, 160, 170, 185, 255);
   SDL_RenderDebugText(r, 112, 232, "Esc or ; for menu");
   end_ui_layer(viewer);
@@ -1649,19 +1793,45 @@ static bool paint_overlay(client *viewer) {
     SDL_RenderDebugText(r, 50, 56, "Connection statistics");
     int32_t rtt_ms = vt_client_get_rtt_ms(rt);
     SDL_SetRenderDrawColor(r, 216, 222, 233, 255);
-    SDL_RenderDebugTextFormat(r, 54, 84, "Codec         %s",
-                              vt_client_codec_label(rt));
-    SDL_RenderDebugTextFormat(r, 54, 102, "Frame rate    %.1f FPS",
-                              rt->perf.fps);
-    SDL_RenderDebugTextFormat(r, 54, 120, "Bitrate       %.2f Mbps",
-                              rt->perf.bitrate_mbps);
-    SDL_RenderDebugTextFormat(r, 54, 138, "Decode time   %.2f ms",
-                              rt->perf.decode_ms);
-    if (rt->have_latency) {
-      SDL_RenderDebugTextFormat(r, 54, 156, "Input->frame  %.1f ms",
-                                rt->latency_ms);
+    if (viewer->discover) {
+      const vt_stream_offer *offer = &viewer->selected;
+      if (offer->binding) {
+        SDL_RenderDebugTextFormat(r, 54, 84, "Source    %.23s", offer->stream);
+        SDL_RenderDebugTextFormat(r, 54, 102, "Track     %.23s", offer->name);
+        SDL_RenderDebugTextFormat(r, 54, 120, "Codec     %.23s", offer->codec);
+        SDL_RenderDebugTextFormat(r, 54, 138, "Video     %u x %u", offer->width,
+                                  offer->height);
+        SDL_RenderDebugTextFormat(r, 54, 156, "Binding   %" PRIu64,
+                                  offer->binding);
+      } else {
+        SDL_RenderDebugText(r, 54, 84, stream_status(viewer->selection_status));
+      }
+      SDL_RenderDebugTextFormat(r, 54, 192, "Frames        %" PRIu64,
+                                viewer->discovery_count);
     } else {
-      SDL_RenderDebugText(r, 54, 156, "Input->frame  -");
+      SDL_RenderDebugTextFormat(r, 54, 84, "Codec         %s",
+                                vt_client_codec_label(rt));
+      SDL_RenderDebugTextFormat(r, 54, 102, "Frame rate    %.1f FPS",
+                                rt->perf.fps);
+      SDL_RenderDebugTextFormat(r, 54, 120, "Bitrate       %.2f Mbps",
+                                rt->perf.bitrate_mbps);
+      SDL_RenderDebugTextFormat(r, 54, 138, "Decode time   %.2f ms",
+                                rt->perf.decode_ms);
+      if (rt->have_latency) {
+        SDL_RenderDebugTextFormat(r, 54, 156, "Input->frame  %.1f ms",
+                                  rt->latency_ms);
+      } else {
+        SDL_RenderDebugText(r, 54, 156, "Input->frame  -");
+      }
+      SDL_RenderDebugTextFormat(r, 54, 192,
+                                "Video rx/drop %" PRIu64 " / %" PRIu64,
+                                rt->video_received, rt->video_missing);
+      SDL_RenderDebugTextFormat(r, 54, 210, "Audio blocks  %" PRIu64 " (%s)",
+                                rt->blocks,
+                                vt_client_uses_opus(rt) ? "Opus" : "PCM");
+      SDL_RenderDebugTextFormat(r, 54, 228,
+                                "Freezes/gaps  %" PRIu32 " / %" PRIu64,
+                                rt->freeze_count, rt->audio_gaps);
     }
     if (rtt_ms >= 0) {
       SDL_RenderDebugTextFormat(r, 54, 174, "Path RTT      %" PRId32 " ms",
@@ -1669,15 +1839,6 @@ static bool paint_overlay(client *viewer) {
     } else {
       SDL_RenderDebugText(r, 54, 174, "Path RTT      -");
     }
-    SDL_RenderDebugTextFormat(r, 54, 192,
-                              "Video rx/drop %" PRIu64 " / %" PRIu64,
-                              rt->video_received, rt->video_missing);
-    SDL_RenderDebugTextFormat(r, 54, 210, "Audio blocks  %" PRIu64 " (%s)",
-                              rt->blocks,
-                              vt_client_uses_opus(rt) ? "Opus" : "PCM");
-    SDL_RenderDebugTextFormat(r, 54, 228,
-                              "Freezes/gaps  %" PRIu32 " / %" PRIu64,
-                              rt->freeze_count, rt->audio_gaps);
     vt_net_delivery_stats dstats = {0};
     vt_client_get_delivery_stats(rt, &dstats);
     const char *delivery = !rt->multicast                      ? "Unicast"
@@ -1715,7 +1876,12 @@ static bool paint_hud_and_toasts(client *viewer, uint64_t now_ns) {
     SDL_SetRenderDrawColor(r, 24, 28, 36, 185);
     SDL_RenderFillRect(r, &pill);
     SDL_SetRenderDrawColor(r, 163, 190, 140, 255);
-    if (rt->have_latency) {
+    if (viewer->discover) {
+      SDL_RenderDebugTextFormat(r, 14, 14, "%.10s %ux%u #%" PRIu64,
+                                viewer->selected.codec, viewer->selected.width,
+                                viewer->selected.height,
+                                viewer->discovery_count);
+    } else if (rt->have_latency) {
       SDL_RenderDebugTextFormat(r, 14, 14, "%s %.0fFPS %.2fM %.0fms d:%" PRIu64,
                                 vt_client_codec_label(rt), rt->perf.fps,
                                 rt->perf.bitrate_mbps, rt->latency_ms,
@@ -1804,7 +1970,9 @@ static bool present(client *viewer) {
   }
 
   if (viewer->new_frame) {
-    trace_presentation(viewer, &rt->presentation);
+    if (!viewer->discover) {
+      trace_presentation(viewer, &rt->presentation);
+    }
     viewer->new_frame = false;
     if (rt->follow && viewer->played_generation != rt->state.generation) {
       viewer->played_generation = rt->state.generation;
@@ -1813,20 +1981,25 @@ static bool present(client *viewer) {
       fflush(stdout);
     }
   }
-  char title[192];
+  char title[320];
   if (viewer->in_launch) {
     strcpy(title, "Vultitap");
   } else {
     const char *app = vt_client_wants_app(rt) ? rt->state.app_id
                       : rt->target_app[0]     ? rt->target_app
                                               : "Connecting";
-    char mode[80] = "Spectator";
+    char mode[128] = "Spectator";
     if (rt->reconnecting) {
       strcpy(mode, "Reconnecting");
     } else if (!rt->ready) {
       strcpy(mode, "Connecting");
     } else if (!vt_client_wants_app(rt)) {
       strcpy(mode, "Waiting for app (Esc or ;: menu)");
+    } else if (viewer->discover) {
+      snprintf(mode, sizeof(mode), "%s",
+               viewer->selected.binding
+                   ? viewer->selected.label
+                   : stream_status(viewer->selection_status));
     } else if (rt->seat) {
       snprintf(mode, sizeof(mode), "Player %u%s", rt->seat,
                rt->grant.lease                              ? ""
@@ -1934,7 +2107,17 @@ static bool run(client *viewer, uint64_t frame_limit) {
         return false;
       }
     }
-    if (frame_limit && rt->frames >= frame_limit &&
+    if (viewer->discovery_failed) {
+      return false;
+    }
+    if (discovery_complete(viewer)) {
+      if (!rt->observe) {
+        printf("Presented %" PRIu64 " video frames.\n",
+               viewer->discovery_count);
+      }
+      return true;
+    }
+    if (!viewer->discover && frame_limit && rt->frames >= frame_limit &&
         (rt->observe || rt->mute || rt->blocks)) {
       if (!rt->observe) {
         printf("Presented %" PRIu64 " frames and received %" PRIu64
@@ -1947,7 +2130,9 @@ static bool run(client *viewer, uint64_t frame_limit) {
     if ((!rt->ready && vt_ipc_now() >= viewer->connect_deadline) ||
         (frame_limit && vt_ipc_now() >= viewer->frame_deadline)) {
       const char *msg =
-          rt->reconnecting
+          viewer->discover && rt->ready
+              ? "Timed out waiting for requested streams or catalog snapshots."
+          : rt->reconnecting
               ? "Could not reconnect to host. Check your connection."
               : "Host unreachable. Check address, port, and firewall.";
       fprintf(stderr, "%s\n", msg);
@@ -2040,6 +2225,9 @@ int main(int argc, char **argv) {
   }
 
   uint64_t frame_limit = 0;
+  bool list_streams = false;
+  vt_stream_intent intents[VT_MAX_INTENTS];
+  size_t intent_count = 0;
   uint32_t seat = invite.seat_hint;
   bool mute = false, observe = false, follow = false, pixel_art = false;
   bool cli_mute = false, cli_pixel = false;
@@ -2070,6 +2258,18 @@ int main(int argc, char **argv) {
   for (int i = options; i < argc; i++) {
     if (!strcmp(argv[i], "--observe")) {
       observe = true;
+    } else if (!strcmp(argv[i], "--list-streams")) {
+      list_streams = true;
+    } else if (!strcmp(argv[i], "--intent") && i + 1 < argc) {
+      if (intent_count == VT_MAX_INTENTS) {
+        fprintf(stderr, "Specify at most %d stream intents.\n", VT_MAX_INTENTS);
+        goto usage;
+      }
+      if (!vt_cli_parse_intent(argv[++i], &intents[intent_count])) {
+        fprintf(stderr, "Invalid stream intent at argument %d.\n", i);
+        goto usage;
+      }
+      intent_count++;
     } else if (!strcmp(argv[i], "--follow")) {
       follow = true;
     } else if (!strcmp(argv[i], "--multicast")) {
@@ -2105,8 +2305,18 @@ int main(int argc, char **argv) {
       goto usage;
     }
   }
+  bool discover = list_streams || intent_count;
+  bool single_video = intent_count == 1 && !intents[0].all &&
+                      intents[0].type == QLINQ_CONTENT_VIDEO;
+  if (discover && (!observe || sample_file || sample_hz) && !single_video) {
+    fputs("The window and image sampler require one video intent with "
+          "select=one. Use --observe for other requests.\n",
+          stderr);
+    goto usage;
+  }
   if ((observe && (!invited || seat || pixel_art)) ||
       (!observe && (sample_file || sample_hz)) ||
+      (discover && (!invited || seat)) || (list_streams && intent_count) ||
       (launch_screen && (observe || seat || frame_limit))) {
     goto usage;
   }
@@ -2165,11 +2375,17 @@ int main(int argc, char **argv) {
   if (!cli_mute && !frame_limit) {
     mute = viewer->prefs.mute;
   }
+  if (discover) {
+    mute = true;
+  }
   if (!cli_pixel && !frame_limit && SDL_VERSION_ATLEAST(3, 4, 0) &&
       SDL_GetVersion() >= SDL_VERSIONNUM(3, 4, 0)) {
     pixel_art = viewer->prefs.pixel_art;
   }
   vt_client_config rt_cfg = {
+      .discover = discover,
+      .intent_count = intent_count,
+      .intents = intent_count ? intents : NULL,
       .observe = observe,
       .follow = follow,
       .mute = mute,
@@ -2183,6 +2399,10 @@ int main(int argc, char **argv) {
               .on_disconnected = on_rt_disconnected,
               .on_playback_refresh = on_rt_playback_refresh,
               .on_state = on_rt_state,
+              .on_discovery = discover ? on_rt_discovery : NULL,
+              .on_stream_record =
+                  discover && observe ? on_rt_stream_record : NULL,
+              .on_stream_video = discover ? on_rt_stream_video : NULL,
               .on_roster = on_rt_roster,
               .on_toast = on_rt_toast,
               .on_seat_claimed = on_rt_seat_claimed,
@@ -2209,6 +2429,8 @@ int main(int argc, char **argv) {
     snprintf(rt_cfg.multicast_interface, sizeof(rt_cfg.multicast_interface),
              "%s", bind_address);
   }
+  viewer->discover = discover;
+  viewer->discovery_limit = discover ? frame_limit : 0;
   viewer->rt = vt_client_create(&rt_cfg);
   viewer->pixel_art = pixel_art;
   viewer->cli_mute_override = cli_mute;
@@ -2218,7 +2440,10 @@ int main(int argc, char **argv) {
   viewer->rebind_slot = -1;
   viewer->dirty = true;
   viewer->sample_file = sample_file;
-  viewer->sample_interval = UINT64_C(1000000000) / (sample_hz ? sample_hz : 2);
+  if (!discover || sample_file || sample_hz) {
+    viewer->sample_interval =
+        UINT64_C(1000000000) / (sample_hz ? sample_hz : 2);
+  }
   setvbuf(stdout, NULL, _IOLBF, 0);
   struct sigaction action = {.sa_handler = stop_client};
   bool ok = viewer->rt != NULL && sigemptyset(&action.sa_mask) == 0 &&
@@ -2302,8 +2527,18 @@ usage:
           "usage: %s [VT1-... | <file.vti> | --invite-file <path>] [--name "
           "<nick>] [--seat 1..4] [--mute] [--follow] [--multicast] "
           "[--multicast-interface <ip>] [--pixel-art] [--frames N]\n"
+          "watch a single video with --intent "
+          "type=video,purpose=camera,facing=aft\n"
           "observer: use a watch invite with --observe [--multicast] "
           "[--multicast-interface <ip>] [--sample-hz N] [--sample-file PATH]\n"
+          "  --list-streams watches catalog snapshots. Add --frames 1 to list "
+          "once.\n"
+          "  --intent type=video|audio|data[,select=one|all][,stream=ID]"
+          "[,purpose=P][,facing=F][,aggregation=A][,schema=S][,prefer=C1|C2]\n"
+          "  Repeat --intent for several views. Quote codec lists. "
+          "--frames N counts records across views.\n"
+          "  Try --intent type=video,purpose=display or "
+          "--intent type=data,purpose=telemetry,aggregation=combined\n"
           "legacy: set VULTITAP_SESSION_SECRET and run %s <IPv4 host> <port> "
           "<cert> <key> <trust> [--name <nick>] [--seat 1..4] [--mute] "
           "[--multicast] [--multicast-interface <ip>] [--pixel-art] "

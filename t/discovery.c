@@ -1,0 +1,322 @@
+#include "fabric/discovery.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(condition)                                                       \
+  do {                                                                         \
+    if (!(condition)) {                                                        \
+      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);          \
+      exit(EXIT_FAILURE);                                                      \
+    }                                                                          \
+  } while (0)
+
+static const vt_stream_catalog rover = {
+    .generation = 42,
+    .revision = 8,
+    .count = 4,
+    .tracks =
+        {
+            {.name = "cam/1/avc",
+             .type = QLINQ_CONTENT_VIDEO,
+             .delivery = QLINQ_DELIVERY_FIXEDRATE,
+             .stream = "camera/front",
+             .binding = 6,
+             .label = "Forward camera",
+             .purpose = "camera",
+             .facing = "front",
+             .schema = "video-v1",
+             .codec = "h264",
+             .width = 640,
+             .height = 360},
+            {.name = "cam/2/avc",
+             .type = QLINQ_CONTENT_VIDEO,
+             .delivery = QLINQ_DELIVERY_FIXEDRATE,
+             .stream = "camera/aft",
+             .binding = 7,
+             .label = "Aft camera",
+             .purpose = "camera",
+             .facing = "aft",
+             .schema = "video-v1",
+             .codec = "h264",
+             .width = 640,
+             .height = 360},
+            {.name = "cam/2/raw",
+             .type = QLINQ_CONTENT_VIDEO,
+             .delivery = QLINQ_DELIVERY_FIXEDRATE,
+             .stream = "camera/aft",
+             .binding = 8,
+             .label = "Aft camera",
+             .purpose = "camera",
+             .facing = "aft",
+             .schema = "video-v1",
+             .codec = "rgb565",
+             .width = 640,
+             .height = 360},
+            {.name = "sensors/summary",
+             .type = QLINQ_CONTENT_DATA,
+             .delivery = QLINQ_DELIVERY_DATAGRAM,
+             .stream = "telemetry/samples",
+             .binding = 9,
+             .label = "Aggregated telemetry",
+             .purpose = "telemetry",
+             .aggregation = "combined",
+             .schema = "samples-v1"},
+        },
+};
+
+static void test_selection(void) {
+  vt_stream_intent rear = {.type = QLINQ_CONTENT_VIDEO,
+                           .purpose = "camera",
+                           .facing = "aft",
+                           .schema = "video-v1",
+                           .codecs = {"h264", "rgb565"}};
+  vt_stream_intent grid = {.all = true,
+                           .type = QLINQ_CONTENT_VIDEO,
+                           .purpose = "camera",
+                           .schema = "video-v1"};
+  vt_stream_intent logger = {.all = true,
+                             .type = QLINQ_CONTENT_DATA,
+                             .purpose = "telemetry",
+                             .aggregation = "combined",
+                             .schema = "samples-v1"};
+  uint8_t bytes[VT_CATALOG_BYTES];
+  size_t n = vt_catalog_encode(&rover, bytes, sizeof(bytes));
+  CHECK(n > 0);
+  vt_stream_catalog c;
+  CHECK(vt_catalog_decode(bytes, n, &c));
+  CHECK(c.generation == 42 && c.revision == 8 && c.count == 4);
+  CHECK(c.tracks[1].binding == 7 && c.tracks[1].width == 640 &&
+        c.tracks[1].height == 360 && !strcmp(c.tracks[1].label, "Aft camera"));
+  vt_stream_selection s = vt_resolve_intent(&c, &logger, NULL, NULL);
+  CHECK(s.status == VT_DISCOVERY_READY && s.count == 1 && s.tracks[0] == 3);
+  CHECK(c.tracks[3].delivery == QLINQ_DELIVERY_DATAGRAM);
+  c.tracks[3].aggregation[0] = 0;
+  CHECK(vt_resolve_intent(&c, &logger, NULL, NULL).status ==
+        VT_DISCOVERY_UNAVAILABLE);
+
+  /* keep existing binding on ties, but prefer higher-ranked codec */
+  bool current[] = {false, false, true, false};
+  s = vt_resolve_intent(&c, &grid, NULL, current);
+  CHECK(s.status == VT_DISCOVERY_READY && s.count == 2 && s.tracks[0] == 2 &&
+        s.tracks[1] == 0);
+  s = vt_resolve_intent(&c, &rear, NULL, current);
+  CHECK(s.status == VT_DISCOVERY_READY && s.count == 1 && s.tracks[0] == 1);
+  bool eligible[] = {true, false, true, true};
+  s = vt_resolve_intent(&c, &rear, eligible, NULL);
+  CHECK(s.status == VT_DISCOVERY_READY && s.count == 1 && s.tracks[0] == 2);
+  rear.codecs[1][0] = 0;
+  /* preferences rank compatible encodings without hiding other fallbacks */
+  s = vt_resolve_intent(&c, &rear, eligible, NULL);
+  CHECK(s.status == VT_DISCOVERY_READY && s.count == 1 && s.tracks[0] == 2);
+
+  grid.all = false;
+  s = vt_resolve_intent(&c, &grid, NULL, NULL);
+  CHECK(s.status == VT_DISCOVERY_AMBIGUOUS && !s.count);
+  strcpy(grid.stream, "camera/aft");
+  c.tracks[2] = rover.tracks[1];
+  c.tracks[1] = rover.tracks[2];
+  s = vt_resolve_intent(&c, &grid, NULL, NULL);
+  CHECK(s.status == VT_DISCOVERY_READY && s.count == 1 && s.tracks[0] == 2);
+  c.count = 1;
+  CHECK(vt_resolve_intent(&c, &rear, NULL, NULL).status ==
+        VT_DISCOVERY_UNAVAILABLE);
+  c.tracks[1] = rover.tracks[1];
+  c.count = 2;
+  strcpy(c.tracks[1].name, "new/rear");
+  c.tracks[1].binding = 10;
+  s = vt_resolve_intent(&c, &rear, NULL, NULL);
+  CHECK(s.status == VT_DISCOVERY_READY && s.count == 1 && s.tracks[0] == 1);
+  strcpy(c.tracks[1].schema, "video-v2");
+  CHECK(vt_resolve_intent(&c, &rear, NULL, NULL).status ==
+        VT_DISCOVERY_UNAVAILABLE);
+  strcpy(c.tracks[1].schema, "video-v1");
+  c.tracks[1].facing[0] = 0;
+  CHECK(vt_resolve_intent(&c, &rear, NULL, NULL).status ==
+        VT_DISCOVERY_UNAVAILABLE);
+}
+
+static void put16_be(uint8_t *p, uint16_t v) {
+  p[0] = (uint8_t)(v >> 8);
+  p[1] = (uint8_t)v;
+}
+
+static size_t append_tlv(uint8_t *buf, size_t len, uint8_t tag, const void *val,
+                         uint16_t vlen) {
+  buf[len] = tag;
+  put16_be(buf + len + 1, vlen);
+  if (vlen) {
+    memcpy(buf + len + 3, val, vlen);
+  }
+  return len + 3 + vlen;
+}
+
+static void test_tlv(void) {
+  vt_stream_catalog single = {
+      .generation = 3,
+      .revision = 1,
+      .count = 1,
+      .tracks = {{.name = "s",
+                  .stream = "app",
+                  .label = "A\"B",
+                  .purpose = "stats",
+                  .schema = "x",
+                  .type = QLINQ_CONTENT_DATA,
+                  .delivery = QLINQ_DELIVERY_RELIABLE,
+                  .binding = 1}},
+  };
+  uint8_t base[VT_CATALOG_BYTES + 16];
+  size_t base_len = vt_catalog_encode(&single, base, VT_CATALOG_BYTES);
+  CHECK(base_len > 28);
+
+  /* invalid decode leaves output untouched */
+  vt_stream_catalog c = rover;
+  uint8_t bad[VT_CATALOG_BYTES + 16];
+
+  /* truncated header and truncated body */
+  CHECK(!vt_catalog_decode(base, 0, &c));
+  CHECK(!vt_catalog_decode(base, 27, &c));
+  CHECK(!vt_catalog_decode(base, base_len - 1, &c));
+  CHECK(c.generation == 42 && c.revision == 8 && c.count == 4);
+
+  /* trailing byte after valid catalog */
+  memcpy(bad, base, base_len);
+  bad[base_len] = 0;
+  CHECK(!vt_catalog_decode(bad, base_len + 1, &c));
+
+  /* bad magic, version, flags, reserved, zero revision, too many tracks */
+  memcpy(bad, base, base_len);
+  bad[0] = 'X';
+  CHECK(!vt_catalog_decode(bad, base_len, &c));
+  memcpy(bad, base, base_len);
+  put16_be(bad + 4, 2);
+  CHECK(!vt_catalog_decode(bad, base_len, &c));
+  memcpy(bad, base, base_len);
+  put16_be(bad + 6, 1);
+  CHECK(!vt_catalog_decode(bad, base_len, &c));
+  memcpy(bad, base, base_len);
+  put16_be(bad + 26, 1);
+  CHECK(!vt_catalog_decode(bad, base_len, &c));
+  memcpy(bad, base, base_len);
+  memset(bad + 16, 0, 8);
+  CHECK(!vt_catalog_decode(bad, base_len, &c));
+  memcpy(bad, base, base_len);
+  put16_be(bad + 24, VT_CATALOG_TRACKS + 1);
+  CHECK(!vt_catalog_decode(bad, base_len, &c));
+
+  /* duplicate tag inside a track (second TAG_NAME = 1) */
+  memcpy(bad, base, base_len);
+  uint16_t orig_tlen = (uint16_t)((uint16_t)bad[28] << 8 | bad[29]);
+  size_t dup_len = append_tlv(bad, base_len, 1, "t", 1);
+  put16_be(bad + 28, (uint16_t)(orig_tlen + 4));
+  CHECK(!vt_catalog_decode(bad, dup_len, &c));
+
+  /* tag 0 inside a track */
+  memcpy(bad, base, base_len);
+  size_t zero_len = append_tlv(bad, base_len, 0, "x", 1);
+  put16_be(bad + 28, (uint16_t)(orig_tlen + 4));
+  CHECK(!vt_catalog_decode(bad, zero_len, &c));
+
+  /* width TLV on a non-video track */
+  memcpy(bad, base, base_len);
+  uint8_t zero4[4] = {0};
+  size_t dim_len = append_tlv(bad, base_len, 12, zero4, 4);
+  put16_be(bad + 28, (uint16_t)(orig_tlen + 7));
+  CHECK(!vt_catalog_decode(bad, dim_len, &c));
+
+  /* embedded NUL and invalid UTF-8 in optional facing TLV (tag 9) */
+  memcpy(bad, base, base_len);
+  const uint8_t nul_val[3] = {'a', 0, 'b'};
+  size_t nul_len = append_tlv(bad, base_len, 9, nul_val, 3);
+  put16_be(bad + 28, (uint16_t)(orig_tlen + 6));
+  CHECK(!vt_catalog_decode(bad, nul_len, &c));
+
+  memcpy(bad, base, base_len);
+  const uint8_t utf_val[2] = {'a', 0xff};
+  size_t utf_len = append_tlv(bad, base_len, 9, utf_val, 2);
+  put16_be(bad + 28, (uint16_t)(orig_tlen + 5));
+  CHECK(!vt_catalog_decode(bad, utf_len, &c));
+
+  /* unknown optional TLV tag is skipped for forward compatibility */
+  memcpy(bad, base, base_len);
+  size_t ext_len = append_tlv(bad, base_len, 99, "extra", 5);
+  put16_be(bad + 28, (uint16_t)(orig_tlen + 8));
+  CHECK(vt_catalog_decode(bad, ext_len, &c));
+  CHECK(c.count == 1 && !strcmp(c.tracks[0].label, "A\"B"));
+
+  /* exact capacity encode succeeds, capacity - 1 fails */
+  uint8_t bytes[VT_CATALOG_BYTES + 1];
+  size_t n = vt_catalog_encode(&c, bytes, sizeof(bytes));
+  CHECK(n && vt_catalog_encode(&c, bytes, n) == n);
+  CHECK(!vt_catalog_encode(&c, bytes, n - 1));
+  CHECK(!vt_catalog_decode(bytes, VT_CATALOG_BYTES + 1, &c));
+
+  /* empty catalog with generation 0 and revision 1 */
+  c = (vt_stream_catalog){.revision = 1};
+  n = vt_catalog_encode(&c, bytes, sizeof(bytes));
+  CHECK(n && vt_catalog_decode(bytes, n, &c) && !c.count && !c.generation);
+
+  /* reserved names and duplicate track/binding rejected */
+  c = single;
+  strcpy(c.tracks[0].name, "session/state");
+  CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
+  strcpy(c.tracks[0].name, "vultitap/catalog");
+  CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
+  c = single;
+  c.count = 2;
+  c.tracks[1] = c.tracks[0];
+  c.tracks[1].binding = 2;
+  CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
+  strcpy(c.tracks[1].name, "t");
+  c.tracks[1].binding = 1;
+  CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
+}
+
+static void test_native_bounds(void) {
+  vt_stream_catalog c = rover;
+  uint8_t bytes[VT_CATALOG_BYTES];
+  strcpy(c.tracks[2].facing, "front");
+  CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
+  c = rover;
+  c.tracks[1].height = 0;
+  CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
+  c = rover;
+  memset(c.tracks[1].name, 'a', sizeof(c.tracks[1].name));
+  CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
+  c.tracks[1].name[63] = 0;
+  CHECK(vt_catalog_encode(&c, bytes, sizeof(bytes)) > 0);
+  c.count = VT_CATALOG_TRACKS;
+  for (size_t i = 0; i < c.count; ++i) {
+    c.tracks[i] = (vt_stream_offer){.type = QLINQ_CONTENT_AUDIO,
+                                    .delivery = QLINQ_DELIVERY_RELIABLE,
+                                    .purpose = "sound",
+                                    .label = "Sound",
+                                    .binding = i + 1,
+                                    .codec = "pcm16",
+                                    .schema = "audio-v1"};
+    snprintf(c.tracks[i].name, sizeof(c.tracks[i].name), "t%zu", i);
+    snprintf(c.tracks[i].stream, sizeof(c.tracks[i].stream), "audio/%02zu", i);
+  }
+  size_t n = vt_catalog_encode(&c, bytes, sizeof(bytes));
+  CHECK(n && vt_catalog_decode(bytes, n, &c));
+  vt_stream_intent all = {.type = QLINQ_CONTENT_AUDIO, .all = true};
+  CHECK(vt_resolve_intent(&c, &all, NULL, NULL).count == VT_CATALOG_TRACKS);
+  /* fill strings past VT_CATALOG_BYTES to verify overflow rejection */
+  for (size_t i = 0; i < c.count; ++i) {
+    memset(c.tracks[i].label, 'X', sizeof(c.tracks[i].label) - 1);
+    memset(c.tracks[i].purpose, 'P', sizeof(c.tracks[i].purpose) - 1);
+    memset(c.tracks[i].schema, 'S', sizeof(c.tracks[i].schema) - 1);
+  }
+  CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
+  c.count++;
+  CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
+}
+
+int main(void) {
+  test_selection();
+  test_tlv();
+  test_native_bounds();
+  puts("Stream discovery and intent selection passed");
+  return 0;
+}

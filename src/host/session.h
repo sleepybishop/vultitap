@@ -31,6 +31,7 @@ typedef struct {
   uint64_t leases[VT_MAX_ENDPOINTS]; /* zero for endpoints on a free seat */
   const char *app_id;
   const vt_manifest *manifest;
+  struct vt_stream_source *streams;
 } vt_session_view;
 
 typedef struct {

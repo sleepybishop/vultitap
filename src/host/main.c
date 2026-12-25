@@ -3,6 +3,7 @@
 #include "host/session.h"
 
 #ifdef VT_WITH_QLINQ
+#include "apps/rover.h"
 #include "fabric/invite.h"
 #include "fabric/qlinq_session.h"
 #include "host/tui.h"
@@ -69,6 +70,8 @@ typedef struct {
 #ifdef VT_WITH_QLINQ
   qlinq_context_t *context;
   vt_net_host *network;
+  vt_rover_config rover;
+  vt_stream_source *rover_streams;
   vt_invites invites;
   vt_host_tui *tui;
   vt_wake app_wake;
@@ -285,6 +288,13 @@ static bool run_command(runtime *host, char *line) {
              !strtok(NULL, space)) {
     select_app(session, argument);
 #ifdef VT_WITH_QLINQ
+  } else if (host->network && strcmp(command, "rover") == 0) {
+    if (!argument || strtok(NULL, space) ||
+        !vt_rover_set_mode(&host->rover, argument)) {
+      fputs("usage: rover both|raw|front|renamed|empty\n", stderr);
+    } else {
+      printf("rover mode %s\n", argument);
+    }
   } else if (host->network && strcmp(command, "stats") == 0 && !argument) {
     vt_net_host_info info;
     vt_net_host_get_info(host->network, &info);
@@ -422,7 +432,7 @@ static bool run_command(runtime *host, char *line) {
 #ifdef VT_WITH_QLINQ
     if (host->invites.profile.port) {
       fputs("commands: list, select <id>, save-state <path>, load-state "
-            "<path>, video-fps <0-120>, stats, participants, "
+            "<path>, video-fps <0-120>, rover <mode>, stats, participants, "
             "release-seat <seat>, nickname <id> <name>, invites, invite "
             "watch|player <app-or-> <file> [seat], "
             "revoke-invite <file>, revoke-invite-id <id>, members, "
@@ -432,7 +442,7 @@ static bool run_command(runtime *host, char *line) {
     }
     if (host->network) {
       fputs("commands: list, select <id>, save-state <path>, load-state "
-            "<path>, video-fps <0-120>, stats, participants, "
+            "<path>, video-fps <0-120>, rover <mode>, stats, participants, "
             "release-seat <seat>, nickname <id> <name>, stop\n",
             stderr);
       return true;
@@ -539,7 +549,9 @@ static int run(runtime *host) {
                  "QLINQ publish failed");
         return EXIT_FAILURE;
       }
-      int timeout = poll_timeout(monotonic_ns(), wake_ns);
+      uint64_t retry = vt_net_host_retry_at(host->network);
+      int timeout =
+          poll_timeout(monotonic_ns(), retry < wake_ns ? retry : wake_ns);
       if (vt_session_audio_pending(session)) {
         timeout = 0;
       } else if (vt_net_host_video_pending(host->network) &&
@@ -830,15 +842,18 @@ int main(int argc, char *argv[]) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   const vt_catalog_entry *entries = vt_builtin_catalog;
   size_t count = vt_builtin_catalog_count;
+#ifdef VT_WITH_QLINQ
+  vt_catalog_entry catalog[16];
+  if (count >= sizeof(catalog) / sizeof(*catalog))
+    return EXIT_FAILURE;
+  memcpy(catalog, entries, count * sizeof(*entries));
+  entries = catalog;
 #ifdef VT_WITH_SNES
   extern const vt_app_ops_v1 vt_snes_ops;
-  vt_catalog_entry catalog[16];
   const char *ids[] = {"snes", "snes-2", "snes-3"};
   if (count + sizeof(ids) / sizeof(*ids) > sizeof(catalog) / sizeof(*catalog)) {
     return EXIT_FAILURE;
   }
-  memcpy(catalog, entries, count * sizeof(*entries));
-  entries = catalog;
   const char *core = getenv("VULTITAP_SNES_CORE");
   const char *roms[] = {
       getenv("VULTITAP_SNES_ROM"),
@@ -880,8 +895,24 @@ int main(int argc, char *argv[]) {
     }
   }
 #endif
+  if (config.port) {
+    atomic_init(&host.rover.mode, 0);
+    host.rover_streams = vt_stream_source_create();
+    if (!host.rover_streams || count >= sizeof(catalog) / sizeof(*catalog)) {
+      vt_stream_source_destroy(host.rover_streams);
+      return EXIT_FAILURE;
+    }
+    catalog[count++] = (vt_catalog_entry){
+        .id = "rover",
+        .ops = &vt_rover_ops,
+        .config = {.streams = host.rover_streams, .options = &host.rover}};
+  }
+#endif
   vt_session *session = vt_session_create(entries, count);
   if (!session) {
+#ifdef VT_WITH_QLINQ
+    vt_stream_source_destroy(host.rover_streams);
+#endif
     fputs("could not allocate session\n", stderr);
     return EXIT_FAILURE;
   }
@@ -959,6 +990,7 @@ done:
 #endif
   vt_session_destroy(session);
 #ifdef VT_WITH_QLINQ
+  vt_stream_source_destroy(host.rover_streams);
   vt_wake_close(&host.app_wake);
 #endif
   return status;

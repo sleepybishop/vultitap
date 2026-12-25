@@ -24,6 +24,9 @@
 typedef struct {
   qlinq_endpoint_t *endpoint;
   qlinq_stream_t *request, *pad, *events;
+  qlinq_stream_t *catalog;
+  unsigned announcements, states, catalogs;
+  uint64_t catalog_generation;
   uint64_t id, next_request, send_sequence;
   uint32_t ready_peer;
   vt_net_state state;
@@ -42,8 +45,8 @@ typedef struct {
   qlinq_context_t *context;
   vt_session *session;
   vt_net_host *host;
-  client clients[2];
-  unsigned media_joins;
+  client clients[3];
+  unsigned media_joins, catalog_joins, catalog_leaves;
   unsigned host_disconnects;
   bool expect_disconnect;
   uint64_t next_tick;
@@ -60,10 +63,42 @@ static bool receive(client *viewer, qlinq_event_t *event) {
     CHECK(info.ready && info.authenticated);
     viewer->ready_peer = event->peer_id;
   } else if (event->type == QLINQ_EVENT_RECORD) {
-    if (event->content_type == QLINQ_CONTENT_DATA) {
+    if (viewer->catalog && event->stream == viewer->catalog) {
+      vt_stream_catalog c;
+      CHECK(vt_catalog_decode(event->record.data, event->record.size, &c));
+      CHECK(c.generation == event->record.group_id && c.revision == 1);
+      if (!c.generation) {
+        CHECK(!c.count);
+      } else {
+        /* Both the native and UDS patterns have the same v1 outputs. */
+        bool raw = false, compact = false, pcm = false;
+        for (size_t i = 0; i < c.count; i++) {
+          const vt_stream_offer *o = &c.tracks[i];
+          if (o->type == QLINQ_CONTENT_VIDEO) {
+            CHECK(!strcmp(o->stream, "video/main") &&
+                  !strcmp(o->purpose, "display") && o->width == 256 &&
+                  o->height == 224);
+            raw |= !strcmp(o->codec, "rgb565");
+            compact |= !strcmp(o->codec, "zstd");
+          } else {
+            CHECK(o->type == QLINQ_CONTENT_AUDIO &&
+                  !strcmp(o->stream, "audio/main") &&
+                  !strcmp(o->purpose, "sound"));
+            pcm |= !strcmp(o->codec, "pcm16");
+          }
+        }
+        CHECK(raw && compact && pcm);
+      }
+      viewer->catalog_generation = c.generation;
+      viewer->catalogs++;
+    } else if (event->content_type == QLINQ_CONTENT_DATA) {
       vt_net_state state;
       vt_net_decision decision;
       vt_net_welcome welcome;
+      if (vt_net_advertises_catalog(&event->record)) {
+        viewer->announcements++;
+        return false;
+      }
       if (vt_net_advertises_compact_video(&event->record) ||
           vt_net_advertises_protected_audio(&event->record)) {
         return false;
@@ -75,6 +110,7 @@ static bool receive(client *viewer, qlinq_event_t *event) {
           viewer->saw_video = viewer->saw_audio = false;
         }
         viewer->state = state;
+        viewer->states++;
       } else if (vt_net_decode_roster(&event->record, &viewer->roster)) {
         return false;
       } else if (vt_net_decode_welcome(&event->record, &welcome)) {
@@ -151,6 +187,9 @@ static uint16_t open_relay(loopback *test, uint16_t host_port) {
 }
 
 static void forward_player(loopback *test) {
+  if (test->relay_in < 0) {
+    return;
+  }
   uint8_t data[2048];
   for (;;) {
     socklen_t size = sizeof(test->relay_client);
@@ -189,18 +228,28 @@ static void pump(loopback *test) {
     CHECK(test->expect_disconnect ||
           event.type != QLINQ_EVENT_PEER_DISCONNECTED);
     bool retained = false;
-    if (test->clients[0].endpoint &&
-        event.endpoint == test->clients[0].endpoint) {
-      retained = receive(&test->clients[0], &event);
-    } else if (test->clients[1].endpoint &&
-               event.endpoint == test->clients[1].endpoint) {
-      retained = receive(&test->clients[1], &event);
+    client *viewer = NULL;
+    for (size_t i = 0; i < sizeof(test->clients) / sizeof(test->clients[0]);
+         i++) {
+      if (event.endpoint && event.endpoint == test->clients[i].endpoint) {
+        viewer = &test->clients[i];
+        break;
+      }
+    }
+    if (viewer) {
+      retained = receive(viewer, &event);
     } else {
       vt_net_host_event(test->host, &event);
       if (event.type == QLINQ_EVENT_SUBSCRIBER_JOINED &&
           (event.content_type == QLINQ_CONTENT_VIDEO ||
            event.content_type == QLINQ_CONTENT_AUDIO)) {
         test->media_joins++;
+      } else if (event.type == QLINQ_EVENT_SUBSCRIBER_JOINED &&
+                 !strcmp(event.stream_name, vt_net_catalog_stream.name)) {
+        test->catalog_joins++;
+      } else if (event.type == QLINQ_EVENT_SUBSCRIBER_LEFT &&
+                 !strcmp(event.stream_name, vt_net_catalog_stream.name)) {
+        test->catalog_leaves++;
       } else if (event.type == QLINQ_EVENT_PEER_DISCONNECTED) {
         test->host_disconnects++;
       }
@@ -524,6 +573,103 @@ static void open_client(loopback *test, client *viewer, uint64_t id,
         qlinq_subscribe(viewer->endpoint, &vt_net_audio_stream));
 }
 
+static void wait_snapshots(loopback *test, client *viewer, uint64_t generation,
+                           unsigned states, unsigned catalogs) {
+  uint64_t deadline = vt_ipc_now() + UINT64_C(3000000000);
+  while (viewer->states < states || viewer->catalogs < catalogs ||
+         vt_net_host_retry_at(test->host) != UINT64_MAX) {
+    CHECK(vt_ipc_now() < deadline);
+    pump(test);
+  }
+  CHECK(viewer->announcements == 1 && viewer->states == states &&
+        viewer->catalogs == catalogs && viewer->state.generation == generation);
+  CHECK(!viewer->catalog || !catalogs ||
+        viewer->catalog_generation == generation);
+}
+
+static void check_discovery(qlinq_endpoint_config_t config) {
+  loopback test = {
+      .context = qlinq_context_create(NULL),
+      .session =
+          vt_session_create(vt_builtin_catalog, vt_builtin_catalog_count),
+      .relay_in = -1,
+  };
+  CHECK(test.context && test.session);
+  /* Force the second record per stream to block until QLINQ is serviced. */
+  config.limits.max_stream_unsent_bytes = 1;
+  test.host = vt_net_host_open(test.context, &config, test.session);
+  CHECK(test.host);
+  config.remote_addresses[0] = "127.0.0.1";
+  config.remote_address_count = 1;
+  client *first = &test.clients[0], *late = &test.clients[1];
+  client *small = &test.clients[2];
+  uint64_t deadline = vt_ipc_now() + UINT64_C(3000000000);
+  for (size_t i = 0; i < 3; i++) {
+    client *v = &test.clients[i];
+    /* Even an empty catalog must be withheld if a future full-size
+     * replacement could exceed the peer's negotiated limit. */
+    if (v == small) {
+      config.limits.max_reliable_record_bytes = 116;
+    }
+    v->endpoint = qlinq_connect(test.context, &config);
+    CHECK(v->endpoint && qlinq_subscribe(v->endpoint, &vt_net_state_stream));
+    wait_snapshots(&test, v, 0, 1, 0);
+    v->catalog = qlinq_subscribe(v->endpoint, &vt_net_catalog_stream);
+    CHECK(v->catalog);
+    while (test.catalog_joins < i + 1) {
+      CHECK(vt_ipc_now() < deadline);
+      pump(&test);
+    }
+    wait_snapshots(&test, v, 0, 1, v == small ? 0 : 1);
+  }
+  /* The small peer can receive state even when the roster grows past 116. */
+  vt_net_host_info info;
+  vt_net_host_get_info(test.host, &info);
+  CHECK(info.roster.count == 3);
+  for (size_t i = 0; i < info.roster.count; i++) {
+    CHECK(vt_net_host_set_nickname(test.host, info.roster.entries[i].member_id,
+                                   "1234567890123456789012345678901"));
+  }
+  CHECK(vt_net_host_publish(test.host) == 0);
+  wait_snapshots(&test, small, 0, 1, 0);
+  CHECK(vt_session_select(test.session, "dual-pad") == VT_SELECT_OK);
+  wait_snapshots(&test, first, 1, 2, 2);
+  wait_snapshots(&test, late, 1, 2, 2);
+  wait_snapshots(&test, small, 1, 2, 0);
+
+  qlinq_stream_close(late->catalog);
+  late->catalog = NULL;
+  deadline = vt_ipc_now() + UINT64_C(3000000000);
+  while (!test.catalog_leaves) {
+    CHECK(vt_ipc_now() < deadline);
+    pump(&test);
+  }
+  CHECK(vt_session_select(test.session, "pattern-uds") == VT_SELECT_OK);
+  wait_snapshots(&test, first, 2, 3, 3);
+  wait_snapshots(&test, late, 2, 3, 2);
+  wait_snapshots(&test, small, 2, 3, 0);
+  late->catalog = qlinq_subscribe(late->endpoint, &vt_net_catalog_stream);
+  CHECK(late->catalog);
+  wait_snapshots(&test, late, 2, 3, 3);
+
+  /* Queue generation 3, force backpressure on 4 and supersede it with 5.
+   * All peers must catch up without any further control or media change. */
+  for (unsigned generation = 3; generation <= 5; generation++) {
+    CHECK(vt_session_select(test.session, "dual-pad") == VT_SELECT_OK);
+    CHECK(vt_net_host_publish(test.host) == 0);
+    CHECK((vt_net_host_retry_at(test.host) != UINT64_MAX) == (generation > 3));
+  }
+  wait_snapshots(&test, first, 5, 5, 5);
+  wait_snapshots(&test, late, 5, 5, 5);
+  wait_snapshots(&test, small, 5, 5, 0);
+  CHECK(!test.media_joins);
+  vt_net_host_close(test.host);
+  qlinq_context_destroy(test.context);
+  vt_session_destroy(test.session);
+  puts(
+      "Catalog-only viewers synchronized on late join, resubscribe and retry.");
+}
+
 int main(int argc, char **argv) {
   CHECK(argc == 4);
   static const char secret[] = "vultitap-loopback-test";
@@ -539,6 +685,7 @@ int main(int argc, char **argv) {
                    .shared_secret = secret,
                    .shared_secret_size = sizeof(secret) - 1},
   };
+  check_discovery(config);
   vt_catalog_entry catalog[] = {
       vt_builtin_catalog[0],
       {"pattern-uds",

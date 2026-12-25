@@ -1,7 +1,9 @@
 #ifndef VULTITAP_QLINQ_SESSION_H
 #define VULTITAP_QLINQ_SESSION_H
 
+#include "fabric/discovery.h"
 #include "fabric/invite.h"
+#include "fabric/outputs.h"
 #include "host/session.h"
 #include "media/codecs.h"
 #include "qlinq.h"
@@ -159,6 +161,7 @@ typedef struct {
 typedef struct vt_net_host vt_net_host;
 
 extern const qlinq_stream_config_t vt_net_state_stream, vt_net_request_stream;
+extern const qlinq_stream_config_t vt_net_catalog_stream;
 extern const qlinq_stream_config_t vt_net_pad_stream, vt_net_events_stream;
 extern const qlinq_stream_config_t vt_net_video_stream,
     vt_net_compact_video_stream;
@@ -192,6 +195,9 @@ void vt_net_host_close(vt_net_host *);
 void vt_net_host_event(vt_net_host *, const qlinq_event_t *);
 /* apply due seat deadlines and return the next monotonic wake time */
 uint64_t vt_net_host_expire_inputs(vt_net_host *, uint64_t now_ns);
+/* Earliest blocked subscriber retry, monotonic ns or UINT64_MAX. */
+uint64_t vt_net_host_retry_at(const vt_net_host *);
+vt_outputs_net *vt_net_host_outputs(vt_net_host *);
 int vt_net_host_publish(vt_net_host *);
 /* the caller owns the optional JSONL trace file */
 void vt_net_host_set_trace(vt_net_host *, FILE *);
@@ -219,6 +225,7 @@ qlinq_send_result_t vt_net_send_report(qlinq_stream_t *, uint64_t sequence,
 bool vt_net_decode_decision(const qlinq_record_t *, vt_net_decision *);
 bool vt_net_decode_welcome(const qlinq_record_t *, vt_net_welcome *);
 bool vt_net_decode_roster(const qlinq_record_t *, vt_net_roster *);
+bool vt_net_advertises_catalog(const qlinq_record_t *);
 bool vt_net_advertises_compact_video(const qlinq_record_t *);
 bool vt_net_advertises_protected_audio(const qlinq_record_t *);
 vt_video_codec vt_net_advertised_codec(const qlinq_record_t *);

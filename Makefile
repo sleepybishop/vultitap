@@ -92,24 +92,29 @@ SNES_HEADERS = $(LIBRETRO_INCLUDE)/libretro.h
 SNES_CPPFLAGS = -DVT_WITH_SNES -isystem $(LIBRETRO_INCLUDE)
 endif
 
+DISCOVERY_TEST = $(BUILD_DIR)/discovery-test
 QLINQ_LOOPBACK = $(BUILD_DIR)/qlinq-loopback
 CLIENT_UI_TEST = $(BUILD_DIR)/client-ui-test
 CLIENT_RUNTIME_TEST = $(BUILD_DIR)/client-runtime-test
 NETWORK_BENCH = $(BUILD_DIR)/network-bench
 CLIENT_UI_SOURCES = src/client/prefs.c src/client/ui_state.c
 CLIENT_UI_HEADERS = src/client/pad_latch.h src/client/prefs.h src/client/ui_state.h
-CLIENT_RUNTIME_SOURCES = src/client/runtime.c src/client/ui_state.c
-CLIENT_RUNTIME_HEADERS = src/client/runtime.h src/client/pad_latch.h src/client/ui_state.h
-CLIENT_SOURCES = src/client/runtime.c $(CLIENT_UI_SOURCES)
-CLIENT_HEADERS = src/client/runtime.h $(CLIENT_UI_HEADERS)
+CLIENT_RUNTIME_SOURCES = src/client/runtime.c src/client/streams.c src/client/ui_state.c
+CLIENT_RUNTIME_HEADERS = src/client/runtime.h src/client/streams.h src/client/pad_latch.h src/client/ui_state.h
+CLIENT_SOURCES = src/client/runtime.c src/client/streams.c src/client/intent_cli.c $(CLIENT_UI_SOURCES)
+CLIENT_HEADERS = src/client/runtime.h src/client/streams.h src/client/intent_cli.h $(CLIENT_UI_HEADERS)
 QLINQ_HOST = $(BUILD_DIR)/vultitap-host-qlinq
-QLINQ_SOURCES = src/fabric/qlinq_session.c src/fabric/invite.c src/fabric/frame_worker.c src/media/codecs.c
-QLINQ_HEADERS = src/fabric/qlinq_session.h src/fabric/invite.h src/fabric/frame_worker.h src/media/codecs.h $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/repair_policy.h $(QLINQ_DIR)/src/common/qlinq_scheduler.h
+QLINQ_SOURCES = src/fabric/discovery.c src/fabric/outputs.c src/fabric/qlinq_session.c src/fabric/invite.c src/fabric/frame_worker.c src/media/codecs.c
+QLINQ_HEADERS = src/fabric/discovery.h src/fabric/outputs.h src/fabric/qlinq_session.h src/fabric/invite.h src/fabric/frame_worker.h src/media/codecs.h $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/repair_policy.h $(QLINQ_DIR)/src/common/qlinq_scheduler.h
 
 .PHONY: qlinq check-qlinq check-network check-network-codecs
 qlinq: $(QLINQ_HOST) $(QLINQ_LOOPBACK) $(PATTERN_HELPER)
 
-check-qlinq: qlinq $(IPC_TEST) $(CLIENT_UI_TEST) $(CLIENT_RUNTIME_TEST) $(PATTERN_HELPER)
+$(DISCOVERY_TEST): t/discovery.c src/fabric/discovery.c $(QLINQ_HEADERS) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+check-qlinq: qlinq $(DISCOVERY_TEST) $(IPC_TEST) $(CLIENT_UI_TEST) $(CLIENT_RUNTIME_TEST) $(PATTERN_HELPER)
+	$(DISCOVERY_TEST)
 	$(CLIENT_UI_TEST)
 	sh t/client_runtime_test.sh $(CLIENT_RUNTIME_TEST)
 	sh t/qlinq_loopback.sh $(QLINQ_LOOPBACK) $(IPC_TEST)
@@ -123,13 +128,13 @@ check-network-codecs: $(NETWORK_BENCH)
 $(CLIENT_UI_TEST): t/client_ui_test.c $(CLIENT_UI_SOURCES) $(PLATFORM_SOURCES) $(CLIENT_UI_HEADERS) $(PLATFORM_HEADERS) $(QLINQ_HEADERS) $(SESSION_HEADERS) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-$(CLIENT_RUNTIME_TEST): t/client_runtime_test.c $(CLIENT_RUNTIME_SOURCES) $(CLIENT_RUNTIME_HEADERS) $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
+$(CLIENT_RUNTIME_TEST): src/apps/rover.c src/apps/rover.h t/client_runtime_test.c $(CLIENT_RUNTIME_SOURCES) $(CLIENT_RUNTIME_HEADERS) $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(NETWORK_BENCH): t/network_bench.c $(CLIENT_RUNTIME_SOURCES) $(CLIENT_RUNTIME_HEADERS) $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
-$(QLINQ_HOST): src/host/main.c src/host/tui.c src/host/tui.h $(SNES_SOURCES) $(SNES_HEADERS) $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)
+$(QLINQ_HOST): src/apps/rover.c src/apps/rover.h src/host/main.c src/host/tui.c src/host/tui.h $(SNES_SOURCES) $(SNES_HEADERS) $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)
 	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) -DVT_WITH_QLINQ $(SNES_CPPFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(QLINQ_LOOPBACK): t/qlinq_loopback.c src/client/pad_latch.h $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(IPC_TEST) $(PATTERN_HELPER)

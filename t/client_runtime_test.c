@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "apps/pattern/pattern.h"
+#include "apps/rover.h"
 #include "client/runtime.h"
 #include "fabric/invite.h"
 #include "fabric/qlinq_session.h"
@@ -582,6 +583,405 @@ static void test_four_players(const char *cert, const char *key) {
   puts("Four-player quad-pad runtime test passed.");
 }
 
+typedef struct {
+  test_client client;
+  vt_discovery_status status;
+  size_t selected;
+  unsigned front, aft, samples, snapshots;
+  uint64_t binding, generation, revision;
+  char aft_name[64];
+  bool grid, logger;
+} discovery_probe;
+
+static void selected(void *ctx, vt_discovery_status status,
+                     const vt_stream_catalog *catalog,
+                     const vt_stream_selection *sel, size_t count) {
+  discovery_probe *p = ctx;
+  p->status = status;
+  p->selected = 0;
+  if (status != VT_DISCOVERY_READY) {
+    assert(!catalog);
+    return;
+  }
+  assert(catalog && catalog->generation == p->client.rt->state.generation);
+  p->snapshots++;
+  p->generation = catalog->generation;
+  p->revision = catalog->revision;
+  if (count) {
+    p->status = sel[0].status;
+    p->selected = sel[0].count;
+    for (size_t i = 1; i < count; i++) {
+      assert(sel[i].status == p->status && sel[i].count == p->selected);
+      assert(
+          !memcmp(sel[i].tracks, sel[0].tracks, p->selected * sizeof(size_t)));
+    }
+  }
+}
+
+static bool camera_frame(void *ctx, const vt_stream_offer *o,
+                         const vt_video *frame, uint64_t seq) {
+  discovery_probe *p = ctx;
+  assert(!p->logger && seq && frame->index == seq && frame->pts_ns);
+  assert(p->status == VT_DISCOVERY_READY && p->selected);
+  assert(!strcmp(o->purpose, "camera") && frame->width == 96 &&
+         frame->height == 64);
+  if (!strcmp(o->facing, "aft")) {
+    assert(frame->pixels[0] == 0xf800);
+    p->aft++;
+    p->binding = o->binding;
+    strcpy(p->aft_name, o->name);
+  } else {
+    assert(p->grid && !strcmp(o->facing, "front") &&
+           frame->pixels[0] == 0x001f);
+    p->front++;
+  }
+  return true;
+}
+
+static void telemetry(void *ctx, const vt_stream_offer *o, uint64_t seq,
+                      uint64_t pts, const uint8_t *data, size_t length) {
+  discovery_probe *p = ctx;
+  assert(p->logger && !strcmp(o->aggregation, "combined") && seq && pts);
+  char json[128];
+  assert(length < sizeof(json));
+  memcpy(json, data, length);
+  json[length] = 0;
+  assert(strstr(json, "speed_mm_s") && strstr(json, "battery_mv"));
+  p->samples++;
+}
+
+static void test_stream_discovery(const char *cert, const char *key) {
+  vt_rover_config cfg = {0};
+  vt_stream_source *source = vt_stream_source_create();
+  assert(source);
+  vt_catalog_entry apps[] = {{.id = "rover",
+                              .ops = &vt_rover_ops,
+                              .config = {.options = &cfg, .streams = source}},
+                             vt_builtin_catalog[0]};
+  vt_session *session = vt_session_create(apps, 2);
+  assert(session && vt_session_select(session, "rover") == VT_SELECT_OK);
+  uint16_t port = pick_udp_port();
+  vt_invites invites;
+  assert(vt_invites_init(&invites, "127.0.0.1", port, "127.0.0.1", cert));
+  qlinq_context_t *hctx = qlinq_context_create(NULL);
+  qlinq_endpoint_config_t host_cfg = {
+      .bind_addresses = {"127.0.0.1"},
+      .bind_address_count = 1,
+      .port = port,
+      .security = {.certificate_file = cert,
+                   .private_key_file = key,
+                   .allow_insecure_peer = true}};
+  vt_net_host *host =
+      vt_net_host_open_invites(hctx, &host_cfg, session, &invites);
+  assert(host);
+
+  vt_stream_intent aft = {.type = QLINQ_CONTENT_VIDEO,
+                          .purpose = "camera",
+                          .facing = "aft",
+                          .schema = "video-v1",
+                          .codecs = {"zstd", "rgb565"}};
+  vt_stream_intent grid = {
+      .type = QLINQ_CONTENT_VIDEO, .purpose = "camera", .all = true};
+  vt_stream_intent data = {.type = QLINQ_CONTENT_DATA,
+                           .purpose = "telemetry",
+                           .aggregation = "combined",
+                           .all = true};
+  vt_stream_intent wants[] = {aft, grid, data};
+  discovery_probe probe[3] = {0};
+  test_client *clients[3];
+  for (size_t i = 0; i < 3; i++) {
+    clients[i] = &probe[i].client;
+    probe[i].logger = i == 2;
+    probe[i].grid = i == 1;
+    char token[VT_INVITE_TEXT_SIZE], error[160];
+    vt_invite invite;
+    assert(vt_invites_create(&invites, "rover", false, 0, NULL,
+                             UINT64_C(60000000000), vt_ipc_now(), token, NULL));
+    assert(vt_invite_decode(token, &invite));
+    vt_client_config client_cfg = {
+        .observe = i != 0,
+        .discover = true,
+        .queued_records = i == 1,
+        .intent_count = 1,
+        .intents = &wants[i],
+        .callbacks = {.opaque = &probe[i],
+                      .on_discovery = selected,
+                      .on_stream_video = camera_frame,
+                      .on_stream_record = telemetry}};
+    clients[i]->rt = vt_client_create(&client_cfg);
+    assert(clients[i]->rt && vt_client_connect_invite(clients[i]->rt, &invite,
+                                                      error, sizeof(error)));
+  }
+  discovery_probe *panel = &probe[0], *cameras = &probe[1], *logger = &probe[2];
+  vt_client_runtime *rt = panel->client.rt;
+#define WAIT_UNTIL(test)                                                       \
+  do {                                                                         \
+    uint64_t end = vt_ipc_now() + UINT64_C(4000000000);                        \
+    while (!(test)) {                                                          \
+      assert(vt_ipc_now() < end);                                              \
+      pump_all(hctx, host, session, clients, 3);                               \
+    }                                                                          \
+  } while (0)
+  WAIT_UNTIL(panel->aft >= 2 && cameras->aft >= 2 && cameras->front >= 2 &&
+             logger->samples >= 2);
+  assert(!strcmp(panel->aft_name, "cam/2/zstd") && panel->selected == 1 &&
+         cameras->selected == 2);
+  assert(!rt->seat && !rt->grant.lease && !rt->pad_stream &&
+         !rt->events_stream);
+  assert(!logger->client.rt->frames && !logger->client.rt->blocks &&
+         !logger->client.rt->video_stream);
+
+  /* Two consumers share one handle. Removing one leaves playback live. */
+  vt_stream_intent duplicates[] = {aft, aft};
+  assert(vt_client_set_intents(rt, duplicates, 2));
+  assert(panel->status == VT_DISCOVERY_READY && panel->selected == 1);
+  assert(vt_client_set_intents(rt, &aft, 1));
+  assert(vt_rover_set_mode(&cfg, "raw"));
+  WAIT_UNTIL(!strcmp(panel->aft_name, "cam/2/raw"));
+  uint64_t raw_binding = panel->binding;
+  assert(vt_rover_set_mode(&cfg, "front"));
+  WAIT_UNTIL(panel->status == VT_DISCOVERY_UNAVAILABLE &&
+             cameras->selected == 1);
+  unsigned old = panel->aft, front = cameras->front;
+  WAIT_UNTIL(cameras->front >= front + 2);
+  assert(!rt->have_video && panel->aft == old && !panel->front);
+  assert(vt_rover_set_mode(&cfg, "renamed"));
+  WAIT_UNTIL(!strcmp(panel->aft_name, "camera/rear/raw") &&
+             cameras->selected == 2);
+  assert(panel->binding != raw_binding && panel->generation == 1);
+  assert(vt_rover_set_mode(&cfg, "empty"));
+  WAIT_UNTIL(!panel->selected && !cameras->selected && !logger->selected);
+  assert(panel->status == VT_DISCOVERY_UNAVAILABLE && !rt->have_video);
+  assert(vt_rover_set_mode(&cfg, "raw"));
+  WAIT_UNTIL(!strcmp(panel->aft_name, "cam/2/raw") && logger->selected == 1);
+  assert(panel->binding != raw_binding && panel->revision > 2);
+  grid.all = false;
+  assert(vt_client_set_intents(rt, &grid, 1));
+  assert(panel->status == VT_DISCOVERY_AMBIGUOUS && !panel->selected);
+  assert(vt_client_set_intents(rt, NULL, 0));
+  assert(panel->status == VT_DISCOVERY_READY && !panel->selected);
+  assert(vt_client_set_intents(rt, &aft, 1));
+  old = panel->aft;
+  WAIT_UNTIL(panel->aft > old);
+  assert(vt_session_select(session, "dual-pad") == VT_SELECT_OK);
+  WAIT_UNTIL(panel->generation == 2 && logger->generation == 2 &&
+             cameras->generation == 2);
+  assert(!panel->selected && !cameras->selected && !logger->selected);
+  /* An app with standard A/V can exhaust the combined catalog budget.
+   * Keep the base tracks usable and accept a smaller replacement. */
+  vt_outputs_net *outputs = vt_net_host_outputs(host);
+  size_t base_count = vt_outputs_net_catalog(outputs)->count;
+  vt_stream_offer extras[VT_CATALOG_TRACKS];
+  for (size_t i = 0; i < VT_CATALOG_TRACKS; i++) {
+    extras[i] = (vt_stream_offer){.type = QLINQ_CONTENT_DATA,
+                                  .delivery = QLINQ_DELIVERY_FIXEDRATE,
+                                  .label = "Sensor",
+                                  .purpose = "telemetry",
+                                  .schema = "samples-v1"};
+    snprintf(extras[i].name, sizeof(extras[i].name), "data/%zu", i);
+    strcpy(extras[i].stream, extras[i].name);
+  }
+  assert(vt_stream_source_declare(source, 2, extras, VT_CATALOG_TRACKS));
+  assert(vt_outputs_net_update(outputs, source, 2));
+  assert(vt_outputs_net_catalog(outputs)->count == base_count);
+  assert(vt_stream_source_declare(source, 2, extras, 1));
+  uint8_t large[QLINQ_MAX_FEC_RECORD_BYTES] = {0};
+  assert(
+      !vt_stream_source_post(source, 2, 0, 1, 1, false, large, sizeof(large)));
+  assert(vt_outputs_net_update(outputs, source, 2));
+  assert(vt_outputs_net_catalog(outputs)->count == base_count + 1);
+  assert(vt_session_select(session, "rover") == VT_SELECT_OK);
+  old = panel->aft;
+  unsigned samples = logger->samples;
+  WAIT_UNTIL(panel->generation == 3 && panel->aft > old &&
+             logger->samples > samples);
+  assert(!logger->client.rt->frames && !panel->front);
+  assert(!vt_stream_source_post(source, 1, 0, 1, 1, false, "stale", 5));
+  for (size_t i = 0; i < 3; i++)
+    vt_client_destroy(clients[i]->rt);
+  vt_net_host_close(host);
+  qlinq_context_destroy(hctx);
+  vt_invites_clear(&invites);
+  vt_session_destroy(session);
+  vt_stream_source_destroy(source);
+  puts("Aft panel, camera grid and telemetry logger followed withdrawals, "
+       "rebinding and app switches.");
+#undef WAIT_UNTIL
+}
+
+/* Use a small publisher so we can send records deliberately out of order
+ * and exercise cases that a conforming host never produces. */
+static void test_catalog_recovery(const char *cert, const char *key) {
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  qlinq_endpoint_config_t cfg = {.bind_addresses = {"127.0.0.1"},
+                                 .bind_address_count = 1,
+                                 .port = pick_udp_port(),
+                                 .security = {.certificate_file = cert,
+                                              .private_key_file = key,
+                                              .trust_store_file = cert,
+                                              .verify_peer = true,
+                                              .shared_secret = "test",
+                                              .shared_secret_size = 4},
+                                 .limits = {.max_subscriptions_per_peer = 3}};
+  qlinq_endpoint_t *listener = qlinq_listen(ctx, &cfg);
+  assert(listener);
+  qlinq_stream_t *state = qlinq_publish(listener, &vt_net_state_stream);
+  qlinq_stream_t *catalog = qlinq_publish(listener, &vt_net_catalog_stream);
+  qlinq_stream_t *sensor = qlinq_publish(
+      listener, &(qlinq_stream_config_t){.name = "sample",
+                                         .content_type = QLINQ_CONTENT_DATA,
+                                         .delivery = QLINQ_DELIVERY_RELIABLE});
+  assert(state && catalog && sensor);
+  vt_stream_intent intent = {
+      .type = QLINQ_CONTENT_DATA, .purpose = "telemetry", .all = true};
+  discovery_probe p = {.logger = true};
+  vt_client_config c = {.observe = true,
+                        .intent_count = 1,
+                        .intents = &intent,
+                        .callbacks = {.opaque = &p,
+                                      .on_discovery = selected,
+                                      .on_stream_record = telemetry}};
+  vt_client_runtime *rt = p.client.rt = vt_client_create(&c);
+  cfg.remote_addresses[0] = "127.0.0.1";
+  cfg.remote_address_count = 1;
+  assert(rt &&
+         vt_client_connect_config(rt, &cfg, NULL, false, 0, false, NULL, 0));
+  unsigned state_joins = 0, catalog_joins = 0, sensor_joins = 0;
+  uint64_t sequence = 0;
+#define DRIVE_UNTIL(test)                                                      \
+  do {                                                                         \
+    uint64_t deadline = vt_ipc_now() + UINT64_C(3000000000);                   \
+    while (!(test)) {                                                          \
+      assert(vt_ipc_now() < deadline);                                         \
+      assert(qlinq_service(ctx, 1) >= 0);                                      \
+      qlinq_event_t e;                                                         \
+      while (qlinq_next_event(ctx, &e)) {                                      \
+        if (e.type == QLINQ_EVENT_SUBSCRIBER_JOINED) {                         \
+          state_joins += e.stream == state;                                    \
+          catalog_joins += e.stream == catalog;                                \
+          sensor_joins += e.stream == sensor;                                  \
+        }                                                                      \
+        qlinq_event_release(&e);                                               \
+      }                                                                        \
+      assert(vt_client_step(rt, 1));                                           \
+    }                                                                          \
+  } while (0)
+#define SEND(stream, ptr, n)                                                   \
+  assert(qlinq_stream_send(stream, &(qlinq_record_t){.sequence = ++sequence,   \
+                                                     .data = (ptr),            \
+                                                     .size = (n)}) ==          \
+         QLINQ_SEND_SENT)
+  DRIVE_UNTIL(state_joins);
+  const uint8_t announcement[] = {0, 1, 0, 17};
+  SEND(state, announcement, sizeof(announcement));
+  DRIVE_UNTIL(catalog_joins);
+  vt_stream_catalog list = {.generation = 1,
+                            .revision = 1,
+                            .count = 1,
+                            .tracks = {{.name = "sample",
+                                        .stream = "sensor",
+                                        .label = "Sensor",
+                                        .binding = 1,
+                                        .type = QLINQ_CONTENT_DATA,
+                                        .delivery = QLINQ_DELIVERY_RELIABLE,
+                                        .purpose = "telemetry",
+                                        .aggregation = "combined",
+                                        .schema = "samples-v1"}}};
+  uint8_t bytes[VT_CATALOG_BYTES];
+#define CATALOG()                                                              \
+  do {                                                                         \
+    size_t n = vt_catalog_encode(&list, bytes, sizeof(bytes));                 \
+    assert(n);                                                                 \
+    SEND(catalog, bytes, n);                                                   \
+  } while (0)
+  /* Catalog before session. The first ready callback must see matching state.
+   */
+  CATALOG();
+  uint8_t control[160] = {0};
+  vt_put16(control, 1);
+  vt_put16(control + 2, 1);
+  vt_put64(control + 4, 1);
+  vt_put64(control + 12, 1);
+  control[20] = 1;
+  size_t len = 21 + 8 * VT_MAX_ENDPOINTS;
+  control[len++] = 'x';
+  len += vt_ipc_encode_manifest(control + len,
+                                &(vt_manifest){.ticks_per_second = 10});
+  SEND(state, control, len);
+  DRIVE_UNTIL(p.selected == 1);
+  strcpy(list.tracks[0].label, "Changed");
+  CATALOG();
+  DRIVE_UNTIL(p.status == VT_DISCOVERY_ERROR);
+  strcpy(list.tracks[0].label, "Sensor");
+  CATALOG();
+  DRIVE_UNTIL(p.selected == 1);
+  SEND(catalog, "{", 1);
+  DRIVE_UNTIL(p.status == VT_DISCOVERY_ERROR);
+  list.count = 0;
+  list.revision = 2;
+  CATALOG();
+  DRIVE_UNTIL(p.revision == 2);
+  assert(p.status == VT_DISCOVERY_UNAVAILABLE);
+  list.count = 1;
+  list.revision = 3;
+  CATALOG();
+  DRIVE_UNTIL(p.status == VT_DISCOVERY_ERROR); /* retired binding */
+  list.tracks[0].binding = 2;
+  list.tracks[1] = list.tracks[0];
+  list.tracks[1].binding = 3;
+  strcpy(list.tracks[1].stream, "second");
+  strcpy(list.tracks[1].name, "sample-2");
+  list.count = 2;
+  CATALOG();
+  DRIVE_UNTIL(p.revision == 3);
+  assert(p.status == VT_DISCOVERY_UNAVAILABLE &&
+         !p.selected); /* only one free slot */
+  list.revision = 4;
+  list.count = 1;
+  CATALOG();
+  DRIVE_UNTIL(p.selected == 1);
+  DRIVE_UNTIL(sensor_joins == 3);
+  /* Delayed generation and binding records must not consume the valid
+   * sequence number or reach the telemetry decoder. */
+  uint8_t sample[VT_SAMPLE_HEADER + 64] = "VTS1";
+  vt_put64(sample + 8, 1);
+  vt_put64(sample + 16, 1);
+  vt_put64(sample + 24, 1);
+  vt_put64(sample + 32, 20);
+  SEND(sensor, sample, sizeof(sample));
+  vt_put64(sample + 16, 2);
+  vt_put64(sample + 8, 99);
+  SEND(sensor, sample, sizeof(sample));
+  vt_put64(sample + 8, 1);
+  const char body[] = "{\"speed_mm_s\":100,\"battery_mv\":9900}";
+  memcpy(sample + VT_SAMPLE_HEADER, body, sizeof(body) - 1);
+  SEND(sensor, sample, VT_SAMPLE_HEADER + sizeof(body) - 1);
+  DRIVE_UNTIL(p.samples == 1);
+  /* Metadata changes do not tear down an unchanged subscription. */
+  list.revision++;
+  strcpy(list.tracks[0].label, "New label");
+  CATALOG();
+  DRIVE_UNTIL(p.revision == 5);
+  assert(sensor_joins == 3);
+  /* State before catalog. A new app can restart revision and binding IDs. */
+  vt_put64(control + 4, 2);
+  vt_put64(control + 12, 2);
+  SEND(state, control, len);
+  DRIVE_UNTIL(p.status == VT_DISCOVERY_PENDING);
+  list.generation = 2;
+  list.revision = 1;
+  list.tracks[0].binding = 1;
+  CATALOG();
+  DRIVE_UNTIL(p.generation == 2 && p.selected == 1);
+#undef CATALOG
+#undef SEND
+#undef DRIVE_UNTIL
+  vt_client_destroy(rt);
+  qlinq_context_destroy(ctx);
+  puts("Catalog replay, binding isolation, subscription limits and revision "
+       "reset passed.");
+}
+
 int main(int argc, char **argv) {
   if (argc != 3) {
     fprintf(stderr, "usage: %s <cert> <key>\n", argv[0]);
@@ -593,6 +993,8 @@ int main(int argc, char **argv) {
   assert(!vt_net_is_loopback_address("0.0.0.0"));
   assert(!vt_net_is_loopback_address("::"));
   assert(!vt_net_is_loopback_address("192.0.2.1"));
+  test_catalog_recovery(argv[1], argv[2]);
+  test_stream_discovery(argv[1], argv[2]);
   test_runtime_and_reports(argv[1], argv[2]);
   test_decoupled_env_knobs(argv[1], argv[2]);
   test_four_players(argv[1], argv[2]);

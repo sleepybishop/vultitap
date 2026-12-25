@@ -182,6 +182,7 @@ vt_session_view vt_session_status(const vt_session *session) {
                           .revision = session->revision};
   if (session->entry) {
     view.app_id = session->entry->id;
+    view.streams = session->entry->config.streams;
     view.manifest = &router->manifest;
     for (size_t i = 0; i < router->manifest.endpoint_count; i++) {
       uint32_t seat = router->manifest.endpoints[i].seat;

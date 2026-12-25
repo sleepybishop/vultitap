@@ -59,9 +59,25 @@ typedef struct {
                            uint64_t frame_index, bool changed,
                            double latency_ms);
   void (*on_dirty)(void *opaque);
+  /* Snapshot, selection indices, samples and pixels are borrowed for each
+   * call. Shared selections produce a single callback per received record. */
+  void (*on_discovery)(void *opaque, vt_discovery_status status,
+                       const vt_stream_catalog *catalog,
+                       const vt_stream_selection *selections, size_t count);
+  void (*on_stream_record)(void *opaque, const vt_stream_offer *offer,
+                           uint64_t sequence, uint64_t pts_ns,
+                           const uint8_t *data, size_t size);
+  bool (*on_stream_video)(void *opaque, const vt_stream_offer *offer,
+                          const vt_video *frame, uint64_t sequence);
 } vt_client_callbacks;
 
 typedef struct {
+  /* Discovery replaces automatic legacy playback. Zero intents only watch
+   * the catalog. Intents are copied and survive reconnection. */
+  bool discover;
+  bool queued_records;
+  size_t intent_count;
+  const vt_stream_intent *intents;
   bool observe;
   bool follow;
   bool mute;
@@ -134,6 +150,11 @@ void vt_client_disconnect(vt_client_runtime *rt);
 
 /* service QLINQ, inputs, decoded media, requests and 1 hz quality reports */
 bool vt_client_step(vt_client_runtime *rt, int service_timeout_ms);
+
+/* Replace all intents between steps. Zero keeps only the catalog watch.
+ * Available to clients created in discovery mode. */
+bool vt_client_set_intents(vt_client_runtime *, const vt_stream_intent *,
+                           size_t count);
 
 void vt_client_set_focused(vt_client_runtime *rt, bool focused);
 void vt_client_set_paused(vt_client_runtime *rt, bool paused);

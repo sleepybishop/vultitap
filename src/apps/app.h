@@ -29,6 +29,8 @@ typedef struct {
   const char *core_path, *rom_path, *state_path; /* native libretro app */
   bool multitap;     /* enable 4-player multitap on SNES port 2 */
   bool manual_clock; /* deterministic replay instead of live UTC */
+  void *options;     /* optional app-specific native configuration */
+  struct vt_stream_source *streams; /* optional native typed outputs */
 } vt_config;
 
 typedef enum {

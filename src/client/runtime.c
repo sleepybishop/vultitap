@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "client/runtime.h"
+#include "client/streams.h"
 
 #include "ipc/codec.h"
 #include "platform/platform.h"
@@ -45,10 +46,8 @@ enum { VT_CLIENT_CTRL_QUEUE = 64 };
 
 typedef struct {
   uint8_t *bytes;
-  size_t size;
-  uint64_t group_id;
-  uint64_t sequence;
-} deferred_ctrl;
+  qlinq_event_t event;
+} deferred_record;
 
 typedef struct {
   uint64_t epoch;
@@ -82,7 +81,11 @@ struct vt_client_priv {
   uint64_t keyframe_gap_sequence;
   uint64_t last_keyframe_sequence;
 
-  deferred_ctrl ctrl_queue[VT_CLIENT_CTRL_QUEUE];
+  vt_client_streams *streams;
+  qlinq_stream_t *state_stream;
+  bool queued_records;
+  size_t deferred_bytes;
+  deferred_record ctrl_queue[VT_CLIENT_CTRL_QUEUE];
   size_t ctrl_head;
   size_t ctrl_count;
 
@@ -310,8 +313,8 @@ static bool subscribe_video(vt_client_runtime *rt) {
 }
 
 static bool subscribe_audio_if_needed(vt_client_runtime *rt) {
-  if (rt->observe || rt->mute || rt->audio_stream || !rt->endpoint ||
-      !vt_client_wants_app(rt) || !app_has_audio(rt)) {
+  if (rt->priv->streams || rt->observe || rt->mute || rt->audio_stream ||
+      !rt->endpoint || !vt_client_wants_app(rt) || !app_has_audio(rt)) {
     return true;
   }
   if (rt->callbacks.on_audio_prepare &&
@@ -348,6 +351,10 @@ static bool refresh_playback(vt_client_runtime *rt) {
     rt->callbacks.on_audio_reset(rt->callbacks.opaque);
   }
   notify_dirty(rt);
+  if (p->streams) {
+    vt_streams_sync(p->streams, rt, false);
+    return true;
+  }
   if (rt->observe) {
     if (!app_has_video(rt)) {
       if (rt->video_stream) {
@@ -470,6 +477,7 @@ vt_client_runtime *vt_client_create(const vt_client_config *config) {
   rt->priv = p;
   p->report_interval_ns = VT_CLIENT_REPORT_INTERVAL_NS;
   if (config) {
+    p->queued_records = config->queued_records;
     rt->observe = config->observe;
     rt->follow = config->follow;
     rt->mute = config->mute;
@@ -486,6 +494,15 @@ vt_client_runtime *vt_client_create(const vt_client_config *config) {
     free(p);
     free(rt);
     return NULL;
+  }
+  if (config && (config->discover || config->intent_count)) {
+    p->streams = vt_streams_create(config);
+    if (!p->streams) {
+      free(p);
+      free(rt);
+      return NULL;
+    }
+    return rt;
   }
   p->decoder = vt_frame_worker_open(sizeof(video_record), sizeof(decoded_video),
                                     decode_video, rt);
@@ -504,7 +521,7 @@ static void clear_deferred_ctrl(vt_client_runtime *rt) {
     free(p->ctrl_queue[slot].bytes);
     p->ctrl_queue[slot].bytes = NULL;
   }
-  p->ctrl_head = p->ctrl_count = 0;
+  p->ctrl_head = p->ctrl_count = p->deferred_bytes = 0;
 }
 
 static bool on_qlinq_record(void *opaque, const qlinq_event_t *event);
@@ -515,6 +532,7 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   }
   vt_client_priv *p = rt->priv;
   p->disconnecting = true;
+  vt_streams_reset(p->streams);
   if (rt->endpoint && rt->ready &&
       qlinq_endpoint_shutdown(rt->endpoint, "client closed") ==
           QLINQ_STATUS_OK) {
@@ -535,6 +553,7 @@ void vt_client_disconnect(vt_client_runtime *rt) {
     rt->context = NULL;
   }
   rt->endpoint = NULL;
+  rt->priv->state_stream = NULL;
   rt->requests = rt->pad_stream = rt->events_stream = NULL;
   rt->video_stream = rt->audio_stream = NULL;
   if (rt->callbacks.on_audio_reset) {
@@ -588,6 +607,7 @@ void vt_client_destroy(vt_client_runtime *rt) {
   }
   vt_client_disconnect(rt);
   if (rt->priv) {
+    vt_streams_destroy(rt->priv->streams);
     vt_frame_worker_close(rt->priv->decoder);
     vt_predictive_close(&rt->priv->predictive_decoder);
     free(rt->priv);
@@ -598,7 +618,7 @@ void vt_client_destroy(vt_client_runtime *rt) {
 static bool connect_qlinq(vt_client_runtime *rt,
                           const qlinq_endpoint_config_t *config) {
   qlinq_context_config_t ctx_cfg = {
-      .record_callback = on_qlinq_record,
+      .record_callback = rt->priv->queued_records ? NULL : on_qlinq_record,
       .record_user_data = rt,
   };
   rt->context = qlinq_context_create(&ctx_cfg);
@@ -606,25 +626,22 @@ static bool connect_qlinq(vt_client_runtime *rt,
     goto fail;
   }
   rt->requests = qlinq_publish(rt->endpoint, &vt_net_request_stream);
-  if (rt->observe) {
-    if (rt->requests &&
-        qlinq_subscribe(rt->endpoint, &vt_net_state_stream) != NULL) {
-      return true;
-    }
+  rt->priv->state_stream = qlinq_subscribe(rt->endpoint, &vt_net_state_stream);
+  if (!rt->requests || !rt->priv->state_stream)
     goto fail;
-  }
+  if (rt->observe || rt->priv->streams)
+    return true;
   rt->pad_stream = qlinq_publish(rt->endpoint, &vt_net_pad_stream);
   rt->events_stream = qlinq_publish(rt->endpoint, &vt_net_events_stream);
-  if (rt->requests && rt->pad_stream && rt->events_stream &&
-      qlinq_subscribe(rt->endpoint, &vt_net_state_stream)) {
+  if (rt->pad_stream && rt->events_stream)
     return true;
-  }
 fail:
   if (rt->context) {
     qlinq_context_destroy(rt->context);
     rt->context = NULL;
   }
   rt->endpoint = NULL;
+  rt->priv->state_stream = NULL;
   rt->requests = rt->pad_stream = rt->events_stream = NULL;
   rt->video_stream = rt->audio_stream = NULL;
   return false;
@@ -656,13 +673,13 @@ bool vt_client_connect_config(vt_client_runtime *rt,
     return false;
   }
   rt->invited = invited;
-  rt->can_play = !invited;
+  rt->can_play = !rt->priv->streams && !invited;
   rt->have_welcome = false;
   rt->priv->hello_dirty = false;
   rt->priv->hello_retry_at = 0;
   rt->member_id = 0;
-  rt->seat = seat;
-  rt->want_any_seat = want_any_seat;
+  rt->seat = rt->priv->streams ? 0 : seat;
+  rt->want_any_seat = !rt->priv->streams && want_any_seat;
   rt->priv->occupied_notified = false;
   if (config->remote_addresses[0]) {
     snprintf(rt->remote_host, sizeof(rt->remote_host), "%s",
@@ -672,7 +689,8 @@ bool vt_client_connect_config(vt_client_runtime *rt,
   }
   rt->remote_port = config->port;
   rt->target_app[0] = '\0';
-  if (!rt->follow && !rt->observe && target_app && *target_app) {
+  if (!rt->priv->streams && !rt->follow && !rt->observe && target_app &&
+      *target_app) {
     snprintf(rt->target_app, sizeof(rt->target_app), "%s", target_app);
   }
   notify_dirty(rt);
@@ -729,6 +747,12 @@ bool vt_client_connect_invite(vt_client_runtime *rt, const vt_invite *invite,
   return ok;
 }
 
+bool vt_client_set_intents(vt_client_runtime *rt,
+                           const vt_stream_intent *intents, size_t count) {
+  return rt && rt->priv &&
+         vt_streams_set(rt->priv->streams, rt, intents, count);
+}
+
 void vt_client_set_focused(vt_client_runtime *rt, bool focused) {
   if (!rt) {
     return;
@@ -777,7 +801,7 @@ void vt_client_set_report_interval(vt_client_runtime *rt,
 }
 
 void vt_client_request_seat(vt_client_runtime *rt, uint32_t seat) {
-  if (!rt || !rt->priv || !seat) {
+  if (!rt || !rt->priv || rt->priv->streams || !seat) {
     return;
   }
   if (rt->seat != seat) {
@@ -792,7 +816,7 @@ void vt_client_request_seat(vt_client_runtime *rt, uint32_t seat) {
 }
 
 void vt_client_request_any_seat(vt_client_runtime *rt) {
-  if (!rt || !rt->priv) {
+  if (!rt || !rt->priv || rt->priv->streams) {
     return;
   }
   rt->seat = 0;
@@ -984,8 +1008,9 @@ static void service_quality_report(vt_client_runtime *rt, uint64_t now) {
       delivery = VT_NET_DELIVERY_FALLBACK;
     }
   }
-  uint64_t backlog = p->predictive_count +
-                     (vt_frame_worker_input_pending(p->decoder) ? 1u : 0u);
+  uint64_t backlog =
+      p->predictive_count +
+      (p->decoder && vt_frame_worker_input_pending(p->decoder) ? 1u : 0u);
   vt_net_quality_report report = {
       .participant = rt->id,
       .fps_tenths = clamp_u16(
@@ -1035,8 +1060,9 @@ static bool service_requests(vt_client_runtime *rt, uint64_t now) {
   }
   if ((!rt->have_welcome || p->hello_dirty) && rt->requests &&
       now >= p->hello_retry_at) {
-    qlinq_send_result_t res = vt_net_send_hello(
-        rt->requests, ++p->send_id, rt->id, rt->observe, rt->nickname);
+    qlinq_send_result_t res =
+        vt_net_send_hello(rt->requests, ++p->send_id, rt->id,
+                          rt->observe || p->streams, rt->nickname);
     bool retry_fast =
         res == QLINQ_SEND_WOULD_BLOCK || res == QLINQ_SEND_NO_SUBSCRIBERS;
     if (!retry_fast && res != QLINQ_SEND_FAILED && res != QLINQ_SEND_INVALID) {
@@ -1044,6 +1070,8 @@ static bool service_requests(vt_client_runtime *rt, uint64_t now) {
     }
     p->hello_retry_at = now + (retry_fast ? 20000000 : 250000000);
   }
+  if (p->streams)
+    return true;
   service_quality_report(rt, now);
   if (rt->observe) {
     return true;
@@ -1736,27 +1764,34 @@ static bool on_qlinq_record(void *opaque, const qlinq_event_t *event) {
     return true;
   }
   vt_client_priv *p = rt->priv;
-  if (event->content_type == QLINQ_CONTENT_DATA) {
-    /* defer control records until qlinq_service returns so they may call
-     * QLINQ stream subscribe/close APIs safely */
-    if (p->ctrl_count == VT_CLIENT_CTRL_QUEUE) {
+  if (event->stream == p->state_stream || p->streams) {
+    /* control and discovery can change subscriptions; defer dispatch */
+    bool control = event->stream == p->state_stream ||
+                   (event->content_type == QLINQ_CONTENT_DATA &&
+                    !strcmp(event->stream_name, vt_net_catalog_stream.name));
+    size_t size = event->record.size;
+    if (!control &&
+        (p->ctrl_count >= VT_CLIENT_CTRL_QUEUE - 8 || size > 4 * 1024 * 1024 ||
+         p->deferred_bytes > 4 * 1024 * 1024 - size)) {
+      /* apply QLINQ resource limit policy for reliable streams; drop lossy */
+      return event->delivery != QLINQ_DELIVERY_RELIABLE;
+    }
+    if (p->ctrl_count == VT_CLIENT_CTRL_QUEUE)
       return false;
-    }
-    size_t sz = event->record.size;
-    uint8_t *copy = malloc(sz ? sz : 1);
-    if (!copy) {
+    if (control && size > VT_CATALOG_BYTES)
+      size = 0;
+    uint8_t *copy = malloc(size ? size : 1);
+    if (!copy)
       return false;
-    }
-    if (sz && event->record.data) {
-      memcpy(copy, event->record.data, sz);
-    }
+    if (size)
+      memcpy(copy, event->record.data, size);
     size_t slot = (p->ctrl_head + p->ctrl_count++) % VT_CLIENT_CTRL_QUEUE;
-    p->ctrl_queue[slot] = (deferred_ctrl){
-        .bytes = copy,
-        .size = sz,
-        .group_id = event->record.group_id,
-        .sequence = event->record.sequence,
-    };
+    deferred_record *item = &p->ctrl_queue[slot];
+    item->event = *event;
+    item->bytes = copy;
+    item->event.record.data = copy;
+    item->event.record.size = size;
+    p->deferred_bytes += size;
     return true;
   }
   if ((event->stream == rt->video_stream ||
@@ -1788,6 +1823,10 @@ static bool handle_control_record(vt_client_runtime *rt,
     }
     fprintf(stderr, "%s\n", msg);
     return false;
+  }
+  if (vt_net_advertises_catalog(rec)) {
+    vt_streams_sync(p->streams, rt, true);
+    return true;
   }
   if (vt_net_advertises_protected_audio(rec)) {
 #ifdef VT_WITH_CODECS
@@ -1857,7 +1896,8 @@ static bool handle_control_record(vt_client_runtime *rt,
     if (welcome.participant == rt->id) {
       rt->have_welcome = true;
       rt->member_id = welcome.member_id;
-      rt->can_play = welcome.can_play;
+      rt->can_play = !p->streams && welcome.can_play;
+      vt_streams_sync(p->streams, rt, false);
       if (!rt->can_play) {
         rt->seat = 0;
         rt->want_any_seat = false;
@@ -1873,20 +1913,29 @@ static bool handle_control_record(vt_client_runtime *rt,
   return true;
 }
 
+static bool dispatch_record(vt_client_runtime *rt, const qlinq_event_t *event) {
+  vt_client_priv *p = rt->priv;
+  if (event->stream == p->state_stream)
+    return handle_control_record(rt, &event->record);
+  if (p->streams)
+    return vt_streams_receive(p->streams, rt, event, p->video_scratch);
+  if ((event->stream == rt->video_stream ||
+       event->stream == rt->audio_stream) &&
+      vt_client_wants_app(rt) && vt_net_media_current(&rt->state, event)) {
+    return receive_media(rt, event);
+  }
+  return true;
+}
+
 static bool drain_deferred_ctrl(vt_client_runtime *rt) {
   vt_client_priv *p = rt->priv;
   while (p->ctrl_count) {
-    deferred_ctrl item = p->ctrl_queue[p->ctrl_head];
+    deferred_record item = p->ctrl_queue[p->ctrl_head];
     p->ctrl_queue[p->ctrl_head].bytes = NULL;
     p->ctrl_head = (p->ctrl_head + 1) % VT_CLIENT_CTRL_QUEUE;
     p->ctrl_count--;
-    qlinq_record_t rec = {
-        .group_id = item.group_id,
-        .sequence = item.sequence,
-        .data = item.bytes,
-        .size = item.size,
-    };
-    bool ok = handle_control_record(rt, &rec);
+    p->deferred_bytes -= item.event.record.size;
+    bool ok = dispatch_record(rt, &item.event);
     free(item.bytes);
     if (!ok) {
       return false;
@@ -1918,6 +1967,7 @@ static bool receive(vt_client_runtime *rt, const qlinq_event_t *event) {
     rt->ready = rt->joined = true;
     rt->reconnecting = false;
     rt->have_welcome = false;
+    vt_streams_ready(p->streams, rt, event->peer_id);
     p->hello_retry_at = 0;
     if (rt->callbacks.on_connected) {
       rt->callbacks.on_connected(rt->callbacks.opaque, was_reconnecting);
@@ -1931,6 +1981,9 @@ static bool receive(vt_client_runtime *rt, const qlinq_event_t *event) {
     if (rt->ready) {
       rt->ready = rt->have_state = false;
       rt->reconnecting = true;
+      vt_streams_reset(p->streams);
+      if (p->streams)
+        rt->have_video = false;
       rt->reconnect_since_ns = vt_ipc_now();
       if (rt->video_stream) {
         qlinq_stream_close(rt->video_stream);
@@ -2002,14 +2055,7 @@ static bool receive(vt_client_runtime *rt, const qlinq_event_t *event) {
     fprintf(stderr, "%s%s%s\n", friendly, safe_msg[0] ? ": " : "", safe_msg);
     return false;
   } else if (event->type == QLINQ_EVENT_RECORD) {
-    if (event->content_type == QLINQ_CONTENT_DATA) {
-      return handle_control_record(rt, &event->record);
-    } else if ((event->stream == rt->video_stream ||
-                event->stream == rt->audio_stream) &&
-               vt_client_wants_app(rt) &&
-               vt_net_media_current(&rt->state, event)) {
-      return receive_media(rt, event);
-    }
+    return dispatch_record(rt, event);
   }
   return true;
 }
@@ -2047,6 +2093,9 @@ bool vt_client_step(vt_client_runtime *rt, int service_timeout_ms) {
   }
   if (!rt->context) {
     return true;
+  }
+  if (p->streams) {
+    return service_requests(rt, vt_ipc_now());
   }
   pump_predictive_queue(rt);
   if (!pump_protected_audio(rt) || !present_decoded_video(rt)) {

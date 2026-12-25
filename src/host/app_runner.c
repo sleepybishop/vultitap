@@ -233,6 +233,9 @@ static void *run_app(void *opaque) {
     if (step) {
       late = deadline && now >= deadline ? now - deadline : 0;
       ok = ops->step(runner->app, now, &deadline) == 0;
+      if (runner->entry->config.streams) {
+        notify(runner);
+      }
       step_ns = vt_ipc_now() - now;
     }
 

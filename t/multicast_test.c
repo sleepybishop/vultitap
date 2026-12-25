@@ -108,7 +108,8 @@ static void handle_peer_event(harness *h, test_peer *peer,
       vt_net_decision decision;
       vt_net_welcome welcome;
       vt_net_roster roster;
-      if (vt_net_advertises_compact_video(&event->record) ||
+      if (vt_net_advertises_catalog(&event->record) ||
+          vt_net_advertises_compact_video(&event->record) ||
           vt_net_advertises_protected_audio(&event->record) ||
           vt_net_decode_roster(&event->record, &roster)) {
         return;

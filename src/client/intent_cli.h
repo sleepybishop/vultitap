@@ -1,0 +1,18 @@
+#ifndef VULTITAP_INTENT_CLI_H
+#define VULTITAP_INTENT_CLI_H
+
+#include "apps/app.h"
+#include "fabric/discovery.h"
+
+bool vt_cli_parse_intent(const char *spec, vt_stream_intent *out);
+bool vt_cli_discovery(vt_discovery_status status,
+                      const vt_stream_catalog *catalog,
+                      const vt_stream_selection *selections, size_t count);
+bool vt_cli_record(uint64_t generation, const vt_stream_offer *offer,
+                   uint64_t sequence, uint64_t pts_ns, const uint8_t *data,
+                   size_t size);
+bool vt_cli_frame(uint64_t generation, const vt_stream_offer *offer,
+                  uint64_t sequence, const vt_video *frame, const char *app,
+                  const char *image);
+
+#endif

@@ -16,6 +16,49 @@ def run(args, env):
     return subprocess.run(args, env=env, capture_output=True, text=True, timeout=16)
 
 
+def check_discovery(client_binary, issue, path, env):
+    def observe(invite, *args):
+        return run([client_binary, str(invite), "--observe", *args], env)
+
+    listing = issue("list.vti")
+    # Invalid options must fail locally, leaving the single-use invite valid.
+    for spec in ("purpose=camera", "type=video,type=data", "type=data,typo=combined",
+                 "type=video,prefer=zstd||rgb565", "type=audio,select=some"):
+        bad = observe(listing, "--intent", spec, "--frames", "1")
+        assert bad.returncode and "Invalid stream intent" in bad.stderr, bad.stderr
+    listed = observe(listing, "--list-streams", "--frames", "1")
+    assert listed.returncode == 0, listed.stdout + listed.stderr
+    events = [json.loads(line) for line in listed.stdout.splitlines()]
+    assert not any(e["event"] in ("frame", "record", "selection") for e in events), events
+    catalog, = [e for e in events if e["event"] == "catalog" and e["status"] == "ready"]
+    assert catalog["generation"] == 1
+    assert {t["stream"] for t in catalog["tracks"]} == {"video/main", "audio/main"}
+
+    image = path / "display.ppm"
+    display = observe(issue("display.vti"), "--intent", "type=video,purpose=display,prefer=rgb565|zstd",
+                      "--sample-file", str(image), "--frames", "1")
+    assert display.returncode == 0, display.stdout + display.stderr
+    events = [json.loads(line) for line in display.stdout.splitlines()]
+    frame, = [e for e in events if e["event"] == "frame"]
+    assert frame["stream"] == frame["track"] == "video/main" and frame["image"] == str(image)
+    assert image.read_bytes().startswith(b"P6\n256 224\n255\n")
+
+    mixed = observe(issue("mixed.vti"), "--intent", "type=video,purpose=display,prefer=zstd",
+                    "--intent", "type=video,purpose=camera,facing=aft", "--frames", "3")
+    assert mixed.returncode == 0, mixed.stdout + mixed.stderr
+    events = [json.loads(line) for line in mixed.stdout.splitlines()]
+    picks = {e["intent"]: e for e in events if e["event"] == "selection"}
+    assert picks[0]["status"] == "ready" and picks[0]["tracks"] == ["video/compact"], picks
+    assert picks[1]["status"] == "unavailable" and not picks[1]["tracks"], picks
+    assert [e["track"] for e in events if e["event"] == "frame"] == ["video/compact"] * 3
+    audio = observe(issue("audio.vti"), "--intent", "type=audio,purpose=sound", "--frames", "2")
+    assert audio.returncode == 0, audio.stdout + audio.stderr
+    events = [json.loads(line) for line in audio.stdout.splitlines()]
+    assert [e["stream"] for e in events if e["event"] == "record"] == ["audio/main"] * 2
+    assert not any(e["event"] == "frame" for e in events)
+    print("Observer listed streams, selected display and sound, and kept an unavailable aft view separate.")
+
+
 def check_media_traces(host_path, client_path):
     def frames(path, event):
         return {(row["generation"], row["sequence"]): row
@@ -37,7 +80,7 @@ def check_media_traces(host_path, client_path):
     print("Matched 14 observer frames to host capture and encode timings.")
 
 
-def check_network_reconnect(client_binary, invite, healthy_invite, port, env):
+def check_network_reconnect(client_binary, invite, healthy_invite, port, env, discover=False):
     """Drop both UDP directions until the same client begins reconnecting."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as front, \
          socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as back:
@@ -62,11 +105,13 @@ def check_network_reconnect(client_binary, invite, healthy_invite, port, env):
                     elif client and not blocked.is_set():
                         front.sendto(payload, client)
 
+        options = ["--intent", "type=video,purpose=display,prefer=zstd"] if discover else ["--mute"]
+        expected = "Presented 120 video frames." if discover else "Presented 120 frames"
         relay = threading.Thread(target=forward)
         relay.start()
         try:
             with subprocess.Popen(
-                [client_binary, token, "--mute", "--follow", "--frames", "120"],
+                [client_binary, token, *options, "--follow", "--frames", "120"],
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             ) as client:
                 try:
@@ -85,7 +130,7 @@ def check_network_reconnect(client_binary, invite, healthy_invite, port, env):
                     blocked.clear()
                     out, err = client.communicate(timeout=12)
                     assert client.returncode == 0, out + err
-                    assert "QLINQ connected" in out and "Presented 120 frames" in out, out + err
+                    assert "QLINQ connected" in out and expected in out, out + err
                 finally:
                     if client.poll() is None:
                         client.kill()
@@ -149,6 +194,7 @@ def run_test(host_binary, client_binary, probe):
             test_error = None
             try:
                 assert host_line() == "running dual-pad (generation 1)\n"
+                check_discovery(client_binary, issue, path, env)
 
                 invalid = path / "bad.vti"
                 for bad_text in ("VT2-abcd", "VT1-!", "VT1-" + "A" * 7000):
@@ -197,6 +243,10 @@ def run_test(host_binary, client_binary, probe):
 
                 check_network_reconnect(
                     client_binary, issue("network-reconnect.vti"), issue("healthy-viewer.vti"), port, env,
+                )
+
+                check_network_reconnect(
+                    client_binary, issue("intent-reconnect.vti"), issue("peer.vti"), port, env, discover=True,
                 )
 
                 revoked = issue("revoked.vti")
@@ -261,6 +311,27 @@ def run_test(host_binary, client_binary, probe):
                         watcher.terminate()
                         if joined.poll() is None:
                             joined.terminate()
+
+                host.stdin.write("select rover\n")
+                host.stdin.flush()
+                assert host_line() == "running rover (generation 2)\n"
+                telemetry = run([client_binary, str(issue("rover.vti", app="rover")),
+                                 "--observe", "--intent", "type=data,purpose=telemetry,aggregation=combined",
+                                 "--frames", "3"], env)
+                assert telemetry.returncode == 0, telemetry.stdout + telemetry.stderr
+                events = [json.loads(line) for line in telemetry.stdout.splitlines()]
+                assert not any(e["event"] == "frame" for e in events), events
+                records = [e for e in events if e["event"] == "record"]
+                assert len(records) == 3, events
+                for record in records:
+                    assert record["generation"] == 2 and record["stream"] == "telemetry/samples"
+                    assert record["samples"]["speed_mm_s"] > 0 and record["samples"]["battery_mv"] > 0
+                print("Telemetry-only observer received speed and battery samples.")
+                panel = run([client_binary, str(issue("rear.vti", app="rover")),
+                             "--intent", "type=video,purpose=camera,facing=aft,prefer=zstd|rgb565",
+                             "--frames", "3"], env)
+                assert panel.returncode == 0, panel.stdout + panel.stderr
+                assert "Presented 3 video frames." in panel.stdout and "Claimed seat" not in panel.stdout
             except BaseException as exc:
                 test_error = exc
                 raise
