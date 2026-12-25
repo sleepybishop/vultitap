@@ -1686,6 +1686,18 @@ int main(int argc, char **argv) {
     goto usage;
   }
 
+  if (invited && !follow && invite.app_id[0] &&
+      strcmp(invite.app_id, "nds") != 0 &&
+      strcmp(invite.app_id, "nds-test") != 0) {
+    fprintf(stderr,
+            "This invitation targets %s, which does not expose DS screens. "
+            "Open it with vultitap-client (or pass --follow).\n",
+            invite.app_id);
+    vt_secure_zero(&invite, sizeof(invite));
+    free(ds);
+    return EXIT_FAILURE;
+  }
+
   if (cli_name) {
     snprintf(ds->prefs.nickname, sizeof(ds->prefs.nickname), "%s", cli_name);
   }
@@ -1836,6 +1848,10 @@ int main(int argc, char **argv) {
       if (ds->frame_limit &&
           (!wants_top(ds) || ds->top_frames >= ds->frame_limit) &&
           (!wants_bottom(ds) || ds->bot_frames >= ds->frame_limit)) {
+        printf("Presented %" PRIu64 " top, %" PRIu64
+               " bottom frames and %" PRIu64 " audio blocks.\n",
+               ds->top_frames, ds->bot_frames, ds->rt->blocks);
+        fflush(stdout);
         break;
       }
     }

@@ -580,11 +580,19 @@ static bool handle_key(vt_host_tui *tui, int key, uint64_t now_ns) {
       tui->cursor = 0;
       tui->view = VIEW_PLAYERS;
     } else if (key == 's' || key == 'S') {
-      start_prompt(tui, PROMPT_SAVE_STATE, VIEW_MAIN,
-                   "Save state to file:", tui->last_state_path);
+      if (vt_session_status(tui->config.session).switching) {
+        vt_host_tui_toast(tui, true, "Cannot save state while switching apps.");
+      } else {
+        start_prompt(tui, PROMPT_SAVE_STATE, VIEW_MAIN,
+                     "Save state to file:", tui->last_state_path);
+      }
     } else if (key == 'l' || key == 'L') {
-      start_prompt(tui, PROMPT_LOAD_STATE, VIEW_MAIN,
-                   "Load state from file:", tui->last_state_path);
+      if (vt_session_status(tui->config.session).switching) {
+        vt_host_tui_toast(tui, true, "Cannot load state while switching apps.");
+      } else {
+        start_prompt(tui, PROMPT_LOAD_STATE, VIEW_MAIN,
+                     "Load state from file:", tui->last_state_path);
+      }
     }
     return true;
   }
@@ -835,14 +843,16 @@ static void format_name(const vt_net_participant *p,
   }
 }
 
-static void draw_header(screen_buf *sb, int width, bool live) {
+static void draw_header(screen_buf *sb, int width,
+                        const vt_session_view *view) {
   int pad = width - 17;
   if (pad < 4) {
     pad = 4;
   }
-  sb_printf(sb, "\r\n \033[1mVULTITAP\033[0m%*s%s\r\n\r\n", pad, "",
-            live ? "\033[32m\xe2\x97\x8f LIVE\033[0m"
-                 : "\033[33m\xe2\x97\x8f IDLE\033[0m");
+  const char *badge = view->app_id      ? "\033[32m\xe2\x97\x8f LIVE\033[0m"
+                      : view->switching ? "\033[36m\xe2\x97\x8f SWITCH\033[0m"
+                                        : "\033[33m\xe2\x97\x8f IDLE\033[0m";
+  sb_printf(sb, "\r\n \033[1mVULTITAP\033[0m%*s%s\r\n\r\n", pad, "", badge);
 }
 
 static void draw_toast(const vt_host_tui *tui, screen_buf *sb,
@@ -861,7 +871,7 @@ static void draw_main(const vt_host_tui *tui, screen_buf *sb, uint64_t now_ns) {
   vt_net_host_info info;
   vt_net_host_get_info(tui->config.network, &info);
 
-  draw_header(sb, width, view.app_id != NULL);
+  draw_header(sb, width, &view);
 
   if (view.app_id && view.manifest) {
     if (view.manifest->width && view.manifest->height) {
@@ -871,6 +881,11 @@ static void draw_main(const vt_host_tui *tui, screen_buf *sb, uint64_t now_ns) {
           "· %u Hz)\033[0m\r\n",
           view.app_id, view.manifest->width, view.manifest->height,
           view.manifest->ticks_per_second);
+    } else if (view.manifest->native_video_fps) {
+      sb_printf(sb,
+                " \033[2mNow playing\033[0m     \033[1m%s\033[0m  "
+                "\033[2m(named displays · %u FPS)\033[0m\r\n",
+                view.app_id, view.manifest->native_video_fps);
     } else if (view.manifest->ticks_per_second) {
       sb_printf(sb,
                 " \033[2mNow playing\033[0m     \033[1m%s\033[0m  \033[2m(no "
@@ -882,6 +897,9 @@ static void draw_main(const vt_host_tui *tui, screen_buf *sb, uint64_t now_ns) {
                 "video)\033[0m\r\n",
                 view.app_id);
     }
+  } else if (view.switching) {
+    sb_append(sb, " \033[2mNow playing\033[0m     \033[36mSwitching...\033[0m  "
+                  "\033[2m(loading selected app)\033[0m\r\n");
   } else {
     sb_append(sb, " \033[2mNow playing\033[0m     Idle  \033[2m(press [A] to "
                   "pick an app)\033[0m\r\n");
@@ -1010,7 +1028,7 @@ static void draw_invite(const vt_host_tui *tui, screen_buf *sb,
   const vt_catalog_entry *entries =
       vt_session_catalog(tui->config.session, &app_count);
 
-  draw_header(sb, width, view.app_id != NULL);
+  draw_header(sb, width, &view);
   sb_append(sb, " \033[1mCreate invitation\033[0m\r\n");
   sb_rule(sb, width);
 
@@ -1067,7 +1085,7 @@ static void draw_token(const vt_host_tui *tui, screen_buf *sb,
                        uint64_t now_ns) {
   int width = tui->cols > 74 ? 72 : (tui->cols > 24 ? tui->cols - 2 : 52);
   vt_session_view view = vt_session_status(tui->config.session);
-  draw_header(sb, width, view.app_id != NULL);
+  draw_header(sb, width, &view);
   sb_printf(sb,
             " \033[1mInvitation #%02" PRIu32
             " token\033[0m  \033[2m(single-use VT1)\033[0m\r\n",
@@ -1100,7 +1118,7 @@ static void draw_apps(const vt_host_tui *tui, screen_buf *sb, uint64_t now_ns) {
   const vt_catalog_entry *entries =
       vt_session_catalog(tui->config.session, &count);
 
-  draw_header(sb, width, view.app_id != NULL);
+  draw_header(sb, width, &view);
   sb_append(sb, " \033[1mSwitch app\033[0m\r\n");
   sb_rule(sb, width);
   for (size_t i = 0; i < count; i++) {
@@ -1121,7 +1139,7 @@ static void draw_players(const vt_host_tui *tui, screen_buf *sb,
   vt_net_host_info info;
   vt_net_host_get_info(tui->config.network, &info);
 
-  draw_header(sb, width, view.app_id != NULL);
+  draw_header(sb, width, &view);
   sb_append(sb, " \033[1mManage players & invitations\033[0m\r\n");
   sb_rule(sb, width);
 
@@ -1170,7 +1188,7 @@ static void draw_prompt(const vt_host_tui *tui, screen_buf *sb,
                         uint64_t now_ns) {
   int width = tui->cols > 74 ? 72 : (tui->cols > 24 ? tui->cols - 2 : 52);
   vt_session_view view = vt_session_status(tui->config.session);
-  draw_header(sb, width, view.app_id != NULL);
+  draw_header(sb, width, &view);
   sb_printf(sb, " \033[1m%s\033[0m\r\n", tui->prompt_title);
   sb_rule(sb, width);
   char safe_prompt[sizeof(tui->prompt_buf)];

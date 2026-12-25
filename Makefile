@@ -165,9 +165,13 @@ $(QLINQ_CLIENT): src/client/main.c $(CLIENT_SOURCES) $(CLIENT_HEADERS) $(QLINQ_S
 $(DS_CLIENT): src/client/ds_main.c src/client/sdl_common.c src/client/sdl_common.h src/client/prefs.c src/client/prefs.h $(CLIENT_RUNTIME_SOURCES) $(CLIENT_RUNTIME_HEADERS) $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(SDL_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(SDL_LIBS) $(LDLIBS)
 
-.PHONY: check-client check-client-codecs
-check-client: $(QLINQ_CLIENT) $(QLINQ_HOST) $(PATTERN_HELPER)
+.PHONY: check-client check-client-codecs check-ds-client
+check-client: $(QLINQ_CLIENT) $(DS_CLIENT) $(QLINQ_HOST) $(PATTERN_HELPER)
 	python3 t/client_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT)
+	python3 t/ds_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) $(DS_CLIENT)
+
+check-ds-client: $(QLINQ_CLIENT) $(DS_CLIENT) $(QLINQ_HOST)
+	python3 t/ds_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) $(DS_CLIENT)
 
 check-client-codecs: $(QLINQ_CLIENT) $(QLINQ_HOST) $(PATTERN_HELPER)
 	python3 t/client_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) --codecs

@@ -613,8 +613,26 @@ static void disconnect_session(client *viewer) {
   vt_client_set_paused(viewer->rt, gameplay_paused(viewer));
 }
 
+static bool invite_compatible(const client *viewer, const vt_invite *invite,
+                              char *error, size_t error_size) {
+  if (!invite || !invite->app_id[0] || viewer->rt->follow ||
+      viewer->rt->observe || viewer->discover) {
+    return true;
+  }
+  if (!strcmp(invite->app_id, "nds") || !strcmp(invite->app_id, "nds-test")) {
+    snprintf(error, error_size,
+             "This invitation targets %s. Open it with vultitap-ds (or pass "
+             "--follow).",
+             invite->app_id);
+    return false;
+  }
+  return true;
+}
+
 static bool start_invite_session(client *viewer, const vt_invite *invite) {
-  if (!vt_client_connect_invite(viewer->rt, invite, viewer->launch_error,
+  if (!invite_compatible(viewer, invite, viewer->launch_error,
+                         sizeof(viewer->launch_error)) ||
+      !vt_client_connect_invite(viewer->rt, invite, viewer->launch_error,
                                 sizeof(viewer->launch_error))) {
     viewer->dirty = true;
     return false;
@@ -1768,6 +1786,8 @@ static bool present(client *viewer) {
       strcpy(mode, "Connecting");
     } else if (!vt_client_wants_app(rt)) {
       strcpy(mode, "Waiting for app (Esc or ;: menu)");
+    } else if (!viewer->discover && !vt_client_can_present(rt)) {
+      strcpy(mode, "Needs specialized client");
     } else if (viewer->discover) {
       snprintf(mode, sizeof(mode), "%s",
                viewer->selected.binding
@@ -2205,6 +2225,16 @@ int main(int argc, char **argv) {
   viewer->discover = discover;
   viewer->discovery_limit = discover ? frame_limit : 0;
   viewer->rt = vt_client_create(&rt_cfg);
+  if (invited && !launch_screen && viewer->rt) {
+    char err[160] = {0};
+    if (!invite_compatible(viewer, &invite, err, sizeof(err))) {
+      fprintf(stderr, "%s\n", err);
+      vt_secure_zero(&invite, sizeof(invite));
+      vt_client_destroy(viewer->rt);
+      free(viewer);
+      return EXIT_FAILURE;
+    }
+  }
   viewer->pixel_art = pixel_art;
   viewer->cli_mute_override = cli_mute;
   viewer->cli_pixel_override = cli_pixel;

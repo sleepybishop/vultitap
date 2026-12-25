@@ -57,7 +57,7 @@ jobs:
 
       - name: Run sanitizer test suites
         run: |
-          make SANITIZE=1 BUILD_DIR=build-san check check-qlinq check-multicast
+          make SANITIZE=1 BUILD_DIR=build-san LIBRETRO_INCLUDE=/tmp/libretro-include check check-qlinq check-nds check-multicast
           rm -rf build-san
 
   macos:
