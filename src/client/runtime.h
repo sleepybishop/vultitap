@@ -72,9 +72,9 @@ typedef struct {
 } vt_client_callbacks;
 
 typedef struct {
-  /* Discovery replaces automatic legacy playback. Zero intents only watch
-   * the catalog. Intents are copied and survive reconnection. */
+  /* discovery replaces automatic legacy video; allow_play keeps seat/audio */
   bool discover;
+  bool allow_play;
   bool queued_records;
   size_t intent_count;
   const vt_stream_intent *intents;
@@ -94,7 +94,7 @@ typedef struct vt_client_priv vt_client_priv;
 typedef struct {
   qlinq_context_t *context;
   qlinq_endpoint_t *endpoint;
-  qlinq_stream_t *requests, *pad_stream, *events_stream;
+  qlinq_stream_t *requests, *pad_stream, *events_stream, *mic_stream;
   qlinq_stream_t *video_stream, *audio_stream;
 
   vt_net_state state;
@@ -173,6 +173,10 @@ void vt_client_latch_pad_bits(vt_client_runtime *rt, uint16_t pressed_bits);
 void vt_client_queue_key(vt_client_runtime *rt, uint8_t scancode, bool down);
 void vt_client_queue_pointer(vt_client_runtime *rt, int32_t dx, int32_t dy,
                              uint16_t buttons);
+void vt_client_set_touch(vt_client_runtime *rt, int16_t x, int16_t y,
+                         bool pressed);
+bool vt_client_send_microphone(vt_client_runtime *rt, const int16_t *mono,
+                               size_t frame_count, uint32_t sample_rate);
 void vt_client_neutralize_input(vt_client_runtime *rt);
 
 bool vt_client_wants_app(const vt_client_runtime *rt);

@@ -1,0 +1,329 @@
+#include "client/sdl_common.h"
+
+#include "ipc/wire.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+
+enum {
+  AUDIO_QUEUE_MS = 100,
+  PROTECTED_AUDIO_START_MS = 80,
+  PROTECTED_AUDIO_MAX_QUEUE_MS = 160,
+  PROTECTED_AUDIO_LOW_MS = 45,
+  PROTECTED_AUDIO_HIGH_MS = 75,
+};
+
+bool vt_sdl_audio_prepare(void) {
+  if (!(SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO)) {
+    return SDL_InitSubSystem(SDL_INIT_AUDIO);
+  }
+  return true;
+}
+
+void vt_sdl_audio_reset(vt_sdl_audio *audio) {
+  if (!audio) {
+    return;
+  }
+  if (audio->stream) {
+    SDL_DestroyAudioStream(audio->stream);
+    audio->stream = NULL;
+  }
+  audio->started = false;
+}
+
+void vt_sdl_audio_apply_gain(vt_sdl_audio *audio, int volume_pct, bool muted) {
+  if (audio && audio->stream) {
+    float gain = muted ? 0.0f : (float)volume_pct / 100.0f;
+    SDL_SetAudioStreamGain(audio->stream, gain);
+  }
+}
+
+bool vt_sdl_audio_push(vt_sdl_audio *audio, const vt_audio *block,
+                       uint32_t sample_rate, bool opus, bool protected_audio,
+                       bool concealed, uint64_t missing_samples, int volume_pct,
+                       bool muted, FILE *trace, uint64_t generation) {
+  bool buffered = protected_audio && opus;
+  if (!audio->stream) {
+    SDL_AudioSpec spec = {SDL_AUDIO_S16, 2, (int)sample_rate};
+    audio->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
+                                              &spec, NULL, NULL);
+    if (!audio->stream ||
+        (!buffered && !SDL_ResumeAudioStreamDevice(audio->stream))) {
+      return false;
+    }
+    audio->started = !buffered;
+    vt_sdl_audio_apply_gain(audio, volume_pct, muted);
+  }
+  int queued = SDL_GetAudioStreamQueued(audio->stream);
+  if (!concealed) {
+    unsigned max_queue_ms =
+        buffered ? PROTECTED_AUDIO_MAX_QUEUE_MS : AUDIO_QUEUE_MS;
+    uint64_t max_queued = (uint64_t)sample_rate * 4 * max_queue_ms / 1000;
+    if (queued > 0 && (uint64_t)queued > max_queued) {
+      audio->clears++;
+      SDL_ClearAudioStream(audio->stream);
+      queued = 0;
+    }
+    if (buffered && audio->started && queued >= 0) {
+      int queued_ms = queued / (VT_OPUS_RATE * 4 / 1000);
+      /* keep a reserve for repaired packets and absorb small clock drift */
+      float ratio = queued_ms < PROTECTED_AUDIO_LOW_MS    ? 0.98f
+                    : queued_ms > PROTECTED_AUDIO_HIGH_MS ? 1.02f
+                                                          : 1.0f;
+      if (!SDL_SetAudioStreamFrequencyRatio(audio->stream, ratio)) {
+        return false;
+      }
+    }
+  }
+  if (!SDL_PutAudioStreamData(audio->stream, block->samples,
+                              (int)(block->frame_count * 4))) {
+    return false;
+  }
+  if (!concealed && buffered && !audio->started &&
+      SDL_GetAudioStreamQueued(audio->stream) >=
+          VT_OPUS_RATE * 4 * PROTECTED_AUDIO_START_MS / 1000) {
+    if (!SDL_ResumeAudioStreamDevice(audio->stream)) {
+      return false;
+    }
+    audio->started = true;
+  }
+  if (!concealed && trace) {
+    fprintf(trace,
+            "{\"event\":\"audio_rx\",\"generation\":%" PRIu64
+            ",\"at_ns\":%" PRIu64 ",\"codec\":\"%s\",\"sample_rate\":%u"
+            ",\"first_sample\":%" PRIu64
+            ",\"samples\":%zu,\"missing_samples\":%" PRIu64
+            ",\"queued_bytes_before\":%d,\"queue_clears\":%" PRIu64 "}\n",
+            generation, vt_ipc_now(), opus ? "opus" : "pcm", sample_rate,
+            block->first_sample, block->frame_count, missing_samples, queued,
+            audio->clears);
+  }
+  return true;
+}
+
+SDL_Gamepad *vt_sdl_pad_open_first(void) {
+  int count = 0;
+  SDL_JoystickID *ids = SDL_GetGamepads(&count);
+  SDL_Gamepad *pad = NULL;
+  for (int i = 0; i < count && !pad; i++) {
+    pad = SDL_OpenGamepad(ids[i]);
+  }
+  SDL_free(ids);
+  return pad;
+}
+
+uint16_t vt_sdl_pad_poll_held(SDL_Gamepad *pad, const vt_client_prefs *prefs) {
+  const bool *keyboard = SDL_GetKeyboardState(NULL);
+  uint16_t held = 0;
+  for (size_t i = 0; i < VT_PAD_BUTTON_COUNT; i++) {
+    uint16_t key = prefs->pad_keys[i];
+    int8_t btn = prefs->pad_buttons[i];
+    if ((key && key != SDL_SCANCODE_SEMICOLON && key < SDL_SCANCODE_COUNT &&
+         keyboard[key]) ||
+        (pad && btn >= 0 &&
+         SDL_GetGamepadButton(pad, (SDL_GamepadButton)btn))) {
+      held |= (uint16_t)(1u << i);
+    }
+  }
+  return held;
+}
+
+void vt_sdl_pad_latch_press(vt_client_runtime *rt, const vt_client_prefs *prefs,
+                            SDL_Scancode key, SDL_GamepadButton button) {
+  for (size_t i = 0; i < VT_PAD_BUTTON_COUNT; i++) {
+    bool key_match =
+        key != SDL_SCANCODE_UNKNOWN && (uint16_t)key == prefs->pad_keys[i];
+    bool btn_match = button != SDL_GAMEPAD_BUTTON_INVALID &&
+                     prefs->pad_buttons[i] >= 0 &&
+                     (int)button == (int)prefs->pad_buttons[i];
+    if (key_match || btn_match) {
+      vt_client_latch_pad_bits(rt, (uint16_t)(1u << i));
+      break;
+    }
+  }
+}
+
+bool vt_sdl_apply_texture_scale(SDL_Texture *texture, SDL_Renderer *renderer,
+                                bool pixel_art) {
+  SDL_ScaleMode mode = SDL_SCALEMODE_NEAREST;
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+  if (pixel_art) {
+    mode = SDL_SCALEMODE_PIXELART;
+  }
+#endif
+  if (!SDL_SetTextureScaleMode(texture, mode)) {
+    return false;
+  }
+  if (pixel_art) {
+    SDL_ScaleMode actual;
+    if (!SDL_GetTextureScaleMode(texture, &actual) || actual != mode) {
+      return SDL_SetError("The renderer did not accept PixelArt scaling");
+    }
+    printf("SDL PixelArt scaling enabled (%s)\n",
+           SDL_GetRendererName(renderer));
+    fflush(stdout);
+  }
+  return true;
+}
+
+bool vt_sdl_load_invite_arg(const char *arg, bool force_file, vt_invite *out,
+                            char *err, size_t err_cap) {
+  if (!arg || !*arg || !out) {
+    if (err && err_cap) {
+      snprintf(err, err_cap, "Missing invitation token or file.");
+    }
+    return false;
+  }
+  bool ok = (!force_file && strncmp(arg, "VT1-", 4) == 0)
+                ? vt_invite_decode(arg, out)
+                : vt_invite_read(arg, out);
+  if (!ok && err && err_cap) {
+    snprintf(err, err_cap, "Invalid VT1 invite: %s", arg);
+  }
+  return ok;
+}
+
+bool vt_sdl_ui_box(SDL_Renderer *r, SDL_FRect rect, uint8_t br, uint8_t bg,
+                   uint8_t bb, uint8_t ba) {
+  SDL_SetRenderDrawColor(r, br, bg, bb, ba);
+  if (!SDL_RenderFillRect(r, &rect)) {
+    return false;
+  }
+  SDL_SetRenderDrawColor(r, 94, 129, 172, ba);
+  return SDL_RenderRect(r, &rect);
+}
+
+/* debug text is eight pixels wide; wrap within each message card */
+void vt_sdl_ui_message(SDL_Renderer *r, float x, float y, const char *text,
+                       size_t columns) {
+  while (*text) {
+    size_t length = strlen(text);
+    if (length > columns) {
+      length = columns;
+    }
+    SDL_RenderDebugTextFormat(r, x, y, "%.*s", (int)length, text);
+    text += length;
+    y += 10.0f;
+  }
+}
+
+void vt_sdl_ui_paint_toasts(SDL_Renderer *r, const vt_toast_queue *toasts,
+                            uint64_t now_ns) {
+  float toast_y = 8.0f;
+  for (size_t i = 0; i < toasts->count; i++) {
+    const vt_toast *t = &toasts->items[i];
+    uint8_t alpha = vt_toast_alpha(t, now_ns);
+    if (!alpha) {
+      continue;
+    }
+    float y = toast_y;
+    float w = (float)strlen(t->text) * 8.0f + 16.0f;
+    if (w > 340.0f) {
+      w = 340.0f;
+    }
+    float x = (VT_SDL_UI_CANVAS_W / 2.0f) - w - 8.0f;
+    size_t lines = (strlen(t->text) + 39) / 40;
+    float height = 8.0f + (float)lines * 10.0f;
+    toast_y += height + 4.0f;
+    SDL_FRect bg = {x, y, w, height};
+    uint8_t bg_a = (uint8_t)((alpha * 215) / 255);
+    SDL_SetRenderDrawColor(r, 34, 40, 52, bg_a);
+    SDL_RenderFillRect(r, &bg);
+    SDL_FRect accent = {x, y, 3, height};
+    if (t->level == VT_TOAST_ERROR) {
+      SDL_SetRenderDrawColor(r, 191, 97, 106, alpha);
+    } else if (t->level == VT_TOAST_WARN) {
+      SDL_SetRenderDrawColor(r, 235, 203, 139, alpha);
+    } else {
+      SDL_SetRenderDrawColor(r, 136, 192, 208, alpha);
+    }
+    SDL_RenderFillRect(r, &accent);
+    SDL_SetRenderDrawColor(r, 236, 239, 244, alpha);
+    vt_sdl_ui_message(r, x + 8.0f, y + 5.0f, t->text, 40);
+  }
+}
+
+void vt_sdl_ui_paint_participants(SDL_Renderer *r,
+                                  const vt_net_roster *roster) {
+  SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
+  SDL_RenderDebugText(r, 50, 56, "Participants");
+  if (!roster->count) {
+    SDL_SetRenderDrawColor(r, 180, 188, 200, 255);
+    SDL_RenderDebugText(r, 54, 84, "No participant list received yet.");
+  } else {
+    for (size_t i = 0; i < roster->count && i < 10; i++) {
+      const vt_net_participant *p = &roster->entries[i];
+      float y = 80.0f + (float)i * 18.0f;
+      char role[12];
+      if (p->seat) {
+        snprintf(role, sizeof(role), "P%u", (unsigned)p->seat);
+      } else if (p->observer) {
+        strcpy(role, "Obs");
+      } else {
+        strcpy(role, "Watch");
+      }
+      char name[20];
+      if (p->nickname[0]) {
+        snprintf(name, sizeof(name), "%.16s", p->nickname);
+      } else {
+        snprintf(name, sizeof(name), "Guest #%" PRIu32, p->member_id);
+      }
+      SDL_SetRenderDrawColor(r, p->online ? 216 : 130, p->online ? 222 : 135,
+                             p->online ? 233 : 145, 255);
+      SDL_RenderDebugTextFormat(r, 52, y, "%-5s %-16s %s", role, name,
+                                !p->online ? "Offline"
+                                : p->seat  ? "Playing"
+                                           : "Watching");
+    }
+  }
+  SDL_SetRenderDrawColor(r, 160, 170, 185, 255);
+  SDL_RenderDebugText(r, 50, 290, "Esc / B to return");
+}
+
+void vt_sdl_ui_paint_controller(SDL_Renderer *r, SDL_Gamepad *pad,
+                                const vt_client_prefs *prefs, int cursor,
+                                int rebind_slot) {
+  SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
+  SDL_RenderDebugText(r, 50, 52, "Controller settings");
+  const char *pad_name = pad ? SDL_GetGamepadName(pad) : "None (keyboard)";
+  SDL_SetRenderDrawColor(r, 163, 190, 140, 255);
+  SDL_RenderDebugTextFormat(r, 50, 66, "Pad: %.28s",
+                            pad_name ? pad_name : "Gamepad");
+  int total = VT_PAD_BUTTON_COUNT + 2;
+  int start = cursor > 7 ? cursor - 7 : 0;
+  for (int i = start; i < total && i < start + 10; i++) {
+    float y = 86.0f + (float)(i - start) * 18.0f;
+    if (i == cursor) {
+      SDL_FRect hi = {46, y - 3, 292, 15};
+      SDL_SetRenderDrawColor(r, 67, 76, 94, 255);
+      SDL_RenderFillRect(r, &hi);
+      SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
+    } else {
+      SDL_SetRenderDrawColor(r, 216, 222, 233, 255);
+    }
+    if (i < VT_PAD_BUTTON_COUNT) {
+      if (rebind_slot == i) {
+        SDL_SetRenderDrawColor(r, 235, 203, 139, 255);
+        SDL_RenderDebugTextFormat(r, 52, y, "%-11s Press key or button...",
+                                  vt_pad_button_label((size_t)i));
+      } else {
+        const char *kname =
+            SDL_GetScancodeName((SDL_Scancode)prefs->pad_keys[i]);
+        const char *bname = prefs->pad_buttons[i] >= 0
+                                ? SDL_GetGamepadStringForButton(
+                                      (SDL_GamepadButton)prefs->pad_buttons[i])
+                                : "-";
+        SDL_RenderDebugTextFormat(
+            r, 52, y, "%-11s %-8.8s / %-10.10s", vt_pad_button_label((size_t)i),
+            kname && *kname ? kname : "-", bname && *bname ? bname : "-");
+      }
+    } else if (i == VT_PAD_BUTTON_COUNT) {
+      SDL_RenderDebugText(r, 52, y, "Reset default bindings");
+    } else {
+      SDL_RenderDebugText(r, 52, y, "Back");
+    }
+  }
+  SDL_SetRenderDrawColor(r, 160, 170, 185, 255);
+  SDL_RenderDebugText(r, 50, 290, "Enter/A: Rebind   Esc/B: Back");
+}

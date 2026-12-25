@@ -185,10 +185,12 @@ int main(void) {
 
   vt_session_destroy(NULL);
 
-  CHECK(vt_builtin_catalog_count >= 2);
+  CHECK(vt_builtin_catalog_count >= 1);
   vt_catalog_entry catalog[] = {
       vt_builtin_catalog[0],
-      vt_builtin_catalog[1],
+      {"keyboard-pointer",
+       &vt_pattern_ops,
+       {.width = 256, .height = 224, .layout = VT_LAYOUT_KEYBOARD_POINTER}},
       {"invalid",
        &vt_pattern_ops,
        {.width = 0, .height = 224, .layout = VT_LAYOUT_DUAL_PAD}},

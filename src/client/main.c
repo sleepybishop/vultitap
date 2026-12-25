@@ -3,6 +3,7 @@
 #include "client/intent_cli.h"
 #include "client/prefs.h"
 #include "client/runtime.h"
+#include "client/sdl_common.h"
 #include "client/ui_state.h"
 #include "fabric/invite.h"
 #include "fabric/qlinq_session.h"
@@ -20,11 +21,6 @@
 #include <unistd.h>
 
 enum {
-  AUDIO_QUEUE_MS = 100,
-  PROTECTED_AUDIO_START_MS = 80,
-  PROTECTED_AUDIO_MAX_QUEUE_MS = 160,
-  PROTECTED_AUDIO_LOW_MS = 45,
-  PROTECTED_AUDIO_HIGH_MS = 75,
   UI_CANVAS_W = 768,
   UI_CANVAS_H = 672,
 };
@@ -51,7 +47,7 @@ typedef struct {
   SDL_Renderer *renderer;
   SDL_Texture *texture;
   uint32_t texture_w, texture_h;
-  SDL_AudioStream *audio;
+  vt_sdl_audio audio;
   SDL_Gamepad *pad;
   dialog_state *dialog;
 
@@ -59,8 +55,7 @@ typedef struct {
 
   FILE *trace;
   uint64_t connect_deadline, frame_deadline, last_ui_tick_ns;
-  uint64_t audio_clears;
-  bool audio_started, new_frame, dirty;
+  bool new_frame, dirty;
   bool pixel_art;
   bool from_launch, in_launch, launch_settings, return_to_launch;
   bool cli_mute_override, cli_pixel_override;
@@ -110,10 +105,8 @@ static void save_prefs(const client *viewer) {
 }
 
 static void apply_audio_gain(client *viewer) {
-  if (viewer->audio) {
-    float gain = viewer->rt->mute ? 0.0f : (float)viewer->prefs.volume / 100.0f;
-    SDL_SetAudioStreamGain(viewer->audio, gain);
-  }
+  vt_sdl_audio_apply_gain(&viewer->audio, viewer->prefs.volume,
+                          viewer->rt->mute);
 }
 
 static bool apply_logical_presentation(client *viewer, int w, int h) {
@@ -212,7 +205,7 @@ static void trace_presentation(const client *viewer,
       timing->keyframe ? "true" : "false", rt->observe ? "true" : "false",
       rt->video_received, rt->video_missing, worker.input_replaced,
       worker.output_replaced, rt->blocks, rt->audio_missing_samples,
-      viewer->audio_clears, dstats.group_packets_received,
+      viewer->audio.clears, dstats.group_packets_received,
       dstats.group_fallbacks, dstats.active_group_flows,
       dstats.fec_objects_decoded, dstats.fec_objects_lost);
 }
@@ -267,25 +260,8 @@ static bool observe_frame(client *viewer, const vt_video *frame,
 }
 
 static bool apply_texture_scale(client *viewer) {
-  SDL_ScaleMode mode = SDL_SCALEMODE_NEAREST;
-#if SDL_VERSION_ATLEAST(3, 4, 0)
-  if (viewer->pixel_art) {
-    mode = SDL_SCALEMODE_PIXELART;
-  }
-#endif
-  if (!SDL_SetTextureScaleMode(viewer->texture, mode)) {
-    return false;
-  }
-  if (viewer->pixel_art) {
-    SDL_ScaleMode actual;
-    if (!SDL_GetTextureScaleMode(viewer->texture, &actual) || actual != mode) {
-      return SDL_SetError("The renderer did not accept PixelArt scaling");
-    }
-    printf("SDL PixelArt scaling enabled (%s)\n",
-           SDL_GetRendererName(viewer->renderer));
-    fflush(stdout);
-  }
-  return true;
+  return vt_sdl_apply_texture_scale(viewer->texture, viewer->renderer,
+                                    viewer->pixel_art);
 }
 
 static void clear_texture(client *viewer) {
@@ -523,19 +499,12 @@ static bool on_rt_video_frame(void *opaque, const vt_video *frame,
 
 static bool on_rt_audio_prepare(void *opaque) {
   (void)opaque;
-  if (!(SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO)) {
-    return SDL_InitSubSystem(SDL_INIT_AUDIO);
-  }
-  return true;
+  return vt_sdl_audio_prepare();
 }
 
 static void on_rt_audio_reset(void *opaque) {
   client *viewer = opaque;
-  if (viewer->audio) {
-    SDL_DestroyAudioStream(viewer->audio);
-    viewer->audio = NULL;
-  }
-  viewer->audio_started = false;
+  vt_sdl_audio_reset(&viewer->audio);
 }
 
 static bool on_rt_audio_block(void *opaque, const vt_audio *block,
@@ -544,63 +513,10 @@ static bool on_rt_audio_block(void *opaque, const vt_audio *block,
                               uint64_t missing_samples, size_t wire_bytes) {
   (void)wire_bytes;
   client *viewer = opaque;
-  bool buffered = protected_audio && opus;
-  if (!viewer->audio) {
-    SDL_AudioSpec spec = {SDL_AUDIO_S16, 2, (int)sample_rate};
-    viewer->audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
-                                              &spec, NULL, NULL);
-    if (!viewer->audio ||
-        (!buffered && !SDL_ResumeAudioStreamDevice(viewer->audio))) {
-      return false;
-    }
-    viewer->audio_started = !buffered;
-    apply_audio_gain(viewer);
-  }
-  int queued = SDL_GetAudioStreamQueued(viewer->audio);
-  if (!concealed) {
-    unsigned max_queue_ms =
-        buffered ? PROTECTED_AUDIO_MAX_QUEUE_MS : AUDIO_QUEUE_MS;
-    uint64_t max_queued = (uint64_t)sample_rate * 4 * max_queue_ms / 1000;
-    if (queued > 0 && (uint64_t)queued > max_queued) {
-      viewer->audio_clears++;
-      SDL_ClearAudioStream(viewer->audio);
-      queued = 0;
-    }
-    if (buffered && viewer->audio_started && queued >= 0) {
-      int queued_ms = queued / (VT_OPUS_RATE * 4 / 1000);
-      /* keep a reserve for repaired packets and absorb small clock drift */
-      float ratio = queued_ms < PROTECTED_AUDIO_LOW_MS    ? 0.98f
-                    : queued_ms > PROTECTED_AUDIO_HIGH_MS ? 1.02f
-                                                          : 1.0f;
-      if (!SDL_SetAudioStreamFrequencyRatio(viewer->audio, ratio)) {
-        return false;
-      }
-    }
-  }
-  if (!SDL_PutAudioStreamData(viewer->audio, block->samples,
-                              (int)(block->frame_count * 4))) {
-    return false;
-  }
-  if (!concealed && buffered && !viewer->audio_started &&
-      SDL_GetAudioStreamQueued(viewer->audio) >=
-          VT_OPUS_RATE * 4 * PROTECTED_AUDIO_START_MS / 1000) {
-    if (!SDL_ResumeAudioStreamDevice(viewer->audio)) {
-      return false;
-    }
-    viewer->audio_started = true;
-  }
-  if (!concealed && viewer->trace) {
-    fprintf(viewer->trace,
-            "{\"event\":\"audio_rx\",\"generation\":%" PRIu64
-            ",\"at_ns\":%" PRIu64 ",\"codec\":\"%s\",\"sample_rate\":%u"
-            ",\"first_sample\":%" PRIu64
-            ",\"samples\":%zu,\"missing_samples\":%" PRIu64
-            ",\"queued_bytes_before\":%d,\"queue_clears\":%" PRIu64 "}\n",
-            viewer->rt->state.generation, vt_ipc_now(), opus ? "opus" : "pcm",
-            sample_rate, block->first_sample, block->frame_count,
-            missing_samples, queued, viewer->audio_clears);
-  }
-  return true;
+  return vt_sdl_audio_push(&viewer->audio, block, sample_rate, opus,
+                           protected_audio, concealed, missing_samples,
+                           viewer->prefs.volume, viewer->rt->mute,
+                           viewer->trace, viewer->rt->state.generation);
 }
 
 static void on_rt_input_latency(void *opaque, uint64_t input_sequence,
@@ -626,19 +542,7 @@ static uint16_t poll_pad_held(const client *viewer) {
   if (gameplay_paused(viewer)) {
     return 0;
   }
-  const bool *keyboard = SDL_GetKeyboardState(NULL);
-  uint16_t held = 0;
-  for (size_t i = 0; i < VT_PAD_BUTTON_COUNT; i++) {
-    uint16_t key = viewer->prefs.pad_keys[i];
-    int8_t btn = viewer->prefs.pad_buttons[i];
-    if ((key && key != SDL_SCANCODE_SEMICOLON && key < SDL_SCANCODE_COUNT &&
-         keyboard[key]) ||
-        (viewer->pad && btn >= 0 &&
-         SDL_GetGamepadButton(viewer->pad, (SDL_GamepadButton)btn))) {
-      held |= (uint16_t)(1u << i);
-    }
-  }
-  return held;
+  return vt_sdl_pad_poll_held(viewer->pad, &viewer->prefs);
 }
 
 static void latch_pad_press(client *viewer, SDL_Scancode key,
@@ -646,17 +550,7 @@ static void latch_pad_press(client *viewer, SDL_Scancode key,
   if (gameplay_paused(viewer)) {
     return;
   }
-  for (size_t i = 0; i < VT_PAD_BUTTON_COUNT; i++) {
-    bool key_match = key != SDL_SCANCODE_UNKNOWN &&
-                     (uint16_t)key == viewer->prefs.pad_keys[i];
-    bool btn_match = button != SDL_GAMEPAD_BUTTON_INVALID &&
-                     viewer->prefs.pad_buttons[i] >= 0 &&
-                     (int)button == (int)viewer->prefs.pad_buttons[i];
-    if (key_match || btn_match) {
-      vt_client_latch_pad_bits(viewer->rt, (uint16_t)(1u << i));
-      break;
-    }
-  }
+  vt_sdl_pad_latch_press(viewer->rt, &viewer->prefs, key, button);
 }
 
 static int32_t pointer_delta(float delta) {
@@ -705,16 +599,12 @@ static void toggle_overlay(client *viewer) {
 static void disconnect_session(client *viewer) {
   vt_client_disconnect(viewer->rt);
   clear_texture(viewer);
-  if (viewer->audio) {
-    SDL_DestroyAudioStream(viewer->audio);
-    viewer->audio = NULL;
-  }
+  vt_sdl_audio_reset(&viewer->audio);
   if (viewer->window) {
     SDL_StopTextInput(viewer->window);
     SDL_SetWindowRelativeMouseMode(viewer->window, false);
   }
-  viewer->audio_clears = 0;
-  viewer->audio_started = false;
+  viewer->audio.clears = 0;
   viewer->played_generation = 0;
   viewer->pointer_buttons = 0;
   viewer->overlay = OVERLAY_NONE;
@@ -1435,26 +1325,12 @@ static void end_ui_layer(client *viewer) {
 
 static bool paint_box(SDL_Renderer *r, SDL_FRect rect, uint8_t br, uint8_t bg,
                       uint8_t bb, uint8_t ba) {
-  SDL_SetRenderDrawColor(r, br, bg, bb, ba);
-  if (!SDL_RenderFillRect(r, &rect)) {
-    return false;
-  }
-  SDL_SetRenderDrawColor(r, 94, 129, 172, ba);
-  return SDL_RenderRect(r, &rect);
+  return vt_sdl_ui_box(r, rect, br, bg, bb, ba);
 }
 
-/* debug text is eight pixels wide; wrap within each message card */
 static void paint_message(SDL_Renderer *renderer, float x, float y,
                           const char *text, size_t columns) {
-  while (*text) {
-    size_t length = strlen(text);
-    if (length > columns) {
-      length = columns;
-    }
-    SDL_RenderDebugTextFormat(renderer, x, y, "%.*s", (int)length, text);
-    text += length;
-    y += 10.0f;
-  }
+  vt_sdl_ui_message(renderer, x, y, text, columns);
 }
 
 static bool paint_launch(client *viewer) {
@@ -1671,39 +1547,7 @@ static bool paint_overlay(client *viewer) {
       SDL_RenderDebugText(r, 56, y, items[i].label);
     }
   } else if (viewer->overlay == OVERLAY_PARTICIPANTS) {
-    SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
-    SDL_RenderDebugText(r, 50, 56, "Participants");
-    if (!rt->roster.count) {
-      SDL_SetRenderDrawColor(r, 180, 188, 200, 255);
-      SDL_RenderDebugText(r, 54, 84, "No participant list received yet.");
-    } else {
-      for (size_t i = 0; i < rt->roster.count && i < 10; i++) {
-        const vt_net_participant *p = &rt->roster.entries[i];
-        float y = 80.0f + (float)i * 18.0f;
-        char role[12];
-        if (p->seat) {
-          snprintf(role, sizeof(role), "P%u", (unsigned)p->seat);
-        } else if (p->observer) {
-          strcpy(role, "Obs");
-        } else {
-          strcpy(role, "Watch");
-        }
-        char name[20];
-        if (p->nickname[0]) {
-          snprintf(name, sizeof(name), "%.16s", p->nickname);
-        } else {
-          snprintf(name, sizeof(name), "Guest #%" PRIu32, p->member_id);
-        }
-        SDL_SetRenderDrawColor(r, p->online ? 216 : 130, p->online ? 222 : 135,
-                               p->online ? 233 : 145, 255);
-        SDL_RenderDebugTextFormat(r, 52, y, "%-5s %-16s %s", role, name,
-                                  !p->online ? "Offline"
-                                  : p->seat  ? "Playing"
-                                             : "Watching");
-      }
-    }
-    SDL_SetRenderDrawColor(r, 160, 170, 185, 255);
-    SDL_RenderDebugText(r, 50, 290, "Esc / B to return");
+    vt_sdl_ui_paint_participants(r, &rt->roster);
   } else if (viewer->overlay == OVERLAY_AV) {
     SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
     SDL_RenderDebugText(r, 50, 56,
@@ -1743,51 +1587,8 @@ static bool paint_overlay(client *viewer) {
                         viewer->editing_nick ? "Type name, Enter to save"
                                              : "Left/Right/Enter  Esc: Back");
   } else if (viewer->overlay == OVERLAY_CONTROLLER) {
-    SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
-    SDL_RenderDebugText(r, 50, 52, "Controller settings");
-    const char *pad_name =
-        viewer->pad ? SDL_GetGamepadName(viewer->pad) : "None (keyboard)";
-    SDL_SetRenderDrawColor(r, 163, 190, 140, 255);
-    SDL_RenderDebugTextFormat(r, 50, 66, "Pad: %.28s",
-                              pad_name ? pad_name : "Gamepad");
-    int total = VT_PAD_BUTTON_COUNT + 2;
-    int start = viewer->overlay_cursor > 7 ? viewer->overlay_cursor - 7 : 0;
-    for (int i = start; i < total && i < start + 10; i++) {
-      float y = 86.0f + (float)(i - start) * 18.0f;
-      if (i == viewer->overlay_cursor) {
-        SDL_FRect hi = {46, y - 3, 292, 15};
-        SDL_SetRenderDrawColor(r, 67, 76, 94, 255);
-        SDL_RenderFillRect(r, &hi);
-        SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
-      } else {
-        SDL_SetRenderDrawColor(r, 216, 222, 233, 255);
-      }
-      if (i < VT_PAD_BUTTON_COUNT) {
-        if (viewer->rebind_slot == i) {
-          SDL_SetRenderDrawColor(r, 235, 203, 139, 255);
-          SDL_RenderDebugTextFormat(r, 52, y, "%-11s Press key or button...",
-                                    vt_pad_button_label((size_t)i));
-        } else {
-          const char *kname =
-              SDL_GetScancodeName((SDL_Scancode)viewer->prefs.pad_keys[i]);
-          const char *bname =
-              viewer->prefs.pad_buttons[i] >= 0
-                  ? SDL_GetGamepadStringForButton(
-                        (SDL_GamepadButton)viewer->prefs.pad_buttons[i])
-                  : "-";
-          SDL_RenderDebugTextFormat(r, 52, y, "%-11s %-8.8s / %-10.10s",
-                                    vt_pad_button_label((size_t)i),
-                                    kname && *kname ? kname : "-",
-                                    bname && *bname ? bname : "-");
-        }
-      } else if (i == VT_PAD_BUTTON_COUNT) {
-        SDL_RenderDebugText(r, 52, y, "Reset default bindings");
-      } else {
-        SDL_RenderDebugText(r, 52, y, "Back");
-      }
-    }
-    SDL_SetRenderDrawColor(r, 160, 170, 185, 255);
-    SDL_RenderDebugText(r, 50, 290, "Enter/A: Rebind   Esc/B: Back");
+    vt_sdl_ui_paint_controller(r, viewer->pad, &viewer->prefs,
+                               viewer->overlay_cursor, viewer->rebind_slot);
   } else if (viewer->overlay == OVERLAY_STATS) {
     SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
     SDL_RenderDebugText(r, 50, 56, "Connection statistics");
@@ -1892,38 +1693,7 @@ static bool paint_hud_and_toasts(client *viewer, uint64_t now_ns) {
                                 rt->perf.bitrate_mbps, rt->video_missing);
     }
   }
-  float toast_y = 8.0f;
-  for (size_t i = 0; i < viewer->toasts.count; i++) {
-    const vt_toast *t = &viewer->toasts.items[i];
-    uint8_t alpha = vt_toast_alpha(t, now_ns);
-    if (!alpha) {
-      continue;
-    }
-    float y = toast_y;
-    float w = (float)strlen(t->text) * 8.0f + 16.0f;
-    if (w > 340.0f) {
-      w = 340.0f;
-    }
-    float x = (UI_CANVAS_W / 2.0f) - w - 8.0f;
-    size_t lines = (strlen(t->text) + 39) / 40;
-    float height = 8.0f + (float)lines * 10.0f;
-    toast_y += height + 4.0f;
-    SDL_FRect bg = {x, y, w, height};
-    uint8_t bg_a = (uint8_t)((alpha * 215) / 255);
-    SDL_SetRenderDrawColor(r, 34, 40, 52, bg_a);
-    SDL_RenderFillRect(r, &bg);
-    SDL_FRect accent = {x, y, 3, height};
-    if (t->level == VT_TOAST_ERROR) {
-      SDL_SetRenderDrawColor(r, 191, 97, 106, alpha);
-    } else if (t->level == VT_TOAST_WARN) {
-      SDL_SetRenderDrawColor(r, 235, 203, 139, alpha);
-    } else {
-      SDL_SetRenderDrawColor(r, 136, 192, 208, alpha);
-    }
-    SDL_RenderFillRect(r, &accent);
-    SDL_SetRenderDrawColor(r, 236, 239, 244, alpha);
-    paint_message(r, x + 8.0f, y + 5.0f, t->text, 40);
-  }
+  vt_sdl_ui_paint_toasts(r, &viewer->toasts, now_ns);
   end_ui_layer(viewer);
   return true;
 }

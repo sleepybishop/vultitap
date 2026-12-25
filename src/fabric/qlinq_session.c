@@ -28,6 +28,7 @@ enum {
   PROTECTED_AUDIO = 15,
   REPORT = 16,
   STREAM_CATALOG = 17,
+  MICROPHONE = 18,
   DESKTOP_SIZE = 32 + VT_NET_KEY_BYTES + 2,
   VIDEO_ZSTD_KIND = 0x8001,
   STATE_PREFIX = 21 + 8 * VT_MAX_ENDPOINTS,
@@ -70,6 +71,11 @@ const qlinq_stream_config_t vt_net_events_stream = {
     .name = "input/events",
     .content_type = QLINQ_CONTENT_DATA,
     .delivery = QLINQ_DELIVERY_RELIABLE,
+};
+const qlinq_stream_config_t vt_net_mic_stream = {
+    .name = "media/microphone",
+    .content_type = QLINQ_CONTENT_AUDIO,
+    .delivery = QLINQ_DELIVERY_DATAGRAM,
 };
 const qlinq_stream_config_t vt_net_video_stream = {
     .name = "video/main",
@@ -180,8 +186,10 @@ struct vt_net_host {
   qlinq_endpoint_t *listener;
   qlinq_stream_t *catalog;
   vt_outputs_net *outputs;
-  qlinq_stream_t *state, *request, *pad, *events, *video, *compact_video,
-      *audio;
+  qlinq_stream_t *state, *request, *pad, *events, *microphone, *video,
+      *compact_video, *audio;
+  vt_media_grant mic_grant;
+  uint32_t mic_owner;
   qlinq_stream_t *predictive, *opus;
   vt_predictive *predictive_encoder;
   vt_video_codec codec_mode;
@@ -425,6 +433,7 @@ static vt_net_host *open_host(qlinq_context_t *context,
     host->request = qlinq_subscribe(host->listener, &vt_net_request_stream);
     host->pad = qlinq_subscribe(host->listener, &vt_net_pad_stream);
     host->events = qlinq_subscribe(host->listener, &vt_net_events_stream);
+    host->microphone = qlinq_subscribe(host->listener, &vt_net_mic_stream);
     qlinq_stream_config_t video = vt_net_video_stream;
     qlinq_stream_config_t compact = vt_net_compact_video_stream;
     qlinq_repair_policy_t vpolicy = {0};
@@ -460,8 +469,9 @@ static vt_net_host *open_host(qlinq_context_t *context,
     }
   }
   if ((discovery && (!host->catalog || !host->outputs)) || !host->state ||
-      !host->request || !host->pad || !host->events || !host->video ||
-      !host->compact_video || !host->audio || (codecs && !host->predictive) ||
+      !host->request || !host->pad || !host->events || !host->microphone ||
+      !host->video || !host->compact_video || !host->audio ||
+      (codecs && !host->predictive) ||
       ((codecs || host->audio_fec) && !host->opus)) {
     vt_net_host_close(host);
     return NULL;
@@ -588,6 +598,34 @@ qlinq_send_result_t vt_net_send_input(qlinq_stream_t *stream,
       .group_id = grant->generation,
       .data = bytes,
       .size = sizeof(bytes),
+      .priority = VT_NET_PRIO_HIGH,
+  };
+  return qlinq_stream_send(stream, &record);
+}
+
+qlinq_send_result_t
+vt_net_send_microphone(qlinq_stream_t *stream, const vt_grant *grant,
+                       uint32_t sample_rate, uint64_t first_sample,
+                       const int16_t *mono, size_t frame_count) {
+  if (!stream || !grant || !mono || !frame_count || frame_count > 512) {
+    return QLINQ_SEND_INVALID;
+  }
+  uint8_t bytes[VT_NET_MIC_HEADER + 512 * 2];
+  vt_put16(bytes, VERSION);
+  vt_put16(bytes + 2, MICROPHONE);
+  put_grant(bytes + 4, grant);
+  vt_put32(bytes + 24, sample_rate);
+  vt_put64(bytes + 28, first_sample);
+  vt_put16(bytes + 36, 1);
+  vt_put16(bytes + 38, (uint16_t)frame_count);
+  for (size_t i = 0; i < frame_count; i++) {
+    vt_put16(bytes + VT_NET_MIC_HEADER + i * 2, (uint16_t)mono[i]);
+  }
+  qlinq_record_t record = {
+      .sequence = first_sample + 1,
+      .group_id = grant->generation,
+      .data = bytes,
+      .size = VT_NET_MIC_HEADER + frame_count * 2,
       .priority = VT_NET_PRIO_HIGH,
   };
   return qlinq_stream_send(stream, &record);
@@ -1030,9 +1068,20 @@ static participant *find_peer(vt_net_host *host, uint32_t id) {
   return NULL;
 }
 
+static void release_mic_grant(vt_net_host *host) {
+  if (host->mic_owner && host->mic_grant.lease) {
+    vt_session_release_media(host->session, host->mic_owner, &host->mic_grant);
+  }
+  host->mic_owner = 0;
+  host->mic_grant = (vt_media_grant){0};
+}
+
 static void close_peer(vt_net_host *host, uint32_t peer_id,
                        vt_net_close_error code, const char *reason) {
   if (peer_id) {
+    if (host->mic_owner == peer_id) {
+      release_mic_grant(host);
+    }
     qlinq_endpoint_disconnect_peer_with_error(host->listener, peer_id,
                                               (uint64_t)code, reason);
     vt_session_disconnect(host->session, peer_id);
@@ -1079,6 +1128,9 @@ bool vt_net_host_release_seat(vt_net_host *host, uint32_t seat) {
   for (size_t i = 0; i < VT_MAX_ENDPOINTS; i++) {
     input_lease *lease = &host->input_leases[i];
     if (lease->owner && lease->grant.seat == seat) {
+      if (host->mic_owner == lease->owner) {
+        release_mic_grant(host);
+      }
       if (vt_session_release(host->session, lease->owner, &lease->grant)) {
         released = true;
       }
@@ -1114,6 +1166,9 @@ bool vt_net_host_release_member_seat(vt_net_host *host, uint32_t member_id) {
   for (size_t i = 0; i < VT_MAX_ENDPOINTS; i++) {
     input_lease *lease = &host->input_leases[i];
     if (lease->owner == peer_id) {
+      if (host->mic_owner == peer_id) {
+        release_mic_grant(host);
+      }
       if (vt_session_release(host->session, lease->owner, &lease->grant)) {
         released = true;
       }
@@ -1491,6 +1546,9 @@ uint64_t vt_net_host_expire_inputs(vt_net_host *host, uint64_t now_ns) {
     uint64_t revoke_at = lease->refreshed_at + revoke_after_ns;
     uint64_t neutral_at = lease->refreshed_at + neutral_after_ns;
     if (now_ns >= revoke_at) {
+      if (host->mic_owner == lease->owner) {
+        release_mic_grant(host);
+      }
       vt_session_release(host->session, lease->owner, &lease->grant);
       *lease = (input_lease){0};
       host->roster_pending = true;
@@ -1623,17 +1681,77 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
       !vt_ipc_decode_input(bytes + 24, &input)) {
     return;
   }
-  bool gamepad = input.device == VT_DEVICE_GAMEPAD;
-  if ((event->stream == host->pad) != gamepad ||
-      (!gamepad && (lease->neutralized || lease->desktop_resume_after ||
-                    input.sequence <= lease->desktop_floor))) {
+  bool state_input =
+      input.device == VT_DEVICE_GAMEPAD || input.device == VT_DEVICE_TOUCH;
+  if ((event->stream == host->pad) != state_input ||
+      (!state_input && (lease->neutralized || lease->desktop_resume_after ||
+                        input.sequence <= lease->desktop_floor))) {
     return;
   }
   if (vt_session_input(host->session, event->peer_id, &grant, &input) &&
-      gamepad) {
+      state_input) {
     lease->refreshed_at = now_ns;
     lease->neutralized = false;
   }
+}
+
+static void handle_microphone(vt_net_host *host, const qlinq_event_t *event,
+                              uint64_t now_ns) {
+  const uint8_t *bytes = event->record.data;
+  if (!find_peer(host, event->peer_id) || !can_play(host, event->peer_id) ||
+      !bytes || event->record.size <= VT_NET_MIC_HEADER ||
+      vt_get16(bytes) != VERSION || vt_get16(bytes + 2) != MICROPHONE) {
+    return;
+  }
+  vt_grant grant = get_grant(bytes + 4);
+  vt_session_view view = vt_session_status(host->session);
+  size_t index = seat_index(view, grant.seat);
+  if (!view.manifest || !view.manifest->microphone ||
+      index == VT_MAX_ENDPOINTS || grant.generation != view.generation ||
+      !grant.lease || grant.lease != view.leases[index] ||
+      host->input_leases[index].owner != event->peer_id) {
+    return;
+  }
+  uint64_t first_sample = vt_get64(bytes + 28);
+  uint16_t channels = vt_get16(bytes + 36);
+  uint16_t frame_count = vt_get16(bytes + 38);
+  if ((channels != 1 && channels != 2) || !frame_count ||
+      frame_count > VT_AUDIO_FRAMES ||
+      event->record.size !=
+          VT_NET_MIC_HEADER + (size_t)frame_count * channels * 2) {
+    return;
+  }
+  if (host->mic_owner != event->peer_id ||
+      host->mic_grant.generation != view.generation || !host->mic_grant.lease) {
+    release_mic_grant(host);
+    if (!vt_session_claim_media(host->session, event->peer_id,
+                                VT_MEDIA_MICROPHONE, &host->mic_grant)) {
+      return;
+    }
+    host->mic_owner = event->peer_id;
+  }
+  int16_t stereo[VT_AUDIO_FRAMES * 2];
+  const uint8_t *pcm = bytes + VT_NET_MIC_HEADER;
+  if (channels == 1) {
+    for (size_t i = 0; i < frame_count; i++) {
+      int16_t s = vt_get_s16(pcm + i * 2);
+      stereo[i * 2] = s;
+      stereo[i * 2 + 1] = s;
+    }
+  } else {
+    for (size_t i = 0; i < (size_t)frame_count * 2; i++) {
+      stereo[i] = vt_get_s16(pcm + i * 2);
+    }
+  }
+  vt_media_input media = {
+      .endpoint = VT_MEDIA_MICROPHONE,
+      .data.audio = {.samples = stereo,
+                     .frame_count = frame_count,
+                     .first_sample = first_sample,
+                     .pts_ns = now_ns},
+  };
+  (void)vt_session_media(host->session, event->peer_id, &host->mic_grant,
+                         &media);
 }
 
 static void apply_adaptation_level(vt_net_host *host) {
@@ -1899,6 +2017,9 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
     accepted =
         player && vt_session_release(host->session, event->peer_id, &grant);
     if (accepted) {
+      if (host->mic_owner == event->peer_id) {
+        release_mic_grant(host);
+      }
       for (size_t i = 0; i < VT_MAX_ENDPOINTS; i++) {
         if (host->input_leases[i].owner == event->peer_id &&
             host->input_leases[i].grant.lease == grant.lease) {
@@ -1944,6 +2065,9 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event) {
     if (host->invites) {
       vt_invites_detach(host->invites, event->peer_id);
     }
+    if (host->mic_owner == event->peer_id) {
+      release_mic_grant(host);
+    }
     participant *peer = find_peer(host, event->peer_id);
     if (peer) {
       vt_session_disconnect(host->session, event->peer_id);
@@ -1979,6 +2103,8 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event) {
       handle_request(host, event, now_ns);
     } else if (event->stream == host->pad || event->stream == host->events) {
       handle_input(host, event, now_ns);
+    } else if (event->stream == host->microphone) {
+      handle_microphone(host, event, now_ns);
     }
   }
 }

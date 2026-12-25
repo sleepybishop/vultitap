@@ -8,7 +8,7 @@ vt_client_streams *vt_streams_create(const vt_client_config *);
 void vt_streams_destroy(vt_client_streams *);
 void vt_streams_reset(vt_client_streams *);
 void vt_streams_ready(vt_client_streams *, vt_client_runtime *,
-                      uint32_t peer_id);
+                      uint32_t peer_id, bool reserve_audio);
 void vt_streams_sync(vt_client_streams *, vt_client_runtime *, bool announced);
 bool vt_streams_set(vt_client_streams *, vt_client_runtime *,
                     const vt_stream_intent *, size_t count);

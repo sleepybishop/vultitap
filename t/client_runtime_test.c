@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include "apps/nds/nds_test.h"
 #include "apps/pattern/pattern.h"
 #include "apps/rover.h"
 #include "client/runtime.h"
@@ -305,15 +306,13 @@ static void test_runtime_and_reports(const char *cert, const char *key) {
   assert(p1.rt->grant.lease != 0 && p1.rt->grant.seat == 1);
 
   /* app switch while connected */
-  assert(vt_session_select(session, "keyboard-pointer") == VT_SELECT_OK);
+  assert(vt_session_select(session, "quad-pad") == VT_SELECT_OK);
   deadline = vt_ipc_now() + UINT64_C(3000000000);
   while (vt_ipc_now() < deadline &&
-         (!p1.saw_app_switch ||
-          strcmp(p1.rt->state.app_id, "keyboard-pointer") != 0)) {
+         (!p1.saw_app_switch || strcmp(p1.rt->state.app_id, "quad-pad") != 0)) {
     pump_all(hctx, host, session, all, 3);
   }
-  assert(p1.saw_app_switch &&
-         strcmp(p1.rt->state.app_id, "keyboard-pointer") == 0);
+  assert(p1.saw_app_switch && strcmp(p1.rt->state.app_id, "quad-pad") == 0);
 
   /* test report-driven adaptation hysteresis (3 bad -> step down, 5 good ->
    * recover) */
@@ -982,6 +981,161 @@ static void test_catalog_recovery(const char *cert, const char *key) {
        "reset passed.");
 }
 
+typedef struct {
+  test_client client;
+  unsigned top_frames;
+  unsigned bot_frames;
+  char top_name[64];
+  char bot_name[64];
+  uint16_t top_px[3];
+  uint16_t bot_px[3];
+} nds_probe;
+
+static bool nds_screen_frame(void *opaque, const vt_stream_offer *offer,
+                             const vt_video *frame, uint64_t sequence) {
+  (void)sequence;
+  nds_probe *p = opaque;
+  assert(frame->width == 256 && frame->height == 192);
+  if (!strcmp(offer->stream, "screen/top")) {
+    p->top_frames++;
+    snprintf(p->top_name, sizeof(p->top_name), "%s", offer->name);
+    p->top_px[0] = frame->pixels[0];
+    p->top_px[1] = frame->pixels[1];
+    p->top_px[2] = frame->pixels[2];
+  } else if (!strcmp(offer->stream, "screen/bottom")) {
+    p->bot_frames++;
+    snprintf(p->bot_name, sizeof(p->bot_name), "%s", offer->name);
+    p->bot_px[0] = frame->pixels[0];
+    p->bot_px[1] = frame->pixels[1];
+    p->bot_px[2] = frame->pixels[2];
+  }
+  return true;
+}
+
+static bool nds_audio_cb(void *opaque, const vt_audio *block,
+                         uint32_t sample_rate, bool opus, bool protected_audio,
+                         bool concealed, uint64_t missing_samples,
+                         size_t wire_bytes) {
+  nds_probe *p = opaque;
+  return cb_audio(&p->client, block, sample_rate, opus, protected_audio,
+                  concealed, missing_samples, wire_bytes);
+}
+
+static void test_nds_dual_screen_touch_mic(const char *cert, const char *key) {
+  vt_stream_source *source = vt_stream_source_create();
+  assert(source);
+  vt_catalog_entry apps[] = {{.id = "nds-test",
+                              .ops = &vt_nds_test_ops,
+                              .config = {.streams = source}}};
+  vt_session *session = vt_session_create(apps, 1);
+  assert(session && vt_session_select(session, "nds-test") == VT_SELECT_OK);
+  uint16_t port = pick_udp_port();
+  vt_invites invites;
+  assert(vt_invites_init(&invites, "127.0.0.1", port, "127.0.0.1", cert));
+  qlinq_context_t *hctx = qlinq_context_create(NULL);
+  qlinq_endpoint_config_t host_cfg = {
+      .bind_addresses = {"127.0.0.1"},
+      .bind_address_count = 1,
+      .port = port,
+      .security = {.certificate_file = cert,
+                   .private_key_file = key,
+                   .allow_insecure_peer = true}};
+  vt_net_host *host =
+      vt_net_host_open_invites(hctx, &host_cfg, session, &invites);
+  assert(host);
+
+  char token[VT_INVITE_TEXT_SIZE], error[160];
+  vt_invite invite;
+  assert(vt_invites_create(&invites, "nds-test", true, 1, "DSPlayer",
+                           UINT64_C(60000000000), vt_ipc_now(), token, NULL));
+  assert(vt_invite_decode(token, &invite));
+
+  vt_stream_intent intents[2] = {
+      {.type = QLINQ_CONTENT_VIDEO,
+       .stream = "screen/top",
+       .purpose = "display",
+       .schema = "video-v1",
+       .codecs = {"zstd", "rgb565"}},
+      {.type = QLINQ_CONTENT_VIDEO,
+       .stream = "screen/bottom",
+       .purpose = "display",
+       .schema = "video-v1",
+       .codecs = {"zstd", "rgb565"}},
+  };
+  nds_probe probe = {0};
+  vt_client_config client_cfg = {
+      .discover = true,
+      .allow_play = true,
+      .intent_count = 2,
+      .intents = intents,
+      .seat = 1,
+      .callbacks = {.opaque = &probe,
+                    .on_stream_video = nds_screen_frame,
+                    .on_audio_block = nds_audio_cb},
+  };
+  probe.client.rt = vt_client_create(&client_cfg);
+  assert(probe.client.rt && vt_client_connect_invite(probe.client.rt, &invite,
+                                                     error, sizeof(error)));
+  vt_client_set_focused(probe.client.rt, true);
+  test_client *clients[] = {&probe.client};
+
+#define WAIT_NDS(cond)                                                         \
+  do {                                                                         \
+    uint64_t end = vt_ipc_now() + UINT64_C(4000000000);                        \
+    while (!(cond)) {                                                          \
+      assert(vt_ipc_now() < end);                                              \
+      pump_all(hctx, host, session, clients, 1);                               \
+    }                                                                          \
+  } while (0)
+
+  /* both screens, audio, and seat 1 claim should come online together */
+  WAIT_NDS(probe.top_frames >= 2 && probe.bot_frames >= 2 &&
+           probe.client.audio_blocks >= 2 && probe.client.rt->grant.seat == 1 &&
+           probe.client.rt->grant.lease != 0);
+  assert(!strcmp(probe.top_name, "screen/top/zstd"));
+  assert(!strcmp(probe.bot_name, "screen/bottom/zstd"));
+
+  /* gamepad + stylus touch input round-trip */
+  vt_client_set_pad_held(probe.client.rt, 0x05a5);
+  vt_client_set_touch(probe.client.rt, 0, 16383, true);
+  WAIT_NDS(probe.top_px[0] == 0x05a5 && probe.bot_px[0] == 0xffff &&
+           probe.bot_px[1] >= 126 && probe.bot_px[1] <= 129 &&
+           probe.bot_px[2] >= 142 && probe.bot_px[2] <= 145);
+
+  /* upstream microphone audio round-trip */
+  int16_t mic_pcm[512];
+  for (size_t i = 0; i < 512; i++) {
+    mic_pcm[i] = (i & 1) ? 12000 : -12000;
+  }
+  assert(vt_client_send_microphone(probe.client.rt, mic_pcm, 512, 32000));
+  WAIT_NDS(probe.top_px[2] >= 1 && probe.top_px[1] >= 4000);
+
+  /* neutralizing inputs clears pad and stylus on the host */
+  vt_client_neutralize_input(probe.client.rt);
+  WAIT_NDS(probe.top_px[0] == 0 && probe.bot_px[0] == 0);
+
+  /* losing focus suspends seat cleanly and regaining focus reclaims it */
+  vt_client_set_focused(probe.client.rt, false);
+  vt_client_suspend_seat(probe.client.rt);
+  WAIT_NDS(probe.client.rt->grant.lease == 0);
+  vt_client_set_focused(probe.client.rt, true);
+  WAIT_NDS(probe.client.rt->grant.seat == 1 &&
+           probe.client.rt->grant.lease != 0);
+  vt_client_set_touch(probe.client.rt, -16383, 0, true);
+  WAIT_NDS(probe.bot_px[0] == 0xffff && probe.bot_px[1] >= 62 &&
+           probe.bot_px[1] <= 65 && probe.bot_px[2] >= 94 &&
+           probe.bot_px[2] <= 97);
+
+#undef WAIT_NDS
+  vt_client_destroy(probe.client.rt);
+  vt_net_host_close(host);
+  qlinq_context_destroy(hctx);
+  vt_invites_clear(&invites);
+  vt_session_destroy(session);
+  vt_stream_source_destroy(source);
+  puts("NDS dual-screen zstd, audio, gamepad, touch and microphone passed.");
+}
+
 int main(int argc, char **argv) {
   if (argc != 3) {
     fprintf(stderr, "usage: %s <cert> <key>\n", argv[0]);
@@ -995,6 +1149,7 @@ int main(int argc, char **argv) {
   assert(!vt_net_is_loopback_address("192.0.2.1"));
   test_catalog_recovery(argv[1], argv[2]);
   test_stream_discovery(argv[1], argv[2]);
+  test_nds_dual_screen_touch_mic(argv[1], argv[2]);
   test_runtime_and_reports(argv[1], argv[2]);
   test_decoupled_env_knobs(argv[1], argv[2]);
   test_four_players(argv[1], argv[2]);

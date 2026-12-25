@@ -83,8 +83,13 @@ struct vt_client_priv {
 
   vt_client_streams *streams;
   qlinq_stream_t *state_stream;
+  bool allow_play;
   bool queued_records;
   size_t deferred_bytes;
+  int16_t touch_x, touch_y;
+  int16_t touch_sent_x, touch_sent_y;
+  bool touch_pressed, touch_sent_pressed;
+  uint64_t touch_at, mic_sample;
   deferred_record ctrl_queue[VT_CLIENT_CTRL_QUEUE];
   size_t ctrl_head;
   size_t ctrl_count;
@@ -313,8 +318,9 @@ static bool subscribe_video(vt_client_runtime *rt) {
 }
 
 static bool subscribe_audio_if_needed(vt_client_runtime *rt) {
-  if (rt->priv->streams || rt->observe || rt->mute || rt->audio_stream ||
-      !rt->endpoint || !vt_client_wants_app(rt) || !app_has_audio(rt)) {
+  if ((rt->priv->streams && !rt->priv->allow_play) || rt->observe || rt->mute ||
+      rt->audio_stream || !rt->endpoint || !vt_client_wants_app(rt) ||
+      !app_has_audio(rt)) {
     return true;
   }
   if (rt->callbacks.on_audio_prepare &&
@@ -353,6 +359,16 @@ static bool refresh_playback(vt_client_runtime *rt) {
   notify_dirty(rt);
   if (p->streams) {
     vt_streams_sync(p->streams, rt, false);
+    if (p->allow_play) {
+      if (!vt_client_wants_app(rt) || !app_has_audio(rt) || rt->mute) {
+        if (rt->audio_stream) {
+          qlinq_stream_close(rt->audio_stream);
+          rt->audio_stream = NULL;
+        }
+      } else if (!subscribe_audio_if_needed(rt)) {
+        return false;
+      }
+    }
     return true;
   }
   if (rt->observe) {
@@ -477,6 +493,7 @@ vt_client_runtime *vt_client_create(const vt_client_config *config) {
   rt->priv = p;
   p->report_interval_ns = VT_CLIENT_REPORT_INTERVAL_NS;
   if (config) {
+    p->allow_play = config->allow_play;
     p->queued_records = config->queued_records;
     rt->observe = config->observe;
     rt->follow = config->follow;
@@ -554,7 +571,7 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   }
   rt->endpoint = NULL;
   rt->priv->state_stream = NULL;
-  rt->requests = rt->pad_stream = rt->events_stream = NULL;
+  rt->requests = rt->pad_stream = rt->events_stream = rt->mic_stream = NULL;
   rt->video_stream = rt->audio_stream = NULL;
   if (rt->callbacks.on_audio_reset) {
     rt->callbacks.on_audio_reset(rt->callbacks.opaque);
@@ -629,11 +646,12 @@ static bool connect_qlinq(vt_client_runtime *rt,
   rt->priv->state_stream = qlinq_subscribe(rt->endpoint, &vt_net_state_stream);
   if (!rt->requests || !rt->priv->state_stream)
     goto fail;
-  if (rt->observe || rt->priv->streams)
+  if (rt->observe || (rt->priv->streams && !rt->priv->allow_play))
     return true;
   rt->pad_stream = qlinq_publish(rt->endpoint, &vt_net_pad_stream);
   rt->events_stream = qlinq_publish(rt->endpoint, &vt_net_events_stream);
-  if (rt->pad_stream && rt->events_stream)
+  rt->mic_stream = qlinq_publish(rt->endpoint, &vt_net_mic_stream);
+  if (rt->pad_stream && rt->events_stream && rt->mic_stream)
     return true;
 fail:
   if (rt->context) {
@@ -642,7 +660,7 @@ fail:
   }
   rt->endpoint = NULL;
   rt->priv->state_stream = NULL;
-  rt->requests = rt->pad_stream = rt->events_stream = NULL;
+  rt->requests = rt->pad_stream = rt->events_stream = rt->mic_stream = NULL;
   rt->video_stream = rt->audio_stream = NULL;
   return false;
 }
@@ -672,14 +690,15 @@ bool vt_client_connect_config(vt_client_runtime *rt,
     }
     return false;
   }
+  bool streams_only = rt->priv->streams && !rt->priv->allow_play;
   rt->invited = invited;
-  rt->can_play = !rt->priv->streams && !invited;
+  rt->can_play = !streams_only && !invited;
   rt->have_welcome = false;
   rt->priv->hello_dirty = false;
   rt->priv->hello_retry_at = 0;
   rt->member_id = 0;
-  rt->seat = rt->priv->streams ? 0 : seat;
-  rt->want_any_seat = !rt->priv->streams && want_any_seat;
+  rt->seat = streams_only ? 0 : seat;
+  rt->want_any_seat = !streams_only && want_any_seat;
   rt->priv->occupied_notified = false;
   if (config->remote_addresses[0]) {
     snprintf(rt->remote_host, sizeof(rt->remote_host), "%s",
@@ -689,7 +708,7 @@ bool vt_client_connect_config(vt_client_runtime *rt,
   }
   rt->remote_port = config->port;
   rt->target_app[0] = '\0';
-  if (!rt->priv->streams && !rt->follow && !rt->observe && target_app &&
+  if (!streams_only && !rt->follow && !rt->observe && target_app &&
       *target_app) {
     snprintf(rt->target_app, sizeof(rt->target_app), "%s", target_app);
   }
@@ -758,6 +777,11 @@ void vt_client_set_focused(vt_client_runtime *rt, bool focused) {
     return;
   }
   rt->focused = focused;
+  if (focused && rt->priv && rt->grant.lease && rt->release &&
+      !rt->priv->pending.id &&
+      (rt->seat == rt->grant.seat || rt->want_any_seat)) {
+    rt->release = false;
+  }
 }
 
 void vt_client_set_paused(vt_client_runtime *rt, bool paused) {
@@ -801,7 +825,8 @@ void vt_client_set_report_interval(vt_client_runtime *rt,
 }
 
 void vt_client_request_seat(vt_client_runtime *rt, uint32_t seat) {
-  if (!rt || !rt->priv || rt->priv->streams || !seat) {
+  if (!rt || !rt->priv || (rt->priv->streams && !rt->priv->allow_play) ||
+      !seat) {
     return;
   }
   if (rt->seat != seat) {
@@ -816,7 +841,7 @@ void vt_client_request_seat(vt_client_runtime *rt, uint32_t seat) {
 }
 
 void vt_client_request_any_seat(vt_client_runtime *rt) {
-  if (!rt || !rt->priv || rt->priv->streams) {
+  if (!rt || !rt->priv || (rt->priv->streams && !rt->priv->allow_play)) {
     return;
   }
   rt->seat = 0;
@@ -928,6 +953,46 @@ void vt_client_queue_pointer(vt_client_runtime *rt, int32_t dx, int32_t dy,
                              .state.pointer = {dx, dy, buttons}});
 }
 
+void vt_client_set_touch(vt_client_runtime *rt, int16_t x, int16_t y,
+                         bool pressed) {
+  if (!rt || !rt->priv) {
+    return;
+  }
+  rt->priv->touch_x = x;
+  rt->priv->touch_y = y;
+  rt->priv->touch_pressed = pressed;
+}
+
+bool vt_client_send_microphone(vt_client_runtime *rt, const int16_t *mono,
+                               size_t frame_count, uint32_t sample_rate) {
+  if (!rt || !rt->priv || !rt->ready || !rt->grant.lease || rt->release ||
+      !rt->mic_stream || !rt->state.manifest.microphone || !mono ||
+      !frame_count) {
+    return false;
+  }
+  vt_client_priv *p = rt->priv;
+  size_t offset = 0;
+  while (offset < frame_count) {
+    size_t chunk = frame_count - offset;
+    if (chunk > 512) {
+      chunk = 512;
+    }
+    qlinq_send_result_t result =
+        vt_net_send_microphone(rt->mic_stream, &rt->grant, sample_rate,
+                               p->mic_sample, mono + offset, chunk);
+    if (result == QLINQ_SEND_FAILED || result == QLINQ_SEND_INVALID) {
+      return false;
+    }
+    if (result == QLINQ_SEND_WOULD_BLOCK ||
+        result == QLINQ_SEND_NO_SUBSCRIBERS) {
+      break;
+    }
+    p->mic_sample += chunk;
+    offset += chunk;
+  }
+  return offset > 0;
+}
+
 void vt_client_neutralize_input(vt_client_runtime *rt) {
   if (!rt || !rt->priv) {
     return;
@@ -957,6 +1022,8 @@ void vt_client_neutralize_input(vt_client_runtime *rt) {
   p->pad_latch = (vt_pad_latch){0};
   p->pad_held = 0;
   p->pad_at = 0;
+  p->touch_pressed = false;
+  p->touch_at = 0;
 }
 
 static void begin_request(vt_client_runtime *rt, vt_net_request request,
@@ -1060,9 +1127,9 @@ static bool service_requests(vt_client_runtime *rt, uint64_t now) {
   }
   if ((!rt->have_welcome || p->hello_dirty) && rt->requests &&
       now >= p->hello_retry_at) {
-    qlinq_send_result_t res =
-        vt_net_send_hello(rt->requests, ++p->send_id, rt->id,
-                          rt->observe || p->streams, rt->nickname);
+    bool observer = rt->observe || (p->streams && !p->allow_play);
+    qlinq_send_result_t res = vt_net_send_hello(rt->requests, ++p->send_id,
+                                                rt->id, observer, rt->nickname);
     bool retry_fast =
         res == QLINQ_SEND_WOULD_BLOCK || res == QLINQ_SEND_NO_SUBSCRIBERS;
     if (!retry_fast && res != QLINQ_SEND_FAILED && res != QLINQ_SEND_INVALID) {
@@ -1070,7 +1137,7 @@ static bool service_requests(vt_client_runtime *rt, uint64_t now) {
     }
     p->hello_retry_at = now + (retry_fast ? 20000000 : 250000000);
   }
-  if (p->streams)
+  if (p->streams && !p->allow_play)
     return true;
   service_quality_report(rt, now);
   if (rt->observe) {
@@ -1199,6 +1266,36 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
       }
       p->pad_mask = mask;
       p->pad_at = now + VT_NET_INPUT_INTERVAL_NS;
+    }
+  }
+  const vt_endpoint *touch = vt_client_input_endpoint(rt, VT_DEVICE_TOUCH);
+  if (touch) {
+    bool pressed = !rt->paused && p->touch_pressed;
+    int16_t tx = pressed ? p->touch_x : 0;
+    int16_t ty = pressed ? p->touch_y : 0;
+    bool touch_changed =
+        !p->touch_at || pressed != p->touch_sent_pressed ||
+        (pressed && (tx != p->touch_sent_x || ty != p->touch_sent_y));
+    if (touch_changed || (pressed && now >= p->touch_at)) {
+      vt_input input = {
+          .device = VT_DEVICE_TOUCH,
+          .seat = touch->seat,
+          .endpoint = touch->endpoint,
+          .sequence = ++p->sequence,
+          .state.touch = {.x = tx, .y = ty, .pressed = pressed},
+      };
+      qlinq_send_result_t result =
+          vt_net_send_input(rt->pad_stream, &rt->grant, &input);
+      if (result == QLINQ_SEND_FAILED || result == QLINQ_SEND_INVALID) {
+        return false;
+      }
+      if (result != QLINQ_SEND_WOULD_BLOCK &&
+          result != QLINQ_SEND_NO_SUBSCRIBERS) {
+        p->touch_sent_x = tx;
+        p->touch_sent_y = ty;
+        p->touch_sent_pressed = pressed;
+        p->touch_at = now + VT_NET_INPUT_INTERVAL_NS;
+      }
     }
   }
   while (p->input_count) {
@@ -1764,7 +1861,8 @@ static bool on_qlinq_record(void *opaque, const qlinq_event_t *event) {
     return true;
   }
   vt_client_priv *p = rt->priv;
-  if (event->stream == p->state_stream || p->streams) {
+  if (event->stream == p->state_stream ||
+      (p->streams && event->stream != rt->audio_stream)) {
     /* control and discovery can change subscriptions; defer dispatch */
     bool control = event->stream == p->state_stream ||
                    (event->content_type == QLINQ_CONTENT_DATA &&
@@ -1896,7 +1994,7 @@ static bool handle_control_record(vt_client_runtime *rt,
     if (welcome.participant == rt->id) {
       rt->have_welcome = true;
       rt->member_id = welcome.member_id;
-      rt->can_play = !p->streams && welcome.can_play;
+      rt->can_play = (!p->streams || p->allow_play) && welcome.can_play;
       vt_streams_sync(p->streams, rt, false);
       if (!rt->can_play) {
         rt->seat = 0;
@@ -1917,6 +2015,10 @@ static bool dispatch_record(vt_client_runtime *rt, const qlinq_event_t *event) {
   vt_client_priv *p = rt->priv;
   if (event->stream == p->state_stream)
     return handle_control_record(rt, &event->record);
+  if (event->stream == rt->audio_stream && vt_client_wants_app(rt) &&
+      vt_net_media_current(&rt->state, event)) {
+    return receive_media(rt, event);
+  }
   if (p->streams)
     return vt_streams_receive(p->streams, rt, event, p->video_scratch);
   if ((event->stream == rt->video_stream ||
@@ -1967,7 +2069,8 @@ static bool receive(vt_client_runtime *rt, const qlinq_event_t *event) {
     rt->ready = rt->joined = true;
     rt->reconnecting = false;
     rt->have_welcome = false;
-    vt_streams_ready(p->streams, rt, event->peer_id);
+    vt_streams_ready(p->streams, rt, event->peer_id,
+                     p->allow_play && !rt->observe && !rt->mute);
     p->hello_retry_at = 0;
     if (rt->callbacks.on_connected) {
       rt->callbacks.on_connected(rt->callbacks.opaque, was_reconnecting);
@@ -2095,6 +2198,9 @@ bool vt_client_step(vt_client_runtime *rt, int service_timeout_ms) {
     return true;
   }
   if (p->streams) {
+    if (p->allow_play && !pump_protected_audio(rt)) {
+      return false;
+    }
     return service_requests(rt, vt_ipc_now());
   }
   pump_predictive_queue(rt);

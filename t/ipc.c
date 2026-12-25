@@ -86,6 +86,23 @@ static void check_framing(void) {
   vt_ipc_queue_free(&queue);
   close(fd[0]);
   close(fd[1]);
+
+  /* touch input encode/decode round-trip */
+  uint8_t raw_input[32] = {0};
+  vt_input touch_in = {
+      .seat = 1,
+      .endpoint = 2,
+      .device = VT_DEVICE_TOUCH,
+      .sequence = 77,
+      .state.touch = {.x = -12345, .y = 23456, .pressed = true},
+  };
+  vt_input touch_out = {0};
+  vt_ipc_encode_input(raw_input, &touch_in);
+  CHECK(vt_ipc_decode_input(raw_input, &touch_out));
+  CHECK(touch_out.seat == 1 && touch_out.endpoint == 2 &&
+        touch_out.device == VT_DEVICE_TOUCH && touch_out.sequence == 77 &&
+        touch_out.state.touch.x == -12345 && touch_out.state.touch.y == 23456 &&
+        touch_out.state.touch.pressed);
 }
 
 static void compare_manifest(const vt_manifest *native,

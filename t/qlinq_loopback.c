@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "apps/pattern/pattern.h"
 #include "client/pad_latch.h"
 #include "fabric/qlinq_session.h"
 #include "ipc/adapter.h"
@@ -644,7 +645,7 @@ static void check_discovery(qlinq_endpoint_config_t config) {
     CHECK(vt_ipc_now() < deadline);
     pump(&test);
   }
-  CHECK(vt_session_select(test.session, "pattern-uds") == VT_SELECT_OK);
+  CHECK(vt_session_select(test.session, "dual-pad") == VT_SELECT_OK);
   wait_snapshots(&test, first, 2, 3, 3);
   wait_snapshots(&test, late, 2, 3, 2);
   wait_snapshots(&test, small, 2, 3, 0);
@@ -694,7 +695,9 @@ int main(int argc, char **argv) {
       {"broken-helper",
        &vt_uds_ops,
        {.width = 256, .height = 224, .helper_path = argv[3]}},
-      vt_builtin_catalog[1],
+      {"keyboard-pointer",
+       &vt_pattern_ops,
+       {.width = 256, .height = 224, .layout = VT_LAYOUT_KEYBOARD_POINTER}},
   };
   loopback test = {
       .context = qlinq_context_create(NULL),

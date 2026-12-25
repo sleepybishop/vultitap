@@ -142,6 +142,8 @@ static bool pattern_input(vt_app *app, const vt_input *input) {
     app->pointer.buttons = input->state.pointer.buttons;
     app->pointer.visible = true;
     break;
+  case VT_DEVICE_TOUCH:
+    return false;
   }
   app->input_sequences[index] = input->sequence;
   app->input_ticks[index] = app->tick;
@@ -164,6 +166,8 @@ static int pattern_reset_seat(vt_app *app, uint32_t seat) {
       break;
     case VT_DEVICE_POINTER:
       memset(&app->pointer, 0, sizeof(app->pointer));
+      break;
+    case VT_DEVICE_TOUCH:
       break;
     }
   }
@@ -397,6 +401,8 @@ static void paint_input(vt_app *app, size_t index, uint32_t x, uint32_t y,
     snprintf(detail, sizeof(detail), "X%03u Y%03u %04X",
              (unsigned)app->pointer.x, (unsigned)app->pointer.y,
              (unsigned)app->pointer.buttons);
+    break;
+  case VT_DEVICE_TOUCH:
     break;
   }
 

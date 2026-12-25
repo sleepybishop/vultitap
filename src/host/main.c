@@ -3,6 +3,7 @@
 #include "host/session.h"
 
 #ifdef VT_WITH_QLINQ
+#include "apps/nds/nds_test.h"
 #include "apps/rover.h"
 #include "fabric/invite.h"
 #include "fabric/qlinq_session.h"
@@ -72,6 +73,7 @@ typedef struct {
   vt_net_host *network;
   vt_rover_config rover;
   vt_stream_source *rover_streams;
+  vt_stream_source *nds_streams;
   vt_invites invites;
   vt_host_tui *tui;
   vt_wake app_wake;
@@ -898,20 +900,45 @@ int main(int argc, char *argv[]) {
   if (config.port) {
     atomic_init(&host.rover.mode, 0);
     host.rover_streams = vt_stream_source_create();
-    if (!host.rover_streams || count >= sizeof(catalog) / sizeof(*catalog)) {
+    host.nds_streams = vt_stream_source_create();
+    if (!host.rover_streams || !host.nds_streams ||
+        count + 2 > sizeof(catalog) / sizeof(*catalog)) {
       vt_stream_source_destroy(host.rover_streams);
+      vt_stream_source_destroy(host.nds_streams);
       return EXIT_FAILURE;
     }
     catalog[count++] = (vt_catalog_entry){
         .id = "rover",
         .ops = &vt_rover_ops,
         .config = {.streams = host.rover_streams, .options = &host.rover}};
+    catalog[count++] =
+        (vt_catalog_entry){.id = "nds-test",
+                           .ops = &vt_nds_test_ops,
+                           .config = {.streams = host.nds_streams}};
+#ifdef VT_WITH_NDS
+    extern const vt_app_ops_v1 vt_nds_ops;
+    const char *nds_core = getenv("VULTITAP_NDS_CORE");
+    const char *nds_rom = getenv("VULTITAP_NDS_ROM");
+    const char *nds_state = getenv("VULTITAP_NDS_STATE");
+    if (nds_core && *nds_core && nds_rom && *nds_rom &&
+        count < sizeof(catalog) / sizeof(*catalog)) {
+      catalog[count++] = (vt_catalog_entry){
+          .id = "nds",
+          .ops = &vt_nds_ops,
+          .config = {.core_path = nds_core,
+                     .rom_path = nds_rom,
+                     .state_path = nds_state,
+                     .streams = host.nds_streams},
+      };
+    }
+#endif
   }
 #endif
   vt_session *session = vt_session_create(entries, count);
   if (!session) {
 #ifdef VT_WITH_QLINQ
     vt_stream_source_destroy(host.rover_streams);
+    vt_stream_source_destroy(host.nds_streams);
 #endif
     fputs("could not allocate session\n", stderr);
     return EXIT_FAILURE;
@@ -991,6 +1018,7 @@ done:
   vt_session_destroy(session);
 #ifdef VT_WITH_QLINQ
   vt_stream_source_destroy(host.rover_streams);
+  vt_stream_source_destroy(host.nds_streams);
   vt_wake_close(&host.app_wake);
 #endif
   return status;

@@ -32,15 +32,15 @@ def main(host_binary, client_binary, mode=None):
         trace = Path(directory) / "client.jsonl"
         host_trace = Path(directory) / "host.jsonl"
         with subprocess.Popen(
-            [host_binary, "--listen", port, cert, key, cert, "--select", "pattern-uds"],
+            [host_binary, "--listen", port, cert, key, cert, "--select", "dual-pad"],
             env=dict(env, VULTITAP_TRACE_FILE=str(host_trace)),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         ) as host:
             client_error = None
             try:
                 ready = host.stdout.readline()
-                if not ready.startswith("running pattern-uds"):
-                    raise RuntimeError(f"host did not start pattern-uds: {ready!r}")
+                if not ready.startswith("running dual-pad"):
+                    raise RuntimeError(f"host did not start dual-pad: {ready!r}")
                 result = subprocess.run(
                     [client_binary, "127.0.0.1", port, cert, key, cert, "--frames", "12"],
                     env=dict(env, VULTITAP_TRACE_FILE=str(trace)),

@@ -21,6 +21,11 @@ void vt_ipc_encode_input(uint8_t bytes[32], const vt_input *input) {
     vt_put32(bytes + 24, (uint32_t)input->state.pointer.dy);
     vt_put16(bytes + 28, input->state.pointer.buttons);
     break;
+  case VT_DEVICE_TOUCH:
+    vt_put16(bytes + 20, (uint16_t)input->state.touch.x);
+    vt_put16(bytes + 22, (uint16_t)input->state.touch.y);
+    bytes[24] = input->state.touch.pressed ? 1 : 0;
+    break;
   }
 }
 
@@ -45,6 +50,11 @@ bool vt_ipc_decode_input(const uint8_t bytes[32], vt_input *input) {
     input->state.pointer.dy = vt_get_s32(bytes + 24);
     input->state.pointer.buttons = vt_get16(bytes + 28);
     return true;
+  case VT_DEVICE_TOUCH:
+    input->state.touch.x = vt_get_s16(bytes + 20);
+    input->state.touch.y = vt_get_s16(bytes + 22);
+    input->state.touch.pressed = bytes[24] != 0;
+    return bytes[24] <= 1;
   }
   return false;
 }
@@ -99,7 +109,7 @@ bool vt_ipc_decode_manifest(const uint8_t *bytes, size_t length,
     vt_endpoint ep = {vt_get32(endpoint), vt_get32(endpoint + 4),
                       vt_get32(endpoint + 8)};
     if (!ep.seat || !ep.endpoint || ep.device < VT_DEVICE_GAMEPAD ||
-        ep.device > VT_DEVICE_POINTER) {
+        ep.device > VT_DEVICE_TOUCH) {
       return false;
     }
     for (size_t prior = 0; prior < index; prior++) {

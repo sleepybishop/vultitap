@@ -37,6 +37,7 @@ typedef enum {
   VT_DEVICE_GAMEPAD = 1,
   VT_DEVICE_KEYBOARD,
   VT_DEVICE_POINTER,
+  VT_DEVICE_TOUCH,
 } vt_device_type;
 
 typedef struct {
@@ -78,6 +79,11 @@ typedef struct {
       int32_t dy;
       uint16_t buttons;
     } pointer;
+    struct {
+      int16_t x;
+      int16_t y;
+      bool pressed;
+    } touch;
   } state;
 } vt_input;
 

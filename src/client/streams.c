@@ -247,15 +247,16 @@ void vt_streams_sync(vt_client_streams *s, vt_client_runtime *rt,
 }
 
 void vt_streams_ready(vt_client_streams *s, vt_client_runtime *rt,
-                      uint32_t peer_id) {
+                      uint32_t peer_id, bool reserve_audio) {
   if (!s)
     return;
+  size_t reserved = reserve_audio ? 3 : 2;
   qlinq_peer_info_t info;
   s->compatible = qlinq_endpoint_get_peer(rt->endpoint, peer_id, &info) &&
                   info.max_reliable_record_bytes >= VT_CATALOG_BYTES &&
-                  info.max_subscriptions_per_peer >= 2;
+                  info.max_subscriptions_per_peer >= reserved;
   if (s->compatible)
-    s->budget = info.max_subscriptions_per_peer - 2;
+    s->budget = info.max_subscriptions_per_peer - reserved;
   vt_streams_sync(s, rt, false);
 }
 
