@@ -303,9 +303,7 @@ static void service_microphone(ds_client *ds, uint64_t now_ns) {
       !ds->rt->state.manifest.microphone || !ds->rt->grant.lease) {
     ds->mic_active = false;
     ds->mic_blow = false;
-    if (ds->mic) {
-      SDL_ClearAudioStream(ds->mic);
-    }
+    close_mic(ds);
     return;
   }
   const bool *keys = SDL_GetKeyboardState(NULL);
@@ -315,7 +313,7 @@ static void service_microphone(ds_client *ds, uint64_t now_ns) {
   bool blow =
       keys[SDL_SCANCODE_M] ||
       (ds->pad && SDL_GetGamepadButton(ds->pad, SDL_GAMEPAD_BUTTON_LEFT_STICK));
-  bool live = !ds->no_mic && (ds->mic_open || ptt);
+  bool live = !ds->no_mic && !blow && (ds->mic_open || ptt);
   if (live != ds->mic_active || blow != ds->mic_blow) {
     ds->mic_active = live;
     ds->mic_blow = blow;
@@ -326,6 +324,7 @@ static void service_microphone(ds_client *ds, uint64_t now_ns) {
                       ? ds->rt->state.manifest.audio_rate
                       : DS_MIC_DEFAULT_RATE;
   if (blow) {
+    close_mic(ds);
     /* synthetic mic blow burst at ~30 hz */
     if (!ds->next_blow_ns || now_ns >= ds->next_blow_ns) {
       int16_t noise[DS_MIC_CHUNK];
@@ -338,22 +337,19 @@ static void service_microphone(ds_client *ds, uint64_t now_ns) {
       ds->next_blow_ns =
           now_ns + (uint64_t)DS_MIC_CHUNK * UINT64_C(1000000000) / rate;
     }
-    if (ds->mic) {
-      SDL_ClearAudioStream(ds->mic);
-    }
     return;
   }
   ds->next_blow_ns = 0;
 
-  if (!ds->mic) {
-    if (live) {
-      sync_mic_device(ds);
-    }
+  if (!live) {
+    close_mic(ds);
     return;
   }
-  if (!live) {
-    SDL_ClearAudioStream(ds->mic);
-    return;
+  if (!ds->mic) {
+    sync_mic_device(ds);
+    if (!ds->mic) {
+      return;
+    }
   }
   int avail = SDL_GetAudioStreamAvailable(ds->mic);
   int16_t buf[DS_MIC_CHUNK];
@@ -497,7 +493,7 @@ static void handle_av_adjust(ds_client *ds, int delta) {
     if (ds->no_mic) {
       ds->no_mic = false;
       ds->mic_open = false;
-      sync_mic_device(ds);
+      close_mic(ds);
       push_toast(ds, VT_TOAST_INFO, "Mic: Push-to-talk (Tab / R3)");
     } else if (!ds->mic_open) {
       ds->mic_open = true;
@@ -725,7 +721,9 @@ static void on_rt_seat_claimed(void *opaque, const vt_grant *grant) {
   char msg[64];
   snprintf(msg, sizeof(msg), "Playing as Player %u", grant->seat);
   push_toast(ds, VT_TOAST_INFO, msg);
-  sync_mic_device(ds);
+  if (ds->mic_open) {
+    sync_mic_device(ds);
+  }
 }
 
 static void on_rt_roster(void *opaque, const vt_net_roster *prev,
@@ -747,7 +745,11 @@ static void on_rt_state(void *opaque, const vt_net_state *state,
   ds_client *ds = opaque;
   if (app_changed) {
     release_stylus(ds);
-    sync_mic_device(ds);
+    if (ds->mic_open) {
+      sync_mic_device(ds);
+    } else {
+      close_mic(ds);
+    }
   }
   ds->dirty = true;
 }
@@ -1795,7 +1797,9 @@ int main(int argc, char **argv) {
       if (ds->dirty || ds->main_surf.dirty || ds->bot_surf.dirty) {
         render_all(ds);
       }
-      if (ds->frame_limit && ds->frames_received >= ds->frame_limit) {
+      if (ds->frame_limit &&
+          (!wants_top(ds) || ds->top_frames >= ds->frame_limit) &&
+          (!wants_bottom(ds) || ds->bot_frames >= ds->frame_limit)) {
         break;
       }
     }

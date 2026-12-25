@@ -1026,8 +1026,9 @@ static void test_nds_dual_screen_touch_mic(const char *cert, const char *key) {
   assert(source);
   vt_catalog_entry apps[] = {{.id = "nds-test",
                               .ops = &vt_nds_test_ops,
-                              .config = {.streams = source}}};
-  vt_session *session = vt_session_create(apps, 1);
+                              .config = {.streams = source}},
+                             vt_builtin_catalog[0]};
+  vt_session *session = vt_session_create(apps, 2);
   assert(session && vt_session_select(session, "nds-test") == VT_SELECT_OK);
   uint16_t port = pick_udp_port();
   vt_invites invites;
@@ -1066,6 +1067,7 @@ static void test_nds_dual_screen_touch_mic(const char *cert, const char *key) {
   vt_client_config client_cfg = {
       .discover = true,
       .allow_play = true,
+      .follow = true,
       .intent_count = 2,
       .intents = intents,
       .seat = 1,
@@ -1076,6 +1078,7 @@ static void test_nds_dual_screen_touch_mic(const char *cert, const char *key) {
   probe.client.rt = vt_client_create(&client_cfg);
   assert(probe.client.rt && vt_client_connect_invite(probe.client.rt, &invite,
                                                      error, sizeof(error)));
+  vt_client_set_report_interval(probe.client.rt, UINT64_C(250000000));
   vt_client_set_focused(probe.client.rt, true);
   test_client *clients[] = {&probe.client};
 
@@ -1095,12 +1098,62 @@ static void test_nds_dual_screen_touch_mic(const char *cert, const char *key) {
   assert(!strcmp(probe.top_name, "screen/top/zstd"));
   assert(!strcmp(probe.bot_name, "screen/bottom/zstd"));
 
+  /* host receives non-zero DS FPS quality reports (~30 FPS, not doubled) */
+  vt_net_host_info info = {0};
+  WAIT_NDS((vt_net_host_get_info(host, &info),
+            info.roster.count == 1 && info.roster.entries[0].has_quality &&
+                info.roster.entries[0].fps_tenths > 0));
+  assert(info.roster.entries[0].fps_tenths >= 120 &&
+         info.roster.entries[0].fps_tenths <= 420);
+
   /* gamepad + stylus touch input round-trip */
   vt_client_set_pad_held(probe.client.rt, 0x05a5);
   vt_client_set_touch(probe.client.rt, 0, 16383, true);
   WAIT_NDS(probe.top_px[0] == 0x05a5 && probe.bot_px[0] == 0xffff &&
            probe.bot_px[1] >= 126 && probe.bot_px[1] <= 129 &&
            probe.bot_px[2] >= 142 && probe.bot_px[2] <= 145);
+
+  /* dropped touch-release datagram heals via periodic release refreshes while
+   * gamepad heartbeats keep seat 1 alive */
+  vt_client_set_touch(probe.client.rt, 0, 0, false);
+  bool dropped_release = false;
+  uint64_t heal_end = vt_ipc_now() + UINT64_C(4000000000);
+  while (probe.bot_px[0] != 0) {
+    assert(vt_ipc_now() < heal_end);
+    uint64_t now = vt_ipc_now();
+    uint64_t next_wake = 0;
+    vt_net_host_expire_inputs(host, now);
+    vt_session_step(session, now, &next_wake);
+    assert(qlinq_service(hctx, 1) >= QLINQ_STATUS_OK);
+    qlinq_event_t ev;
+    while (qlinq_next_event(hctx, &ev)) {
+      bool drop = false;
+      if (!dropped_release && ev.type == QLINQ_EVENT_RECORD && ev.record.data &&
+          ev.record.size == VT_NET_INPUT_SIZE) {
+        vt_input dec;
+        if (vt_ipc_decode_input((const uint8_t *)ev.record.data + 24, &dec) &&
+            dec.device == VT_DEVICE_TOUCH && !dec.state.touch.pressed) {
+          dropped_release = true;
+          drop = true;
+        }
+      }
+      if (!drop) {
+        vt_net_host_event(host, &ev);
+      }
+      qlinq_event_release(&ev);
+    }
+    assert(vt_net_host_publish(host) == 0);
+    assert(vt_client_step(probe.client.rt, 1));
+  }
+  assert(dropped_release && probe.top_px[0] == 0x05a5);
+
+  /* short stylus tap within one step is latched, delivered, then released */
+  vt_client_set_touch(probe.client.rt, 16383, -16383, true);
+  vt_client_set_touch(probe.client.rt, 16383, -16383, false);
+  WAIT_NDS(probe.bot_px[0] == 0xffff && probe.bot_px[1] >= 189 &&
+           probe.bot_px[1] <= 193 && probe.bot_px[2] >= 46 &&
+           probe.bot_px[2] <= 50);
+  WAIT_NDS(probe.bot_px[0] == 0);
 
   /* upstream microphone audio round-trip */
   int16_t mic_pcm[512];
@@ -1126,6 +1179,22 @@ static void test_nds_dual_screen_touch_mic(const char *cert, const char *key) {
            probe.bot_px[1] <= 65 && probe.bot_px[2] >= 94 &&
            probe.bot_px[2] <= 97);
 
+  /* switching to an incompatible app must not claim its controller seat;
+   * switching back to nds-test reclaims seat 1 automatically */
+  assert(vt_session_select(session, "dual-pad") == VT_SELECT_OK);
+  WAIT_NDS(!strcmp(probe.client.rt->state.app_id, "dual-pad") &&
+           probe.client.rt->state.generation == 2);
+  uint64_t settle = vt_ipc_now() + UINT64_C(250000000);
+  while (vt_ipc_now() < settle) {
+    pump_all(hctx, host, session, clients, 1);
+    assert(probe.client.rt->grant.lease == 0);
+  }
+  assert(vt_session_select(session, "nds-test") == VT_SELECT_OK);
+  unsigned prev_top = probe.top_frames;
+  WAIT_NDS(probe.client.rt->state.generation == 3 &&
+           probe.client.rt->grant.seat == 1 &&
+           probe.client.rt->grant.lease != 0 && probe.top_frames > prev_top);
+
 #undef WAIT_NDS
   vt_client_destroy(probe.client.rt);
   vt_net_host_close(host);
@@ -1133,7 +1202,8 @@ static void test_nds_dual_screen_touch_mic(const char *cert, const char *key) {
   vt_invites_clear(&invites);
   vt_session_destroy(session);
   vt_stream_source_destroy(source);
-  puts("NDS dual-screen zstd, audio, gamepad, touch and microphone passed.");
+  puts("NDS dual-screen zstd, audio, gamepad, touch, mic, loss recovery and "
+       "app-switch gating passed.");
 }
 
 int main(int argc, char **argv) {

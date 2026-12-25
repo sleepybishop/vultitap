@@ -269,6 +269,17 @@ bool vt_streams_set(vt_client_streams *s, vt_client_runtime *rt,
   return true;
 }
 
+bool vt_streams_playable(const vt_client_streams *s) {
+  if (!s || s->status != VT_DISCOVERY_READY || !s->count)
+    return false;
+  for (size_t i = 0; i < s->count; i++) {
+    if (s->selections[i].status != VT_DISCOVERY_READY ||
+        !s->selections[i].count)
+      return false;
+  }
+  return true;
+}
+
 static void snapshot(vt_client_streams *s, vt_client_runtime *rt,
                      const qlinq_record_t *record) {
   vt_stream_catalog next;
@@ -378,6 +389,7 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
   rt->video_received++;
   rt->video_index = frame.index;
   rt->frames++;
+  vt_client_note_stream_video(rt, sample.sequence, event->record.size);
   return !rt->callbacks.on_stream_video ||
          rt->callbacks.on_stream_video(rt->callbacks.opaque, o, &frame,
                                        sample.sequence);

@@ -89,7 +89,11 @@ struct vt_client_priv {
   int16_t touch_x, touch_y;
   int16_t touch_sent_x, touch_sent_y;
   bool touch_pressed, touch_sent_pressed;
+  bool touch_tap_pending, touch_tap_repeat;
+  int16_t touch_tap_x, touch_tap_y;
+  uint64_t touch_tap_release_at, touch_tap_repeat_at;
   uint64_t touch_at, mic_sample;
+  uint64_t stream_fps_last_seq;
   deferred_record ctrl_queue[VT_CLIENT_CTRL_QUEUE];
   size_t ctrl_head;
   size_t ctrl_count;
@@ -299,6 +303,10 @@ static void clear_grant(vt_client_runtime *rt) {
   memset(p->keys, 0, sizeof(p->keys));
   p->pad_mask = 0;
   p->pad_latch = (vt_pad_latch){0};
+  p->touch_at = 0;
+  p->touch_sent_pressed = false;
+  p->touch_tap_pending = p->touch_tap_repeat = false;
+  p->touch_tap_release_at = p->touch_tap_repeat_at = 0;
 }
 
 static bool app_has_video(const vt_client_runtime *rt) {
@@ -351,6 +359,7 @@ static bool refresh_playback(vt_client_runtime *rt) {
   p->keyframe_gap_sequence = 0;
   p->last_keyframe_sequence = 0;
   p->last_frame_present_ns = 0;
+  p->stream_fps_last_seq = 0;
   vt_opus_close(&p->opus_decoder);
   memset(p->echo, 0, sizeof(p->echo));
   if (rt->callbacks.on_audio_reset) {
@@ -598,6 +607,7 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   p->report_window_start_ns = 0;
   p->report_next_at_ns = 0;
   p->last_frame_present_ns = 0;
+  p->stream_fps_last_seq = 0;
   p->report_window_frames = 0;
   p->report_window_max_freeze_ms = 0;
   p->report_window_audio_gaps = 0;
@@ -958,9 +968,17 @@ void vt_client_set_touch(vt_client_runtime *rt, int16_t x, int16_t y,
   if (!rt || !rt->priv) {
     return;
   }
-  rt->priv->touch_x = x;
-  rt->priv->touch_y = y;
-  rt->priv->touch_pressed = pressed;
+  vt_client_priv *p = rt->priv;
+  bool newly_pressed = pressed && !p->touch_pressed;
+  p->touch_x = x;
+  p->touch_y = y;
+  p->touch_pressed = pressed;
+  if (newly_pressed && !rt->paused && rt->focused && rt->grant.lease &&
+      !rt->release) {
+    p->touch_tap_pending = true;
+    p->touch_tap_x = x;
+    p->touch_tap_y = y;
+  }
 }
 
 bool vt_client_send_microphone(vt_client_runtime *rt, const int16_t *mono,
@@ -1023,7 +1041,40 @@ void vt_client_neutralize_input(vt_client_runtime *rt) {
   p->pad_held = 0;
   p->pad_at = 0;
   p->touch_pressed = false;
+  p->touch_tap_pending = p->touch_tap_repeat = false;
+  p->touch_tap_release_at = p->touch_tap_repeat_at = 0;
   p->touch_at = 0;
+}
+
+void vt_client_note_stream_video(vt_client_runtime *rt, uint64_t sequence,
+                                 size_t payload_bytes) {
+  if (!rt || !rt->priv) {
+    return;
+  }
+  vt_client_priv *p = rt->priv;
+  uint64_t now = vt_ipc_now();
+  /* deduplicate companion screens sharing a frame sequence */
+  if (sequence && sequence == p->stream_fps_last_seq) {
+    rt->perf.window_bytes += payload_bytes;
+    return;
+  }
+  p->stream_fps_last_seq = sequence;
+  if (p->last_frame_present_ns && now > p->last_frame_present_ns) {
+    uint64_t gap_ms = (now - p->last_frame_present_ns) / UINT64_C(1000000);
+    if (gap_ms > p->report_window_max_freeze_ms) {
+      p->report_window_max_freeze_ms =
+          gap_ms > UINT32_MAX ? UINT32_MAX : (uint32_t)gap_ms;
+    }
+    if (gap_ms > rt->max_freeze_ms) {
+      rt->max_freeze_ms = gap_ms > UINT32_MAX ? UINT32_MAX : (uint32_t)gap_ms;
+    }
+    if (gap_ms >= 100) {
+      rt->freeze_count++;
+    }
+  }
+  p->last_frame_present_ns = now;
+  p->report_window_frames++;
+  vt_client_perf_note_video(&rt->perf, now, payload_bytes, 0.0);
 }
 
 static void begin_request(vt_client_runtime *rt, vt_net_request request,
@@ -1144,12 +1195,14 @@ static bool service_requests(vt_client_runtime *rt, uint64_t now) {
     return true;
   }
   if (!p->pending.id) {
-    if (rt->release && rt->grant.lease) {
+    bool playable = vt_client_wants_app(rt) &&
+                    (!p->streams || vt_streams_playable(p->streams));
+    if ((rt->release || !playable) && rt->grant.lease) {
       begin_request(
           rt, (vt_net_request){.operation = VT_NET_RELEASE, .grant = rt->grant},
           now);
     } else if (!rt->grant.lease && rt->focused && rt->can_play &&
-               (!rt->invited || rt->have_welcome) && vt_client_wants_app(rt) &&
+               (!rt->invited || rt->have_welcome) && playable &&
                now >= p->claim_at) {
       uint32_t target =
           rt->seat
@@ -1270,13 +1323,18 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
   }
   const vt_endpoint *touch = vt_client_input_endpoint(rt, VT_DEVICE_TOUCH);
   if (touch) {
-    bool pressed = !rt->paused && p->touch_pressed;
-    int16_t tx = pressed ? p->touch_x : 0;
-    int16_t ty = pressed ? p->touch_y : 0;
+    bool held = !rt->paused && p->touch_pressed;
+    bool latched =
+        !rt->paused && (p->touch_tap_pending || p->touch_tap_repeat ||
+                        now < p->touch_tap_release_at);
+    bool pressed = held || latched;
+    int16_t tx = held ? p->touch_x : (latched ? p->touch_tap_x : 0);
+    int16_t ty = held ? p->touch_y : (latched ? p->touch_tap_y : 0);
     bool touch_changed =
         !p->touch_at || pressed != p->touch_sent_pressed ||
         (pressed && (tx != p->touch_sent_x || ty != p->touch_sent_y));
-    if (touch_changed || (pressed && now >= p->touch_at)) {
+    bool heartbeat = now >= p->touch_at;
+    if (touch_changed || heartbeat) {
       vt_input input = {
           .device = VT_DEVICE_TOUCH,
           .seat = touch->seat,
@@ -1291,6 +1349,17 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
       }
       if (result != QLINQ_SEND_WOULD_BLOCK &&
           result != QLINQ_SEND_NO_SUBSCRIBERS) {
+        if (p->touch_tap_repeat &&
+            (heartbeat || now >= p->touch_tap_repeat_at)) {
+          p->touch_tap_repeat = false;
+          p->touch_tap_release_at = now + VT_NET_INPUT_INTERVAL_NS;
+        }
+        if (p->touch_tap_pending) {
+          p->touch_tap_pending = false;
+          p->touch_tap_repeat = true;
+          p->touch_tap_repeat_at = now + VT_NET_INPUT_INTERVAL_NS;
+          p->touch_tap_release_at = now + VT_NET_INPUT_INTERVAL_NS;
+        }
         p->touch_sent_x = tx;
         p->touch_sent_y = ty;
         p->touch_sent_pressed = pressed;
@@ -2201,7 +2270,14 @@ bool vt_client_step(vt_client_runtime *rt, int service_timeout_ms) {
     if (p->allow_play && !pump_protected_audio(rt)) {
       return false;
     }
-    return service_requests(rt, vt_ipc_now());
+    now = vt_ipc_now();
+    if (!service_requests(rt, now)) {
+      return false;
+    }
+    if (p->allow_play) {
+      vt_client_perf_tick(&rt->perf, now);
+    }
+    return true;
   }
   pump_predictive_queue(rt);
   if (!pump_protected_audio(rt) || !present_decoded_video(rt)) {

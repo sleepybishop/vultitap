@@ -12,6 +12,9 @@ void vt_streams_ready(vt_client_streams *, vt_client_runtime *,
 void vt_streams_sync(vt_client_streams *, vt_client_runtime *, bool announced);
 bool vt_streams_set(vt_client_streams *, vt_client_runtime *,
                     const vt_stream_intent *, size_t count);
+bool vt_streams_playable(const vt_client_streams *);
 bool vt_streams_receive(vt_client_streams *, vt_client_runtime *,
                         const qlinq_event_t *, uint8_t *scratch);
+void vt_client_note_stream_video(vt_client_runtime *, uint64_t sequence,
+                                 size_t payload_bytes);
 #endif

@@ -6,11 +6,13 @@
 #include "ipc/wire.h"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <libretro.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <zstd.h>
 
 enum {
@@ -42,7 +44,7 @@ struct vt_app {
   void *(*get_memory_data)(unsigned);
   size_t (*get_memory_size)(unsigned);
 
-  bool initialized, loaded, have_video, failed;
+  bool initialized, loaded, have_video, failed, sram_writable;
   void *rom;
   char system_dir[512];
   char save_dir[512];
@@ -190,6 +192,7 @@ static const char *core_variable(const char *key) {
       {"melonds_screen_gap", "0"},
       {"melonds_touch_mode", "touch"},
       {"melonds_mic_input", "microphone"},
+      {"melonds_mic_input_active", "always"},
       {"melonds_boot_mode", "direct"},
       {"desmume_screens_layout", "top/bottom"},
       {"desmume_screens_gap", "0"},
@@ -500,8 +503,8 @@ static bool declare_screens(vt_app *app) {
 }
 
 static void save_sram(vt_app *app) {
-  if (!app || !app->loaded || !app->get_memory_data || !app->get_memory_size ||
-      !app->srm_path[0]) {
+  if (!app || !app->loaded || !app->sram_writable || !app->frame ||
+      !app->get_memory_data || !app->get_memory_size || !app->srm_path[0]) {
     return;
   }
   size_t len = app->get_memory_size(RETRO_MEMORY_SAVE_RAM);
@@ -655,20 +658,36 @@ static int nds_open(const vt_config *config, const vt_outputs *outputs,
   }
   app->loaded = true;
 
-  /* restore SRAM if a previous .srm file exists */
+  /* restore SRAM if a previous .srm file exists; never overwrite mismatched
+   * or unreadable saves */
   if (app->get_memory_data && app->get_memory_size) {
     size_t sram_len = app->get_memory_size(RETRO_MEMORY_SAVE_RAM);
     void *sram_ptr =
         sram_len ? app->get_memory_data(RETRO_MEMORY_SAVE_RAM) : NULL;
-    size_t loaded_len = 0;
-    void *loaded =
-        sram_ptr ? vt_state_read(app->srm_path, VT_STATE_MAX_BYTES, &loaded_len)
-                 : NULL;
-    if (loaded) {
-      if (loaded_len == sram_len) {
-        memcpy(sram_ptr, loaded, sram_len);
+    if (sram_ptr && app->srm_path[0]) {
+      struct stat st;
+      if (stat(app->srm_path, &st) == 0) {
+        size_t loaded_len = 0;
+        void *loaded =
+            vt_state_read(app->srm_path, VT_STATE_MAX_BYTES, &loaded_len);
+        if (loaded && loaded_len == sram_len) {
+          memcpy(sram_ptr, loaded, sram_len);
+          app->sram_writable = true;
+        } else {
+          fprintf(stderr,
+                  "NDS SRAM mismatch on %s (found %zu bytes, expected %zu); "
+                  "preserving existing file\n",
+                  app->srm_path, loaded ? loaded_len : (size_t)st.st_size,
+                  sram_len);
+        }
+        free(loaded);
+      } else if (errno == ENOENT) {
+        app->sram_writable = true;
+      } else {
+        fprintf(stderr,
+                "NDS could not inspect %s (%s); preserving existing file\n",
+                app->srm_path, strerror(errno));
       }
-      free(loaded);
     }
   }
 
@@ -694,12 +713,16 @@ static int nds_open(const vt_config *config, const vt_outputs *outputs,
     size_t state_len = 0;
     void *state =
         vt_state_read(config->state_path, VT_STATE_MAX_BYTES, &state_len);
-    if (state) {
-      if (app->unserialize) {
-        (void)app->unserialize(state, state_len);
-      }
-      free(state);
+    bool restored =
+        state && app->unserialize && app->unserialize(state, state_len);
+    free(state);
+    if (!restored) {
+      fprintf(stderr, "NDS save state could not be restored: %s\n",
+              config->state_path);
+      nds_close(app);
+      return -1;
     }
+    puts("Restored NDS save state");
   }
   if (!declare_screens(app)) {
     nds_close(app);
@@ -807,10 +830,9 @@ static int nds_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
       app->next_ns = 0.0;
       due_ns = now_ns;
     }
-    app->have_video = false;
     app->run();
     flush_audio(due_ns);
-    /* publish dual screens at ~30 FPS (every other native 60 Hz frame) */
+    /* retain the latest valid framebuffer across duplicate-frame ticks */
     if (app->have_video && (app->frame % 2 == 0)) {
       app->video_seq++;
       if (!post_screen(app, SLOT_TOP_ZSTD, SLOT_TOP_RAW, app->top, due_ns) ||
@@ -826,11 +848,11 @@ static int nds_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
 }
 
 static void *nds_snapshot(vt_app *app, size_t *length) {
-  if (!app->serialize_size || !app->serialize) {
+  if (app->failed || !app->serialize_size || !app->serialize) {
     return NULL;
   }
   size_t size = app->serialize_size();
-  if (!size) {
+  if (!size || size > VT_STATE_MAX_BYTES) {
     return NULL;
   }
   void *data = malloc(size);
@@ -843,7 +865,23 @@ static void *nds_snapshot(vt_app *app, size_t *length) {
 }
 
 static bool nds_restore(vt_app *app, const void *data, size_t length) {
-  return data && length && app->unserialize && app->unserialize(data, length);
+  if (!data || !length || length > VT_STATE_MAX_BYTES || !app->unserialize) {
+    return false;
+  }
+  size_t prior_size = 0;
+  void *prior = nds_snapshot(app, &prior_size);
+  if (!prior) {
+    return false;
+  }
+  bool loaded = app->unserialize(data, length);
+  if (loaded) {
+    app->have_video = false;
+    app->samples = 0;
+  } else if (!app->unserialize(prior, prior_size)) {
+    app->failed = true;
+  }
+  free(prior);
+  return loaded;
 }
 
 const vt_app_ops_v1 vt_nds_ops = {

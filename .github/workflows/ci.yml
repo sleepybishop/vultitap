@@ -48,6 +48,7 @@ jobs:
         run: |
           make check
           make check-qlinq
+          make check-nds LIBRETRO_INCLUDE=/tmp/libretro-include
           make check-client
           make check-invite
           make check-multicast
@@ -97,5 +98,6 @@ jobs:
           make all qlinq client LIBRETRO_INCLUDE=/tmp/libretro-include LDFLAGS="-Wl,-rpath,/tmp/sdl3-install/lib"
           make check
           make check-qlinq
+          make check-nds LIBRETRO_INCLUDE=/tmp/libretro-include
           make check-client
           make check-invite

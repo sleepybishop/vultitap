@@ -90,6 +90,8 @@ ifneq ($(LIBRETRO_INCLUDE),)
 SNES_SOURCES = src/apps/snes/snes.c src/apps/nds/nds.c
 SNES_HEADERS = $(LIBRETRO_INCLUDE)/libretro.h
 SNES_CPPFLAGS = -DVT_WITH_SNES -DVT_WITH_NDS -isystem $(LIBRETRO_INCLUDE)
+NDS_CORE_TEST = $(BUILD_DIR)/nds-core-test
+MOCK_NDS_CORE = $(BUILD_DIR)/mock-nds-core.so
 endif
 
 NDS_TEST_SOURCES = src/apps/nds/nds_test.c
@@ -183,3 +185,15 @@ $(INVITE_PROBE): t/invite_probe.c $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_
 
 $(MULTICAST_TEST): t/multicast_test.c $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+
+ifneq ($(LIBRETRO_INCLUDE),)
+.PHONY: check-nds
+check-nds: $(NDS_CORE_TEST) $(MOCK_NDS_CORE)
+	$(NDS_CORE_TEST) $(MOCK_NDS_CORE)
+
+$(MOCK_NDS_CORE): t/mock_nds_core.c $(SNES_HEADERS) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) -isystem $(LIBRETRO_INCLUDE) $(CFLAGS) $(VULTITAP_CFLAGS) -fPIC -shared $(LDFLAGS) -o $@ $(filter %.c,$^)
+
+$(NDS_CORE_TEST): t/nds_core_test.c src/apps/nds/nds.c src/apps/checkpoint.c src/ipc/wire.c $(PLATFORM_SOURCES) $(SNES_HEADERS) $(QLINQ_HEADERS) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(QLINQ_CPPFLAGS) $(SNES_CPPFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) -lpthread -ldl $(ZSTD_LDLIBS) $(LDLIBS)
+endif
