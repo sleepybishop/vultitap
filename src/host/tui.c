@@ -2,6 +2,7 @@
 
 #include "host/tui.h"
 #include "ipc/wire.h"
+#include "platform/platform.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -178,7 +179,7 @@ static void clear_invite_token(vt_host_tui *tui, bool revoke_unshared,
       tui->config.invites) {
     vt_invites_revoke_id(tui->config.invites, tui->inv_created_id, now_ns);
   }
-  explicit_bzero(tui->inv_token, sizeof(tui->inv_token));
+  vt_secure_zero(tui->inv_token, sizeof(tui->inv_token));
   tui->inv_created_id = 0;
   tui->inv_shared = false;
 }
@@ -186,7 +187,7 @@ static void clear_invite_token(vt_host_tui *tui, bool revoke_unshared,
 static bool pipe_to_command(const char *const argv[], const char *data,
                             size_t len) {
   int fds[2];
-  if (pipe2(fds, O_CLOEXEC) != 0) {
+  if (!vt_pipe_cloexec(fds)) {
     return false;
   }
   posix_spawn_file_actions_t actions;
@@ -263,7 +264,7 @@ static bool copy_to_clipboard(const char *text) {
       write_all(STDOUT_FILENO, "\033]52;c;", 7);
       write_all(STDOUT_FILENO, b64, b64_len);
       write_all(STDOUT_FILENO, "\007", 1);
-      explicit_bzero(b64, b64_cap);
+      vt_secure_zero(b64, b64_cap);
       free(b64);
     }
   }
@@ -1218,7 +1219,7 @@ uint64_t vt_host_tui_draw(vt_host_tui *tui, uint64_t now_ns) {
   }
   write_all(STDOUT_FILENO, sb.data, sb.len);
   if (tui->view == VIEW_TOKEN) {
-    explicit_bzero(sb.data, sb.len);
+    vt_secure_zero(sb.data, sb.len);
   }
   tui->dirty = false;
   tui->last_draw_ns = now_ns;

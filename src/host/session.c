@@ -4,13 +4,13 @@
 #include "apps/checkpoint.h"
 #include "host/app_runner.h"
 #include "ipc/wire.h"
+#include "platform/platform.h"
 
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/eventfd.h>
 
 struct vt_session {
   const vt_catalog_entry *catalog;
@@ -299,10 +299,7 @@ static void *run_checkpoint(void *opaque) {
   session->checkpoint_ok =
       checkpoint(session, session->checkpoint_path, session->checkpoint_load);
   atomic_store_explicit(&session->checkpoint_done, true, memory_order_release);
-  int result;
-  do {
-    result = eventfd_write(session->app_wake_fd, 1);
-  } while (result < 0 && errno == EINTR);
+  vt_wake_signal(session->app_wake_fd);
   return NULL;
 }
 

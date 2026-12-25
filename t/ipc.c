@@ -4,6 +4,7 @@
 #include "host/session.h"
 #include "ipc/adapter.h"
 #include "ipc/codec.h"
+#include "platform/platform.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -24,7 +25,7 @@
 
 static void check_framing(void) {
   int fd[2];
-  CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd) == 0);
+  CHECK(vt_socketpair_nonblock(fd));
   vt_ipc_rx rx = {0};
   uint8_t record[VT_IPC_HEADER + 4] = {0};
   vt_put32(record, 4);
@@ -50,7 +51,7 @@ static void check_framing(void) {
   vt_ipc_rx_free(&rx);
 
   /* verify started large record finishes while queued replacement drops */
-  CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd) == 0);
+  CHECK(vt_socketpair_nonblock(fd));
   vt_ipc_queue queue = {0};
   uint16_t *pixels = calloc(640 * 360, sizeof(*pixels));
   CHECK(pixels);
@@ -381,8 +382,8 @@ static void fake_peer(const char *name) {
 static void check_bad_peers(void) {
   char directory[] = "/tmp/vultitap-peers.XXXXXX";
   CHECK(mkdtemp(directory));
-  char executable[64];
-  snprintf(executable, sizeof(executable), "/proc/%ld/exe", (long)getpid());
+  char executable[1024];
+  CHECK(vt_executable_path(executable, sizeof(executable)));
   const char *modes[] = {"timeout", "version", "partial", "stall"};
   char paths[4][128];
   vt_catalog_entry entries[6];

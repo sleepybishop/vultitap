@@ -66,7 +66,7 @@ def check_network_reconnect(client_binary, invite, healthy_invite, port, env):
         relay.start()
         try:
             with subprocess.Popen(
-                ["stdbuf", "-oL", client_binary, token, "--mute", "--follow", "--frames", "120"],
+                [client_binary, token, "--mute", "--follow", "--frames", "120"],
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             ) as client:
                 try:
@@ -230,7 +230,7 @@ def run_test(host_binary, client_binary, probe):
 
                 def start_client(invite):
                     return subprocess.Popen(
-                        ["stdbuf", "-oL", client_binary, "--invite-file", str(invite), "--mute"],
+                        [client_binary, "--invite-file", str(invite), "--mute"],
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
                     )
 

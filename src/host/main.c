@@ -6,7 +6,7 @@
 #include "fabric/invite.h"
 #include "fabric/qlinq_session.h"
 #include "host/tui.h"
-#include <sys/eventfd.h>
+#include "platform/platform.h"
 #endif
 
 #include <errno.h>
@@ -71,7 +71,7 @@ typedef struct {
   vt_net_host *network;
   vt_invites invites;
   vt_host_tui *tui;
-  int app_wake_fd;
+  vt_wake app_wake;
   FILE *trace;
 #endif
 } runtime;
@@ -123,12 +123,11 @@ static bool configure_app_thread(runtime *host) {
       return false;
     }
   }
-  host->app_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-  if (host->app_wake_fd < 0) {
+  if (!vt_wake_open(&host->app_wake)) {
     perror("app wake notification");
     return false;
   }
-  vt_session_use_app_thread(host->session, host->app_wake_fd);
+  vt_session_use_app_thread(host->session, host->app_wake.write_fd);
   return true;
 }
 
@@ -551,10 +550,10 @@ static int run(runtime *host) {
       struct pollfd fds[2];
       size_t nfds = 0;
       int app_idx = -1, in_idx = -1;
-      if (host->app_wake_fd >= 0) {
+      if (host->app_wake.read_fd >= 0) {
         app_idx = (int)nfds;
         fds[nfds++] =
-            (struct pollfd){.fd = host->app_wake_fd, .events = POLLIN};
+            (struct pollfd){.fd = host->app_wake.read_fd, .events = POLLIN};
       }
       if (!pause_console && !console_closed) {
         in_idx = (int)nfds;
@@ -576,8 +575,7 @@ static int run(runtime *host) {
         qlinq_event_release(&event);
       }
       if (app_idx >= 0 && (fds[app_idx].revents & POLLIN)) {
-        eventfd_t notifications;
-        eventfd_read(host->app_wake_fd, &notifications);
+        vt_wake_drain(host->app_wake.read_fd);
       }
       ready = in_idx >= 0 && fds[in_idx].revents != 0 ? 1 : 0;
     } else
@@ -630,7 +628,7 @@ int main(int argc, char *argv[]) {
   int argument = 1;
   runtime host = {0};
 #ifdef VT_WITH_QLINQ
-  host.app_wake_fd = -1;
+  host.app_wake = (vt_wake){-1, -1};
   qlinq_endpoint_config_t config = {0};
   bool invite_mode =
       argc >= 6 && strcmp(argv[argument], "--listen-invites") == 0;
@@ -961,9 +959,7 @@ done:
 #endif
   vt_session_destroy(session);
 #ifdef VT_WITH_QLINQ
-  if (host.app_wake_fd >= 0) {
-    close(host.app_wake_fd);
-  }
+  vt_wake_close(&host.app_wake);
 #endif
   return status;
 }

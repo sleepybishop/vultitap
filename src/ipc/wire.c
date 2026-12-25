@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "ipc/wire.h"
+#include "platform/platform.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -184,9 +185,8 @@ uint8_t *vt_ipc_record(vt_ipc_tx *tx, vt_ipc_header header) {
 
 int vt_ipc_write(int fd, vt_ipc_tx *tx) {
   while (tx->sent < tx->length) {
-    struct iovec body = {tx->bytes + tx->sent, tx->length - tx->sent};
-    struct msghdr message = {.msg_iov = &body, .msg_iovlen = 1};
-    ssize_t count = sendmsg(fd, &message, MSG_NOSIGNAL);
+    ssize_t count =
+        vt_send_nosigpipe(fd, tx->bytes + tx->sent, tx->length - tx->sent);
     if (count > 0) {
       tx->sent += (size_t)count;
     } else if (count < 0 && errno == EINTR) {

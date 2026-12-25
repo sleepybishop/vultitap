@@ -2,6 +2,7 @@
 
 #include "ipc/adapter.h"
 #include "ipc/codec.h"
+#include "platform/platform.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -48,10 +49,7 @@ static pid_t launch(const char *path, int fd[2]) {
   int child_control = -1;
   int child_media = -1;
   pid_t pid = -1;
-  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0,
-                 control) ||
-      socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0,
-                 media)) {
+  if (!vt_socketpair_nonblock(control) || !vt_socketpair_nonblock(media)) {
     goto done;
   }
 
@@ -91,8 +89,7 @@ static pid_t launch(const char *path, int fd[2]) {
                                        VT_IPC_CONTROL_FD) == 0 &&
       posix_spawn_file_actions_adddup2(&actions, child_media,
                                        VT_IPC_MEDIA_FD) == 0 &&
-      posix_spawn_file_actions_addclosefrom_np(&actions, VT_IPC_MEDIA_FD + 1) ==
-          0 &&
+      vt_spawn_configure_close(&attr, &actions, VT_IPC_MEDIA_FD + 1) &&
       posix_spawn(&pid, path, &actions, &attr, argv, environment) == 0) {
     fd[0] = control[0];
     fd[1] = media[0];
@@ -269,11 +266,9 @@ static int uds_open(const vt_config *config, const vt_outputs *outputs,
   const char *path = config->helper_path;
   if (!path) {
     static const char name[] = "vultitap-pattern";
-    ssize_t length = readlink("/proc/self/exe", sibling, sizeof(sibling) - 1);
-    if (length < 0 || (size_t)length == sizeof(sibling) - 1) {
+    if (!vt_executable_path(sibling, sizeof(sibling))) {
       return -1;
     }
-    sibling[length] = '\0';
     char *base = strrchr(sibling, '/');
     if (!base ||
         (size_t)(base + 1 - sibling) + sizeof(name) > sizeof(sibling)) {

@@ -1,4 +1,5 @@
 BUILD_DIR ?= build
+UNAME_S := $(shell uname -s)
 CFLAGS ?= -O2 -g
 ifeq ($(SANITIZE),1)
 SANITIZE_FLAGS = -fsanitize=address,undefined -fno-omit-frame-pointer
@@ -7,13 +8,21 @@ LDFLAGS += $(SANITIZE_FLAGS)
 endif
 VULTITAP_CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -pthread
 
+PLATFORM_HEADERS = src/platform/platform.h
+ifeq ($(UNAME_S),Darwin)
+PLATFORM_SOURCES = src/platform/unix/apple/os.c
+VULTITAP_CFLAGS += -D_DARWIN_C_SOURCE
+else
+PLATFORM_SOURCES = src/platform/unix/linux/os.c
+endif
+
 PATTERN_SMOKE = $(BUILD_DIR)/pattern-smoke
 PATTERN_SOURCE = src/apps/pattern/pattern.c
 PATTERN_HEADERS = src/apps/app.h src/apps/pattern/pattern.h
 HOST = $(BUILD_DIR)/vultitap-host
 PATTERN_HELPER = $(BUILD_DIR)/vultitap-pattern
-IPC_SOURCES = src/ipc/wire.c src/ipc/codec.c
-IPC_HEADERS = src/ipc/wire.h src/ipc/codec.h
+IPC_SOURCES = src/ipc/wire.c src/ipc/codec.c $(PLATFORM_SOURCES)
+IPC_HEADERS = src/ipc/wire.h src/ipc/codec.h $(PLATFORM_HEADERS)
 SESSION_TEST = $(BUILD_DIR)/session-switch
 IPC_TEST = $(BUILD_DIR)/ipc-test
 SESSION_SOURCES = $(PATTERN_SOURCE) src/apps/checkpoint.c src/host/session.c src/host/app_runner.c src/host/catalog.c src/fabric/router.c src/ipc/adapter.c $(IPC_SOURCES)
@@ -56,8 +65,17 @@ $(BUILD_DIR):
 
 QLINQ_DIR ?= deps/qlinq
 QLINQ_LIB ?= $(QLINQ_DIR)/libqlinq.a
+ifeq ($(UNAME_S),Darwin)
+OPENSSL_PREFIX ?= $(shell brew --prefix openssl@3 2>/dev/null || brew --prefix openssl 2>/dev/null || echo /opt/homebrew/opt/openssl)
+ZSTD_PREFIX ?= $(shell brew --prefix zstd 2>/dev/null || echo /opt/homebrew/opt/zstd)
+QLINQ_CPPFLAGS ?= $(shell pkg-config --cflags openssl 2>/dev/null || echo -I$(OPENSSL_PREFIX)/include) $(shell pkg-config --cflags libzstd 2>/dev/null || echo -I$(ZSTD_PREFIX)/include)
+QLINQ_LDLIBS ?= -lpthread -ldl -lm $(shell pkg-config --libs openssl 2>/dev/null || echo -L$(OPENSSL_PREFIX)/lib -lssl -lcrypto)
+ZSTD_LDLIBS ?= $(shell pkg-config --libs libzstd 2>/dev/null || echo -L$(ZSTD_PREFIX)/lib -lzstd)
+else
+QLINQ_CPPFLAGS ?=
 QLINQ_LDLIBS ?= -lpthread -lrt -ldl -lm -lssl -lcrypto
 ZSTD_LDLIBS ?= -lzstd
+endif
 
 $(QLINQ_LIB):
 	$(MAKE) -C $(QLINQ_DIR) WITH_FLEXICAST=1 libqlinq.a
@@ -102,20 +120,20 @@ check-network: $(NETWORK_BENCH)
 check-network-codecs: $(NETWORK_BENCH)
 	sh t/network_bench.sh $(NETWORK_BENCH) 1
 
-$(CLIENT_UI_TEST): t/client_ui_test.c $(CLIENT_UI_SOURCES) $(CLIENT_UI_HEADERS) $(QLINQ_HEADERS) $(SESSION_HEADERS) | $(BUILD_DIR)
+$(CLIENT_UI_TEST): t/client_ui_test.c $(CLIENT_UI_SOURCES) $(PLATFORM_SOURCES) $(CLIENT_UI_HEADERS) $(PLATFORM_HEADERS) $(QLINQ_HEADERS) $(SESSION_HEADERS) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 $(CLIENT_RUNTIME_TEST): t/client_runtime_test.c $(CLIENT_RUNTIME_SOURCES) $(CLIENT_RUNTIME_HEADERS) $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(NETWORK_BENCH): t/network_bench.c $(CLIENT_RUNTIME_SOURCES) $(CLIENT_RUNTIME_HEADERS) $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(QLINQ_HOST): src/host/main.c src/host/tui.c src/host/tui.h $(SNES_SOURCES) $(SNES_HEADERS) $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)
-	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) -DVT_WITH_QLINQ $(SNES_CPPFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) -DVT_WITH_QLINQ $(SNES_CPPFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(QLINQ_LOOPBACK): t/qlinq_loopback.c src/client/pad_latch.h $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(IPC_TEST) $(PATTERN_HELPER)
-	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 SDL_CFLAGS ?= $(shell pkg-config --cflags sdl3)
 SDL_LIBS ?= $(shell pkg-config --libs sdl3)
@@ -125,7 +143,7 @@ QLINQ_CLIENT = $(BUILD_DIR)/vultitap-client
 client: $(QLINQ_CLIENT)
 
 $(QLINQ_CLIENT): src/client/main.c $(CLIENT_SOURCES) $(CLIENT_HEADERS) $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(SDL_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(SDL_LIBS) $(LDLIBS)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(SDL_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(SDL_LIBS) $(LDLIBS)
 
 .PHONY: check-client check-client-codecs
 check-client: $(QLINQ_CLIENT) $(QLINQ_HOST) $(PATTERN_HELPER)
@@ -148,7 +166,7 @@ check-multicast-client: $(QLINQ_HOST) $(QLINQ_CLIENT) $(PATTERN_HELPER)
 	python3 t/multicast_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT)
 
 $(INVITE_PROBE): t/invite_probe.c $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(MULTICAST_TEST): t/multicast_test.c $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)

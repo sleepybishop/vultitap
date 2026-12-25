@@ -3,6 +3,7 @@
 #include "client/runtime.h"
 
 #include "ipc/codec.h"
+#include "platform/platform.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -10,7 +11,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
 
 typedef struct {
   uint64_t first_sample;
@@ -127,21 +127,8 @@ struct vt_client_priv {
   int16_t pcm[VT_AUDIO_FRAMES * 2];
 };
 
-static bool fill_random(uint8_t *bytes, size_t size) {
-  size_t filled = 0;
-  while (filled < size) {
-    ssize_t count = getrandom(bytes + filled, size - filled, 0);
-    if (count > 0) {
-      filled += (size_t)count;
-    } else if (count < 0 && errno != EINTR) {
-      return false;
-    }
-  }
-  return true;
-}
-
 static bool random_id(uint64_t *id) {
-  if (!fill_random((uint8_t *)id, sizeof(*id))) {
+  if (!vt_random_bytes(id, sizeof(*id))) {
     return false;
   }
   if (!*id) {
@@ -699,8 +686,9 @@ bool vt_client_connect_invite(vt_client_runtime *rt, const vt_invite *invite,
   }
   uint8_t authorization[VT_INVITE_AUTH_SIZE] = {0};
   memcpy(authorization, invite->credential, VT_INVITE_KEY_SIZE);
-  if (!fill_random(authorization + VT_INVITE_KEY_SIZE, VT_INVITE_KEY_SIZE)) {
-    explicit_bzero(authorization, sizeof(authorization));
+  if (!vt_random_bytes(authorization + VT_INVITE_KEY_SIZE,
+                       VT_INVITE_KEY_SIZE)) {
+    vt_secure_zero(authorization, sizeof(authorization));
     if (err && err_cap) {
       snprintf(err, err_cap, "Could not generate reconnect credential.");
     }
@@ -737,7 +725,7 @@ bool vt_client_connect_invite(vt_client_runtime *rt, const vt_invite *invite,
   bool want_any = !rt->observe && seat == 0;
   bool ok = vt_client_connect_config(rt, &config, invite->app_id, true, seat,
                                      want_any, err, err_cap);
-  explicit_bzero(authorization, sizeof(authorization));
+  vt_secure_zero(authorization, sizeof(authorization));
   return ok;
 }
 

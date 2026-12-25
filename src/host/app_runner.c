@@ -2,12 +2,12 @@
 
 #include "host/app_runner.h"
 #include "ipc/wire.h"
+#include "platform/platform.h"
 
 #include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/eventfd.h>
 #include <time.h>
 
 enum { INPUT_SLOTS = 512, AUDIO_SLOTS = 4 };
@@ -43,7 +43,7 @@ struct vt_app_runner {
   vt_manifest manifest;
   pthread_t thread;
   pthread_mutex_t lock;
-  pthread_cond_t wake;
+  vt_cond *wake;
   int fd;
   uint64_t generation;
   bool opened, initialized, stopping, failed;
@@ -61,12 +61,7 @@ struct vt_app_runner {
   vt_app_thread_stats stats;
 };
 
-static void notify(const vt_app_runner *runner) {
-  int result;
-  do {
-    result = eventfd_write(runner->fd, 1);
-  } while (result < 0 && errno == EINTR);
-}
+static void notify(const vt_app_runner *runner) { vt_wake_signal(runner->fd); }
 
 static void output_video(void *context, uint64_t generation,
                          const vt_video *frame) {
@@ -169,6 +164,7 @@ static bool run_control(vt_app_runner *runner, const app_call *call) {
 }
 
 static void *run_app(void *opaque) {
+  vt_thread_set_interactive();
   vt_app_runner *runner = opaque;
   const vt_app_ops_v1 *ops = runner->entry->ops;
   vt_outputs outputs = {runner, output_video, output_audio, runner->generation};
@@ -181,18 +177,16 @@ static void *run_app(void *opaque) {
   pthread_mutex_lock(&runner->lock);
   runner->opened = ok;
   runner->initialized = true;
-  pthread_cond_broadcast(&runner->wake);
+  vt_cond_broadcast(runner->wake);
   uint64_t deadline = 0;
   while (ok && !runner->stopping) {
     uint64_t now = vt_ipc_now();
     if (!runner->reset_count && !runner->input_count && !runner->control &&
         !runner->checkpoint && now < deadline) {
       if (deadline == UINT64_MAX) {
-        pthread_cond_wait(&runner->wake, &runner->lock);
+        vt_cond_wait(runner->wake, &runner->lock);
       } else {
-        struct timespec at = {.tv_sec = (time_t)(deadline / 1000000000),
-                              .tv_nsec = (long)(deadline % 1000000000)};
-        pthread_cond_timedwait(&runner->wake, &runner->lock, &at);
+        vt_cond_timedwait_monotonic(runner->wake, &runner->lock, deadline, now);
       }
       continue;
     }
@@ -228,7 +222,7 @@ static void *run_app(void *opaque) {
         runner->audio_head = runner->audio_count = 0;
       }
       runner->checkpoint = NULL;
-      pthread_cond_broadcast(&runner->wake);
+      vt_cond_broadcast(runner->wake);
       pthread_mutex_unlock(&runner->lock);
     }
     now = vt_ipc_now();
@@ -246,7 +240,7 @@ static void *run_app(void *opaque) {
     if (call) {
       call->ok = control_ok;
       runner->control = NULL;
-      pthread_cond_broadcast(&runner->wake);
+      vt_cond_broadcast(runner->wake);
     }
     if (step) {
       runner->stats.steps++;
@@ -259,7 +253,7 @@ static void *run_app(void *opaque) {
   runner->failed = !ok;
   runner->control = NULL;
   runner->checkpoint = NULL;
-  pthread_cond_broadcast(&runner->wake);
+  vt_cond_broadcast(runner->wake);
   pthread_mutex_unlock(&runner->lock);
   notify(runner);
   close_app(runner);
@@ -282,28 +276,21 @@ vt_app_runner *vt_app_runner_open(const vt_catalog_entry *entry,
     free(runner);
     return NULL;
   }
-  pthread_condattr_t attr;
-  bool have_attr = pthread_condattr_init(&attr) == 0;
-  bool have_cond = have_attr &&
-                   pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
-                   pthread_cond_init(&runner->wake, &attr) == 0;
-  if (have_attr) {
-    pthread_condattr_destroy(&attr);
-  }
-  if (!have_cond) {
+  runner->wake = vt_cond_create();
+  if (!runner->wake) {
     pthread_mutex_destroy(&runner->lock);
     free(runner);
     return NULL;
   }
   if (pthread_create(&runner->thread, NULL, run_app, runner) != 0) {
-    pthread_cond_destroy(&runner->wake);
+    vt_cond_destroy(runner->wake);
     pthread_mutex_destroy(&runner->lock);
     free(runner);
     return NULL;
   }
   pthread_mutex_lock(&runner->lock);
   while (!runner->initialized) {
-    pthread_cond_wait(&runner->wake, &runner->lock);
+    vt_cond_wait(runner->wake, &runner->lock);
   }
   bool opened = runner->opened;
   *manifest = runner->manifest;
@@ -321,10 +308,10 @@ void vt_app_runner_close(vt_app_runner *runner) {
   }
   pthread_mutex_lock(&runner->lock);
   runner->stopping = true;
-  pthread_cond_broadcast(&runner->wake);
+  vt_cond_broadcast(runner->wake);
   pthread_mutex_unlock(&runner->lock);
   pthread_join(runner->thread, NULL);
-  pthread_cond_destroy(&runner->wake);
+  vt_cond_destroy(runner->wake);
   pthread_mutex_destroy(&runner->lock);
   free(runner);
 }
@@ -348,7 +335,7 @@ bool vt_app_runner_inputs(vt_app_runner *runner, const vt_input *inputs,
     runner->stats.input_dropped += count;
     add_reset(runner, inputs[0].seat);
   }
-  pthread_cond_broadcast(&runner->wake);
+  vt_cond_broadcast(runner->wake);
   pthread_mutex_unlock(&runner->lock);
   return accepted;
 }
@@ -358,7 +345,7 @@ bool vt_app_runner_reset(vt_app_runner *runner, uint32_t seat) {
   bool up = !runner->failed;
   if (up) {
     add_reset(runner, seat);
-    pthread_cond_broadcast(&runner->wake);
+    vt_cond_broadcast(runner->wake);
   }
   pthread_mutex_unlock(&runner->lock);
   return up;
@@ -367,13 +354,13 @@ bool vt_app_runner_reset(vt_app_runner *runner, uint32_t seat) {
 static bool call_app(vt_app_runner *runner, app_call *call) {
   pthread_mutex_lock(&runner->lock);
   while (runner->control && !runner->failed && !runner->stopping) {
-    pthread_cond_wait(&runner->wake, &runner->lock);
+    vt_cond_wait(runner->wake, &runner->lock);
   }
   if (!runner->failed && !runner->stopping) {
     runner->control = call;
-    pthread_cond_broadcast(&runner->wake);
+    vt_cond_broadcast(runner->wake);
     while (runner->control == call && !runner->failed && !runner->stopping) {
-      pthread_cond_wait(&runner->wake, &runner->lock);
+      vt_cond_wait(runner->wake, &runner->lock);
     }
     if (runner->control == call) {
       runner->control = NULL;
@@ -399,14 +386,14 @@ bool vt_app_runner_checkpoint(vt_app_runner *runner, void **data,
   app_checkpoint checkpoint = {.data = *data, .length = *length, .load = load};
   pthread_mutex_lock(&runner->lock);
   while (runner->checkpoint && !runner->failed && !runner->stopping) {
-    pthread_cond_wait(&runner->wake, &runner->lock);
+    vt_cond_wait(runner->wake, &runner->lock);
   }
   if (!runner->failed && !runner->stopping) {
     runner->checkpoint = &checkpoint;
-    pthread_cond_broadcast(&runner->wake);
+    vt_cond_broadcast(runner->wake);
     while (runner->checkpoint == &checkpoint && !runner->failed &&
            !runner->stopping) {
-      pthread_cond_wait(&runner->wake, &runner->lock);
+      vt_cond_wait(runner->wake, &runner->lock);
     }
     if (runner->checkpoint == &checkpoint) {
       runner->checkpoint = NULL;

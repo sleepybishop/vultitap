@@ -1,0 +1,173 @@
+#define _GNU_SOURCE
+
+#include "platform/platform.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <sys/random.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+bool vt_random_bytes(void *buf, size_t size) {
+  if (!buf && size) {
+    return false;
+  }
+  unsigned char *bytes = buf;
+  size_t filled = 0;
+  while (filled < size) {
+    ssize_t count = getrandom(bytes + filled, size - filled, 0);
+    if (count > 0) {
+      filled += (size_t)count;
+    } else if (count < 0 && errno != EINTR) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void vt_secure_zero(void *buf, size_t size) {
+  if (buf && size) {
+    explicit_bzero(buf, size);
+  }
+}
+
+bool vt_config_path(char *buf, size_t cap, const char *filename) {
+  if (!buf || !cap || !filename || !*filename) {
+    return false;
+  }
+  const char *xdg = getenv("XDG_CONFIG_HOME");
+  int written;
+  if (xdg && xdg[0] == '/') {
+    written = snprintf(buf, cap, "%s/vultitap/%s", xdg, filename);
+  } else {
+    const char *home = getenv("HOME");
+    if (!home || !*home) {
+      return false;
+    }
+    written = snprintf(buf, cap, "%s/.config/vultitap/%s", home, filename);
+  }
+  return written > 0 && (size_t)written < cap;
+}
+
+bool vt_executable_path(char *buf, size_t cap) {
+  if (!buf || cap < 2) {
+    return false;
+  }
+  ssize_t length = readlink("/proc/self/exe", buf, cap - 1);
+  if (length <= 0 || (size_t)length >= cap) {
+    return false;
+  }
+  buf[length] = '\0';
+  return true;
+}
+
+bool vt_wake_open(vt_wake *wake) {
+  if (!wake) {
+    return false;
+  }
+  int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (fd < 0) {
+    wake->read_fd = wake->write_fd = -1;
+    return false;
+  }
+  wake->read_fd = wake->write_fd = fd;
+  return true;
+}
+
+void vt_wake_close(vt_wake *wake) {
+  if (!wake) {
+    return;
+  }
+  if (wake->read_fd >= 0) {
+    close(wake->read_fd);
+  }
+  wake->read_fd = wake->write_fd = -1;
+}
+
+void vt_wake_signal(int write_fd) {
+  if (write_fd < 0) {
+    return;
+  }
+  int result;
+  do {
+    result = eventfd_write(write_fd, 1);
+  } while (result < 0 && errno == EINTR);
+}
+
+void vt_wake_drain(int read_fd) {
+  if (read_fd < 0) {
+    return;
+  }
+  eventfd_t notifications;
+  (void)eventfd_read(read_fd, &notifications);
+}
+
+bool vt_pipe_cloexec(int fds[2]) { return pipe2(fds, O_CLOEXEC) == 0; }
+
+bool vt_socketpair_nonblock(int fds[2]) {
+  return socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0,
+                    fds) == 0;
+}
+
+ssize_t vt_send_nosigpipe(int fd, const void *buf, size_t len) {
+  return send(fd, buf, len, MSG_NOSIGNAL);
+}
+
+bool vt_spawn_configure_close(posix_spawnattr_t *attr,
+                              posix_spawn_file_actions_t *actions, int min_fd) {
+  (void)attr;
+  return posix_spawn_file_actions_addclosefrom_np(actions, min_fd) == 0;
+}
+
+struct vt_cond {
+  pthread_cond_t cond;
+};
+
+vt_cond *vt_cond_create(void) {
+  vt_cond *c = malloc(sizeof(*c));
+  if (!c) {
+    return NULL;
+  }
+  pthread_condattr_t attr;
+  if (pthread_condattr_init(&attr) != 0) {
+    free(c);
+    return NULL;
+  }
+  bool ok = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+            pthread_cond_init(&c->cond, &attr) == 0;
+  pthread_condattr_destroy(&attr);
+  if (!ok) {
+    free(c);
+    return NULL;
+  }
+  return c;
+}
+
+void vt_cond_destroy(vt_cond *cond) {
+  if (!cond) {
+    return;
+  }
+  pthread_cond_destroy(&cond->cond);
+  free(cond);
+}
+
+void vt_cond_wait(vt_cond *cond, pthread_mutex_t *mutex) {
+  pthread_cond_wait(&cond->cond, mutex);
+}
+
+void vt_cond_timedwait_monotonic(vt_cond *cond, pthread_mutex_t *mutex,
+                                 uint64_t deadline_ns, uint64_t now_ns) {
+  (void)now_ns;
+  struct timespec at = {.tv_sec = (time_t)(deadline_ns / 1000000000),
+                        .tv_nsec = (long)(deadline_ns % 1000000000)};
+  pthread_cond_timedwait(&cond->cond, mutex, &at);
+}
+
+void vt_cond_broadcast(vt_cond *cond) { pthread_cond_broadcast(&cond->cond); }
+
+void vt_thread_set_interactive(void) {}

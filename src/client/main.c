@@ -7,6 +7,7 @@
 #include "fabric/qlinq_session.h"
 #include "ipc/codec.h"
 #include "media/codecs.h"
+#include "platform/platform.h"
 
 #include <SDL3/SDL.h>
 #include <errno.h>
@@ -625,7 +626,7 @@ static bool try_open_invite_file(client *viewer, const char *path) {
     return false;
   }
   bool ok = start_invite_session(viewer, &invite);
-  explicit_bzero(&invite, sizeof(invite));
+  vt_secure_zero(&invite, sizeof(invite));
   return ok;
 }
 
@@ -650,7 +651,7 @@ static bool try_paste_invite(client *viewer) {
   }
   vt_invite invite;
   bool parsed = vt_invite_decode(text, &invite);
-  explicit_bzero(clip, clip_len);
+  vt_secure_zero(clip, clip_len);
   SDL_free(clip);
   if (!parsed) {
     snprintf(viewer->launch_error, sizeof(viewer->launch_error),
@@ -659,7 +660,7 @@ static bool try_paste_invite(client *viewer) {
     return false;
   }
   bool ok = start_invite_session(viewer, &invite);
-  explicit_bzero(&invite, sizeof(invite));
+  vt_secure_zero(&invite, sizeof(invite));
   return ok;
 }
 
@@ -2150,7 +2151,7 @@ int main(int argc, char **argv) {
   }
   client *viewer = calloc(1, sizeof(*viewer));
   if (!viewer) {
-    explicit_bzero(&invite, sizeof(invite));
+    vt_secure_zero(&invite, sizeof(invite));
     return EXIT_FAILURE;
   }
   vt_client_prefs_defaults(&viewer->prefs);
@@ -2259,7 +2260,7 @@ int main(int argc, char **argv) {
       fprintf(stderr, "%s\n", err);
     }
   }
-  explicit_bzero(&invite, sizeof(invite));
+  vt_secure_zero(&invite, sizeof(invite));
   const char *trace = getenv("VULTITAP_TRACE_FILE");
   if (ok && trace && *trace) {
     viewer->trace = fopen(trace, "w");
@@ -2296,7 +2297,7 @@ int main(int argc, char **argv) {
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 
 usage:
-  explicit_bzero(&invite, sizeof(invite));
+  vt_secure_zero(&invite, sizeof(invite));
   fprintf(stderr,
           "usage: %s [VT1-... | <file.vti> | --invite-file <path>] [--name "
           "<nick>] [--seat 1..4] [--mute] [--follow] [--multicast] "

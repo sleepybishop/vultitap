@@ -42,7 +42,7 @@ typedef struct {
  */
 vt_session *vt_session_create(const vt_catalog_entry *catalog, size_t count);
 void vt_session_destroy(vt_session *);
-/* enable before selecting an app; the caller owns the nonblocking eventfd */
+/* enable before selecting an app; the caller owns the wake write fd */
 void vt_session_use_app_thread(vt_session *, int wake_fd);
 vt_app_thread_stats vt_session_app_stats(const vt_session *);
 bool vt_session_audio_pending(const vt_session *);

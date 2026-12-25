@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "client/prefs.h"
+#include "platform/platform.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -63,22 +64,7 @@ void vt_client_prefs_defaults(vt_client_prefs *prefs) {
 }
 
 bool vt_client_prefs_default_path(char *buffer, size_t capacity) {
-  if (!buffer || !capacity) {
-    return false;
-  }
-  const char *xdg = getenv("XDG_CONFIG_HOME");
-  int written;
-  if (xdg && xdg[0] == '/') {
-    written = snprintf(buffer, capacity, "%s/vultitap/client.conf", xdg);
-  } else {
-    const char *home = getenv("HOME");
-    if (!home || !*home) {
-      return false;
-    }
-    written =
-        snprintf(buffer, capacity, "%s/.config/vultitap/client.conf", home);
-  }
-  return written > 0 && (size_t)written < capacity;
+  return vt_config_path(buffer, capacity, "client.conf");
 }
 
 static bool parse_long(const char *text, long min_val, long max_val,
