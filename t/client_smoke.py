@@ -30,9 +30,11 @@ def main(host_binary, client_binary, mode=None):
         env["VULTITAP_CODECS"] = {None: "0", "--codecs": "1", "--codecs-444": "444", "--codecs-zmbv": "zmbv"}[mode]
         codecs = mode is not None
         trace = Path(directory) / "client.jsonl"
+        host_trace = Path(directory) / "host.jsonl"
         with subprocess.Popen(
             [host_binary, "--listen", port, cert, key, cert, "--select", "pattern-uds"],
-            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=dict(env, VULTITAP_TRACE_FILE=str(host_trace)),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         ) as host:
             client_error = None
             try:
@@ -52,7 +54,6 @@ def main(host_binary, client_binary, mode=None):
                              if (row := json.loads(line))["event"] == "video_rx"]
                     expected = "zmbv" if mode == "--codecs-zmbv" else "h264"
                     assert len(video) == 12 and all(row["codec"] == expected for row in video)
-                    assert video[0]["keyframe"], video[0]
                 print(result.stdout, end="")
             except BaseException as exc:
                 client_error = exc
@@ -64,6 +65,14 @@ def main(host_binary, client_binary, mode=None):
                     output, errors = host.communicate(timeout=5)
                 if host.returncode and client_error is None:
                     raise RuntimeError(output + errors)
+        if codecs:
+            # The decoder can replace a decoded keyframe with a newer frame
+            # before SDL presents it. Verify the start of the encoded chain.
+            first = next(row for line in host_trace.read_text().splitlines()
+                         if (row := json.loads(line))["event"] == "video_tx"
+                         and row["h264_bytes"] and row["h264_send"] in (0, 1, 3))
+            assert first["keyframe"] and first["h264_sequence"] <= video[0]["sequence"], first
+            assert video[0]["keyframe"] or video[0]["decoder_output_replaced"] > 0, video[0]
 
 
 if __name__ == "__main__":

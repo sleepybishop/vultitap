@@ -884,7 +884,9 @@ static void draw_main(const vt_host_tui *tui, screen_buf *sb, uint64_t now_ns) {
                   "pick an app)\033[0m\r\n");
   }
   const char *addr = tui->config.address ? tui->config.address : "127.0.0.1";
-  bool loopback = strcmp(addr, "127.0.0.1") == 0 || strcmp(addr, "::1") == 0;
+  const char *bound =
+      tui->config.bind_address ? tui->config.bind_address : addr;
+  bool loopback = vt_net_is_loopback_address(bound);
   sb_printf(sb,
             " \033[2mSession\033[0m         %s:%u  \033[2m(%s%s)\033[0m\r\n",
             addr, (unsigned)tui->config.port,

@@ -15,7 +15,7 @@ jobs:
         run: |
           dnf install -y --setopt=install_weak_deps=False \
             gcc make git pkgconf-pkg-config curl python3 openssl openssl-devel \
-            libzstd-devel SDL3-devel opus-devel \
+            libzstd-devel SDL3-devel opus-devel openh264 \
             libavcodec-free-devel libavutil-free-devel \
             libswscale-free-devel libswresample-free-devel \
             libasan libubsan clang-tools-extra
@@ -48,8 +48,12 @@ jobs:
           make check
           make check-qlinq
           make check-client
+          make check-client-codecs
           make check-invite
           make check-multicast
+          make check-multicast-client
+          make check-network
+          make check-network-codecs
 
       - name: Run sanitizer test suites
         run: |

@@ -34,7 +34,9 @@ enum {
   VIDEO_PARITY_PERCENT = 2,
   LOSS_TOLERANT_MIN_PARITY = 2,
 };
-static const uint64_t keyframe_interval_ns = UINT64_C(80000000);
+/* coalesce requests from all viewers at the encoder; allow a second recovery
+ * attempt within the default 100 ms video lifetime if the first IDR is lost */
+static const uint64_t keyframe_interval_ns = UINT64_C(32000000);
 static const uint64_t neutral_after_ns = UINT64_C(150000000);
 static const uint64_t revoke_after_ns = UINT64_C(2000000000);
 static const uint64_t audio_slack_ns = UINT64_C(6000000);
@@ -166,7 +168,7 @@ struct vt_net_host {
   atomic_bool force_key;
   uint64_t predictive_generation, predictive_sequence,
       predictive_output_replaced, last_predictive_key;
-  uint64_t opus_generation, opus_sequence, last_key_request;
+  uint64_t opus_generation, opus_sequence;
   uint64_t capture_floor, predictive_capture_floor;
   unsigned predictive_fps, video_fps, base_video_fps, h264_bitrate_kbps,
       base_h264_bitrate_kbps;
@@ -1252,6 +1254,10 @@ void vt_net_host_get_info(const vt_net_host *host, vt_net_host_info *info) {
   }
   snprintf(info->codec, sizeof(info->codec), "%s", codec);
   info->video_fps_cap = host->video_fps;
+  if (host->codec_mode == VT_VIDEO_H264 ||
+      host->codec_mode == VT_VIDEO_H264_444) {
+    info->h264_bitrate_kbps = host->h264_bitrate_kbps;
+  }
   info->adapt_enabled = host->adapt_enabled;
   info->adapt_level = host->adapt_level;
   info->adapt_step_downs = host->adapt_step_downs;
@@ -1293,6 +1299,18 @@ bool vt_net_valid_ip_address(const char *address) {
   struct in_addr v4;
   struct in6_addr v6;
   return address_family_of(address, &v4, &v6) != 0;
+}
+
+bool vt_net_is_loopback_address(const char *address) {
+  struct in_addr v4;
+  struct in6_addr v6;
+  int family = address_family_of(address, &v4, &v6);
+  if (family == AF_INET) {
+    return (ntohl(v4.s_addr) >> 24) == 127;
+  }
+  return family == AF_INET6 &&
+         (IN6_IS_ADDR_LOOPBACK(&v6) ||
+          (IN6_IS_ADDR_V4MAPPED(&v6) && v6.s6_addr[12] == 127));
 }
 
 bool vt_net_valid_interface_address(const char *address) {
@@ -1599,11 +1617,10 @@ static void apply_adaptation_level(vt_net_host *host) {
   host->video_interval = target_fps ? UINT64_C(1000000000) / target_fps : 0;
   host->video_due = 0;
   if (host->base_h264_bitrate_kbps) {
-    unsigned kbps = (host->base_h264_bitrate_kbps * bitrate_pct[lvl]) / 100;
-    if (kbps < 300) {
-      kbps = 300;
-    }
-    host->h264_bitrate_kbps = kbps;
+    unsigned base = host->base_h264_bitrate_kbps;
+    unsigned floor = base < 300 ? base : 300;
+    unsigned kbps = (base * bitrate_pct[lvl]) / 100;
+    host->h264_bitrate_kbps = kbps < floor ? floor : kbps;
   }
 }
 
@@ -1783,12 +1800,9 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
     participant *peer = find_peer(host, event->peer_id);
     if (peer && has_subscribers(host->predictive) &&
         (!peer->last_key_request_ns ||
-         now_ns - peer->last_key_request_ns >= UINT64_C(100000000)) &&
-        (!host->last_key_request ||
-         now_ns - host->last_key_request >= 80000000) &&
+         now_ns - peer->last_key_request_ns >= keyframe_interval_ns) &&
         vt_get64(bytes + 4) == vt_session_status(host->session).generation) {
       peer->last_key_request_ns = now_ns;
-      host->last_key_request = now_ns;
       atomic_store(&host->force_key, true);
     }
     return;
@@ -2453,8 +2467,8 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
     }
   }
 
-  /* only a frame accepted by nobody can be retried; QLINQ bounds each peer's
-   * FEC queue and the deadline limits how long this frame may occupy it */
+  /* retry only the tracks that blocked; a large raw frame may need several
+   * service cycles to finish its FEC subblocks under the same sequence */
   uint64_t expires_ns = frame->captured_ns + host->video_budget_ns;
   uint64_t sequence = host->video_sequence;
   if (host->raw_send == QLINQ_SEND_WOULD_BLOCK) {
@@ -2514,8 +2528,10 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
   if (host->raw_send == QLINQ_SEND_WOULD_BLOCK ||
       host->compact_send == QLINQ_SEND_WOULD_BLOCK ||
       host->predictive_send == QLINQ_SEND_WOULD_BLOCK) {
-    /* do not let one stalled stream block healthy streams that already sent */
-    if (!any_sent && vt_ipc_now() + 1000 <= expires_ns) {
+    /* let a newer picture through for healthy tracks without waiting for
+     * the other tracks' deadline; until then, keep making progress */
+    if (vt_ipc_now() + 1000 <= expires_ns &&
+        (!any_sent || !vt_frame_worker_output_pending(host->encoder))) {
       return true;
     }
     host->video_deadline_skips++;

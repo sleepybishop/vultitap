@@ -27,6 +27,7 @@ void vt_frame_worker_submit(vt_frame_worker *);
 const void *vt_frame_worker_take(vt_frame_worker *, bool *ok);
 bool vt_frame_worker_busy(vt_frame_worker *);
 bool vt_frame_worker_input_pending(vt_frame_worker *);
+bool vt_frame_worker_output_pending(vt_frame_worker *);
 vt_frame_worker_stats vt_frame_worker_get_stats(vt_frame_worker *);
 
 #endif

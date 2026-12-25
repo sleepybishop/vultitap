@@ -123,6 +123,7 @@ typedef struct {
 typedef struct {
   char codec[16];
   unsigned video_fps_cap;
+  unsigned h264_bitrate_kbps;
   double video_fps, bitrate_mbps;
   bool adapt_enabled;
   unsigned adapt_level;
@@ -183,6 +184,7 @@ bool vt_net_host_get_delivery_stats(const vt_net_host *,
 bool vt_net_delivery_stats_snapshot(qlinq_endpoint_t *,
                                     vt_net_delivery_stats *);
 bool vt_net_valid_ip_address(const char *address);
+bool vt_net_is_loopback_address(const char *address);
 bool vt_net_valid_interface_address(const char *address);
 bool vt_net_valid_multicast_address(const char *address);
 bool vt_net_same_address_family(const char *a, const char *b);

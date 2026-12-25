@@ -88,7 +88,7 @@ QLINQ_HOST = $(BUILD_DIR)/vultitap-host-qlinq
 QLINQ_SOURCES = src/fabric/qlinq_session.c src/fabric/invite.c src/fabric/frame_worker.c src/media/codecs.c
 QLINQ_HEADERS = src/fabric/qlinq_session.h src/fabric/invite.h src/fabric/frame_worker.h src/media/codecs.h $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/repair_policy.h $(QLINQ_DIR)/src/common/qlinq_scheduler.h
 
-.PHONY: qlinq check-qlinq check-network
+.PHONY: qlinq check-qlinq check-network check-network-codecs
 qlinq: $(QLINQ_HOST) $(QLINQ_LOOPBACK) $(PATTERN_HELPER)
 
 check-qlinq: qlinq $(IPC_TEST) $(CLIENT_UI_TEST) $(CLIENT_RUNTIME_TEST) $(PATTERN_HELPER)
@@ -97,7 +97,10 @@ check-qlinq: qlinq $(IPC_TEST) $(CLIENT_UI_TEST) $(CLIENT_RUNTIME_TEST) $(PATTER
 	sh t/qlinq_loopback.sh $(QLINQ_LOOPBACK) $(IPC_TEST)
 
 check-network: $(NETWORK_BENCH)
-	sh t/network_bench.sh $(NETWORK_BENCH)
+	sh t/network_bench.sh $(NETWORK_BENCH) 0
+
+check-network-codecs: $(NETWORK_BENCH)
+	sh t/network_bench.sh $(NETWORK_BENCH) 1
 
 $(CLIENT_UI_TEST): t/client_ui_test.c $(CLIENT_UI_SOURCES) $(CLIENT_UI_HEADERS) $(QLINQ_HEADERS) $(SESSION_HEADERS) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Isrc -isystem $(QLINQ_DIR)/src/common $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)

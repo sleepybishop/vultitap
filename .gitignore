@@ -1,4 +1,8 @@
 /build/
+/build-san/
+/saves/
+/CONVO.md
+*.vti
 /deps/*
 !/deps/qlinq
 *.o

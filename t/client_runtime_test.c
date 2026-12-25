@@ -162,6 +162,12 @@ static bool init_client(test_client *tc, const char *nick, bool observe,
 }
 
 static void test_runtime_and_reports(const char *cert, const char *key) {
+  /* exercise a configured rate below the usual adaptation floor */
+  bool h264 = vt_predictive_available(VT_VIDEO_H264);
+  if (h264) {
+    assert(setenv("VULTITAP_CODECS", "1", 1) == 0);
+    assert(setenv("VULTITAP_H264_BITRATE_KBPS", "250", 1) == 0);
+  }
   vt_session *session =
       vt_session_create(vt_builtin_catalog, vt_builtin_catalog_count);
   assert(session);
@@ -187,6 +193,8 @@ static void test_runtime_and_reports(const char *cert, const char *key) {
   };
   vt_net_host *host = vt_net_host_open_invites(hctx, &hcfg, session, &invites);
   assert(host);
+  unsetenv("VULTITAP_CODECS");
+  unsetenv("VULTITAP_H264_BITRATE_KBPS");
   assert(vt_net_host_local_port(host) == port);
 
   uint64_t now = vt_ipc_now();
@@ -345,6 +353,7 @@ static void test_runtime_and_reports(const char *cert, const char *key) {
   vt_net_host_get_info(host, &info);
   assert(info.adapt_enabled && info.adapt_level == 0 &&
          info.adapt_step_downs == 0);
+  assert(!h264 || info.h264_bitrate_kbps == 250);
 
   /* 3 degraded player reports spaced >= 950ms apart trigger step-down to level
    * 1 (30 fps) */
@@ -377,6 +386,7 @@ static void test_runtime_and_reports(const char *cert, const char *key) {
   vt_net_host_get_info(host, &info);
   assert(info.adapt_level >= 1 && info.adapt_step_downs >= 1);
   assert(info.video_fps_cap == 30);
+  assert(!h264 || info.h264_bitrate_kbps <= 250);
 
   /* 5 healthy player reports (even at 30 fps) recover back to level 0 */
   for (int i = 0; i < 6; i++) {
@@ -408,6 +418,7 @@ static void test_runtime_and_reports(const char *cert, const char *key) {
   vt_net_host_get_info(host, &info);
   assert(info.adapt_level == 0 && info.adapt_recoveries >= 1 &&
          info.video_fps_cap == 0);
+  assert(!h264 || info.h264_bitrate_kbps == 250);
 
   /* host member removal sends typed close error and suppresses reconnect */
   uint32_t obs_member = obs.rt->member_id;
@@ -576,6 +587,12 @@ int main(int argc, char **argv) {
     fprintf(stderr, "usage: %s <cert> <key>\n", argv[0]);
     return EXIT_FAILURE;
   }
+  assert(vt_net_is_loopback_address("127.0.0.2"));
+  assert(vt_net_is_loopback_address("0:0:0:0:0:0:0:1"));
+  assert(vt_net_is_loopback_address("::ffff:127.0.0.1"));
+  assert(!vt_net_is_loopback_address("0.0.0.0"));
+  assert(!vt_net_is_loopback_address("::"));
+  assert(!vt_net_is_loopback_address("192.0.2.1"));
   test_runtime_and_reports(argv[1], argv[2]);
   test_decoupled_env_knobs(argv[1], argv[2]);
   test_four_players(argv[1], argv[2]);

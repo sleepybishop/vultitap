@@ -1318,6 +1318,20 @@ static bool paint_box(SDL_Renderer *r, SDL_FRect rect, uint8_t br, uint8_t bg,
   return SDL_RenderRect(r, &rect);
 }
 
+/* debug text is eight pixels wide; wrap within each message card */
+static void paint_message(SDL_Renderer *renderer, float x, float y,
+                          const char *text, size_t columns) {
+  while (*text) {
+    size_t length = strlen(text);
+    if (length > columns) {
+      length = columns;
+    }
+    SDL_RenderDebugTextFormat(renderer, x, y, "%.*s", (int)length, text);
+    text += length;
+    y += 10.0f;
+  }
+}
+
 static bool paint_launch(client *viewer) {
   SDL_Renderer *r = viewer->renderer;
   if (!begin_ui_layer(viewer)) {
@@ -1360,10 +1374,10 @@ static bool paint_launch(client *viewer) {
   }
 
   if (viewer->launch_error[0]) {
-    SDL_FRect err = {32, 260, 320, 28};
+    SDL_FRect err = {32, 250, 320, 56};
     paint_box(r, err, 84, 42, 48, 240);
     SDL_SetRenderDrawColor(r, 240, 180, 180, 255);
-    SDL_RenderDebugTextFormat(r, 40, 270, "%.38s", viewer->launch_error);
+    paint_message(r, 40, 254, viewer->launch_error, 38);
   }
 
   SDL_SetRenderDrawColor(r, 160, 170, 185, 255);
@@ -1711,23 +1725,27 @@ static bool paint_hud_and_toasts(client *viewer, uint64_t now_ns) {
                                 rt->perf.bitrate_mbps, rt->video_missing);
     }
   }
+  float toast_y = 8.0f;
   for (size_t i = 0; i < viewer->toasts.count; i++) {
     const vt_toast *t = &viewer->toasts.items[i];
     uint8_t alpha = vt_toast_alpha(t, now_ns);
     if (!alpha) {
       continue;
     }
-    float y = 8.0f + (float)i * 22.0f;
+    float y = toast_y;
     float w = (float)strlen(t->text) * 8.0f + 16.0f;
     if (w > 340.0f) {
       w = 340.0f;
     }
     float x = (UI_CANVAS_W / 2.0f) - w - 8.0f;
-    SDL_FRect bg = {x, y, w, 18};
+    size_t lines = (strlen(t->text) + 39) / 40;
+    float height = 8.0f + (float)lines * 10.0f;
+    toast_y += height + 4.0f;
+    SDL_FRect bg = {x, y, w, height};
     uint8_t bg_a = (uint8_t)((alpha * 215) / 255);
     SDL_SetRenderDrawColor(r, 34, 40, 52, bg_a);
     SDL_RenderFillRect(r, &bg);
-    SDL_FRect accent = {x, y, 3, 18};
+    SDL_FRect accent = {x, y, 3, height};
     if (t->level == VT_TOAST_ERROR) {
       SDL_SetRenderDrawColor(r, 191, 97, 106, alpha);
     } else if (t->level == VT_TOAST_WARN) {
@@ -1737,7 +1755,7 @@ static bool paint_hud_and_toasts(client *viewer, uint64_t now_ns) {
     }
     SDL_RenderFillRect(r, &accent);
     SDL_SetRenderDrawColor(r, 236, 239, 244, alpha);
-    SDL_RenderDebugTextFormat(r, x + 8.0f, y + 5.0f, "%.40s", t->text);
+    paint_message(r, x + 8.0f, y + 5.0f, t->text, 40);
   }
   end_ui_layer(viewer);
   return true;

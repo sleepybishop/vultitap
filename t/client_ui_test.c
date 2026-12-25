@@ -148,6 +148,14 @@ static void test_overlay_and_errors(void) {
   }
 
   char err[160];
+  vt_friendly_disconnect_error(true, false, false, false, 0,
+                               "authentication failed: authentication failed",
+                               NULL, err, sizeof(err));
+  CHECK(strstr(err, "Ask for a new one") != NULL);
+  vt_friendly_disconnect_error(false, false, false, false, 0,
+                               "authentication failed", NULL, err, sizeof(err));
+  CHECK(strstr(err, "VULTITAP_SESSION_SECRET") != NULL);
+
   /* rejected invite reports expired/revoked; timeout reports unreachable */
   vt_friendly_disconnect_error(true, false, true, false, 0, NULL, NULL, err,
                                sizeof(err));

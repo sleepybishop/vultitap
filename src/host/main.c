@@ -638,8 +638,6 @@ int main(int argc, char *argv[]) {
   const char *bind_address = getenv("VULTITAP_BIND_ADDRESS");
   const char *advertise = getenv("VULTITAP_INVITE_ADDRESS");
   const char *tls_name = getenv("VULTITAP_TLS_SERVER_NAME");
-  bool bind_explicit = bind_address && *bind_address;
-  bool advertise_explicit = advertise && *advertise;
   if (invite_mode || (argc >= 6 && strcmp(argv[argument], "--listen") == 0)) {
     uint16_t port = 0;
     const char *secret = getenv("VULTITAP_SESSION_SECRET");
@@ -704,12 +702,10 @@ int main(int argc, char *argv[]) {
         argument++;
       } else if (strcmp(argv[argument], "--bind") == 0 && argument + 1 < argc) {
         bind_address = argv[argument + 1];
-        bind_explicit = true;
         argument += 2;
       } else if (strcmp(argv[argument], "--advertise") == 0 &&
                  argument + 1 < argc) {
         advertise = argv[argument + 1];
-        advertise_explicit = true;
         argument += 2;
       } else if (strcmp(argv[argument], "--tls-name") == 0 &&
                  argument + 1 < argc) {
@@ -765,10 +761,11 @@ int main(int argc, char *argv[]) {
         return EXIT_FAILURE;
       }
       display_address = host.invites.profile.address;
-      if (!bind_explicit && !advertise_explicit && no_tui) {
-        fputs("note: invite listener bound to 127.0.0.1; pass --bind <lan-ip> "
-              "or set VULTITAP_BIND_ADDRESS for remote guests\n",
-              stderr);
+      if (no_tui && vt_net_is_loopback_address(bind_address)) {
+        fprintf(stderr,
+                "note: invite listener bound to %s; pass --bind <lan-ip> "
+                "or set VULTITAP_BIND_ADDRESS for remote guests\n",
+                bind_address);
       }
     } else {
       display_address = config.bind_addresses[0];
@@ -936,6 +933,7 @@ int main(int argc, char *argv[]) {
           .network = host.network,
           .invites = invite_mode ? &host.invites : NULL,
           .address = display_address,
+          .bind_address = config.bind_addresses[0],
           .port = config.port,
           .invite_mode = invite_mode,
           .start_checkpoint = tui_start_checkpoint,

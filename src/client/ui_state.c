@@ -122,6 +122,8 @@ void vt_friendly_disconnect_error(bool invited, bool was_ready, bool rejected,
   if (!out || !capacity) {
     return;
   }
+  /* authentication can arrive as DISCONNECTED before PEER_READY */
+  rejected |= !was_ready && reason && strstr(reason, "authentication failed");
   if ((application_error && error_code == VT_NET_ERR_MEMBERSHIP_REMOVED) ||
       (reason && !strcmp(reason, "membership removed"))) {
     snprintf(out, capacity, "Removed from the session by the host.");

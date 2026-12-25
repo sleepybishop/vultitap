@@ -148,6 +148,13 @@ bool vt_frame_worker_input_pending(vt_frame_worker *worker) {
   return pending;
 }
 
+bool vt_frame_worker_output_pending(vt_frame_worker *worker) {
+  pthread_mutex_lock(&worker->lock);
+  bool pending = worker->completed;
+  pthread_mutex_unlock(&worker->lock);
+  return pending;
+}
+
 vt_frame_worker_stats vt_frame_worker_get_stats(vt_frame_worker *worker) {
   pthread_mutex_lock(&worker->lock);
   vt_frame_worker_stats stats = worker->stats;

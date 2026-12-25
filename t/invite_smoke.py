@@ -114,6 +114,14 @@ def run_test(host_binary, client_binary, probe):
                          "VULTITAP_INVITE_ADDRESS", "VULTITAP_CODECS", "VULTITAP_VIDEO_FPS"):
             env.pop(variable, None)
 
+        advertised = subprocess.run(
+            [host_binary, "--listen-invites", port, cert, key, cert,
+             "--advertise", "192.0.2.1", "--no-tui"],
+            input="stop\n", env=env, capture_output=True, text=True, timeout=5,
+        )
+        assert advertised.returncode == 0, advertised.stdout + advertised.stderr
+        assert "listener bound to 127.0.0.1" in advertised.stderr, advertised.stderr
+
         subprocess.run([probe, "expiry", cert, str(path / "expired.vti")], env=env, check=True)
         host_trace, client_trace = path / "host-trace.jsonl", path / "observer-trace.jsonl"
         with subprocess.Popen(
@@ -209,7 +217,8 @@ def run_test(host_binary, client_binary, probe):
                     messages = [a.communicate(timeout=16), b.communicate(timeout=16)]
                     assert sorted((a.returncode, b.returncode)) == [0, 1], messages
                     assert sum("Presented 12 frames" in out for out, _ in messages) == 1
-                    assert sum("authentication failed" in err for _, err in messages) == 1
+                    assert sum("Invitation expired, revoked, or already used. Ask for a new one." in err
+                               for _, err in messages) == 1
 
                 spectator = issue("spectator.vti")
                 player = issue("player.vti", "player", seat=2)

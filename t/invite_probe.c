@@ -62,7 +62,8 @@ typedef struct {
   qlinq_stream_t *requests, *pad;
 } connection;
 
-static connection connect_probe(const qlinq_endpoint_config_t *config) {
+static connection connect_probe(const qlinq_endpoint_config_t *config,
+                                const qlinq_stream_config_t *video) {
   connection conn = {.context = qlinq_context_create(NULL)};
   CHECK(conn.context);
   conn.peer = qlinq_connect(conn.context, config);
@@ -71,7 +72,7 @@ static connection connect_probe(const qlinq_endpoint_config_t *config) {
   conn.pad = qlinq_publish(conn.peer, &vt_net_pad_stream);
   CHECK(conn.requests && conn.pad &&
         qlinq_subscribe(conn.peer, &vt_net_state_stream) &&
-        qlinq_subscribe(conn.peer, &vt_net_video_stream) &&
+        qlinq_subscribe(conn.peer, video) &&
         qlinq_subscribe(conn.peer, &vt_net_audio_stream));
   return conn;
 }
@@ -105,6 +106,8 @@ static void send_request(connection conn, uint64_t sequence,
 }
 
 static vt_grant play_seat_two(connection conn, vt_grant old_grant) {
+  static uint8_t scratch[VT_NET_VIDEO_PAYLOAD_MAX];
+  static uint16_t pixels[VT_VIDEO_PIXELS];
   vt_net_state state = {0};
   vt_grant grant = {0};
   vt_net_welcome welcome = {0};
@@ -164,14 +167,16 @@ static vt_grant play_seat_two(connection conn, vt_grant old_grant) {
           next_send = 0;
         } else if (event.content_type == QLINQ_CONTENT_VIDEO &&
                    vt_net_media_current(&state, &event)) {
-          CHECK(event.record.size >= VT_IPC_HEADER + 52 + 256 * 2);
-          const uint8_t *video =
-              (const uint8_t *)event.record.data + VT_IPC_HEADER;
-          CHECK(vt_get32(video + 40) == 2);
-          uint64_t echo = vt_get64(video + 44);
-          neutral |= echo == 0;
-          saw_echo |=
-              grant.lease && echo && vt_get16(video + 52 + 256) == 0x07e0;
+          vt_video video;
+          CHECK(vt_net_decode_video(&state, &event, scratch, pixels, &video));
+          CHECK(video.width == 256 && video.height == 224);
+          for (size_t i = 0; i < video.echo_count; i++) {
+            if (video.echoes[i].endpoint == 2) {
+              uint64_t echo = video.echoes[i].sequence;
+              neutral |= echo == 0;
+              saw_echo |= grant.lease && echo && video.pixels[128] == 0x07e0;
+            }
+          }
         }
       }
       qlinq_event_release(&event);
@@ -323,7 +328,7 @@ int main(int argc, char **argv) {
                    .shared_secret_size =
                        player ? sizeof(authorization) : VT_INVITE_KEY_SIZE},
   };
-  connection conn = connect_probe(&config);
+  connection conn = connect_probe(&config, &vt_net_compact_video_stream);
   if (player) {
     vt_grant first = play_seat_two(conn, (vt_grant){0});
     close_probe(conn);
@@ -331,13 +336,15 @@ int main(int argc, char **argv) {
       puts("Seat 2 input echoed in the live video");
       return EXIT_SUCCESS;
     }
-    conn = connect_probe(&config);
+    /* rejoin on the raw track while the SDL spectator stays on compact;
+     * both must make progress even when raw needs multiple send attempts */
+    conn = connect_probe(&config, &vt_net_video_stream);
     play_seat_two(conn, first);
     puts("Seat 2 input echoed after reconnect with a fresh grant");
     fflush(stdout);
     wait_removed(conn);
     qlinq_context_destroy(conn.context);
-    conn = connect_probe(&config);
+    conn = connect_probe(&config, &vt_net_compact_video_stream);
     check_watch(conn, false, 0);
   } else {
     check_watch(conn, watch || busy, busy ? 2 : 1);

@@ -29,6 +29,7 @@ enum {
   DELAY_QUEUE_CAP = 512,
   MAX_UDP_PACKET = 2048,
   MAX_TAP_SAMPLES = 128,
+  TAP_BITS = 4,
 };
 
 typedef struct {
@@ -324,26 +325,18 @@ typedef struct {
   uint64_t window_audio_gaps;
   uint64_t last_present_ns;
   uint32_t window_max_freeze_ms;
+  uint64_t h264_frames;
+  bool received_opus;
 
-  /* pixel-verified tap tracking for player 1 */
-  bool tap_waiting;
-  unsigned tap_bit;
-  uint64_t tap_pressed_ns;
+  /* a tap can take longer than the 110 ms interval to reach the screen;
+   * keep it live until that button is reused, so p95 can exceed 110 ms */
+  uint64_t tap_pressed_ns[TAP_BITS];
   double tap_latencies_ms[MAX_TAP_SAMPLES];
   size_t tap_confirmed;
   size_t tap_total;
-  size_t tap_missed;
 } bench_client;
 
-static bool bench_video_cb(void *opaque, const vt_video *frame,
-                           const vt_client_video_timing *timing) {
-  (void)timing;
-  bench_client *bc = opaque;
-  uint64_t now = vt_ipc_now();
-  if (!bc->measuring) {
-    bc->last_present_ns = now;
-    return true;
-  }
+static void note_freeze(bench_client *bc, uint64_t now) {
   if (bc->last_present_ns && now > bc->last_present_ns) {
     uint64_t gap_ms = (now - bc->last_present_ns) / UINT64_C(1000000);
     if (gap_ms > bc->window_max_freeze_ms) {
@@ -351,22 +344,31 @@ static bool bench_video_cb(void *opaque, const vt_video *frame,
           gap_ms > UINT32_MAX ? UINT32_MAX : (uint32_t)gap_ms;
     }
   }
-  bc->last_present_ns = now;
-  bc->window_frames++;
+}
 
-  if (bc->is_p1 && bc->tap_waiting && frame->pixels && frame->width >= 32 &&
-      frame->height >= 8) {
+static bool bench_video_cb(void *opaque, const vt_video *frame,
+                           const vt_client_video_timing *timing) {
+  bench_client *bc = opaque;
+  uint64_t now = vt_ipc_now();
+  if (bc->measuring) {
+    note_freeze(bc, now);
+    bc->last_present_ns = now;
+    bc->window_frames++;
+    bc->h264_frames += timing->codec_mode == VT_VIDEO_H264;
+  }
+
+  if (bc->is_p1 && frame->pixels && frame->width >= 32 && frame->height >= 8) {
     /* dual-pad paints pad 1 button bits across row y=4 as green (0x07e0) */
     uint32_t cell = frame->width / 32;
-    uint32_t x = bc->tap_bit * cell + cell / 2;
-    uint32_t y = 4;
-    uint16_t px = frame->pixels[y * frame->width + x];
-    if ((px & 0x07e0u) >= 0x0400u) {
-      double ms = (double)(now - bc->tap_pressed_ns) / 1e6;
-      if (bc->tap_confirmed < MAX_TAP_SAMPLES) {
+    for (unsigned bit = 0; bit < TAP_BITS; bit++) {
+      uint32_t x = bit * cell + cell / 2;
+      uint16_t px = frame->pixels[4 * frame->width + x];
+      if (bc->tap_pressed_ns[bit] && (px & 0x07e0u) >= 0x0400u) {
+        double ms = (double)(now - bc->tap_pressed_ns[bit]) / 1e6;
+        assert(bc->tap_confirmed < MAX_TAP_SAMPLES);
         bc->tap_latencies_ms[bc->tap_confirmed++] = ms;
+        bc->tap_pressed_ns[bit] = 0;
       }
-      bc->tap_waiting = false;
     }
   }
   return true;
@@ -378,13 +380,12 @@ static bool bench_audio_cb(void *opaque, const vt_audio *block,
                            uint64_t missing_samples, size_t wire_bytes) {
   (void)block;
   (void)sample_rate;
-  (void)opus;
   (void)protected_audio;
-  (void)concealed;
   (void)wire_bytes;
   bench_client *bc = opaque;
-  if (bc->measuring && !concealed && missing_samples > 0) {
-    bc->window_audio_gaps++;
+  if (bc->measuring && !concealed) {
+    bc->received_opus |= opus;
+    bc->window_audio_gaps += missing_samples > 0;
   }
   return true;
 }
@@ -566,17 +567,11 @@ static bool run_scenario(const char *cert, const char *key,
       p1_release_at = 0;
     }
     if (t >= next_p1_tap && t + UINT64_C(130000000) < end_ns) {
-      if (clients[0].tap_waiting) {
-        clients[0].tap_missed++;
-        clients[0].tap_waiting = false;
-      }
-      unsigned bit = p1_tap_idx % 4;
+      unsigned bit = p1_tap_idx % TAP_BITS;
       uint16_t mask = (uint16_t)(1u << bit);
       vt_client_latch_pad_bits(clients[0].rt, mask);
       vt_client_set_pad_held(clients[0].rt, mask);
-      clients[0].tap_bit = bit;
-      clients[0].tap_pressed_ns = t;
-      clients[0].tap_waiting = true;
+      clients[0].tap_pressed_ns[bit] = t;
       clients[0].tap_total++;
       p1_release_at = t + UINT64_C(45000000);
       next_p1_tap = t + UINT64_C(110000000);
@@ -600,20 +595,21 @@ static bool run_scenario(const char *cert, const char *key,
       assert(vt_client_step(clients[i].rt, 1));
     }
   }
+  for (int i = 0; i < 3; i++) {
+    note_freeze(&clients[i], end_ns);
+    clients[i].measuring = false;
+  }
   vt_client_set_pad_held(clients[0].rt, 0);
   vt_client_set_pad_held(clients[1].rt, 0);
-  if (clients[0].tap_waiting) {
+  unsigned last_bit = p1_tap_idx ? (p1_tap_idx - 1) % TAP_BITS : 0;
+  if (clients[0].tap_pressed_ns[last_bit]) {
     /* allow 100ms tail for final in-flight tap to land */
     uint64_t tail = vt_ipc_now() + UINT64_C(100000000);
-    while (vt_ipc_now() < tail && clients[0].tap_waiting) {
+    while (vt_ipc_now() < tail && clients[0].tap_pressed_ns[last_bit]) {
       pump_host(hctx, host, session);
       for (int i = 0; i < 3; i++) {
         assert(vt_client_step(clients[i].rt, 1));
       }
-    }
-    if (clients[0].tap_waiting) {
-      clients[0].tap_missed++;
-      clients[0].tap_waiting = false;
     }
   }
 
@@ -644,8 +640,8 @@ static bool run_scenario(const char *cert, const char *key,
     strcpy(p50_str, "-");
     strcpy(p95_str, "-");
   }
-  snprintf(miss_str, sizeof(miss_str), "%zu/%zu", clients[0].tap_missed,
-           clients[0].tap_total);
+  size_t missed = clients[0].tap_total - clients[0].tap_confirmed;
+  snprintf(miss_str, sizeof(miss_str), "%zu/%zu", missed, clients[0].tap_total);
   printf("%-20s %8s %8s %11s %8" PRIu32 "ms %10" PRIu64 " %9" PRIu64 "  %-9s\n",
          spec->name, p50_str, p95_str, miss_str,
          clients[0].window_max_freeze_ms, clients[0].window_audio_gaps,
@@ -654,18 +650,25 @@ static bool run_scenario(const char *cert, const char *key,
 
   /* regression assertions */
   bool ok = true;
+  const char *codecs = getenv("VULTITAP_CODECS");
+  if (codecs && !strcmp(codecs, "1") &&
+      (!clients[0].received_opus || !clients[0].h264_frames ||
+       clients[0].h264_frames != clients[0].window_frames)) {
+    fprintf(stderr, "FAIL [%s]: expected H.264 video and Opus audio\n",
+            spec->name);
+    ok = false;
+  }
   if (info.online_count != 3 || !p1_has_report || p1_rtt < 0) {
     fprintf(stderr, "FAIL [%s]: online=%zu has_report=%d rtt=%" PRId32 "\n",
             spec->name, info.online_count, p1_has_report, p1_rtt);
     ok = false;
   }
-  if (spec->assert_clean_p1 &&
-      (clients[0].tap_total < 8 || clients[0].tap_missed != 0 ||
-       clients[0].window_audio_gaps != 0)) {
+  if (spec->assert_clean_p1 && (clients[0].tap_total < 8 || missed != 0 ||
+                                clients[0].window_audio_gaps != 0)) {
     fprintf(stderr,
             "FAIL [%s]: expected clean p1 (missed=%zu/%zu audio_gaps=%" PRIu64
             ")\n",
-            spec->name, clients[0].tap_missed, clients[0].tap_total,
+            spec->name, missed, clients[0].tap_total,
             clients[0].window_audio_gaps);
     ok = false;
   }

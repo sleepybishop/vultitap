@@ -68,11 +68,12 @@ def main(host_binary, client_binary):
         )
         try:
             assert read_line_timeout(host.stdout).startswith("running dual-pad")
-            host.stdin.write(f"invite player dual-pad {inv_p1} 1\n")
-            host.stdin.write(f"invite watch dual-pad {inv_obs}\n")
-            host.stdin.write(f"invite watch dual-pad {inv_fb}\n")
-            host.stdin.flush()
-            for _ in range(3):
+            # One reply per select. TextIOWrapper may otherwise buffer the
+            # second line while the underlying descriptor appears empty.
+            for invite in (f"player dual-pad {inv_p1} 1", f"watch dual-pad {inv_obs}",
+                           f"watch dual-pad {inv_fb}"):
+                host.stdin.write(f"invite {invite}\n")
+                host.stdin.flush()
                 assert read_line_timeout(host.stdout).startswith("wrote ")
 
             p1_trace = path / "p1.jsonl"

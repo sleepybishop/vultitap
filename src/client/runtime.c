@@ -71,7 +71,7 @@ struct vt_client_priv {
   uint64_t video_epoch;
   uint64_t last_received_sequence;
   uint64_t next_audio_sample;
-  uint64_t last_key_request;
+  uint64_t next_key_request_ns;
   uint64_t predictive_epoch;
   uint64_t predictive_last_decoded;
   bool have_audio_sample;
@@ -79,8 +79,8 @@ struct vt_client_priv {
   bool occupied_notified;
   bool record_cb_failed;
   bool disconnecting;
-  bool keyframe_needed;
   uint64_t keyframe_gap_sequence;
+  uint64_t last_keyframe_sequence;
 
   deferred_ctrl ctrl_queue[VT_CLIENT_CTRL_QUEUE];
   size_t ctrl_head;
@@ -351,9 +351,9 @@ static bool refresh_playback(vt_client_runtime *rt) {
   p->last_received_sequence = 0;
   p->have_audio_sample = false;
   p->audio_reorder_count = 0;
-  p->last_key_request = 0;
-  p->keyframe_needed = false;
+  p->next_key_request_ns = 0;
   p->keyframe_gap_sequence = 0;
+  p->last_keyframe_sequence = 0;
   p->last_frame_present_ns = 0;
   vt_opus_close(&p->opus_decoder);
   memset(p->echo, 0, sizeof(p->echo));
@@ -562,9 +562,9 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   rt->perf = (vt_client_perf){0};
   rt->last_report = (vt_net_quality_report){0};
   p->pending = (vt_net_request){0};
-  p->claim_at = p->retry_at = p->last_key_request = 0;
-  p->keyframe_needed = false;
+  p->claim_at = p->retry_at = p->next_key_request_ns = 0;
   p->keyframe_gap_sequence = 0;
+  p->last_keyframe_sequence = 0;
   p->hello_retry_at = 0;
   p->hello_dirty = false;
   p->occupied_notified = false;
@@ -1383,21 +1383,27 @@ static void match_input_echoes(vt_client_runtime *rt, const vt_video *frame,
   }
 }
 
-static void request_keyframe_if_due(vt_client_runtime *rt, uint64_t now,
-                                    uint64_t sequence) {
+static void request_keyframe_if_due(vt_client_runtime *rt, uint64_t now) {
   vt_client_priv *p = rt->priv;
-  if (rt->requests &&
-      (!p->last_key_request || now - p->last_key_request >= 100000000)) {
-    p->last_key_request = now;
-    p->keyframe_needed = false;
-    vt_net_request_keyframe(rt->requests, ++p->send_id, rt->state.generation);
-    if (p->trace) {
-      fprintf(p->trace,
-              "{\"event\":\"keyframe_request\",\"at_ns\":%" PRIu64
-              ",\"sequence\":%" PRIu64 "}\n",
-              now, sequence);
-    }
+  if (!p->keyframe_gap_sequence || !rt->ready || !rt->requests ||
+      now < p->next_key_request_ns) {
+    return;
   }
+  qlinq_send_result_t result =
+      vt_net_request_keyframe(rt->requests, ++p->send_id, rt->state.generation);
+  if (result == QLINQ_SEND_WOULD_BLOCK || result == QLINQ_SEND_NO_SUBSCRIBERS) {
+    /* no request was queued; retry even if the decoder gets no more frames */
+    p->next_key_request_ns = now + UINT64_C(5000000);
+    return;
+  }
+  if (result != QLINQ_SEND_FAILED && result != QLINQ_SEND_INVALID && p->trace) {
+    fprintf(p->trace,
+            "{\"event\":\"keyframe_request\",\"at_ns\":%" PRIu64
+            ",\"sequence\":%" PRIu64 "}\n",
+            now, p->keyframe_gap_sequence);
+  }
+  p->keyframe_gap_sequence = 0;
+  p->next_key_request_ns = now + UINT64_C(40000000);
 }
 
 static bool present_decoded_video(vt_client_runtime *rt) {
@@ -1412,7 +1418,9 @@ static bool present_decoded_video(vt_client_runtime *rt) {
     return true;
   }
   if (decoded->waiting_for_keyframe) {
-    request_keyframe_if_due(rt, vt_ipc_now(), decoded->timing.sequence);
+    if (decoded->timing.sequence > p->last_keyframe_sequence) {
+      p->keyframe_gap_sequence = decoded->timing.sequence;
+    }
     return true;
   }
   const vt_video *frame = &decoded->frame;
@@ -1676,10 +1684,10 @@ static bool receive_media(vt_client_runtime *rt, const qlinq_event_t *event) {
                                     &probe, &payload, &payload_length, &key) &&
           key;
       if (is_key) {
-        p->keyframe_needed = false;
+        p->last_keyframe_sequence = sequence;
+        p->keyframe_gap_sequence = 0;
       } else if (seq_gap) {
         /* request a recovery IDR immediately rather than waiting for decoder */
-        p->keyframe_needed = true;
         p->keyframe_gap_sequence = sequence;
       }
       pump_predictive_queue(rt);
@@ -2052,15 +2060,13 @@ bool vt_client_step(vt_client_runtime *rt, int service_timeout_ms) {
   if (!rt->context) {
     return true;
   }
-  if (p->keyframe_needed) {
-    request_keyframe_if_due(rt, vt_ipc_now(), p->keyframe_gap_sequence);
-  }
   pump_predictive_queue(rt);
   if (!pump_protected_audio(rt) || !present_decoded_video(rt)) {
     return false;
   }
   pump_predictive_queue(rt);
   now = vt_ipc_now();
+  request_keyframe_if_due(rt, now);
   if (!service_requests(rt, now)) {
     return false;
   }

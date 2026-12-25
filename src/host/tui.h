@@ -15,6 +15,7 @@ typedef struct {
   vt_net_host *network;
   vt_invites *invites;
   const char *address;
+  const char *bind_address;
   uint16_t port;
   bool invite_mode;
   bool (*start_checkpoint)(void *context, const char *path, bool load);
