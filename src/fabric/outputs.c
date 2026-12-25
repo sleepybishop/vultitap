@@ -12,6 +12,7 @@
 typedef struct {
   uint8_t *bytes;
   size_t size;
+  uint64_t captured_ns;
 } sample_buffer;
 
 struct vt_stream_source {
@@ -27,6 +28,8 @@ struct vt_outputs_net {
   size_t base_count;
   bool suspended;
   bool reported[VT_CATALOG_TRACKS];
+  qlinq_repair_policy_t video_repair_policy;
+  uint64_t video_budget_ns;
   vt_stream_catalog catalog;
   uint8_t encoded[VT_CATALOG_BYTES];
   size_t size;
@@ -162,7 +165,8 @@ bool vt_stream_source_post(vt_stream_source *s, uint64_t generation,
   vt_put64(bytes + 32, pts_ns);
   memcpy(bytes + VT_SAMPLE_HEADER, data, size);
   free(s->samples[slot].bytes);
-  s->samples[slot] = (sample_buffer){bytes, VT_SAMPLE_HEADER + size};
+  s->samples[slot] =
+      (sample_buffer){bytes, VT_SAMPLE_HEADER + size, vt_ipc_now()};
   pthread_mutex_unlock(&s->lock);
   return true;
 }
@@ -189,6 +193,16 @@ vt_outputs_net *vt_outputs_net_open(qlinq_endpoint_t *ep) {
   if (n)
     n->endpoint = ep;
   return n;
+}
+
+void vt_outputs_net_set_video_policy(vt_outputs_net *n,
+                                     const qlinq_repair_policy_t *policy,
+                                     uint64_t budget_ns) {
+  if (!n) {
+    return;
+  }
+  n->video_repair_policy = policy ? *policy : (qlinq_repair_policy_t){0};
+  n->video_budget_ns = budget_ns;
 }
 
 static void close_publishers(vt_outputs_net *n) {
@@ -263,6 +277,12 @@ static bool replace_publishers(vt_outputs_net *n,
     const vt_stream_offer *o = &next.tracks[i];
     qlinq_stream_config_t cfg = {
         .name = o->name, .content_type = o->type, .delivery = o->delivery};
+    if (o->type == QLINQ_CONTENT_VIDEO &&
+        (o->delivery == QLINQ_DELIVERY_FIXEDRATE ||
+         o->delivery == QLINQ_DELIVERY_RATELESS) &&
+        n->video_repair_policy.present) {
+      cfg.repair_policy = n->video_repair_policy;
+    }
     n->publishers[i] = qlinq_publish(n->endpoint, &cfg);
     if (!n->publishers[i])
       return false;
@@ -308,26 +328,41 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
     if (!bytes)
       continue;
     if (!n->suspended) {
+      size_t index = n->base_count + i;
+      const vt_stream_offer *offer = &n->catalog.tracks[index];
+      qlinq_stream_t *publisher = n->publishers[index];
+      bool reliable = offer->delivery == QLINQ_DELIVERY_RELIABLE;
       qlinq_record_t rec = {.data = bytes,
                             .size = samples[i].size,
                             .group_id = generation,
                             .sequence = vt_get64(bytes + 24),
                             .keyframe = vt_get32(bytes + 4) != 0,
                             .priority = 1};
+      bool expired = false;
+      if (offer->type == QLINQ_CONTENT_VIDEO && !reliable &&
+          n->video_budget_ns) {
+        uint64_t now = vt_ipc_now();
+        uint64_t expires_ns = samples[i].captured_ns + n->video_budget_ns;
+        if (expires_ns <= now || expires_ns - now < 1000) {
+          expired = true;
+        } else {
+          rec.deadline_mode = QLINQ_DEADLINE_FINITE;
+          rec.deadline_budget_us = (expires_ns - now) / 1000;
+        }
+      }
       /* busy receiver may skip a sample; catalog retries happen separately */
-      size_t index = n->base_count + i;
-      qlinq_stream_t *publisher = n->publishers[index];
-      bool reliable =
-          n->catalog.tracks[index].delivery == QLINQ_DELIVERY_RELIABLE;
-      qlinq_send_result_t sent =
-          reliable ? qlinq_stream_send_independent(publisher, &rec)
-                   : qlinq_stream_send(publisher, &rec);
-      if ((sent == QLINQ_SEND_FAILED || sent == QLINQ_SEND_INVALID) &&
-          !n->reported[index]) {
-        fprintf(stderr,
-                "QLINQ could not send native sample on slot %zu (result %d)\n",
-                i, (int)sent);
-        n->reported[index] = true;
+      if (!expired) {
+        qlinq_send_result_t sent =
+            reliable ? qlinq_stream_send_independent(publisher, &rec)
+                     : qlinq_stream_send(publisher, &rec);
+        if ((sent == QLINQ_SEND_FAILED || sent == QLINQ_SEND_INVALID) &&
+            !n->reported[index]) {
+          fprintf(
+              stderr,
+              "QLINQ could not send native sample on slot %zu (result %d)\n", i,
+              (int)sent);
+          n->reported[index] = true;
+        }
       }
     }
     free(bytes);

@@ -29,6 +29,9 @@ bool vt_stream_sample_decode(const qlinq_record_t *, uint64_t generation,
 
 /* host network thread only; base catalog describes legacy A/V */
 vt_outputs_net *vt_outputs_net_open(qlinq_endpoint_t *);
+void vt_outputs_net_set_video_policy(vt_outputs_net *,
+                                     const qlinq_repair_policy_t *,
+                                     uint64_t budget_ns);
 void vt_outputs_net_close(vt_outputs_net *);
 bool vt_outputs_net_reset(vt_outputs_net *, const vt_stream_catalog *base);
 bool vt_outputs_net_update(vt_outputs_net *, vt_stream_source *,

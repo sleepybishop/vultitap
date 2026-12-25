@@ -1035,6 +1035,7 @@ static bool host_saw_quality(const vt_net_host *host, const char *nick,
 }
 
 static void test_nds_dual_screen_touch_mic(const char *cert, const char *key) {
+  assert(setenv("VULTITAP_VIDEO_PARITY", "25", 1) == 0);
   vt_stream_source *source = vt_stream_source_create();
   assert(source);
   vt_catalog_entry apps[] = {{.id = "nds-test",
@@ -1147,6 +1148,8 @@ static void test_nds_dual_screen_touch_mic(const char *cert, const char *key) {
   }
   assert(general.rt->grant.lease == 0 && general.rt->reports_sent == 0);
   assert(info.adapt_level == 0 && info.adapt_step_downs == 0);
+  /* verify VULTITAP_VIDEO_PARITY wired proactive FEC onto DS video tracks */
+  assert(info.delivery.proactive_parity_bytes_sent > 0);
 
   /* gamepad + stylus touch input round-trip */
   vt_client_set_pad_held(probe.client.rt, 0x05a5);
@@ -1248,6 +1251,7 @@ static void test_nds_dual_screen_touch_mic(const char *cert, const char *key) {
   vt_invites_clear(&invites);
   vt_session_destroy(session);
   vt_stream_source_destroy(source);
+  unsetenv("VULTITAP_VIDEO_PARITY");
   puts("NDS dual-screen zstd, audio, gamepad, touch, mic, loss recovery and "
        "app-switch gating passed.");
 }

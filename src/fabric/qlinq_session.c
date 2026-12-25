@@ -436,19 +436,27 @@ static vt_net_host *open_host(qlinq_context_t *context,
     host->microphone = qlinq_subscribe(host->listener, &vt_net_mic_stream);
     qlinq_stream_config_t video = vt_net_video_stream;
     qlinq_stream_config_t compact = vt_net_compact_video_stream;
-    qlinq_repair_policy_t vpolicy = {0};
+    qlinq_repair_policy_t vpolicy = vt_net_video_stream.repair_policy;
     if (explicit_video_parity) {
-      vpolicy.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA;
-      vpolicy.max_initial_extra_percent = (uint16_t)video_parity_pct;
+      vpolicy = (qlinq_repair_policy_t){
+          .present = QLINQ_REPAIR_MAX_INITIAL_EXTRA,
+          .max_initial_extra_percent = (uint16_t)video_parity_pct,
+      };
       if (host->loss_tolerant) {
         vpolicy.present |= QLINQ_REPAIR_MIN_INITIAL;
         vpolicy.min_initial_parity_symbols = LOSS_TOLERANT_MIN_PARITY;
       }
       video.repair_policy = compact.repair_policy = vpolicy;
     } else if (host->loss_tolerant) {
-      vpolicy.present = QLINQ_REPAIR_MIN_INITIAL;
-      vpolicy.min_initial_parity_symbols = LOSS_TOLERANT_MIN_PARITY;
+      vpolicy = (qlinq_repair_policy_t){
+          .present = QLINQ_REPAIR_MIN_INITIAL,
+          .min_initial_parity_symbols = LOSS_TOLERANT_MIN_PARITY,
+      };
       video.repair_policy = compact.repair_policy = vpolicy;
+    }
+    if (host->outputs) {
+      vt_outputs_net_set_video_policy(host->outputs, &vpolicy,
+                                      host->video_budget_ns);
     }
     host->video = qlinq_publish(host->listener, &video);
     host->compact_video = qlinq_publish(host->listener, &compact);
