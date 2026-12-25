@@ -1781,9 +1781,13 @@ static void evaluate_adaptation(vt_net_host *host, uint64_t now_ns) {
   }
   host->adapt_eval_at_ns = now_ns;
   vt_session_view view = vt_session_status(host->session);
-  unsigned nominal_fps = view.manifest && view.manifest->ticks_per_second
-                             ? view.manifest->ticks_per_second
-                             : 60;
+  /* legacy adaptation only governs main video tracks, not native streams */
+  if (!view.manifest || !view.manifest->width || !view.manifest->height) {
+    host->adapt_bad_streak = host->adapt_good_streak = 0;
+    return;
+  }
+  unsigned nominal_fps =
+      view.manifest->ticks_per_second ? view.manifest->ticks_per_second : 60;
   if (host->video_fps && host->video_fps < nominal_fps) {
     nominal_fps = host->video_fps;
   }

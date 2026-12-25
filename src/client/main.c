@@ -742,8 +742,9 @@ static bool build_current_menu(const client *viewer,
     exists[i] = vt_client_seat_exists(&rt->state, i + 1);
     occupied[i] = vt_client_seat_lease(&rt->state, i + 1) != 0;
   }
-  *count_out = vt_overlay_build_menu(items, rt->can_play, rt->grant.lease != 0,
-                                     exists, occupied);
+  *count_out =
+      vt_overlay_build_menu(items, rt->can_play && vt_client_can_present(rt),
+                            rt->grant.lease != 0, exists, occupied);
   return true;
 }
 
@@ -1442,6 +1443,8 @@ static bool paint_connecting(client *viewer) {
              rt->grant.seat);
   } else if (rt->invited && !rt->have_welcome) {
     snprintf(seat_line, sizeof(seat_line), "[..] Checking permissions");
+  } else if (active && !viewer->discover && !vt_client_can_present(rt)) {
+    snprintf(seat_line, sizeof(seat_line), "[--] Needs specialized client");
   } else if (rt->seat && vt_client_seat_lease(&rt->state, rt->seat)) {
     snprintf(seat_line, sizeof(seat_line), "[..] Player %u occupied (watching)",
              rt->seat);
@@ -1464,7 +1467,7 @@ static bool paint_connecting(client *viewer) {
   SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
   const char *message =
       viewer->discover ? stream_status(viewer->selection_status)
-      : active && !rt->state.manifest.width ? "No main video"
+      : active && !rt->state.manifest.width ? "No main video (use app client)"
                                             : "Starting playback...";
   SDL_RenderDebugText(r, 192 - 4 * (int)strlen(message), 212, message);
   SDL_SetRenderDrawColor(r, 160, 170, 185, 255);

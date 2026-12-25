@@ -180,6 +180,7 @@ bool vt_client_send_microphone(vt_client_runtime *rt, const int16_t *mono,
 void vt_client_neutralize_input(vt_client_runtime *rt);
 
 bool vt_client_wants_app(const vt_client_runtime *rt);
+bool vt_client_can_present(const vt_client_runtime *rt);
 bool vt_client_uses_predictive(const vt_client_runtime *rt);
 bool vt_client_uses_opus(const vt_client_runtime *rt);
 const char *vt_client_codec_label(const vt_client_runtime *rt);

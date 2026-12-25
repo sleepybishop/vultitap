@@ -427,8 +427,9 @@ static void build_current_menu(const ds_client *ds,
       occupied[s - 1] = vt_client_seat_lease(&rt->state, s) != 0;
     }
   }
-  *count = vt_overlay_build_menu(items, rt->can_play, rt->grant.lease != 0,
-                                 exists, occupied);
+  *count =
+      vt_overlay_build_menu(items, rt->can_play && vt_client_can_present(rt),
+                            rt->grant.lease != 0, exists, occupied);
 }
 
 static void toggle_overlay(ds_client *ds) {

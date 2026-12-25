@@ -313,6 +313,14 @@ static bool app_has_video(const vt_client_runtime *rt) {
   return rt && rt->state.manifest.width && rt->state.manifest.height;
 }
 
+bool vt_client_can_present(const vt_client_runtime *rt) {
+  if (!rt || !rt->priv || !vt_client_wants_app(rt)) {
+    return false;
+  }
+  return rt->priv->streams ? vt_streams_playable(rt->priv->streams)
+                           : app_has_video(rt);
+}
+
 static bool app_has_audio(const vt_client_runtime *rt) {
   return rt && rt->state.manifest.audio_rate != 0;
 }
@@ -1190,13 +1198,14 @@ static bool service_requests(vt_client_runtime *rt, uint64_t now) {
   }
   if (p->streams && !p->allow_play)
     return true;
-  service_quality_report(rt, now);
+  bool playable = vt_client_can_present(rt);
+  if (playable) {
+    service_quality_report(rt, now);
+  }
   if (rt->observe) {
     return true;
   }
   if (!p->pending.id) {
-    bool playable = vt_client_wants_app(rt) &&
-                    (!p->streams || vt_streams_playable(p->streams));
     if ((rt->release || !playable) && rt->grant.lease) {
       begin_request(
           rt, (vt_net_request){.operation = VT_NET_RELEASE, .grant = rt->grant},

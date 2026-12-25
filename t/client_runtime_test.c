@@ -1021,6 +1021,19 @@ static bool nds_audio_cb(void *opaque, const vt_audio *block,
                   concealed, missing_samples, wire_bytes);
 }
 
+static bool host_saw_quality(const vt_net_host *host, const char *nick,
+                             vt_net_host_info *info) {
+  vt_net_host_get_info(host, info);
+  for (size_t i = 0; i < info->roster.count; i++) {
+    if (!strcmp(info->roster.entries[i].nickname, nick) &&
+        info->roster.entries[i].has_quality &&
+        info->roster.entries[i].fps_tenths > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static void test_nds_dual_screen_touch_mic(const char *cert, const char *key) {
   vt_stream_source *source = vt_stream_source_create();
   assert(source);
@@ -1045,11 +1058,15 @@ static void test_nds_dual_screen_touch_mic(const char *cert, const char *key) {
       vt_net_host_open_invites(hctx, &host_cfg, session, &invites);
   assert(host);
 
-  char token[VT_INVITE_TEXT_SIZE], error[160];
-  vt_invite invite;
+  char token[VT_INVITE_TEXT_SIZE], gen_token[VT_INVITE_TEXT_SIZE], error[160];
+  vt_invite invite, gen_invite;
   assert(vt_invites_create(&invites, "nds-test", true, 1, "DSPlayer",
                            UINT64_C(60000000000), vt_ipc_now(), token, NULL));
   assert(vt_invite_decode(token, &invite));
+  assert(vt_invites_create(&invites, "nds-test", true, 1, "GeneralClient",
+                           UINT64_C(60000000000), vt_ipc_now(), gen_token,
+                           NULL));
+  assert(vt_invite_decode(gen_token, &gen_invite));
 
   vt_stream_intent intents[2] = {
       {.type = QLINQ_CONTENT_VIDEO,
@@ -1064,6 +1081,7 @@ static void test_nds_dual_screen_touch_mic(const char *cert, const char *key) {
        .codecs = {"zstd", "rgb565"}},
   };
   nds_probe probe = {0};
+  test_client general = {0};
   vt_client_config client_cfg = {
       .discover = true,
       .allow_play = true,
@@ -1075,36 +1093,60 @@ static void test_nds_dual_screen_touch_mic(const char *cert, const char *key) {
                     .on_stream_video = nds_screen_frame,
                     .on_audio_block = nds_audio_cb},
   };
+  vt_client_config gen_cfg = {
+      .follow = true,
+      .seat = 1,
+      .callbacks = {.opaque = &general,
+                    .on_video_frame = cb_video,
+                    .on_audio_block = cb_audio},
+  };
   probe.client.rt = vt_client_create(&client_cfg);
+  general.rt = vt_client_create(&gen_cfg);
   assert(probe.client.rt && vt_client_connect_invite(probe.client.rt, &invite,
                                                      error, sizeof(error)));
+  assert(general.rt && vt_client_connect_invite(general.rt, &gen_invite, error,
+                                                sizeof(error)));
   vt_client_set_report_interval(probe.client.rt, UINT64_C(250000000));
+  vt_client_set_report_interval(general.rt, UINT64_C(250000000));
   vt_client_set_focused(probe.client.rt, true);
-  test_client *clients[] = {&probe.client};
+  vt_client_set_focused(general.rt, true);
+  test_client *clients[] = {&probe.client, &general};
 
 #define WAIT_NDS(cond)                                                         \
   do {                                                                         \
     uint64_t end = vt_ipc_now() + UINT64_C(4000000000);                        \
     while (!(cond)) {                                                          \
       assert(vt_ipc_now() < end);                                              \
-      pump_all(hctx, host, session, clients, 1);                               \
+      pump_all(hctx, host, session, clients, 2);                               \
     }                                                                          \
   } while (0)
 
-  /* both screens, audio, and seat 1 claim should come online together */
+  /* both screens, audio, and seat 1 claim should come online together while
+   * the general client refuses seat 1 on the non-main-video DS app */
   WAIT_NDS(probe.top_frames >= 2 && probe.bot_frames >= 2 &&
            probe.client.audio_blocks >= 2 && probe.client.rt->grant.seat == 1 &&
-           probe.client.rt->grant.lease != 0);
+           probe.client.rt->grant.lease != 0 && general.rt->have_welcome &&
+           general.rt->have_state);
   assert(!strcmp(probe.top_name, "screen/top/zstd"));
   assert(!strcmp(probe.bot_name, "screen/bottom/zstd"));
+  assert(general.rt->grant.lease == 0);
 
-  /* host receives non-zero DS FPS quality reports (~30 FPS, not doubled) */
+  /* host receives non-zero DS FPS quality reports (~30 FPS) and zero bogus
+   * 0-FPS reports from the incompatible general client; legacy adaptation
+   * stays idle for native-stream DS apps */
+  vt_net_host_set_adapt(host, true);
   vt_net_host_info info = {0};
-  WAIT_NDS((vt_net_host_get_info(host, &info),
-            info.roster.count == 1 && info.roster.entries[0].has_quality &&
-                info.roster.entries[0].fps_tenths > 0));
-  assert(info.roster.entries[0].fps_tenths >= 120 &&
-         info.roster.entries[0].fps_tenths <= 420);
+  WAIT_NDS(host_saw_quality(host, "DSPlayer", &info));
+  for (size_t i = 0; i < info.roster.count; i++) {
+    const vt_net_participant *e = &info.roster.entries[i];
+    if (!strcmp(e->nickname, "DSPlayer")) {
+      assert(e->seat == 1 && e->fps_tenths >= 120 && e->fps_tenths <= 420);
+    } else if (!strcmp(e->nickname, "GeneralClient")) {
+      assert(e->seat == 0 && !e->has_quality);
+    }
+  }
+  assert(general.rt->grant.lease == 0 && general.rt->reports_sent == 0);
+  assert(info.adapt_level == 0 && info.adapt_step_downs == 0);
 
   /* gamepad + stylus touch input round-trip */
   vt_client_set_pad_held(probe.client.rt, 0x05a5);
@@ -1144,6 +1186,7 @@ static void test_nds_dual_screen_touch_mic(const char *cert, const char *key) {
     }
     assert(vt_net_host_publish(host) == 0);
     assert(vt_client_step(probe.client.rt, 1));
+    assert(vt_client_step(general.rt, 1));
   }
   assert(dropped_release && probe.top_px[0] == 0x05a5);
 
@@ -1179,14 +1222,15 @@ static void test_nds_dual_screen_touch_mic(const char *cert, const char *key) {
            probe.bot_px[1] <= 65 && probe.bot_px[2] >= 94 &&
            probe.bot_px[2] <= 97);
 
-  /* switching to an incompatible app must not claim its controller seat;
-   * switching back to nds-test reclaims seat 1 automatically */
+  /* switching to dual-pad hands seat 1 to the general client while DS stays
+   * off controls; switching back to nds-test hands seat 1 back to DS */
   assert(vt_session_select(session, "dual-pad") == VT_SELECT_OK);
   WAIT_NDS(!strcmp(probe.client.rt->state.app_id, "dual-pad") &&
-           probe.client.rt->state.generation == 2);
+           probe.client.rt->state.generation == 2 &&
+           general.rt->grant.seat == 1 && general.rt->grant.lease != 0);
   uint64_t settle = vt_ipc_now() + UINT64_C(250000000);
   while (vt_ipc_now() < settle) {
-    pump_all(hctx, host, session, clients, 1);
+    pump_all(hctx, host, session, clients, 2);
     assert(probe.client.rt->grant.lease == 0);
   }
   assert(vt_session_select(session, "nds-test") == VT_SELECT_OK);
@@ -1194,8 +1238,10 @@ static void test_nds_dual_screen_touch_mic(const char *cert, const char *key) {
   WAIT_NDS(probe.client.rt->state.generation == 3 &&
            probe.client.rt->grant.seat == 1 &&
            probe.client.rt->grant.lease != 0 && probe.top_frames > prev_top);
+  assert(general.rt->grant.lease == 0);
 
 #undef WAIT_NDS
+  vt_client_destroy(general.rt);
   vt_client_destroy(probe.client.rt);
   vt_net_host_close(host);
   qlinq_context_destroy(hctx);
