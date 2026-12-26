@@ -361,25 +361,29 @@ static vt_net_host *open_host(qlinq_context_t *context,
     }
     explicit_video_parity = true;
   }
-  qlinq_congestion_control_t cc_override =
-      host->loss_tolerant ? QLINQ_CC_BBR : QLINQ_CC_DEFAULT;
-  bool has_cc_override = host->loss_tolerant;
+  qlinq_endpoint_config_t transport = *config;
   const char *cc_env = getenv("VULTITAP_CC");
   if (cc_env && *cc_env) {
-    has_cc_override = true;
     if (!strcmp(cc_env, "default")) {
-      cc_override = QLINQ_CC_DEFAULT;
+      transport.congestion_control = QLINQ_CC_DEFAULT;
     } else if (!strcmp(cc_env, "reno")) {
-      cc_override = QLINQ_CC_RENO;
+      transport.congestion_control = QLINQ_CC_RENO;
     } else if (!strcmp(cc_env, "cubic")) {
-      cc_override = QLINQ_CC_CUBIC;
+      transport.congestion_control = QLINQ_CC_CUBIC;
     } else if (!strcmp(cc_env, "bbr")) {
-      cc_override = QLINQ_CC_BBR;
+      transport.congestion_control = QLINQ_CC_BBR;
+      transport.pacing = QLINQ_PACING_DEFAULT;
     } else {
       fputs("VULTITAP_CC must be default, reno, cubic, or bbr.\n", stderr);
       free(host);
       return NULL;
     }
+    transport.experimental_cuback = false;
+  } else if (transport.congestion_control == QLINQ_CC_DEFAULT &&
+             !transport.experimental_cuback &&
+             transport.pacing != QLINQ_PACING_DISABLED) {
+    /* default only the unicast sender; QLINQ manages group CC separately */
+    transport.congestion_control = QLINQ_CC_BBR;
   }
   const char *adapt_env = getenv("VULTITAP_ADAPT");
   if (adapt_env && *adapt_env) {
@@ -427,14 +431,6 @@ static vt_net_host *open_host(qlinq_context_t *context,
   if (!host->encoder) {
     free(host);
     return NULL;
-  }
-  qlinq_endpoint_config_t transport = *config;
-  if (has_cc_override) {
-    transport.congestion_control = cc_override;
-    if (cc_override == QLINQ_CC_BBR) {
-      transport.pacing = QLINQ_PACING_DEFAULT;
-      transport.experimental_cuback = false;
-    }
   }
   if (transport.group_delivery.enabled) {
     /* interactive video needs a higher initial group rate than 64 KiB/s */
@@ -532,8 +528,7 @@ static vt_net_host *open_host(qlinq_context_t *context,
     fprintf(stderr, "H.264 video target: %u kbps%s\n", host->h264_bitrate_kbps,
             host->audio_fec ? " (protected Opus FEC)" : "");
   } else if (host->audio_fec) {
-    fputs("Loss-tolerant Zstd and Opus enabled (fixed-rate FEC, BBR)\n",
-          stderr);
+    fputs("Zstd video and protected Opus audio enabled\n", stderr);
   }
   return host;
 }

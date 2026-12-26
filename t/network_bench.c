@@ -754,7 +754,7 @@ int main(int argc, char **argv) {
           .min_p2_frames = 20,
       },
       {
-          .name = "3% loss (BBR+FEC)",
+          .name = "3% loss (+FEC)",
           .player_link = {.up = {.loss_pct = 3, .delay_ms = 8, .jitter_ms = 4},
                           .down = {.loss_pct = 3,
                                    .delay_ms = 8,

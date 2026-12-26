@@ -96,6 +96,7 @@ void vt_session_disconnect(vt_session *, uint64_t owner);
 const vt_video *vt_session_take_video(vt_session *, uint64_t *generation);
 const vt_audio *vt_session_take_audio(vt_session *, uint64_t *generation);
 
+bool vt_catalog_executable_available(const char *path);
 extern const vt_catalog_entry vt_builtin_catalog[];
 extern const size_t vt_builtin_catalog_count;
 

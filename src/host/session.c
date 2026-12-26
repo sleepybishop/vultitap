@@ -415,6 +415,12 @@ static vt_select_result select_app(vt_session *session, const char *id,
       session->router.generation == UINT64_MAX) {
     return VT_SELECT_INVALID;
   }
+  /* a previously installed helper may be offline; keep the current generation
+   * and its seats intact until the selected executable is available again */
+  if (ops == &vt_uds_ops && entry->config.helper_path &&
+      !vt_catalog_executable_available(entry->config.helper_path)) {
+    return VT_SELECT_INVALID;
+  }
 
   void *new_owner = session->catalog_owner;
   void (*new_release)(void *) = session->catalog_release;

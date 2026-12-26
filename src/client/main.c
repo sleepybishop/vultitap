@@ -643,9 +643,8 @@ static bool invite_compatible(const client *viewer, const vt_invite *invite,
   if (invite && !viewer->rt->follow && !viewer->rt->observe &&
       !viewer->discover && !strcmp(invite->app_profile, "dual-screen-v1")) {
     snprintf(error, error_size,
-             "This invitation targets %s (profile %s). Open it with a "
-             "dual-screen client such as vultitap-ds (or pass --follow).",
-             invite->app_id, invite->app_profile);
+             "Open %s in vultitap-ds for dual-screen play, or pass --follow.",
+             invite->app_id);
     return false;
   }
   return true;

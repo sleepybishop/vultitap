@@ -21,6 +21,7 @@ struct vt_catalog_rev {
   vt_app_def app_defs[VT_CATALOG_MAX_APPS];
   vt_catalog_entry entries[VT_CATALOG_MAX_APPS];
   vt_stream_source *streams[VT_CATALOG_MAX_APPS];
+  char effective_save_dirs[VT_CATALOG_MAX_APPS][VT_CATALOG_PATH_MAX];
   size_t observer_count;
   vt_observer_def observers[VT_CATALOG_MAX_OBSERVERS];
 };
@@ -31,6 +32,8 @@ struct vt_catalog_store {
   char persist_path[VT_CATALOG_PATH_MAX];
   char storage_root[VT_CATALOG_PATH_MAX];
   bool allow_missing_observers;
+  bool loading_initial;
+  bool recovery_required;
   uint64_t next_revision;
   vt_catalog_rev *active;
   vt_catalog_rev *previous;
@@ -44,7 +47,7 @@ static void set_err(char *err, size_t cap, const char *msg) {
 }
 
 static bool valid_id(const char *s) {
-  if (!s || !*s) {
+  if (!s || !*s || !strcmp(s, ".") || !strcmp(s, "..")) {
     return false;
   }
   size_t n = strlen(s);
@@ -120,6 +123,22 @@ static bool observer_unchanged_from_active(const vt_catalog_store *store,
   return false;
 }
 
+static bool app_unchanged_from_active(const vt_catalog_store *store,
+                                      const vt_app_def *def) {
+  const vt_app_def *prev = vt_catalog_store_find_app(store, def->id);
+  return prev && prev->is_helper && !strcmp(prev->executable, def->executable);
+}
+
+static bool edits_allowed(const vt_catalog_store *store, char *err,
+                          size_t cap) {
+  if (store && store->recovery_required) {
+    set_err(err, cap,
+            "catalog recovery required: repair file and explicitly reload");
+    return false;
+  }
+  return true;
+}
+
 static bool build_rev_entries(const vt_catalog_store *store,
                               vt_catalog_rev *rev, char *err, size_t err_cap) {
   for (size_t i = 0; i < rev->observer_count; i++) {
@@ -140,7 +159,7 @@ static bool build_rev_entries(const vt_catalog_store *store,
     }
     if (!store->allow_missing_observers &&
         !observer_unchanged_from_active(store, obs) &&
-        (!obs->executable[0] || access(obs->executable, X_OK) != 0)) {
+        !vt_catalog_executable_available(obs->executable)) {
       if (err && err_cap) {
         snprintf(err, err_cap, "observer %s executable not runnable: %s",
                  obs->id, obs->executable);
@@ -191,15 +210,19 @@ static bool build_rev_entries(const vt_catalog_store *store,
     }
 
     if (def->is_helper) {
-      if (!def->save_dir[0] && store->storage_root[0]) {
-        int n = snprintf(def->save_dir, sizeof(def->save_dir), "%s/%s",
+      char *save_dir = rev->effective_save_dirs[i];
+      snprintf(save_dir, VT_CATALOG_PATH_MAX, "%s", def->save_dir);
+      if (!save_dir[0] && store->storage_root[0]) {
+        int n = snprintf(save_dir, VT_CATALOG_PATH_MAX, "%s/%s",
                          store->storage_root, def->id);
-        if (n < 0 || (size_t)n >= sizeof(def->save_dir)) {
+        if (n < 0 || (size_t)n >= VT_CATALOG_PATH_MAX) {
           set_err(err, err_cap, "app storage path too long");
           return false;
         }
       }
-      if (!def->executable[0] || access(def->executable, X_OK) != 0) {
+      if (!def->executable[0] ||
+          (!store->loading_initial && !app_unchanged_from_active(store, def) &&
+           !vt_catalog_executable_available(def->executable))) {
         if (err && err_cap) {
           snprintf(err, err_cap, "app %s executable not runnable: %s", def->id,
                    def->executable);
@@ -220,7 +243,7 @@ static bool build_rev_entries(const vt_catalog_store *store,
               .layout = def->layout,
               .helper_path = def->executable,
               .app_id = def->id,
-              .save_dir = def->save_dir[0] ? def->save_dir : NULL,
+              .save_dir = save_dir[0] ? save_dir : NULL,
               .config_text = def->config_text[0] ? def->config_text : NULL,
               .profile = def->profile[0] ? def->profile : NULL,
               .streams = rev->streams[i],
@@ -358,6 +381,15 @@ static bool append_config_kv(vt_app_def *def, const char *key,
   return true;
 }
 
+/* owner must approve the exact ID, executable and arguments used */
+static bool catalog_field(char *dest, size_t cap, const char *value) {
+  size_t n = strlen(value);
+  if (n >= cap)
+    return false;
+  memcpy(dest, value, n + 1);
+  return true;
+}
+
 static bool parse_catalog_ini(const char *text, vt_catalog_rev *rev, char *err,
                               size_t err_cap) {
   enum { SEC_NONE, SEC_APP, SEC_OBSERVER } sec = SEC_NONE;
@@ -401,7 +433,8 @@ static bool parse_catalog_ini(const char *text, vt_catalog_rev *rev, char *err,
         }
         cur_app = &rev->app_defs[rev->app_count++];
         *cur_app = (vt_app_def){0};
-        snprintf(cur_app->id, sizeof(cur_app->id), "%s", name + 4);
+        if (!catalog_field(cur_app->id, sizeof(cur_app->id), name + 4))
+          goto too_long;
         cur_obs = NULL;
         sec = SEC_APP;
       } else if (!strncmp(name, "observer.", 9)) {
@@ -411,7 +444,8 @@ static bool parse_catalog_ini(const char *text, vt_catalog_rev *rev, char *err,
         }
         cur_obs = &rev->observers[rev->observer_count++];
         *cur_obs = (vt_observer_def){0};
-        snprintf(cur_obs->id, sizeof(cur_obs->id), "%s", name + 9);
+        if (!catalog_field(cur_obs->id, sizeof(cur_obs->id), name + 9))
+          goto too_long;
         cur_app = NULL;
         sec = SEC_OBSERVER;
       } else {
@@ -448,16 +482,22 @@ static bool parse_catalog_ini(const char *text, vt_catalog_rev *rev, char *err,
           return false;
         }
       } else if (!strcmp(key, "builtin")) {
-        snprintf(cur_app->builtin, sizeof(cur_app->builtin), "%s", val);
+        if (!catalog_field(cur_app->builtin, sizeof(cur_app->builtin), val))
+          goto too_long;
       } else if (!strcmp(key, "executable")) {
-        snprintf(cur_app->executable, sizeof(cur_app->executable), "%s", val);
+        if (!catalog_field(cur_app->executable, sizeof(cur_app->executable),
+                           val))
+          goto too_long;
       } else if (!strcmp(key, "save_dir")) {
-        snprintf(cur_app->save_dir, sizeof(cur_app->save_dir), "%s", val);
+        if (!catalog_field(cur_app->save_dir, sizeof(cur_app->save_dir), val))
+          goto too_long;
       } else if (!strcmp(key, "profile")) {
-        snprintf(cur_app->profile, sizeof(cur_app->profile), "%s", val);
+        if (!catalog_field(cur_app->profile, sizeof(cur_app->profile), val))
+          goto too_long;
       } else if (!strcmp(key, "observer")) {
-        snprintf(cur_app->default_observer, sizeof(cur_app->default_observer),
-                 "%s", val);
+        if (!catalog_field(cur_app->default_observer,
+                           sizeof(cur_app->default_observer), val))
+          goto too_long;
       } else if (!strcmp(key, "width")) {
         if (!parse_u32(val, &cur_app->width)) {
           if (err && err_cap) {
@@ -485,11 +525,15 @@ static bool parse_catalog_ini(const char *text, vt_catalog_rev *rev, char *err,
       }
     } else if (sec == SEC_OBSERVER) {
       if (!strcmp(key, "executable")) {
-        snprintf(cur_obs->executable, sizeof(cur_obs->executable), "%s", val);
+        if (!catalog_field(cur_obs->executable, sizeof(cur_obs->executable),
+                           val))
+          goto too_long;
       } else if (!strcmp(key, "args")) {
-        snprintf(cur_obs->args, sizeof(cur_obs->args), "%s", val);
+        if (!catalog_field(cur_obs->args, sizeof(cur_obs->args), val))
+          goto too_long;
       } else if (!strcmp(key, "profile")) {
-        snprintf(cur_obs->profile, sizeof(cur_obs->profile), "%s", val);
+        if (!catalog_field(cur_obs->profile, sizeof(cur_obs->profile), val))
+          goto too_long;
       } else {
         if (err && err_cap) {
           snprintf(err, err_cap, "line %u: unknown observer key: %s", line_no,
@@ -500,6 +544,11 @@ static bool parse_catalog_ini(const char *text, vt_catalog_rev *rev, char *err,
     }
   }
   return true;
+
+too_long:
+  if (err && err_cap)
+    snprintf(err, err_cap, "line %u: catalog field too long", line_no);
+  return false;
 }
 
 bool vt_catalog_store_stage_text(vt_catalog_store *store, const char *text,
@@ -537,6 +586,11 @@ bool vt_catalog_store_stage_file(vt_catalog_store *store, const char *path,
     }
     return false;
   }
+  if (memchr(raw, 0, len)) {
+    free(raw);
+    set_err(err, err_cap, "invalid NUL in catalog");
+    return false;
+  }
   char *text = malloc(len + 1);
   if (!text) {
     free(raw);
@@ -556,6 +610,9 @@ bool vt_catalog_store_stage_upsert_app(vt_catalog_store *store,
                                        size_t err_cap) {
   if (!store || !def) {
     set_err(err, err_cap, "invalid app definition");
+    return false;
+  }
+  if (!edits_allowed(store, err, err_cap)) {
     return false;
   }
   const vt_catalog_rev *base = store->staged ? store->staged : store->active;
@@ -595,6 +652,9 @@ bool vt_catalog_store_stage_remove_app(vt_catalog_store *store, const char *id,
     set_err(err, err_cap, "invalid app id");
     return false;
   }
+  if (!edits_allowed(store, err, err_cap)) {
+    return false;
+  }
   const vt_catalog_rev *base = store->staged ? store->staged : store->active;
   vt_catalog_rev *cand = rev_clone(base, store->next_revision);
   if (!cand) {
@@ -630,6 +690,9 @@ bool vt_catalog_store_stage_upsert_observer(vt_catalog_store *store,
                                             char *err, size_t err_cap) {
   if (!store || !def) {
     set_err(err, err_cap, "invalid observer definition");
+    return false;
+  }
+  if (!edits_allowed(store, err, err_cap)) {
     return false;
   }
   const vt_catalog_rev *base = store->staged ? store->staged : store->active;
@@ -668,6 +731,9 @@ bool vt_catalog_store_stage_remove_observer(vt_catalog_store *store,
                                             size_t err_cap) {
   if (!store || !id || !*id) {
     set_err(err, err_cap, "invalid observer id");
+    return false;
+  }
+  if (!edits_allowed(store, err, err_cap)) {
     return false;
   }
   const vt_catalog_rev *base = store->staged ? store->staged : store->active;
@@ -751,11 +817,12 @@ static bool provision_rev_storage(const vt_catalog_store *store,
   size_t root_len = strlen(store->storage_root);
   for (size_t i = 0; i < rev->app_count; i++) {
     const vt_app_def *def = &rev->app_defs[i];
-    if (!def->is_helper || !def->save_dir[0]) {
+    const char *save_dir = rev->entries[i].config.save_dir;
+    if (!def->is_helper || !save_dir || !save_dir[0]) {
       continue;
     }
-    if (!strncmp(def->save_dir, store->storage_root, root_len) &&
-        def->save_dir[root_len] == '/' && mkdir(def->save_dir, 0700) != 0 &&
+    if (!strncmp(save_dir, store->storage_root, root_len) &&
+        save_dir[root_len] == '/' && mkdir(save_dir, 0700) != 0 &&
         errno != EEXIST) {
       set_err(err, err_cap, "cannot provision app storage");
       return false;
@@ -768,6 +835,9 @@ bool vt_catalog_store_activate(vt_catalog_store *store, vt_session *session,
                                char *err, size_t err_cap) {
   if (!store || !store->staged) {
     set_err(err, err_cap, "no staged catalog revision to activate");
+    return false;
+  }
+  if (!edits_allowed(store, err, err_cap)) {
     return false;
   }
   vt_catalog_rev *next = store->staged;
@@ -789,8 +859,53 @@ bool vt_catalog_store_activate(vt_catalog_store *store, vt_session *session,
 bool vt_catalog_store_reload_file(vt_catalog_store *store, const char *path,
                                   vt_session *session, char *err,
                                   size_t err_cap) {
-  return vt_catalog_store_stage_file(store, path, err, err_cap) &&
-         vt_catalog_store_activate(store, session, err, err_cap);
+  if (!store) {
+    set_err(err, err_cap, "invalid catalog store");
+    return false;
+  }
+  if (!vt_catalog_store_stage_file(store, path, err, err_cap))
+    return false;
+  bool blocked = store->recovery_required;
+  store->recovery_required = false;
+  if (!vt_catalog_store_activate(store, session, err, err_cap)) {
+    store->recovery_required = blocked;
+    return false;
+  }
+  if (blocked) {
+    rev_release(store->previous);
+    store->previous = NULL;
+  }
+  return true;
+}
+
+bool vt_catalog_store_load_initial_file(vt_catalog_store *store,
+                                        const char *path, vt_session *session,
+                                        char *err, size_t err_cap) {
+  if (!store) {
+    set_err(err, err_cap, "invalid catalog store");
+    return false;
+  }
+  store->loading_initial = true;
+  bool ok = vt_catalog_store_stage_file(store, path, err, err_cap);
+  store->loading_initial = false;
+  if (!ok) {
+    store->recovery_required = true;
+    return false;
+  }
+  if (!provision_rev_storage(store, store->staged, err, err_cap)) {
+    vt_catalog_store_discard(store);
+    store->recovery_required = true;
+    return false;
+  }
+  rev_release(store->active);
+  rev_release(store->previous);
+  store->previous = NULL;
+  store->active = store->staged;
+  store->staged = NULL;
+  store->active->revision = store->next_revision++;
+  store->recovery_required = false;
+  vt_catalog_store_bind_session(store, session);
+  return true;
 }
 
 bool vt_catalog_store_rollback(vt_catalog_store *store, vt_session *session,
@@ -819,6 +934,8 @@ bool vt_catalog_store_save_file(const vt_catalog_store *store, const char *path,
     set_err(err, err_cap, "invalid save path");
     return false;
   }
+  if (!edits_allowed(store, err, err_cap))
+    return false;
   return write_revision(store->active, path, err, err_cap);
 }
 
@@ -959,6 +1076,10 @@ bool vt_catalog_store_has_previous(const vt_catalog_store *store) {
   return store && store->previous != NULL;
 }
 
+bool vt_catalog_store_needs_recovery(const vt_catalog_store *store) {
+  return store && store->recovery_required;
+}
+
 size_t vt_catalog_store_app_count(const vt_catalog_store *store) {
   return store && store->active ? store->active->app_count : 0;
 }
@@ -1007,4 +1128,11 @@ vt_catalog_store_find_observer(const vt_catalog_store *store, const char *id) {
     }
   }
   return NULL;
+}
+
+bool vt_catalog_store_app_available(const vt_catalog_store *store,
+                                    const char *id) {
+  const vt_app_def *def = vt_catalog_store_find_app(store, id);
+  return def &&
+         (!def->is_helper || vt_catalog_executable_available(def->executable));
 }

@@ -681,11 +681,80 @@ static void check_discovery(qlinq_endpoint_config_t config) {
       "Catalog-only viewers synchronized on late join, resubscribe and retry.");
 }
 
+static void check_host_cc(qlinq_endpoint_config_t base) {
+  static const struct {
+    const char *env;
+    qlinq_congestion_control_t configured;
+    qlinq_pacing_t pacing;
+    bool experimental_cuback;
+    const char *expected;
+  } cases[] = {
+      {NULL, QLINQ_CC_DEFAULT, QLINQ_PACING_DEFAULT, false, "bbr"},
+      {NULL, QLINQ_CC_CUBIC, QLINQ_PACING_DEFAULT, false, "cubic"},
+      {NULL, QLINQ_CC_DEFAULT, QLINQ_PACING_DISABLED, false, "reno"},
+      {NULL, QLINQ_CC_DEFAULT, QLINQ_PACING_DEFAULT, true, "cuback"},
+      {"default", QLINQ_CC_DEFAULT, QLINQ_PACING_DEFAULT, false, "reno"},
+      {"reno", QLINQ_CC_BBR, QLINQ_PACING_DEFAULT, false, "reno"},
+      {"reno", QLINQ_CC_DEFAULT, QLINQ_PACING_DEFAULT, true, "reno"},
+      {"cubic", QLINQ_CC_DEFAULT, QLINQ_PACING_DEFAULT, false, "cubic"},
+      {"bbr", QLINQ_CC_RENO, QLINQ_PACING_DISABLED, false, "bbr"},
+  };
+  CHECK(unsetenv("VULTITAP_LOSS_TOLERANT") == 0);
+  for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+    if (cases[i].env) {
+      CHECK(setenv("VULTITAP_CC", cases[i].env, 1) == 0);
+    } else {
+      CHECK(unsetenv("VULTITAP_CC") == 0);
+    }
+    qlinq_endpoint_config_t config = base;
+    config.congestion_control = cases[i].configured;
+    config.pacing = cases[i].pacing;
+    config.experimental_cuback = cases[i].experimental_cuback;
+    qlinq_context_t *ctx = qlinq_context_create(NULL);
+    vt_session *session =
+        vt_session_create(vt_builtin_catalog, vt_builtin_catalog_count);
+    CHECK(ctx && session);
+    vt_net_host *host = vt_net_host_open(ctx, &config, session);
+    CHECK(host);
+    qlinq_endpoint_config_t client_config = base;
+    client_config.remote_addresses[0] = "127.0.0.1";
+    client_config.remote_address_count = 1;
+    qlinq_endpoint_t *guest = qlinq_connect(ctx, &client_config);
+    CHECK(guest);
+    bool host_ready = false, guest_ready = false;
+    uint64_t deadline = vt_ipc_now() + UINT64_C(3000000000);
+    while (!host_ready || !guest_ready) {
+      CHECK(vt_ipc_now() < deadline);
+      CHECK(qlinq_service(ctx, 5) >= QLINQ_STATUS_OK);
+      qlinq_event_t event;
+      while (qlinq_next_event(ctx, &event)) {
+        if (event.type == QLINQ_EVENT_PEER_READY) {
+          qlinq_peer_info_t peer;
+          CHECK(qlinq_endpoint_get_peer(event.endpoint, event.peer_id, &peer));
+          if (event.endpoint == guest) {
+            CHECK(!strcmp(peer.congestion_control, "reno"));
+            guest_ready = true;
+          } else {
+            CHECK(!strcmp(peer.congestion_control, cases[i].expected));
+            host_ready = true;
+          }
+        }
+        qlinq_event_release(&event);
+      }
+    }
+    vt_net_host_close(host);
+    qlinq_context_destroy(ctx);
+    vt_session_destroy(session);
+  }
+  CHECK(unsetenv("VULTITAP_CC") == 0);
+  puts("Host congestion control defaults and overrides passed.");
+}
+
 int main(int argc, char **argv) {
   CHECK(argc == 4);
   static const char secret[] = "vultitap-loopback-test";
   const uint16_t port = loopback_port();
-  qlinq_endpoint_config_t config = {
+  const qlinq_endpoint_config_t base = {
       .bind_addresses = {"127.0.0.1"},
       .bind_address_count = 1,
       .port = port,
@@ -696,7 +765,8 @@ int main(int argc, char **argv) {
                    .shared_secret = secret,
                    .shared_secret_size = sizeof(secret) - 1},
   };
-  check_discovery(config);
+  check_discovery(base);
+  qlinq_endpoint_config_t config = base;
   vt_catalog_entry catalog[] = {
       vt_builtin_catalog[0],
       {"pattern-uds",
@@ -978,5 +1048,6 @@ int main(int argc, char **argv) {
   CHECK(close(test.relay_in) == 0 && close(test.relay_out) == 0);
   puts("Authenticated QLINQ loopback kept both participants connected through "
        "switches and helper failure.");
+  check_host_cc(base);
   return 0;
 }

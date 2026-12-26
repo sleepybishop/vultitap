@@ -1,5 +1,6 @@
 #include "apps/pattern/pattern.h"
 #include "host/session.h"
+#include "ipc/adapter.h"
 #include "platform/platform.h"
 
 #include <poll.h>
@@ -421,6 +422,24 @@ int main(void) {
         !strcmp(notice, "[headless] save failed during close"));
   vt_session_destroy(session);
   vt_wake_close(&wake);
+  /* selecting an offline helper must not retire the active app or its seat */
+  const vt_catalog_entry offline_catalog[] = {
+      vt_builtin_catalog[0],
+      {"offline-helper",
+       &vt_uds_ops,
+       {.helper_path = "/nonexistent/vultitap-offline-helper"}},
+  };
+  session = vt_session_create(offline_catalog, 2);
+  CHECK(vt_session_select(session, "dual-pad") == VT_SELECT_OK);
+  vt_grant held = {0};
+  CHECK(vt_session_claim(session, 99, 1, &held));
+  uint64_t gen_before = vt_session_status(session).generation;
+  CHECK(vt_session_select(session, "offline-helper") == VT_SELECT_INVALID);
+  CHECK(vt_session_status(session).app_id &&
+        !strcmp(vt_session_status(session).app_id, "dual-pad") &&
+        vt_session_status(session).generation == gen_before &&
+        vt_session_status(session).leases[0] == held.lease);
+  vt_session_destroy(session);
   puts("Native session switch passed with held input, stale output and failed "
        "startup.");
   return EXIT_SUCCESS;

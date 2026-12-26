@@ -12,6 +12,7 @@ struct vt_outputs_net {
   qlinq_stream_t *publishers[VT_CATALOG_TRACKS];
   vt_stream_sample_buf pending[VT_CATALOG_TRACKS];
   uint64_t retry_at;
+  uint64_t blocked_until[VT_CATALOG_TRACKS];
   uint64_t tx_bytes, tx_frames, last_video_sequence;
   size_t base_count;
   bool suspended;
@@ -53,6 +54,7 @@ static void close_publishers(vt_outputs_net *n) {
   for (size_t i = 0; i < VT_CATALOG_TRACKS; i++) {
     free(n->pending[i].bytes);
     n->pending[i] = (vt_stream_sample_buf){0};
+    n->blocked_until[i] = 0;
   }
   n->retry_at = 0;
   for (size_t i = n->base_count; i < n->catalog.count; i++) {
@@ -153,6 +155,22 @@ static bool replace_publishers(vt_outputs_net *n,
   return true;
 }
 
+static bool retain_sample(vt_outputs_net *n, size_t slot,
+                          vt_stream_sample_buf sample) {
+  uint64_t wake = n->blocked_until[slot];
+  if (n->video_budget_ns) {
+    uint64_t expires_ns = sample.captured_ns + n->video_budget_ns;
+    if (expires_ns <= wake || expires_ns - wake < 1000) {
+      return false;
+    }
+  }
+  n->pending[slot] = sample;
+  if (!n->retry_at || wake < n->retry_at) {
+    n->retry_at = wake;
+  }
+  return true;
+}
+
 bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
                            uint64_t generation) {
   if (!n || !s || n->catalog.generation != generation) {
@@ -207,10 +225,10 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
                             .sequence = vt_get64(bytes + 24),
                             .keyframe = vt_get32(bytes + 4) != 0,
                             .priority = 1};
+      uint64_t now = vt_ipc_now();
       bool expired = false;
       if (offer->type == QLINQ_CONTENT_VIDEO && !reliable &&
           n->video_budget_ns) {
-        uint64_t now = vt_ipc_now();
         uint64_t expires_ns = samples[i].captured_ns + n->video_budget_ns;
         if (expires_ns <= now || expires_ns - now < 1000) {
           expired = true;
@@ -218,6 +236,12 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
           rec.deadline_mode = QLINQ_DEADLINE_FINITE;
           rec.deadline_budget_us = (expires_ns - now) / 1000;
         }
+      }
+      if (!expired && n->blocked_until[i] > now) {
+        if (retain_sample(n, i, samples[i])) {
+          continue;
+        }
+        expired = true;
       }
       /* busy receiver may skip a sample; catalog retries happen separately */
       if (!expired) {
@@ -235,10 +259,13 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
         }
         if (sent == QLINQ_SEND_WOULD_BLOCK && !reliable &&
             offer->type == QLINQ_CONTENT_VIDEO) {
-          n->pending[i] = samples[i];
-          n->retry_at = vt_ipc_now() + UINT64_C(1000000);
+          n->blocked_until[i] = vt_ipc_now() + UINT64_C(1000000);
+          if (!retain_sample(n, i, samples[i])) {
+            free(bytes);
+          }
           continue;
         }
+        n->blocked_until[i] = 0;
         if ((sent == QLINQ_SEND_FAILED || sent == QLINQ_SEND_INVALID) &&
             !n->reported[index]) {
           fprintf(
@@ -249,6 +276,7 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
         }
       }
     }
+    /* expiring the old sample must not cancel its publisher's cooldown */
     free(bytes);
   }
   return ok;

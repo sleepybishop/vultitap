@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -238,6 +239,34 @@ done:
   return rc;
 }
 
+/* prepare a private sibling file before redeeming the single-use token;
+ * keep an existing working profile intact until pairing succeeds */
+static char *stage_profile(const char *path, const vt_admin_profile *profile) {
+  struct stat st;
+  if (!*path ||
+      (lstat(path, &st) == 0 ? !S_ISREG(st.st_mode) : errno != ENOENT))
+    return NULL;
+  static const char suffix[] = ".pair.XXXXXX";
+  size_t len = strlen(path);
+  char *pending = malloc(len + sizeof(suffix));
+  if (!pending)
+    return NULL;
+  memcpy(pending, path, len);
+  memcpy(pending + len, suffix, sizeof(suffix));
+  int fd = mkstemp(pending);
+  if (fd < 0) {
+    free(pending);
+    return NULL;
+  }
+  close(fd);
+  if (!vt_admin_profile_save(pending, profile)) {
+    unlink(pending);
+    free(pending);
+    return NULL;
+  }
+  return pending;
+}
+
 int main(int argc, char *argv[]) {
   if (argc < 2 || !strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")) {
     usage(stdout);
@@ -276,6 +305,14 @@ int main(int argc, char *argv[]) {
       OPENSSL_cleanse(&pair, sizeof(pair));
       return EXIT_FAILURE;
     }
+    char *pending = stage_profile(argv[4], &prof);
+    if (!pending) {
+      OPENSSL_cleanse(&pair, sizeof(pair));
+      OPENSSL_cleanse(&prof, sizeof(prof));
+      fputs("could not prepare operator profile, pairing not attempted\n",
+            stderr);
+      return EXIT_FAILURE;
+    }
     uint8_t auth[VT_OPERATOR_AUTH_PAIR_SIZE];
     memcpy(auth, "VTOP", 4);
     memcpy(auth + 4, pair.credential, VT_OPERATOR_KEY_SIZE);
@@ -284,13 +321,14 @@ int main(int argc, char *argv[]) {
     int rc = run_qlinq_admin(&prof, auth, sizeof(auth), "status", &connected);
     OPENSSL_cleanse(auth, sizeof(auth));
     OPENSSL_cleanse(&pair, sizeof(pair));
-    if (rc == EXIT_SUCCESS && connected) {
-      if (!vt_admin_profile_save(argv[4], &prof)) {
-        OPENSSL_cleanse(&prof, sizeof(prof));
-        fputs("paired, but could not save operator profile\n", stderr);
-        return EXIT_FAILURE;
-      }
+    if (!connected) {
+      unlink(pending);
+    } else if (rc != EXIT_SUCCESS || rename(pending, argv[4]) != 0) {
+      fprintf(stderr, "could not finalize pairing, recovery profile at %s\n",
+              pending);
+      rc = EXIT_FAILURE;
     }
+    free(pending);
     OPENSSL_cleanse(&prof, sizeof(prof));
     return rc;
   }

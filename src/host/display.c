@@ -34,6 +34,9 @@ typedef struct display_child {
 struct vt_display_supervisor {
   display_child *children;
   vt_display_config config;
+  bool observer_pending;
+  vt_observer_def pending_observer;
+  vt_invites *pending_invites;
   vt_display_state state;
   char observer_id[VT_CATALOG_ID_MAX];
   uint64_t observer_generation;
@@ -59,16 +62,21 @@ static void close_fd(int *fd) {
   }
 }
 
+static bool is_exclusive_display(const vt_display_config *cfg);
+static bool has_retired(const vt_display_supervisor *sup);
+
 static void retire_child(vt_display_supervisor *sup, pid_t *pid) {
   if (*pid <= 0)
     return;
+  uint64_t grace_ns = is_exclusive_display(&sup->config) ? UINT64_C(500000000)
+                                                         : UINT64_C(200000000);
   for (display_child *c = sup->children; c; c = c->next) {
     if (c->pid != *pid)
       continue;
     if (!c->deadline) {
       kill(-c->pid, SIGTERM);
       kill(c->pid, SIGTERM);
-      c->deadline = vt_ipc_now() + UINT64_C(200000000);
+      c->deadline = vt_ipc_now() + grace_ns;
     }
     break;
   }
@@ -241,6 +249,9 @@ static void start_waiting_screen(vt_display_supervisor *sup) {
   if (sup->waiting_pid > 0) {
     return;
   }
+  if (is_exclusive_display(&sup->config) &&
+      (has_retired(sup) || sup->observer_pending || sup->observer_pid > 0))
+    return;
   char bin[512];
   if (!resolve_waiting_bin(&sup->config, bin, sizeof(bin))) {
     sup->state = VT_DISPLAY_UNAVAILABLE;
@@ -295,9 +306,9 @@ static void revoke_local_observer_auth(vt_invites *invites,
 
 static void cleanup_observer_locked(vt_display_supervisor *sup,
                                     vt_net_host *net_host) {
-  if (net_host) {
-    vt_net_host_revoke_local_observer(net_host);
-  }
+  revoke_local_observer_auth(sup->pending_invites, net_host);
+  sup->observer_pending = false;
+  sup->pending_invites = NULL;
   close_fd(&sup->observer_ready_fd);
   retire_child(sup, &sup->observer_pid);
   if (sup->invite_path[0]) {
@@ -425,6 +436,56 @@ static size_t split_args(char *copy, char *out[], size_t max) {
   return count;
 }
 
+static bool launch_observer(vt_display_supervisor *sup,
+                            const vt_observer_def *observer,
+                            vt_invites *invites, vt_net_host *net_host,
+                            char *err, size_t err_cap) {
+  int pfd[2];
+  if (pipe(pfd) != 0) {
+    unlink(sup->invite_path);
+    sup->invite_path[0] = '\0';
+    revoke_local_observer_auth(invites, net_host);
+
+    if (err && err_cap) {
+      snprintf(err, err_cap, "pipe failed");
+    }
+    return false;
+  }
+  (void)fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+  (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+  (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+
+  char args_copy[VT_CATALOG_ARGS_MAX];
+  snprintf(args_copy, sizeof(args_copy), "%s", observer->args);
+  char *argv[40];
+  size_t argc = 0;
+  argv[argc++] = (char *)observer->executable;
+  argv[argc++] = sup->invite_path;
+  argc += split_args(args_copy, argv + argc, 36);
+  argv[argc] = NULL;
+
+  pid_t pid =
+      spawn_display_child(sup, argv, pfd[1], sup->config.display_driver, true);
+  close(pfd[1]);
+  if (pid <= 0) {
+    close(pfd[0]);
+    unlink(sup->invite_path);
+    sup->invite_path[0] = '\0';
+    revoke_local_observer_auth(invites, net_host);
+
+    if (err && err_cap) {
+      snprintf(err, err_cap, "could not launch observer process");
+    }
+    return false;
+  }
+
+  sup->observer_pid = pid;
+  sup->observer_ready_fd = pfd[0];
+  sup->observer_pending = false;
+  sup->start_deadline_ns = vt_ipc_now() + observer_ready_timeout_ns;
+  return true;
+}
+
 bool vt_display_attach_observer(vt_display_supervisor *sup,
                                 const vt_observer_def *observer,
                                 uint64_t generation, const char *app_id,
@@ -448,7 +509,7 @@ bool vt_display_attach_observer(vt_display_supervisor *sup,
     }
     return false;
   }
-  if (access(observer->executable, X_OK) != 0) {
+  if (!vt_catalog_executable_available(observer->executable)) {
     if (err && err_cap) {
       snprintf(err, err_cap, "observer executable not found: %s",
                observer->executable);
@@ -456,13 +517,11 @@ bool vt_display_attach_observer(vt_display_supervisor *sup,
     return false;
   }
 
-  /* retire previous observer; on exclusive displays (kmsdrm/fbdev without a
-   * compositor) release DRM master before launching the next display owner */
+  /* queue exclusive handoff: polling reaps the previous owner before spawn */
   bool exclusive = is_exclusive_display(&sup->config);
   cleanup_observer_locked(sup, net_host);
   if (exclusive) {
     stop_waiting_screen(sup);
-    drain_retired(sup);
   } else {
     start_waiting_screen(sup);
     if (sup->state == VT_DISPLAY_UNAVAILABLE) {
@@ -504,59 +563,22 @@ bool vt_display_attach_observer(vt_display_supervisor *sup,
     return false;
   }
 
-  int pfd[2];
-  if (pipe(pfd) != 0) {
-    unlink(sup->invite_path);
-    sup->invite_path[0] = '\0';
-    revoke_local_observer_auth(invites, net_host);
-    if (exclusive) {
-      sup->state = VT_DISPLAY_WAITING;
-      start_waiting_screen(sup);
-    }
-    if (err && err_cap) {
-      snprintf(err, err_cap, "pipe failed");
-    }
-    return false;
-  }
-  (void)fcntl(pfd[0], F_SETFL, O_NONBLOCK);
-  (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
-  (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
-
-  char args_copy[VT_CATALOG_ARGS_MAX];
-  snprintf(args_copy, sizeof(args_copy), "%s", observer->args);
-  char *argv[40];
-  size_t argc = 0;
-  argv[argc++] = (char *)observer->executable;
-  argv[argc++] = sup->invite_path;
-  argc += split_args(args_copy, argv + argc, 36);
-  argv[argc] = NULL;
-
-  pid_t pid =
-      spawn_display_child(sup, argv, pfd[1], sup->config.display_driver, true);
-  close(pfd[1]);
-  if (pid <= 0) {
-    close(pfd[0]);
-    unlink(sup->invite_path);
-    sup->invite_path[0] = '\0';
-    revoke_local_observer_auth(invites, net_host);
-    if (exclusive) {
-      sup->state = VT_DISPLAY_WAITING;
-      start_waiting_screen(sup);
-    }
-    if (err && err_cap) {
-      snprintf(err, err_cap, "could not launch observer process");
-    }
-    return false;
-  }
-
-  sup->observer_pid = pid;
-  sup->observer_ready_fd = pfd[0];
+  sup->pending_observer = *observer;
+  sup->pending_invites = invites;
+  sup->observer_pending = true;
   snprintf(sup->observer_id, sizeof(sup->observer_id), "%s", observer->id);
   sup->observer_generation = generation;
-  sup->start_deadline_ns = vt_ipc_now() + observer_ready_timeout_ns;
+  sup->start_deadline_ns = 0;
   sup->last_error[0] = '\0';
   sup->state = VT_DISPLAY_STARTING;
-  return true;
+  if (exclusive && has_retired(sup))
+    return true;
+  if (launch_observer(sup, observer, invites, net_host, err, err_cap))
+    return true;
+  cleanup_observer_locked(sup, net_host);
+  sup->state = VT_DISPLAY_WAITING;
+  start_waiting_screen(sup);
+  return false;
 }
 
 void vt_display_stop_observer(vt_display_supervisor *sup,
@@ -566,9 +588,6 @@ void vt_display_stop_observer(vt_display_supervisor *sup,
   }
   cleanup_observer_locked(sup, net_host);
   if (sup->config.enabled && sup->state != VT_DISPLAY_UNAVAILABLE) {
-    if (is_exclusive_display(&sup->config)) {
-      drain_retired(sup);
-    }
     sup->state = VT_DISPLAY_WAITING;
     start_waiting_screen(sup);
   }
@@ -624,6 +643,16 @@ uint64_t vt_display_poll(vt_display_supervisor *sup, vt_net_host *net_host,
     return UINT64_MAX;
   }
   reap_retired(sup, now_ns);
+  if (sup->observer_pending && !has_retired(sup)) {
+    char err[160];
+    if (!launch_observer(sup, &sup->pending_observer, sup->pending_invites,
+                         net_host, err, sizeof(err))) {
+      snprintf(sup->last_error, sizeof(sup->last_error), "%s", err);
+      cleanup_observer_locked(sup, net_host);
+      sup->state = VT_DISPLAY_WAITING;
+      start_waiting_screen(sup);
+    }
+  }
   if (sup->waiting_pid > 0) {
     bool eof = false;
     if (poll_ready_pipe(&sup->waiting_ready_fd, &eof)) {
@@ -662,7 +691,7 @@ uint64_t vt_display_poll(vt_display_supervisor *sup, vt_net_host *net_host,
         }
       }
     }
-  } else if (sup->state == VT_DISPLAY_WAITING && sup->waiting_restart_at_ns &&
+  } else if (sup->state == VT_DISPLAY_WAITING &&
              now_ns >= sup->waiting_restart_at_ns) {
     start_waiting_screen(sup);
   }
@@ -686,9 +715,6 @@ uint64_t vt_display_poll(vt_display_supervisor *sup, vt_net_host *net_host,
                "local observer %s exited unexpectedly", sup->observer_id);
       cleanup_observer_locked(sup, net_host);
       if (sup->state != VT_DISPLAY_UNAVAILABLE) {
-        if (is_exclusive_display(&sup->config)) {
-          drain_retired(sup);
-        }
         sup->state = VT_DISPLAY_WAITING;
         start_waiting_screen(sup);
       }
@@ -700,17 +726,15 @@ uint64_t vt_display_poll(vt_display_supervisor *sup, vt_net_host *net_host,
                sup->observer_id);
       cleanup_observer_locked(sup, net_host);
       if (sup->state != VT_DISPLAY_UNAVAILABLE) {
-        if (is_exclusive_display(&sup->config)) {
-          drain_retired(sup);
-        }
         sup->state = VT_DISPLAY_WAITING;
         start_waiting_screen(sup);
       }
     }
   }
-  return sup->state == VT_DISPLAY_UNAVAILABLE && !sup->children
-             ? UINT64_MAX
-             : now_ns + poll_interval_ns;
+  if (sup->state == VT_DISPLAY_UNAVAILABLE && !sup->children) {
+    return UINT64_MAX;
+  }
+  return now_ns + (has_retired(sup) ? UINT64_C(10000000) : poll_interval_ns);
 }
 
 size_t vt_display_poll_fds(const vt_display_supervisor *sup, int fds[2]) {

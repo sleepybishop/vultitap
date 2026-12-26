@@ -41,7 +41,9 @@ typedef struct vt_display_supervisor vt_display_supervisor;
 vt_display_supervisor *vt_display_create(const vt_display_config *config);
 void vt_display_destroy(vt_display_supervisor *, vt_net_host *);
 
-/* attach or replace local observer without disturbing the active app */
+/* attach or replace local observer without disturbing the active app;
+ * on exclusive displays success queues startup while poll advances handoff
+ * and reports asynchronous startup failures through display status */
 bool vt_display_attach_observer(vt_display_supervisor *,
                                 const vt_observer_def *observer,
                                 uint64_t generation, const char *app_id,

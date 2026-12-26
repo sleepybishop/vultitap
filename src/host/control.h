@@ -16,6 +16,9 @@
 typedef struct {
   vt_session *session;
   vt_catalog_store *catalog;
+  /* owner-maintained definitions, reloaded strictly for each remote deploy */
+  vt_catalog_store *approved;
+  const char *approved_path;
   vt_host_profile *profile;
   vt_net_host *network;
   vt_invites *invites;
@@ -33,6 +36,10 @@ typedef struct {
 /* execute one typed management command and write a single-line JSON reply */
 void vt_control_execute(vt_control_env *env, const char *command, char *reply,
                         size_t reply_cap);
+
+/* paired QLINQ operators have session authority, never device ownership */
+void vt_control_execute_operator(vt_control_env *env, const char *command,
+                                 char *reply, size_t reply_cap);
 
 /* private AF_UNIX local control socket server */
 typedef struct vt_control_server vt_control_server;

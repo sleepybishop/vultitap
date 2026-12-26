@@ -10,6 +10,12 @@ struct vt_stream_source {
   vt_stream_sink sink;
   vt_stream_catalog declared;
   uint64_t last_binding;
+  /* recent display presentation keys survive host drains; PTS is only an
+   * equality key within this producer declaration, never a host clock */
+  struct {
+    uint64_t sequence, pts_ns, captured_ns;
+  } anchors[VT_CATALOG_TRACKS];
+  size_t next_anchor;
   vt_stream_sample_buf samples[VT_CATALOG_TRACKS];
 };
 
@@ -115,6 +121,8 @@ bool vt_stream_source_declare(vt_stream_source *s, uint64_t generation,
   }
   vt_stream_sink sink = s->sink;
   clear_samples(s);
+  memset(s->anchors, 0, sizeof(s->anchors));
+  s->next_anchor = 0;
   s->declared = next;
   s->last_binding = id;
   pthread_mutex_unlock(&s->lock);
@@ -174,9 +182,30 @@ bool vt_stream_source_post(vt_stream_source *s, uint64_t generation,
   vt_put64(bytes + 24, sequence);
   vt_put64(bytes + 32, pts_ns);
   memcpy(bytes + VT_SAMPLE_HEADER, data, size);
+  uint64_t captured_ns = vt_ipc_now();
+  if (offer->type == QLINQ_CONTENT_VIDEO &&
+      !strcmp(offer->purpose, "display") && pts_ns) {
+    size_t anchor = VT_CATALOG_TRACKS;
+    for (size_t i = 0; i < VT_CATALOG_TRACKS; i++) {
+      if (s->anchors[i].sequence == sequence &&
+          s->anchors[i].pts_ns == pts_ns) {
+        anchor = i;
+        break;
+      }
+    }
+    if (anchor == VT_CATALOG_TRACKS) {
+      anchor = s->next_anchor++ % VT_CATALOG_TRACKS;
+      s->anchors[anchor].sequence = sequence;
+      s->anchors[anchor].pts_ns = pts_ns;
+      s->anchors[anchor].captured_ns = captured_ns;
+    }
+    if (s->anchors[anchor].captured_ns < captured_ns) {
+      captured_ns = s->anchors[anchor].captured_ns;
+    }
+  }
   free(s->samples[slot].bytes);
   s->samples[slot] =
-      (vt_stream_sample_buf){bytes, VT_SAMPLE_HEADER + size, vt_ipc_now()};
+      (vt_stream_sample_buf){bytes, VT_SAMPLE_HEADER + size, captured_ns};
   pthread_mutex_unlock(&s->lock);
   return true;
 }

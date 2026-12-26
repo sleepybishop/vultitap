@@ -70,6 +70,13 @@ void vt_catalog_store_discard(vt_catalog_store *);
 bool vt_catalog_store_reload_file(vt_catalog_store *, const char *path,
                                   vt_session *session, char *err,
                                   size_t err_cap);
+/* startup import: retain unavailable helpers, no synthetic rollback revision;
+ * failure blocks implicit edits until a successful explicit reload */
+bool vt_catalog_store_load_initial_file(vt_catalog_store *, const char *path,
+                                        vt_session *, char *err,
+                                        size_t err_cap);
+/* dynamic check; restored helper executables become available immediately */
+bool vt_catalog_store_app_available(const vt_catalog_store *, const char *id);
 /* restore last known-good revision */
 bool vt_catalog_store_rollback(vt_catalog_store *, vt_session *session,
                                char *err, size_t err_cap);
@@ -82,6 +89,7 @@ void vt_catalog_store_bind_session(vt_catalog_store *, vt_session *session);
 uint64_t vt_catalog_store_revision(const vt_catalog_store *);
 bool vt_catalog_store_has_staged(const vt_catalog_store *);
 bool vt_catalog_store_has_previous(const vt_catalog_store *);
+bool vt_catalog_store_needs_recovery(const vt_catalog_store *);
 size_t vt_catalog_store_app_count(const vt_catalog_store *);
 const vt_app_def *vt_catalog_store_app_at(const vt_catalog_store *, size_t idx);
 const vt_app_def *vt_catalog_store_find_app(const vt_catalog_store *,

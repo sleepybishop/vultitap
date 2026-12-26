@@ -173,14 +173,15 @@ static void handle_status(vt_control_env *env, char *reply, size_t cap) {
   jb_string(&jb, view.app_id ? view.app_id : "");
   jb_append(&jb, ",\"profile\":");
   jb_string(&jb, view.manifest ? view.manifest->profile : "");
-  jb_printf(&jb,
-            ",\"generation\":%" PRIu64 ",\"revision\":%" PRIu64
-            ",\"catalog_revision\":%" PRIu64
-            ",\"has_staged\":%s,\"has_previous\":%s,\"display_state\":",
-            view.generation, view.revision,
-            vt_catalog_store_revision(env->catalog),
-            vt_catalog_store_has_staged(env->catalog) ? "true" : "false",
-            vt_catalog_store_has_previous(env->catalog) ? "true" : "false");
+  jb_printf(
+      &jb,
+      ",\"generation\":%" PRIu64 ",\"revision\":%" PRIu64
+      ",\"catalog_revision\":%" PRIu64 ",\"has_staged\":%s,\"has_previous\":%s"
+      ",\"catalog_recovery_required\":%s,\"display_state\":",
+      view.generation, view.revision, vt_catalog_store_revision(env->catalog),
+      vt_catalog_store_has_staged(env->catalog) ? "true" : "false",
+      vt_catalog_store_has_previous(env->catalog) ? "true" : "false",
+      vt_catalog_store_needs_recovery(env->catalog) ? "true" : "false");
   jb_string(&jb, vt_display_state_name(disp.state));
   jb_append(&jb, ",\"observer\":");
   jb_string(&jb, disp.observer_id);
@@ -203,15 +204,21 @@ static void handle_status(vt_control_env *env, char *reply, size_t cap) {
   jb_finish(&jb);
 }
 
-static void handle_list(vt_control_env *env, char *reply, size_t cap) {
+static void handle_list(vt_control_env *env, const vt_catalog_store *catalog,
+                        bool owner, bool include_revision, char *reply,
+                        size_t cap) {
   const char *active = vt_session_status(env->session).app_id;
   json_buf jb = {.buf = reply, .cap = cap};
-  jb_printf(&jb, "{\"ok\":true,\"catalog_revision\":%" PRIu64 ",\"apps\":[",
-            vt_catalog_store_revision(env->catalog));
-  if (env->catalog) {
-    size_t n = vt_catalog_store_app_count(env->catalog);
+  if (include_revision) {
+    jb_printf(&jb, "{\"ok\":true,\"catalog_revision\":%" PRIu64 ",\"apps\":[",
+              vt_catalog_store_revision(catalog));
+  } else {
+    jb_append(&jb, "{\"ok\":true,\"apps\":[");
+  }
+  if (catalog) {
+    size_t n = vt_catalog_store_app_count(catalog);
     for (size_t i = 0; i < n; i++) {
-      const vt_app_def *a = vt_catalog_store_app_at(env->catalog, i);
+      const vt_app_def *a = vt_catalog_store_app_at(catalog, i);
       if (i) {
         jb_append(&jb, ",");
       }
@@ -221,6 +228,9 @@ static void handle_list(vt_control_env *env, char *reply, size_t cap) {
                 a->is_helper ? "helper" : "builtin",
                 (active && !strcmp(active, a->id)) ? "true" : "false");
       jb_string(&jb, a->profile);
+      jb_printf(&jb, ",\"available\":%s",
+                vt_catalog_store_app_available(catalog, a->id) ? "true"
+                                                               : "false");
       jb_append(&jb, ",\"observer\":");
       jb_string(&jb, a->default_observer);
       jb_append(&jb, "}");
@@ -239,17 +249,22 @@ static void handle_list(vt_control_env *env, char *reply, size_t cap) {
     }
   }
   jb_append(&jb, "],\"observers\":[");
-  if (env->catalog) {
-    size_t n = vt_catalog_store_observer_count(env->catalog);
+  if (catalog) {
+    size_t n = vt_catalog_store_observer_count(catalog);
     for (size_t i = 0; i < n; i++) {
-      const vt_observer_def *o = vt_catalog_store_observer_at(env->catalog, i);
+      const vt_observer_def *o = vt_catalog_store_observer_at(catalog, i);
       if (i) {
         jb_append(&jb, ",");
       }
       jb_append(&jb, "{\"id\":");
       jb_string(&jb, o->id);
-      jb_append(&jb, ",\"executable\":");
-      jb_string(&jb, o->executable);
+      jb_printf(&jb, ",\"available\":%s",
+                vt_catalog_executable_available(o->executable) ? "true"
+                                                               : "false");
+      if (owner) {
+        jb_append(&jb, ",\"executable\":");
+        jb_string(&jb, o->executable);
+      }
       jb_append(&jb, ",\"profile\":");
       jb_string(&jb, o->profile);
       jb_append(&jb, "}");
@@ -274,6 +289,11 @@ static void handle_select(vt_control_env *env, const char *app_id,
       return;
     }
   }
+  if (env->catalog && vt_catalog_store_find_app(env->catalog, app_id) &&
+      !vt_catalog_store_app_available(env->catalog, app_id)) {
+    reply_error(reply, cap, "app executable unavailable");
+    return;
+  }
   vt_select_result res = vt_session_select_begin(env->session, app_id);
   if (res == VT_SELECT_OK || res == VT_SELECT_PENDING) {
     if (env->on_select_started)
@@ -297,12 +317,30 @@ static void handle_select(vt_control_env *env, const char *app_id,
   reply_error(reply, cap, msg);
 }
 
-void vt_control_execute(vt_control_env *env, const char *command, char *reply,
-                        size_t reply_cap) {
+/* read the owner file on every request; a failed read must never fall back to
+ * previously approved entries; missing binaries only disable their own IDs */
+static bool read_approvals(vt_control_env *env, bool owner, char *reply,
+                           size_t cap) {
+  char err[256] = {0};
+  if (env->approved && env->approved_path && *env->approved_path &&
+      vt_catalog_store_load_initial_file(env->approved, env->approved_path,
+                                         NULL, err, sizeof(err)))
+    return true;
+  reply_error(reply, cap,
+              owner && err[0] ? err : "approved definitions unavailable");
+  return false;
+}
+
+static void execute(vt_control_env *env, const char *command, char *reply,
+                    size_t reply_cap, bool owner) {
   if (!env || !command || !reply || reply_cap < 32) {
     return;
   }
   char copy[CTL_LINE_MAX];
+  if (strlen(command) >= sizeof(copy)) {
+    reply_error(reply, reply_cap, "command too long");
+    return;
+  }
   snprintf(copy, sizeof(copy), "%s", command);
   char *argv[32];
   size_t argc = split_tokens(copy, argv, 32);
@@ -312,11 +350,79 @@ void vt_control_execute(vt_control_env *env, const char *command, char *reply,
   }
   const char *cmd = argv[0];
   char err[256] = {0};
+  if (!owner) {
+    static const char *const allowed[] = {
+        "status",           "list",          "select",
+        "restart",          "stop-app",      "reconfigure",
+        "observer-attach",  "observer-stop", "deploy-app",
+        "deploy-observer",  "invite",        "invites",
+        "revoke-invite-id", "members",       "remove-member",
+        "release-seat",     "video-fps",     "stats",
+        "operators",        "list-approved"};
+    bool permitted = false;
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++)
+      if (!strcmp(cmd, allowed[i]))
+        permitted = true;
+    if (!permitted) {
+      reply_error(reply, reply_cap, "owner authorization required");
+      return;
+    }
+    if (!strcmp(cmd, "deploy-app") || !strcmp(cmd, "deploy-observer")) {
+      if (argc != 2) {
+        reply_error(reply, reply_cap,
+                    "remote deployment requires one approved id");
+        return;
+      }
+      if (!env->catalog || vt_catalog_store_has_staged(env->catalog)) {
+        reply_error(reply, reply_cap,
+                    "activate or discard the staged catalog first");
+        return;
+      }
+      if (!read_approvals(env, false, reply, reply_cap))
+        return;
+      bool staged = false;
+      if (!strcmp(cmd, "deploy-app")) {
+        const vt_app_def *def =
+            vt_catalog_store_find_app(env->approved, argv[1]);
+        if (def && !vt_catalog_store_app_available(env->approved, argv[1])) {
+          reply_error(reply, reply_cap, "approved app executable unavailable");
+          return;
+        }
+        if (def)
+          staged = vt_catalog_store_stage_upsert_app(env->catalog, def, err,
+                                                     sizeof(err));
+      } else {
+        const vt_observer_def *def =
+            vt_catalog_store_find_observer(env->approved, argv[1]);
+        if (def && !vt_catalog_executable_available(def->executable)) {
+          reply_error(reply, reply_cap,
+                      "approved observer executable unavailable");
+          return;
+        }
+        if (def)
+          staged = vt_catalog_store_stage_upsert_observer(env->catalog, def,
+                                                          err, sizeof(err));
+      }
+      if (!staged || !vt_catalog_store_activate(env->catalog, env->session, err,
+                                                sizeof(err))) {
+        vt_catalog_store_discard(env->catalog);
+        reply_error(reply, reply_cap, err[0] ? err : "unknown approved id");
+      } else {
+        json_buf jb = {.buf = reply, .cap = reply_cap};
+        jb_printf(&jb, "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
+                  vt_catalog_store_revision(env->catalog));
+      }
+      return;
+    }
+  }
 
   if (!strcmp(cmd, "status")) {
     handle_status(env, reply, reply_cap);
   } else if (!strcmp(cmd, "list")) {
-    handle_list(env, reply, reply_cap);
+    handle_list(env, env->catalog, owner, true, reply, reply_cap);
+  } else if (!strcmp(cmd, "list-approved")) {
+    if (read_approvals(env, owner, reply, reply_cap))
+      handle_list(env, env->approved, owner, false, reply, reply_cap);
   } else if (!strcmp(cmd, "select")) {
     handle_select(env, argc >= 2 ? argv[1] : NULL, argc >= 3 ? argv[2] : NULL,
                   reply, reply_cap);
@@ -852,6 +958,16 @@ void vt_control_execute(vt_control_env *env, const char *command, char *reply,
   } else {
     reply_error(reply, reply_cap, "unknown command");
   }
+}
+
+void vt_control_execute(vt_control_env *env, const char *command, char *reply,
+                        size_t reply_cap) {
+  execute(env, command, reply, reply_cap, true);
+}
+
+void vt_control_execute_operator(vt_control_env *env, const char *command,
+                                 char *reply, size_t reply_cap) {
+  execute(env, command, reply, reply_cap, false);
 }
 
 typedef struct {

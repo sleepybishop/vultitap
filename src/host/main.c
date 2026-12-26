@@ -87,6 +87,8 @@ typedef struct {
   vt_display_supervisor *display;
   vt_control_server *control_server;
   vt_control_env control_env;
+  vt_catalog_store *approved;
+  char approved_path[VT_CATALOG_PATH_MAX + 32];
   vt_host_tui *tui;
   vt_wake app_wake;
   FILE *trace;
@@ -180,7 +182,7 @@ static void on_admin_request(void *context, uint32_t operator_id,
   (void)operator_id;
   (void)operator_name;
   runtime *host = context;
-  vt_control_execute(&host->control_env, command, reply, reply_cap);
+  vt_control_execute_operator(&host->control_env, command, reply, reply_cap);
 }
 
 static bool configure_app_thread(runtime *host) {
@@ -1201,11 +1203,12 @@ int main(int argc, char *argv[]) {
   vt_catalog_store_allow_missing_observers(host.catalog, host.service_mode);
   if (catalog_path && *catalog_path) {
     char cerr[256] = {0};
-    bool loaded = initial_catalog
-                      ? vt_catalog_store_save_file(host.catalog, catalog_path,
-                                                   cerr, sizeof(cerr))
-                      : vt_catalog_store_reload_file(host.catalog, catalog_path,
-                                                     NULL, cerr, sizeof(cerr));
+    bool loaded =
+        initial_catalog
+            ? vt_catalog_store_save_file(host.catalog, catalog_path, cerr,
+                                         sizeof(cerr))
+            : vt_catalog_store_load_initial_file(host.catalog, catalog_path,
+                                                 NULL, cerr, sizeof(cerr));
     if (!loaded) {
       fprintf(stderr, "catalog error: %s\n", cerr);
       if (!host.service_mode) {
@@ -1281,9 +1284,20 @@ int main(int argc, char *argv[]) {
     }
     host.display = vt_display_create(&dcfg);
   }
+  host.approved = vt_catalog_store_create(builtins, builtin_count, false);
+  if (!host.approved) {
+    fputs("could not initialize approved definitions store\n", stderr);
+    goto done;
+  }
+  vt_catalog_store_allow_missing_observers(host.approved, true);
+  if (host.profile.state_dir[0])
+    snprintf(host.approved_path, sizeof(host.approved_path), "%s/approved.ini",
+             host.profile.state_dir);
   host.control_env = (vt_control_env){
       .session = session,
       .catalog = host.catalog,
+      .approved = host.approved,
+      .approved_path = host.approved_path,
       .profile = &host.profile,
       .network = host.network,
       .invites = invite_mode ? &host.invites : NULL,
@@ -1355,6 +1369,7 @@ done:
   if (host.context) {
     qlinq_context_destroy(host.context);
   }
+  vt_catalog_store_destroy(host.approved);
   vt_operators_clear(&host.operators);
   vt_invites_clear(&host.invites);
 #endif

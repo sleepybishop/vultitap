@@ -10,6 +10,7 @@ VULTITAP_CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -pthread
 
 QLINQ_DIR ?= deps/qlinq
 QLINQ_LIB ?= $(QLINQ_DIR)/libqlinq.a
+CODEC_TARGET ?= portable
 QLINQ_INC = -isystem $(QLINQ_DIR)/src/common
 
 PLATFORM_HEADERS = src/platform/platform.h
@@ -39,7 +40,7 @@ SESSION_HEADERS = $(PATTERN_HEADERS) src/apps/checkpoint.h src/host/session.h sr
 .PHONY: all check clean indent sdk
 all: $(HOST) $(PATTERN_HELPER) $(PATTERN_SMOKE) $(SESSION_TEST) $(IPC_TEST)
 
-check: all $(APP_RUNNER_TEST)
+check: all $(APP_RUNNER_TEST) check-output-pacing
 	$(APP_RUNNER_TEST)
 	$(PATTERN_SMOKE)
 	$(SESSION_TEST)
@@ -87,8 +88,14 @@ QLINQ_LDLIBS ?= -lpthread -lrt -ldl -lm -lssl -lcrypto
 ZSTD_LDLIBS ?= -lzstd
 endif
 
-$(QLINQ_LIB):
-	$(MAKE) -C $(QLINQ_DIR) WITH_FLEXICAST=1 libqlinq.a
+# Always let QLINQ compare its configuration stamp. A cached native archive
+# can otherwise silently introduce build-machine instructions on another CPU.
+ifeq ($(QLINQ_LIB),$(QLINQ_DIR)/libqlinq.a)
+.PHONY: check-qlinq-config
+$(QLINQ_LIB): check-qlinq-config
+	$(MAKE) -C $(QLINQ_DIR) WITH_FLEXICAST=1 CODEC_TARGET=$(CODEC_TARGET) libqlinq.a
+endif
+
 CODEC_PACKAGES = libavcodec libavutil libswscale libswresample opus
 CODECS := $(shell pkg-config --exists $(CODEC_PACKAGES) && echo 1 || echo 0)
 ifeq ($(CODECS),1)
@@ -140,8 +147,24 @@ $(CLIENT_SDK_LIB): $(CLIENT_SDK_OBJS)
 .PHONY: qlinq check-qlinq check-network check-network-codecs check-provision
 qlinq: $(QLINQ_HOST) $(ADMIN_CLI) $(ROVER_HELPER) $(QLINQ_LOOPBACK) $(PATTERN_HELPER)
 
+.PHONY: portable
+portable: override CODEC_TARGET = portable
+portable: $(QLINQ_HOST) $(ADMIN_CLI) $(ROVER_HELPER) $(PATTERN_HELPER)
+
 $(ROVER_HELPER): src/ipc/rover_main.c src/apps/rover.c src/apps/rover.h $(HELPER_SDK_SOURCES) $(HELPER_SDK_HEADERS) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Isrc $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(ZSTD_LDLIBS) $(LDLIBS)
+
+OUTPUT_PACING_WIRE = $(BUILD_DIR)/output-pacing-wire.o
+$(OUTPUT_PACING_WIRE): src/ipc/wire.c src/ipc/wire.h $(PLATFORM_HEADERS) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) -Dvt_ipc_now=vt_wire_ipc_now -Isrc $(QLINQ_INC) $(CFLAGS) $(VULTITAP_CFLAGS) -c $< -o $@
+
+OUTPUT_PACING_TEST = $(BUILD_DIR)/output-pacing-test
+$(OUTPUT_PACING_TEST): t/output_pacing.c src/fabric/outputs.c src/fabric/stream_source.c src/fabric/discovery.c $(PLATFORM_SOURCES) $(OUTPUT_PACING_WIRE) $(QLINQ_HEADERS) $(IPC_HEADERS) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) -Isrc $(QLINQ_INC) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c %.o,$^) $(LDLIBS)
+
+.PHONY: check-output-pacing
+check-output-pacing: $(OUTPUT_PACING_TEST)
+	$(OUTPUT_PACING_TEST)
 
 $(DISCOVERY_TEST): t/discovery.c src/fabric/discovery.c $(QLINQ_HEADERS) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Isrc $(QLINQ_INC) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)

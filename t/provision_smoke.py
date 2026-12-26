@@ -199,10 +199,89 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
         stop_host(proc, admin_bin, sock)
 
 
+def check_catalog_recovery(host_bin, admin_bin, helper, root, env):
+    state = root / "before"
+    installed = root / "installed"
+    installed.symlink_to(helper)
+    custom = root / "custom"
+    custom.mkdir()
+
+    def command(*args, ok=True):
+        return run_admin(admin_bin, ["--socket", str(state / "control.sock"), *args], env, ok)
+
+    def boot(*args):
+        return start_host(host_bin, ["--service", "--state-dir", str(state), *args], env)
+
+    host = boot("--empty-catalog")
+    try:
+        command("deploy-app", "good", "builtin:dual-pad")
+        command("deploy-app", "external", f"helper:{installed}")
+        command("deploy-app", "explicit", f"helper:{helper}", f"save_dir={custom}")
+        catalog = (state / "catalog.ini").read_text()
+        assert str(state / "saves") not in catalog and str(custom) in catalog
+        # This empty directory should be recreated at the new root on boot.
+        (state / "saves" / "external").rmdir()
+    finally:
+        stop_host(host, admin_bin, state / "control.sock")
+
+    moved = root / "after"
+    state.rename(moved)
+    state = moved
+    installed.unlink()
+    host = boot()
+    try:
+        assert (state / "saves" / "external").is_dir()
+        assert not (root / "before").exists()
+        assert not command("status")["has_previous"]
+        command("catalog-rollback", ok=False)
+        assert {a["id"]: a["available"] for a in command("list")["apps"]} == {
+            "good": True, "external": False, "explicit": True,
+        }
+        command("select", "good")
+        gen = command("status")["generation"]
+        command("select", "external", ok=False)
+        assert command("status")["generation"] == gen
+        assert command("status")["app"] == "good"
+        command("deploy-app", "other", "builtin:quad-pad")
+        command("deploy-app", "newbad", f"helper:{installed}", ok=False)
+        command("deploy-app", "directory", f"helper:{root}", ok=False)
+        installed.symlink_to(helper)
+        assert all(a["available"] for a in command("list")["apps"])
+    finally:
+        stop_host(host, admin_bin, state / "control.sock")
+
+    host = boot()
+    try:
+        assert {a["id"] for a in command("list")["apps"]} == {
+            "good", "explicit", "other", "external",
+        }
+        assert not command("status")["has_previous"]
+    finally:
+        stop_host(host, admin_bin, state / "control.sock")
+
+    # A failed parse must not turn a subsequent deploy into a catalog reset.
+    path = state / "catalog.ini"
+    saved = path.read_text()
+    path.write_text("[app.invalid\n")
+    host = boot()
+    try:
+        assert command("status")["catalog_recovery_required"]
+        command("deploy-app", "other", "builtin:quad-pad", ok=False)
+        assert path.read_text() == "[app.invalid\n"
+        path.write_text(saved)
+        command("catalog-reload")
+        status = command("status")
+        assert not status["catalog_recovery_required"] and not status["has_previous"]
+        assert len(command("list")["apps"]) == 4
+    finally:
+        stop_host(host, admin_bin, state / "control.sock")
+
+
 def check_exclusive_display_handoff(host_bin, admin_bin, root, env):
     """Simulate a KMS/DRM exclusive display where only one process may hold the device lock."""
     drm_lock = root / "drm.lock"
     drm_log = root / "drm.log"
+    release = root / "release"
     mock_disp = root / "mock_drm_display.py"
     mock_disp.write_text(
         "#!/usr/bin/env python3\n"
@@ -229,6 +308,8 @@ def check_exclusive_display_handoff(host_bin, admin_bin, root, env):
         "    os.close(int(ready_fd))\n"
         "while not stop:\n"
         "    time.sleep(0.01)\n"
+        f"while tag == 'obs-a' and not os.path.exists({str(release)!r}):\n"
+        "    time.sleep(0.005)\n"
         "time.sleep(0.04)\n"
         "os.close(fd)\n"
     )
@@ -298,6 +379,12 @@ def check_exclusive_display_handoff(host_bin, admin_bin, root, env):
         # Live swap obs-a -> obs-b releases DRM lock directly without spawning waiting in between.
         before_waits = drm_log.read_text().splitlines().count("waiting")
         run_admin(admin_bin, local + ["observer-attach", "obs-b"], excl_env)
+        # The old mock holds the exclusive lock until this control round trip.
+        # A blocking handoff would have to kill it before returning.
+        pending = run_admin(admin_bin, local + ["status"], excl_env)
+        assert pending["display_state"] == "starting" and pending["observer_pid"] < 0, pending
+        os.kill(st["observer_pid"], 0)
+        release.touch()
         st = wait_status(
             admin_bin,
             local,
@@ -364,6 +451,7 @@ def main(host_bin, admin_bin, client_bin, rover_helper):
     with tempfile.TemporaryDirectory(prefix="vultitap-prov-") as tmp:
         root = Path(tmp)
         check_local_service(host_bin, admin_bin, client_bin, root, env)
+        check_catalog_recovery(host_bin, admin_bin, rover_helper, root, env)
         check_exclusive_display_handoff(host_bin, admin_bin, root, env)
         state_dir = root / "state"
         sock = state_dir / "control.sock"
@@ -400,12 +488,29 @@ def main(host_bin, admin_bin, client_bin, rover_helper):
             # 2. Pair two remote operators over QLINQ; verify single-use token cannot be reused.
             pair1 = run_admin(admin_bin, ["--socket", str(sock), "pair-create", "ops1"], env)
             assert pair1["token"].startswith("VTA1-"), pair1
+            # A failed profile write must be detected before the one-time pairing.
+            local = ["--socket", str(sock)]
+            remote = ["--profile", str(admin_profile)]
+            run_admin(admin_bin, ["pair", pair1["token"], "--profile",
+                      str(root / "missing" / "ops.profile")], env, expect_ok=False)
+            assert not run_admin(admin_bin, local + ["operators"], env)["operators"]
+            # Failed operator-store commit must preserve the token and existing profile.
+            store = state_dir / "operators.conf"
+            store.mkdir()
+            admin_profile.write_text("existing profile")
+            try:
+                run_admin(admin_bin, ["pair", pair1["token"]] + remote, env, expect_ok=False)
+                assert not run_admin(admin_bin, local + ["operators"], env)["operators"]
+                assert admin_profile.read_text() == "existing profile"
+            finally:
+                store.rmdir()
             p1 = run_admin(
                 admin_bin,
                 ["pair", pair1["token"], "--profile", str(admin_profile)],
                 env,
             )
             assert p1["ok"] and p1["device_id"] == device_id
+            assert admin_profile.stat().st_mode & 0o077 == 0
             # Second redemption of same one-time token must fail.
             run_admin(
                 admin_bin,
@@ -444,84 +549,74 @@ def main(host_bin, admin_bin, client_bin, rover_helper):
             assert st["display_state"] != "disabled"
             assert not run_admin(admin_bin, ["--socket", str(sock), "list"], env)["apps"]
 
-            # Revoke operator #2 and verify immediate rejection.
+            # Only the local owner can change operator trust or host state.
             ops = run_admin(admin_bin, ["--profile", str(admin_profile), "operators"], env)
             op2_id = next(o["id"] for o in ops["operators"] if o["name"] == "ops2")
-            run_admin(
-                admin_bin,
-                ["--profile", str(admin_profile), "operator-revoke", str(op2_id)],
-                env,
-            )
-            run_admin(
-                admin_bin,
-                ["--profile", str(admin2_profile), "status"],
-                env,
-                expect_ok=False,
-            )
+            for command in (
+                ["pair-create", "third"],
+                ["operator-revoke", str(op2_id)],
+                ["shutdown"],
+                ["catalog-stage", str(state_dir / "catalog.ini")],
+                ["catalog-reload"],
+                ["catalog-rollback"],
+                ["catalog-activate"],
+                ["catalog-discard"],
+                ["default-app", "none"],
+                ["remove-app", "dual-pad"],
+                ["remove-observer", "video-viewer"],
+                ["save-state", str(root / "guest.state")],
+                ["load-state", str(root / "guest.state")],
+            ):
+                reply = run_admin(admin_bin, remote + command, env, expect_ok=False)
+                assert reply.get("error") == "owner authorization required", (command, reply)
+            assert host.poll() is None and not (root / "guest.state").exists()
+            run_admin(admin_bin, ["--profile", str(admin2_profile), "status"], env)
+            run_admin(admin_bin, local + ["operator-revoke", str(op2_id)], env)
+            run_admin(admin_bin, ["--profile", str(admin2_profile), "status"], env, expect_ok=False)
 
-            # 4. Deploy observers and apps from remote admin; validate bad catalog rejection & rollback.
-            run_admin(
-                admin_bin,
-                [
-                    "--profile",
-                    str(admin_profile),
-                    "deploy-observer",
-                    "video-viewer",
-                    client_bin,
-                    "profile=av-v1",
-                    "args=--local-observer --mute",
-                ],
-                env,
+            # 4. The owner approves complete definitions. Remote deploy uses only IDs.
+            approved = state_dir / "approved.ini"
+            run_admin(admin_bin, remote + ["deploy-app", "dual-pad"], env, expect_ok=False)
+            approved.write_text(
+                f"[observer.video-viewer]\nexecutable = {client_bin}\nprofile = av-v1\n"
+                "args = --local-observer --mute\n"
+                f"[observer.cam-viewer]\nexecutable = {client_bin}\n"
+                "args = --local-observer --intent type=video,purpose=camera,facing=front\n"
+                f"[observer.telemetry-dash]\nexecutable = {client_bin}\n"
+                "args = --local-observer --intent type=data,purpose=telemetry,aggregation=combined\n"
+                "[app.dual-pad]\ntype = builtin\nbuiltin = dual-pad\nprofile = av-v1\n"
+                f"[app.rover-ext]\ntype = helper\nexecutable = {rover_helper}\n"
+                "profile = telemetry-v1\nconfig.mode = both\n"
             )
-            run_admin(
-                admin_bin,
-                [
-                    "--profile",
-                    str(admin_profile),
-                    "deploy-observer",
-                    "cam-viewer",
-                    client_bin,
-                    "args=--local-observer --intent type=video,purpose=camera,facing=front",
-                ],
-                env,
-            )
-            run_admin(
-                admin_bin,
-                [
-                    "--profile",
-                    str(admin_profile),
-                    "deploy-observer",
-                    "telemetry-dash",
-                    client_bin,
-                    "args=--local-observer --intent type=data,purpose=telemetry,aggregation=combined",
-                ],
-                env,
-            )
-            run_admin(
-                admin_bin,
-                [
-                    "--profile",
-                    str(admin_profile),
-                    "deploy-app",
-                    "dual-pad",
-                    "builtin:dual-pad",
-                    "profile=av-v1",
-                ],
-                env,
-            )
-            run_admin(
-                admin_bin,
-                [
-                    "--profile",
-                    str(admin_profile),
-                    "deploy-app",
-                    "rover-ext",
-                    f"helper:{rover_helper}",
-                    "profile=telemetry-v1",
-                    "config.mode=both",
-                ],
-                env,
-            )
+            choices = run_admin(admin_bin, remote + ["list-approved"], env)
+            assert {a["id"] for a in choices["apps"]} == {"dual-pad", "rover-ext"}
+            assert all("executable" not in o for o in choices["observers"])
+            for command in (
+                ["deploy-app", "unknown"],
+                ["deploy-observer", "unknown"],
+                ["deploy-app", "rover-ext", f"helper:{rover_helper}"],
+                ["deploy-app", "rover-ext", "config.mode=front"],
+                ["deploy-app", "dual-pad", "builtin:quad-pad"],
+                ["deploy-observer", "video-viewer", client_bin, "args=--mute"],
+            ):
+                run_admin(admin_bin, remote + command, env, expect_ok=False)
+            empty = run_admin(admin_bin, remote + ["list"], env)
+            assert not empty["apps"] and not empty["observers"]
+            for viewer in ("video-viewer", "cam-viewer", "telemetry-dash"):
+                run_admin(admin_bin, remote + ["deploy-observer", viewer], env)
+            for app in ("dual-pad", "rover-ext"):
+                run_admin(admin_bin, remote + ["deploy-app", app], env)
+            # Removing approval stops redeployment immediately without changing active entries.
+            allowed = approved.read_text()
+            approved.write_text(allowed + "[observer.too-long]\nexecutable = " + client_bin +
+                                "\nargs = " + "a" * 512 + "\n")
+            run_admin(admin_bin, remote + ["deploy-observer", "too-long"], env, expect_ok=False)
+            approved.write_text("# no approvals\n")
+            run_admin(admin_bin, remote + ["deploy-app", "rover-ext"], env, expect_ok=False)
+            assert len(run_admin(admin_bin, remote + ["list"], env)["apps"]) == 2
+            approved.unlink()
+            run_admin(admin_bin, remote + ["deploy-observer", "video-viewer"], env, expect_ok=False)
+            approved.write_text(allowed + "[app.quad-pad]\ntype = builtin\nbuiltin = quad-pad\n")
 
             assert (state_dir / "saves" / "rover-ext").is_dir()
 
@@ -547,7 +642,7 @@ def main(host_bin, admin_bin, client_bin, rover_helper):
             ]
             run_admin(
                 admin_bin,
-                ["--profile", str(admin_profile), "catalog-reload", str(bad_cat)],
+                local + ["catalog-reload", str(bad_cat)],
                 env,
                 expect_ok=False,
             )
@@ -566,7 +661,6 @@ def main(host_bin, admin_bin, client_bin, rover_helper):
                     str(admin_profile),
                     "deploy-app",
                     "quad-pad",
-                    "builtin:quad-pad",
                 ],
                 env,
             )
@@ -574,7 +668,7 @@ def main(host_bin, admin_bin, client_bin, rover_helper):
             assert any(a["id"] == "quad-pad" for a in lst["apps"]), lst
             run_admin(
                 admin_bin,
-                ["--profile", str(admin_profile), "catalog-rollback"],
+                local + ["catalog-rollback"],
                 env,
             )
             lst = run_admin(admin_bin, ["--profile", str(admin_profile), "list"], env)
@@ -587,8 +681,8 @@ def main(host_bin, admin_bin, client_bin, rover_helper):
             run_admin(
                 admin_bin,
                 [
-                    "--profile",
-                    str(admin_profile),
+                    "--socket",
+                    str(sock),
                     "deploy-app",
                     "broken",
                     f"helper:{broken_bin}",
@@ -718,12 +812,12 @@ def main(host_bin, admin_bin, client_bin, rover_helper):
             )
             run_admin(
                 admin_bin,
-                ["--profile", str(admin_profile), "reconfigure", "mode=front"],
+                remote + ["reconfigure", "mode=front"],
                 env,
             )
             run_admin(
                 admin_bin,
-                ["--profile", str(admin_profile), "reconfigure", "mode=both"],
+                remote + ["reconfigure", "mode=both"],
                 env,
             )
 

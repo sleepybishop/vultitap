@@ -777,11 +777,12 @@ bool vt_operators_admit(vt_operators *ops, uint32_t peer_id,
     };
     strcpy(slot->name, match->name);
     memcpy(slot->key, key, VT_OPERATOR_KEY_SIZE);
-    OPENSSL_cleanse(match, sizeof(*match));
     if (!save_operators(ops)) {
       OPENSSL_cleanse(slot, sizeof(*slot));
+      ops->next_operator--;
       return false;
     }
+    OPENSSL_cleanse(match, sizeof(*match));
     return true;
   }
   return false;
