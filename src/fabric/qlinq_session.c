@@ -408,6 +408,11 @@ static vt_net_host *open_host(qlinq_context_t *context,
     }
   }
   if (transport.group_delivery.enabled) {
+    /* interactive video needs a higher initial group rate than 64 KiB/s */
+    if (!transport.group_delivery.startup_rate_bytes_per_second) {
+      transport.group_delivery.startup_rate_bytes_per_second =
+          UINT64_C(1024) * 1024;
+    }
     host->multicast_enabled = true;
     if (transport.group_delivery.group_address) {
       snprintf(host->multicast_group, sizeof(host->multicast_group), "%s",
@@ -1499,10 +1504,19 @@ bool vt_net_delivery_stats_snapshot(qlinq_endpoint_t *endpoint,
   out->udp_bytes_sent = stats.udp_bytes_sent;
   out->proactive_source_bytes_sent = stats.proactive_source_bytes_sent;
   out->proactive_parity_bytes_sent = stats.proactive_parity_bytes_sent;
+  out->reactive_repair_bytes_sent = stats.reactive_repair_bytes_sent;
+  out->publish_blocked_path_budget = stats.publish_blocked_path_budget;
+  out->publish_blocked_quic_datagram_queue =
+      stats.publish_blocked_quic_datagram_queue;
+  out->publish_blocked_cwnd = stats.publish_blocked_cwnd;
+  out->publish_blocked_sent_cache = stats.publish_blocked_sent_cache;
   out->publish_expired_before_wire = stats.publish_expired_before_wire;
+  out->records_expired_at_playout = stats.records_expired_at_playout;
+  out->obsolete_repairs_dropped = stats.obsolete_repairs_dropped;
   out->fec_objects_recovered = stats.fec_objects_recovered;
   out->fec_objects_decoded = stats.fec_objects_decoded;
   out->fec_objects_lost = stats.fec_objects_lost;
+  out->fec_assembly_ms_max = stats.fec_assembly_ms_max;
   return true;
 }
 

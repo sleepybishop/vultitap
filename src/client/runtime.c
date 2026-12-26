@@ -1076,8 +1076,8 @@ void vt_client_note_stream_video(vt_client_runtime *rt, uint64_t sequence,
   }
   vt_client_priv *p = rt->priv;
   uint64_t now = vt_ipc_now();
-  /* deduplicate companion screens sharing a frame sequence */
-  if (sequence && sequence == p->stream_fps_last_seq) {
+  /* deduplicate companion screens sharing or lagging on a frame sequence */
+  if (sequence && sequence <= p->stream_fps_last_seq) {
     rt->perf.window_bytes += payload_bytes;
     return;
   }

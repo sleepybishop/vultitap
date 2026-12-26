@@ -118,10 +118,18 @@ typedef struct {
   uint64_t udp_bytes_sent;
   uint64_t proactive_source_bytes_sent;
   uint64_t proactive_parity_bytes_sent;
+  uint64_t reactive_repair_bytes_sent;
+  uint64_t publish_blocked_path_budget;
+  uint64_t publish_blocked_quic_datagram_queue;
+  uint64_t publish_blocked_cwnd;
+  uint64_t publish_blocked_sent_cache;
   uint64_t publish_expired_before_wire;
+  uint64_t records_expired_at_playout;
+  uint64_t obsolete_repairs_dropped;
   uint64_t fec_objects_recovered;
   uint64_t fec_objects_decoded;
   uint64_t fec_objects_lost;
+  uint64_t fec_assembly_ms_max;
 } vt_net_delivery_stats;
 
 typedef struct {

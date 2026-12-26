@@ -318,27 +318,36 @@ static bool run_command(runtime *host, char *line) {
     print_json_string(stats->group_address);
     printf(",\"port\":%u,\"interface\":", (unsigned)stats->group_port);
     print_json_string(stats->interface_address);
-    printf(",\"group_packets_sent\":%" PRIu64
-           ",\"group_native_packets_sent\":%" PRIu64
-           ",\"group_fallbacks\":%" PRIu64 ",\"group_rekeys\":%" PRIu64
-           ",\"active_group_flows\":%zu,\"active_group_members\":%zu"
-           ",\"active_connections\":%zu,\"udp_packets_sent\":%" PRIu64
-           ",\"udp_bytes_sent\":%" PRIu64
-           ",\"proactive_source_bytes_sent\":%" PRIu64
-           ",\"proactive_parity_bytes_sent\":%" PRIu64
-           ",\"publish_expired_before_wire\":%" PRIu64
-           ",\"adapt_enabled\":%s,\"adapt_level\":%u"
-           ",\"adapt_step_downs\":%" PRIu64 ",\"adapt_recoveries\":%" PRIu64
-           ",\"video_fps_cap\":%u}\n",
-           stats->group_packets_sent, stats->group_native_packets_sent,
-           stats->group_fallbacks, stats->group_rekeys,
-           stats->active_group_flows, stats->active_group_members,
-           stats->active_connections, stats->udp_packets_sent,
-           stats->udp_bytes_sent, stats->proactive_source_bytes_sent,
-           stats->proactive_parity_bytes_sent,
-           stats->publish_expired_before_wire,
-           info.adapt_enabled ? "true" : "false", info.adapt_level,
-           info.adapt_step_downs, info.adapt_recoveries, info.video_fps_cap);
+    printf(
+        ",\"group_packets_sent\":%" PRIu64
+        ",\"group_native_packets_sent\":%" PRIu64
+        ",\"group_fallbacks\":%" PRIu64 ",\"group_rekeys\":%" PRIu64
+        ",\"active_group_flows\":%zu,\"active_group_members\":%zu"
+        ",\"active_connections\":%zu,\"udp_packets_sent\":%" PRIu64
+        ",\"udp_bytes_sent\":%" PRIu64
+        ",\"proactive_source_bytes_sent\":%" PRIu64
+        ",\"proactive_parity_bytes_sent\":%" PRIu64
+        ",\"reactive_repair_bytes_sent\":%" PRIu64
+        ",\"publish_blocked_path_budget\":%" PRIu64
+        ",\"publish_blocked_quic_datagram_queue\":%" PRIu64
+        ",\"publish_blocked_cwnd\":%" PRIu64
+        ",\"publish_blocked_sent_cache\":%" PRIu64
+        ",\"publish_expired_before_wire\":%" PRIu64
+        ",\"obsolete_repairs_dropped\":%" PRIu64
+        ",\"adapt_enabled\":%s,\"adapt_level\":%u"
+        ",\"adapt_step_downs\":%" PRIu64 ",\"adapt_recoveries\":%" PRIu64
+        ",\"video_fps_cap\":%u}\n",
+        stats->group_packets_sent, stats->group_native_packets_sent,
+        stats->group_fallbacks, stats->group_rekeys, stats->active_group_flows,
+        stats->active_group_members, stats->active_connections,
+        stats->udp_packets_sent, stats->udp_bytes_sent,
+        stats->proactive_source_bytes_sent, stats->proactive_parity_bytes_sent,
+        stats->reactive_repair_bytes_sent, stats->publish_blocked_path_budget,
+        stats->publish_blocked_quic_datagram_queue, stats->publish_blocked_cwnd,
+        stats->publish_blocked_sent_cache, stats->publish_expired_before_wire,
+        stats->obsolete_repairs_dropped, info.adapt_enabled ? "true" : "false",
+        info.adapt_level, info.adapt_step_downs, info.adapt_recoveries,
+        info.video_fps_cap);
   } else if (host->network && strcmp(command, "participants") == 0 &&
              !argument) {
     vt_net_host_info info;

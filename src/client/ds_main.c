@@ -1616,6 +1616,7 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[i], "--multicast")) {
       multicast = true;
     } else if (!strcmp(argv[i], "--multicast-interface") && i + 1 < argc) {
+      multicast = true;
       multicast_iface = argv[++i];
     } else if (!strcmp(argv[i], "--frames") && i + 1 < argc) {
       if (!parse_u64(argv[++i], &ds->frame_limit)) {
@@ -1848,9 +1849,21 @@ int main(int argc, char **argv) {
       if (ds->frame_limit &&
           (!wants_top(ds) || ds->top_frames >= ds->frame_limit) &&
           (!wants_bottom(ds) || ds->bot_frames >= ds->frame_limit)) {
-        printf("Presented %" PRIu64 " top, %" PRIu64
-               " bottom frames and %" PRIu64 " audio blocks.\n",
-               ds->top_frames, ds->bot_frames, ds->rt->blocks);
+        vt_net_delivery_stats dstats = {0};
+        vt_client_get_delivery_stats(ds->rt, &dstats);
+        if (ds->rt->multicast) {
+          printf("Presented %" PRIu64 " top, %" PRIu64
+                 " bottom frames and %" PRIu64
+                 " audio blocks (group_rx=%" PRIu64 " fb=%" PRIu64
+                 " fec_rec=%" PRIu64 " fec_lost=%" PRIu64 ").\n",
+                 ds->top_frames, ds->bot_frames, ds->rt->blocks,
+                 dstats.group_packets_received, dstats.group_fallbacks,
+                 dstats.fec_objects_recovered, dstats.fec_objects_lost);
+        } else {
+          printf("Presented %" PRIu64 " top, %" PRIu64
+                 " bottom frames and %" PRIu64 " audio blocks.\n",
+                 ds->top_frames, ds->bot_frames, ds->rt->blocks);
+        }
         fflush(stdout);
         break;
       }
