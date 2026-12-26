@@ -1,5 +1,6 @@
 #include "apps/rover.h"
 #include "fabric/outputs.h"
+#include "ipc/helper.h"
 #include "ipc/wire.h"
 
 #include <stdio.h>
@@ -14,30 +15,40 @@ enum { WIDTH = 96, HEIGHT = 64, PIXEL_BYTES = WIDTH * HEIGHT * 2, HZ = 10 };
 struct vt_app {
   vt_stream_source *streams;
   const vt_rover_config *options;
+  int requested_mode;
   int mode;
   uint64_t generation, sequence, next_wake_ns;
   uint8_t pixels[PIXEL_BYTES], compressed[ZSTD_COMPRESSBOUND(PIXEL_BYTES)];
 };
 
-bool vt_rover_set_mode(vt_rover_config *config, const char *mode) {
+static int parse_mode(const char *mode) {
   static const char *const names[] = {[BOTH] = "both",
                                       [RAW] = "raw",
                                       [FRONT] = "front",
                                       [RENAMED] = "renamed",
                                       [EMPTY] = "empty"};
-  if (config && mode) {
+  if (mode) {
     for (int i = BOTH; i <= EMPTY; i++) {
       if (!strcmp(mode, names[i])) {
-        atomic_store(&config->mode, i);
-        return true;
+        return i;
       }
     }
+  }
+  return -1;
+}
+
+bool vt_rover_set_mode(vt_rover_config *config, const char *mode) {
+  int parsed = parse_mode(mode);
+  if (config && parsed >= 0) {
+    atomic_store(&config->mode, parsed);
+    return true;
   }
   return false;
 }
 
 static bool declare_feeds(vt_app *app) {
-  int mode = app->options ? atomic_load(&app->options->mode) : BOTH;
+  int mode =
+      app->options ? atomic_load(&app->options->mode) : app->requested_mode;
   if (mode < BOTH || mode > EMPTY) {
     return false;
   }
@@ -109,6 +120,17 @@ static int rover_open(const vt_config *config, const vt_outputs *outputs,
   app->options = config->options;
   app->streams = config->streams;
   app->generation = outputs->generation;
+  app->requested_mode = BOTH;
+  char mode_buf[32];
+  if (vt_app_config_get(config->config_text, "mode", mode_buf,
+                        sizeof(mode_buf))) {
+    int parsed = parse_mode(mode_buf);
+    if (parsed < 0) {
+      free(app);
+      return -1;
+    }
+    app->requested_mode = parsed;
+  }
   app->mode = -1;
   if (!declare_feeds(app)) {
     free(app);
@@ -120,8 +142,34 @@ static int rover_open(const vt_config *config, const vt_outputs *outputs,
 
 static int rover_describe(vt_app *app, vt_manifest *manifest) {
   (void)app;
-  *manifest = (vt_manifest){.ticks_per_second = HZ};
+  *manifest = (vt_manifest){
+      .ticks_per_second = HZ,
+      .reconfigure = true,
+      .profile = "telemetry-v1",
+  };
   return 0;
+}
+
+static bool rover_reconfigure(vt_app *app, const char *config_text) {
+  if (!app || !config_text) {
+    return false;
+  }
+  char mode_buf[32];
+  int parsed = -1;
+  if (vt_app_config_get(config_text, "mode", mode_buf, sizeof(mode_buf))) {
+    parsed = parse_mode(mode_buf);
+  } else {
+    parsed = parse_mode(config_text);
+  }
+  if (parsed < 0) {
+    return false;
+  }
+  if (app->options) {
+    atomic_store(&((vt_rover_config *)app->options)->mode, parsed);
+  } else {
+    app->requested_mode = parsed;
+  }
+  return declare_feeds(app);
 }
 
 static bool rover_input(vt_app *app, const vt_input *input) {
@@ -221,4 +269,5 @@ const vt_app_ops_v1 vt_rover_ops = {
     .reset_seat = rover_reset_seat,
     .step = rover_step,
     .close = rover_close,
+    .reconfigure = rover_reconfigure,
 };

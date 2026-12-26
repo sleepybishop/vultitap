@@ -139,9 +139,19 @@ def check_network_reconnect(client_binary, invite, healthy_invite, port, env, di
             relay.join()
 
 
-def run_test(host_binary, client_binary, probe):
+def run_test(host_binary, client_binary, probe, rover_helper=None):
     with tempfile.TemporaryDirectory(prefix="vultitap-vt1-") as directory:
         path = Path(directory)
+        if rover_helper is None:
+            rover_helper = str(Path(host_binary).resolve().parent / "vultitap-rover")
+        rover_helper = os.path.abspath(rover_helper)
+        catalog_path = path / "catalog.ini"
+        catalog_path.write_text(
+            "[app.dual-pad]\ntype = builtin\nbuiltin = dual-pad\n\n"
+            "[app.quad-pad]\ntype = builtin\nbuiltin = quad-pad\n\n"
+            f"[app.rover]\ntype = helper\nexecutable = {rover_helper}\n"
+            "profile = telemetry-v1\n"
+        )
         cert = str(path / "host.crt")
         key = str(path / "host.key")
         subprocess.run(
@@ -170,7 +180,8 @@ def run_test(host_binary, client_binary, probe):
         subprocess.run([probe, "expiry", cert, str(path / "expired.vti")], env=env, check=True)
         host_trace, client_trace = path / "host-trace.jsonl", path / "observer-trace.jsonl"
         with subprocess.Popen(
-            [host_binary, "--listen-invites", port, cert, key, cert, "--select", "dual-pad"],
+            [host_binary, "--listen-invites", port, cert, key, cert,
+             "--catalog", str(catalog_path), "--select", "dual-pad"],
             env=dict(env, VULTITAP_TRACE_FILE=str(host_trace)),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         ) as host:

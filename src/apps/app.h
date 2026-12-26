@@ -11,7 +11,9 @@ enum {
   VT_APP_VERSION = 1,
   VT_MAX_ENDPOINTS = 4,
   VT_VIDEO_PIXELS = 524288,
-  VT_AUDIO_FRAMES = 2048
+  VT_AUDIO_FRAMES = 2048,
+  VT_PROFILE_MAX = 64,
+  VT_NOTICE_MAX = 256,
 };
 
 typedef enum {
@@ -20,17 +22,25 @@ typedef enum {
   VT_LAYOUT_QUAD_PAD,
 } vt_layout;
 
+typedef enum {
+  VT_NOTICE_INFO = 0,
+  VT_NOTICE_WARN = 1,
+  VT_NOTICE_ERROR = 2,
+} vt_notice_level;
+
 typedef struct {
   uint32_t width;
   uint32_t height;
   vt_layout layout;
   const char
-      *helper_path; /* NULL uses the sibling vultitap-pattern executable */
-  const char *core_path, *rom_path, *state_path; /* native libretro app */
-  bool multitap;     /* enable 4-player multitap on SNES port 2 */
-  bool manual_clock; /* deterministic replay instead of live UTC */
-  void *options;     /* optional app-specific native configuration */
-  struct vt_stream_source *streams; /* optional native typed outputs */
+      *helper_path;     /* NULL uses the sibling vultitap-pattern executable */
+  const char *app_id;   /* optional catalog ID passed to external helpers */
+  const char *save_dir; /* optional app-specific storage root */
+  const char *config_text; /* optional newline-delimited key=value settings */
+  const char *profile;     /* optional presentation profile hint (e.g. av-v1) */
+  bool manual_clock;       /* deterministic replay instead of live UTC */
+  void *options;           /* optional app-specific native configuration */
+  struct vt_stream_source *streams; /* optional typed outputs */
 } vt_config;
 
 typedef enum {
@@ -61,8 +71,11 @@ typedef struct {
   vt_endpoint endpoints[VT_MAX_ENDPOINTS];
   bool camera;     /* packed RGB565 at the declared width and height */
   bool microphone; /* stereo PCM16 at the declared audio rate */
-  /* local scheduling hint for named displays, outside the IPC v1 profile */
+  /* scheduling hint for named displays, carried by IPC v2 */
   uint32_t native_video_fps;
+  bool checkpoints;             /* true when app supports snapshot/restore */
+  bool reconfigure;             /* true when app supports live reconfigure */
+  char profile[VT_PROFILE_MAX]; /* optional presentation profile (e.g. av-v1) */
 } vt_manifest;
 
 typedef struct {
@@ -128,6 +141,8 @@ typedef struct {
   void (*video)(void *context, uint64_t generation, const vt_video *frame);
   void (*audio)(void *context, uint64_t generation, const vt_audio *block);
   uint64_t generation;
+  void (*notice)(void *context, uint64_t generation, vt_notice_level level,
+                 const char *message);
 } vt_outputs;
 
 /* calls run on the app thread using a monotonic clock in nanoseconds;
@@ -148,6 +163,8 @@ typedef struct {
   /* optional checkpoint operations; snapshot returns an owned buffer */
   void *(*snapshot)(vt_app *, size_t *length);
   bool (*restore)(vt_app *, const void *, size_t length);
+  /* optional live reconfiguration (key=value or app-specific directive) */
+  bool (*reconfigure)(vt_app *, const char *config_text);
 } vt_app_ops_v1;
 
 #endif

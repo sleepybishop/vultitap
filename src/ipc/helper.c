@@ -1,0 +1,519 @@
+#include "ipc/helper.h"
+#include "fabric/stream_source.h"
+#include "ipc/codec.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <poll.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+  const vt_app_ops_v1 *ops;
+  uint32_t adapter_id;
+  uint64_t generation;
+  vt_app *app;
+  vt_stream_source *streams;
+  vt_manifest manifest;
+  vt_ipc_rx control;
+  vt_ipc_rx media;
+  vt_ipc_queue output;
+  uint64_t camera_lease;
+  uint64_t microphone_lease;
+  uint16_t *pixels;
+  int16_t samples[VT_AUDIO_FRAMES * 2];
+  bool manual_clock;
+  bool running;
+  bool closed;
+  bool failed;
+} helper_ctx;
+
+bool vt_app_config_get(const char *config_text, const char *key, char *out,
+                       size_t capacity) {
+  if (!config_text || !key || !*key || !out || !capacity) {
+    return false;
+  }
+  size_t klen = strlen(key);
+  const char *p = config_text;
+  while (*p) {
+    const char *line = p;
+    const char *nl = strchr(p, '\n');
+    size_t len = nl ? (size_t)(nl - line) : strlen(line);
+    p = nl ? nl + 1 : line + len;
+    while (len && (line[len - 1] == '\r' || line[len - 1] == ' ' ||
+                   line[len - 1] == '\t')) {
+      len--;
+    }
+    while (len && (*line == ' ' || *line == '\t')) {
+      line++;
+      len--;
+    }
+    if (!len || *line == '#') {
+      continue;
+    }
+    const char *eq = memchr(line, '=', len);
+    if (!eq) {
+      continue;
+    }
+    size_t lk = (size_t)(eq - line);
+    while (lk && (line[lk - 1] == ' ' || line[lk - 1] == '\t')) {
+      lk--;
+    }
+    if (lk != klen || memcmp(line, key, klen) != 0) {
+      continue;
+    }
+    const char *val = eq + 1;
+    size_t vlen = len - (size_t)(val - line);
+    while (vlen && (*val == ' ' || *val == '\t')) {
+      val++;
+      vlen--;
+    }
+    if (vlen >= capacity) {
+      return false;
+    }
+    memcpy(out, val, vlen);
+    out[vlen] = '\0';
+    return true;
+  }
+  return false;
+}
+
+bool vt_app_config_bool(const char *config_text, const char *key,
+                        bool fallback) {
+  char buf[32];
+  if (!vt_app_config_get(config_text, key, buf, sizeof(buf))) {
+    return fallback;
+  }
+  if (!strcmp(buf, "1") || !strcmp(buf, "true") || !strcmp(buf, "yes") ||
+      !strcmp(buf, "on")) {
+    return true;
+  }
+  if (!strcmp(buf, "0") || !strcmp(buf, "false") || !strcmp(buf, "no") ||
+      !strcmp(buf, "off")) {
+    return false;
+  }
+  return fallback;
+}
+
+bool vt_app_config_u32(const char *config_text, const char *key,
+                       uint32_t *out) {
+  char buf[32];
+  if (!out || !vt_app_config_get(config_text, key, buf, sizeof(buf)) ||
+      !isdigit((unsigned char)buf[0])) {
+    return false;
+  }
+  char *end = NULL;
+  unsigned long val = strtoul(buf, &end, 10);
+  if (!end || *end || val > UINT32_MAX) {
+    return false;
+  }
+  *out = (uint32_t)val;
+  return true;
+}
+
+static int send_reply(helper_ctx *h, uint64_t id, const uint8_t *bytes,
+                      uint32_t length, uint64_t timeout_ms) {
+  vt_ipc_header header = {VT_IPC_REPLY, length, h->generation, id};
+  return vt_ipc_send(VT_IPC_CONTROL_FD, header, bytes,
+                     vt_ipc_deadline_ms(timeout_ms));
+}
+
+static int flush_output_until(helper_ctx *h, uint64_t deadline) {
+  while (vt_ipc_pending(&h->output)) {
+    int flushed = vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output);
+    if (flushed < 0) {
+      return -1;
+    }
+    if (flushed == 1) {
+      return 0;
+    }
+    int timeout = vt_ipc_poll_ms(deadline);
+    if (timeout == 0) {
+      return -1;
+    }
+    struct pollfd event = {VT_IPC_MEDIA_FD, POLLOUT, 0};
+    int ready = poll(&event, 1, timeout);
+    if (ready == 0 || (ready < 0 && errno != EINTR)) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int register_helper(helper_ctx *h) {
+  uint8_t data[4];
+  vt_put32(data, h->adapter_id ? h->adapter_id : 2);
+  uint64_t deadline = vt_ipc_deadline();
+  vt_ipc_header req = {VT_IPC_REGISTER, 4, 0, 1};
+  if (vt_ipc_send(VT_IPC_CONTROL_FD, req, data, deadline) != 0) {
+    return -1;
+  }
+  vt_ipc_rx *rx = &h->control;
+  for (;;) {
+    int ready = vt_ipc_read(VT_IPC_CONTROL_FD, rx, VT_IPC_REPLY, VT_IPC_REPLY);
+    if (ready == 1) {
+      if (!rx->header.generation || rx->header.request != 1 ||
+          rx->header.length != 4 || vt_get32(rx->payload) != 0) {
+        return -1;
+      }
+      h->generation = rx->header.generation;
+      vt_ipc_consume(rx);
+      return 0;
+    }
+    int timeout = vt_ipc_poll_ms(deadline);
+    if (ready < 0 || timeout == 0) {
+      break;
+    }
+    struct pollfd event = {VT_IPC_CONTROL_FD, POLLIN, 0};
+    int polled = poll(&event, 1, timeout);
+    if (polled == 0 || (polled < 0 && errno != EINTR)) {
+      break;
+    }
+  }
+  return -1;
+}
+
+static void on_video(void *context, uint64_t generation,
+                     const vt_video *video) {
+  helper_ctx *h = context;
+  if (!vt_ipc_encode_video(vt_ipc_latest(&h->output, 0), generation, 0,
+                           video)) {
+    h->failed = true;
+  }
+}
+
+static void on_audio(void *context, uint64_t generation,
+                     const vt_audio *audio) {
+  helper_ctx *h = context;
+  if (!vt_ipc_encode_audio(vt_ipc_latest(&h->output, 1), generation, 0,
+                           audio)) {
+    h->failed = true;
+  }
+}
+
+static void on_notice(void *context, uint64_t generation, vt_notice_level level,
+                      const char *message) {
+  helper_ctx *h = context;
+  vt_ipc_tx *tx = vt_ipc_enqueue_ordered(&h->output);
+  if (tx) {
+    (void)vt_ipc_encode_notice(tx, generation, level, message);
+    (void)vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output);
+  }
+}
+
+static bool on_stream_declare(void *context, uint64_t generation,
+                              const vt_stream_offer *offers, size_t count) {
+  helper_ctx *h = context;
+  vt_ipc_drop_streams(&h->output);
+  vt_ipc_tx *tx = vt_ipc_enqueue_ordered(&h->output);
+  if (!tx || !vt_ipc_encode_streams_declare(tx, generation, offers, count)) {
+    h->failed = true;
+    return false;
+  }
+  if (vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) < 0) {
+    h->failed = true;
+    return false;
+  }
+  return true;
+}
+
+static bool on_stream_post(void *context, uint64_t generation, size_t slot,
+                           uint64_t sequence, uint64_t pts_ns, bool keyframe,
+                           const void *data, size_t size) {
+  helper_ctx *h = context;
+  vt_ipc_tx *tx = vt_ipc_latest(&h->output, (unsigned)(2 + slot));
+  if (!tx ||
+      !vt_ipc_encode_stream_sample(tx, generation, (uint32_t)slot, sequence,
+                                   pts_ns, keyframe, data, size)) {
+    h->failed = true;
+    return false;
+  }
+  return true;
+}
+
+static int receive_media(helper_ctx *h, bool *got_any) {
+  for (unsigned budget = 0; budget < 16; budget++) {
+    vt_ipc_rx *rx = &h->media;
+    int ready =
+        vt_ipc_read(VT_IPC_MEDIA_FD, rx, VT_IPC_CAMERA, VT_IPC_MICROPHONE);
+    if (ready <= 0) {
+      return ready;
+    }
+    if (got_any) {
+      *got_any = true;
+    }
+    if (!h->running || rx->header.generation != h->generation ||
+        rx->header.request) {
+      return -1;
+    }
+    uint64_t lease = vt_get64(rx->payload);
+    if (rx->header.kind == VT_IPC_CAMERA && lease && lease == h->camera_lease &&
+        h->ops->media) {
+      vt_media_input input = {.endpoint = VT_MEDIA_CAMERA};
+      if (!vt_ipc_decode_video(rx, &h->manifest, h->pixels,
+                               &input.data.video) ||
+          !h->ops->media(h->app, lease, &input)) {
+        return -1;
+      }
+    }
+    if (rx->header.kind == VT_IPC_MICROPHONE && lease &&
+        lease == h->microphone_lease && h->ops->media) {
+      vt_media_input input = {.endpoint = VT_MEDIA_MICROPHONE};
+      if (!vt_ipc_decode_audio(rx, h->samples, &input.data.audio) ||
+          !h->ops->media(h->app, lease, &input)) {
+        return -1;
+      }
+    }
+    vt_ipc_consume(rx);
+  }
+  return 0;
+}
+
+static int open_app(helper_ctx *h, const uint8_t *payload, uint32_t length) {
+  if (h->app) {
+    return -1;
+  }
+  vt_ipc_open decoded = {0};
+  if (!vt_ipc_decode_open(payload, length, &decoded)) {
+    return -1;
+  }
+  h->streams = vt_stream_source_create();
+  if (!h->streams) {
+    free(decoded.config_text);
+    return -1;
+  }
+  vt_stream_sink sink = {
+      .context = h,
+      .on_declare = on_stream_declare,
+      .on_post = on_stream_post,
+  };
+  vt_stream_source_set_sink(h->streams, &sink);
+  vt_config cfg = {
+      .width = decoded.width,
+      .height = decoded.height,
+      .layout = decoded.layout,
+      .app_id = decoded.app_id[0] ? decoded.app_id : NULL,
+      .save_dir = decoded.save_dir[0] ? decoded.save_dir : NULL,
+      .config_text = decoded.config_text,
+      .manual_clock = decoded.manual_clock,
+      .streams = h->streams,
+  };
+  vt_outputs outputs = {h, on_video, on_audio, h->generation, on_notice};
+  int rc = h->ops->open(&cfg, &outputs, &h->app);
+  free(decoded.config_text);
+  if (rc != 0 || !h->app) {
+    h->app = NULL;
+    return -1;
+  }
+  if (h->ops->describe(h->app, &h->manifest) != 0) {
+    h->ops->close(h->app);
+    h->app = NULL;
+    return -1;
+  }
+  if (h->ops->snapshot && h->ops->restore) {
+    h->manifest.checkpoints = true;
+  }
+  if (h->ops->reconfigure) {
+    h->manifest.reconfigure = true;
+  }
+  if (h->manifest.width && h->manifest.height) {
+    h->pixels = malloc((size_t)h->manifest.width * h->manifest.height *
+                       sizeof(*h->pixels));
+    if (!h->pixels) {
+      h->ops->close(h->app);
+      h->app = NULL;
+      return -1;
+    }
+  }
+  h->manual_clock = decoded.manual_clock;
+  if (flush_output_until(h, vt_ipc_deadline()) != 0) {
+    return -1;
+  }
+  return 0;
+}
+
+static int handle_control(helper_ctx *h, const vt_ipc_rx *rx) {
+  uint8_t small[512] = {0};
+  uint32_t length = 4;
+  uint64_t id = rx->header.request;
+  const uint8_t *payload = rx->payload;
+  if (rx->header.generation != h->generation) {
+    return -1;
+  }
+  if (rx->header.kind == VT_IPC_INPUT) {
+    vt_input input;
+    if (!h->running || id || !vt_ipc_decode_input(payload, &input)) {
+      return -1;
+    }
+    return h->ops->input(h->app, &input) ? 0 : -1;
+  }
+  if (!id) {
+    return -1;
+  }
+  int status = -1;
+  switch (rx->header.kind) {
+  case VT_IPC_OPEN:
+    status = open_app(h, payload, rx->header.length);
+    break;
+  case VT_IPC_DESCRIBE:
+    if (h->app) {
+      size_t mlen =
+          vt_ipc_encode_manifest(small + 4, sizeof(small) - 4, &h->manifest);
+      if (mlen) {
+        length += (uint32_t)mlen;
+        h->running = true;
+        status = 0;
+      }
+    }
+    break;
+  case VT_IPC_RESET_SEAT:
+    if (h->running) {
+      status = h->ops->reset_seat(h->app, vt_get32(payload));
+    }
+    break;
+  case VT_IPC_BIND_MEDIA:
+    if (h->running && h->ops->bind_media) {
+      uint32_t endpoint = vt_get32(payload);
+      uint64_t lease = vt_get64(payload + 4);
+      status = h->ops->bind_media(h->app, (vt_media_endpoint)endpoint, lease);
+      if (status == 0) {
+        if (endpoint == VT_MEDIA_CAMERA) {
+          h->camera_lease = lease;
+        } else {
+          h->microphone_lease = lease;
+        }
+      }
+    }
+    break;
+  case VT_IPC_TICK:
+    if (h->running && h->manual_clock) {
+      uint64_t next = UINT64_MAX;
+      if (receive_media(h, NULL) == 0 &&
+          h->ops->step(h->app, vt_get64(payload), &next) == 0 && !h->failed &&
+          flush_output_until(h, vt_ipc_deadline()) == 0) {
+        vt_put64(small + 4, next);
+        length += 8;
+        status = 0;
+      }
+    }
+    break;
+  case VT_IPC_CONFIGURE:
+    if (h->running && h->ops->reconfigure) {
+      char *text = malloc((size_t)rx->header.length + 1);
+      if (text) {
+        if (rx->header.length) {
+          memcpy(text, payload, rx->header.length);
+        }
+        text[rx->header.length] = '\0';
+        status = h->ops->reconfigure(h->app, text) ? 0 : -1;
+        free(text);
+        if (status == 0) {
+          (void)flush_output_until(h, vt_ipc_deadline());
+        }
+      }
+    }
+    break;
+  case VT_IPC_SNAPSHOT:
+    if (h->running && h->ops->snapshot) {
+      size_t snap_len = 0;
+      void *snap = h->ops->snapshot(h->app, &snap_len);
+      if (snap && snap_len > 0 && snap_len <= VT_IPC_CHECKPOINT_MAX) {
+        uint8_t *buf = malloc(4 + snap_len);
+        if (buf) {
+          vt_put32(buf, 0);
+          memcpy(buf + 4, snap, snap_len);
+          int rc = send_reply(h, id, buf, (uint32_t)(4 + snap_len),
+                              VT_IPC_SLOW_TIMEOUT_MS);
+          free(buf);
+          free(snap);
+          return rc;
+        }
+      }
+      free(snap);
+    }
+    break;
+  case VT_IPC_RESTORE:
+    if (h->running && h->ops->restore) {
+      status = h->ops->restore(h->app, payload, rx->header.length) ? 0 : -1;
+    }
+    break;
+  case VT_IPC_CLOSE:
+    if (h->app) {
+      h->ops->close(h->app);
+      h->app = NULL;
+    }
+    (void)flush_output_until(h, vt_ipc_deadline());
+    h->closed = true;
+    status = 0;
+    break;
+  default:
+    return -1;
+  }
+  vt_put32(small, status != 0);
+  return send_reply(h, id, small, length, VT_IPC_TIMEOUT_MS);
+}
+
+static int run_loop(helper_ctx *h) {
+  uint64_t next = UINT64_MAX;
+  bool stepped = false;
+  while (!h->closed) {
+    bool had_event = false;
+    for (unsigned budget = 0; budget < 16 && !h->closed; budget++) {
+      vt_ipc_rx *rx = &h->control;
+      int ready =
+          vt_ipc_read(VT_IPC_CONTROL_FD, rx, VT_IPC_OPEN, VT_IPC_RESTORE);
+      if (ready < 0 || (ready == 1 && handle_control(h, rx) != 0)) {
+        return -1;
+      }
+      if (!ready) {
+        break;
+      }
+      had_event = true;
+      vt_ipc_consume(rx);
+    }
+    if (h->closed) {
+      break;
+    }
+    if (receive_media(h, &had_event) < 0) {
+      return -1;
+    }
+    if (h->running && !h->manual_clock &&
+        ((next == UINT64_MAX && (!stepped || had_event)) ||
+         (next != UINT64_MAX && vt_ipc_now() >= next))) {
+      stepped = true;
+      if (h->ops->step(h->app, vt_ipc_now(), &next) != 0) {
+        return -1;
+      }
+    }
+    if (h->failed || vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) < 0) {
+      return -1;
+    }
+    struct pollfd events[] = {
+        {VT_IPC_CONTROL_FD, POLLIN, 0},
+        {VT_IPC_MEDIA_FD, POLLIN | (vt_ipc_pending(&h->output) ? POLLOUT : 0),
+         0},
+    };
+    if (poll(events, 2, vt_ipc_poll_ms(next)) < 0 && errno != EINTR) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+int vt_helper_run(const vt_app_ops_v1 *ops, uint32_t adapter_id) {
+  if (!ops || ops->version != VT_APP_VERSION || !ops->open || !ops->describe ||
+      !ops->input || !ops->reset_seat || !ops->step || !ops->close) {
+    return EXIT_FAILURE;
+  }
+  helper_ctx h = {.ops = ops, .adapter_id = adapter_id};
+  int status = register_helper(&h) == 0 ? run_loop(&h) : -1;
+  if (h.app) {
+    ops->close(h.app);
+  }
+  vt_stream_source_destroy(h.streams);
+  free(h.pixels);
+  vt_ipc_rx_free(&h.control);
+  vt_ipc_rx_free(&h.media);
+  vt_ipc_queue_free(&h.output);
+  return status == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}

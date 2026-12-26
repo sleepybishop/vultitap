@@ -18,6 +18,8 @@ typedef struct {
   const char *bind_address;
   uint16_t port;
   bool invite_mode;
+  void (*on_select_started)(void *context, const char *app_id,
+                            const char *observer_override);
   bool (*start_checkpoint)(void *context, const char *path, bool load);
   void *context;
 } vt_host_tui_config;

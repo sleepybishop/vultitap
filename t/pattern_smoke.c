@@ -154,7 +154,7 @@ static void keyboard_input(vt_app *app, bool pressed, uint64_t sequence) {
 static void check_pattern(vt_config config, uint64_t start_ns,
                           pattern_checksums *checksums) {
   pattern_capture capture = {.config = config, .checksums = checksums};
-  const vt_outputs outputs = {&capture, capture_video, capture_audio, 1};
+  const vt_outputs outputs = {&capture, capture_video, capture_audio, 1, NULL};
   const vt_app_ops_v1 *ops = &vt_pattern_ops;
   vt_app *app;
   vt_manifest manifest;
@@ -282,7 +282,7 @@ static void check_invalid_and_clamp(void) {
   vt_config config = {
       .width = 256, .height = 224, .layout = VT_LAYOUT_KEYBOARD_POINTER};
   pattern_capture capture = {.config = config, .checksums = &checksums};
-  const vt_outputs outputs = {&capture, capture_video, capture_audio, 1};
+  const vt_outputs outputs = {&capture, capture_video, capture_audio, 1, NULL};
   uint64_t next_wake_ns;
 
   CHECK(vt_pattern_ops.open(&config, &outputs, &app) == 0);
@@ -302,7 +302,7 @@ static void check_stalled_fps(void) {
   pattern_checksums checksums;
   vt_config config = {.width = 256, .height = 224, .manual_clock = true};
   pattern_capture capture = {.config = config, .checksums = &checksums};
-  const vt_outputs outputs = {&capture, capture_video, NULL, 1};
+  const vt_outputs outputs = {&capture, capture_video, NULL, 1, NULL};
   vt_app *app;
   uint64_t next;
 

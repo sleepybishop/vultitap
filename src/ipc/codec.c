@@ -1,5 +1,8 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "ipc/codec.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 void vt_ipc_encode_input(uint8_t bytes[32], const vt_input *input) {
@@ -59,7 +62,7 @@ bool vt_ipc_decode_input(const uint8_t bytes[32], vt_input *input) {
   return false;
 }
 
-size_t vt_ipc_encode_manifest(uint8_t *bytes, const vt_manifest *manifest) {
+size_t vt_encode_session_manifest(uint8_t *bytes, const vt_manifest *manifest) {
   vt_put32(bytes, manifest->width);
   vt_put32(bytes + 4, manifest->height);
   vt_put32(bytes + 8, manifest->ticks_per_second);
@@ -76,8 +79,8 @@ size_t vt_ipc_encode_manifest(uint8_t *bytes, const vt_manifest *manifest) {
   return 24 + 12 * manifest->endpoint_count;
 }
 
-bool vt_ipc_decode_manifest(const uint8_t *bytes, size_t length,
-                            vt_manifest *manifest) {
+bool vt_decode_session_manifest(const uint8_t *bytes, size_t length,
+                                vt_manifest *manifest) {
   if (!bytes || !manifest || length < 24) {
     return false;
   }
@@ -123,9 +126,149 @@ bool vt_ipc_decode_manifest(const uint8_t *bytes, size_t length,
   return true;
 }
 
+size_t vt_ipc_encode_manifest(uint8_t *bytes, size_t capacity,
+                              const vt_manifest *manifest) {
+  if (!bytes || !manifest || manifest->endpoint_count > VT_MAX_ENDPOINTS) {
+    return 0;
+  }
+  size_t base = 24 + 12 * manifest->endpoint_count;
+  size_t profile_len = strnlen(manifest->profile, sizeof(manifest->profile));
+  if (profile_len >= sizeof(manifest->profile)) {
+    return 0;
+  }
+  size_t total = base + 10 + profile_len;
+  if (total > capacity) {
+    return 0;
+  }
+  vt_encode_session_manifest(bytes, manifest);
+  uint32_t caps =
+      (manifest->checkpoints ? 1u : 0u) | (manifest->reconfigure ? 2u : 0u);
+  vt_put32(bytes + base, manifest->native_video_fps);
+  vt_put32(bytes + base + 4, caps);
+  vt_put16(bytes + base + 8, (uint16_t)profile_len);
+  if (profile_len) {
+    memcpy(bytes + base + 10, manifest->profile, profile_len);
+  }
+  return total;
+}
+
+bool vt_ipc_decode_manifest(const uint8_t *bytes, size_t length,
+                            vt_manifest *manifest) {
+  if (!bytes || !manifest || length < 24) {
+    return false;
+  }
+  uint32_t count = vt_get32(bytes + 16);
+  if (count > VT_MAX_ENDPOINTS) {
+    return false;
+  }
+  size_t base = 24 + 12 * count;
+  if (length < base + 10) {
+    return false;
+  }
+  vt_manifest decoded;
+  if (!vt_decode_session_manifest(bytes, base, &decoded)) {
+    return false;
+  }
+  decoded.native_video_fps = vt_get32(bytes + base);
+  uint32_t caps = vt_get32(bytes + base + 4);
+  uint16_t profile_len = vt_get16(bytes + base + 8);
+  if (caps > 3 || profile_len >= sizeof(decoded.profile) ||
+      length != base + 10 + profile_len ||
+      memchr(bytes + base + 10, 0, profile_len)) {
+    return false;
+  }
+  decoded.checkpoints = (caps & 1u) != 0;
+  decoded.reconfigure = (caps & 2u) != 0;
+  if (profile_len) {
+    memcpy(decoded.profile, bytes + base + 10, profile_len);
+    decoded.profile[profile_len] = '\0';
+  }
+  *manifest = decoded;
+  return true;
+}
+
+size_t vt_ipc_encode_open(uint8_t *bytes, size_t capacity,
+                          const vt_config *config) {
+  if (!bytes || !config) {
+    return 0;
+  }
+  size_t app_len = config->app_id ? strlen(config->app_id) : 0;
+  size_t save_len = config->save_dir ? strlen(config->save_dir) : 0;
+  size_t cfg_len = config->config_text ? strlen(config->config_text) : 0;
+  if (app_len >= 64 || save_len >= 512 ||
+      24 + app_len + save_len + cfg_len > capacity ||
+      24 + app_len + save_len + cfg_len > VT_IPC_CONTROL_MAX) {
+    return 0;
+  }
+  vt_put32(bytes, config->width);
+  vt_put32(bytes + 4, config->height);
+  vt_put32(bytes + 8, (uint32_t)config->layout);
+  vt_put32(bytes + 12, (uint32_t)config->manual_clock);
+  vt_put16(bytes + 16, (uint16_t)app_len);
+  vt_put16(bytes + 18, (uint16_t)save_len);
+  vt_put32(bytes + 20, (uint32_t)cfg_len);
+  size_t pos = 24;
+  if (app_len) {
+    memcpy(bytes + pos, config->app_id, app_len);
+    pos += app_len;
+  }
+  if (save_len) {
+    memcpy(bytes + pos, config->save_dir, save_len);
+    pos += save_len;
+  }
+  if (cfg_len) {
+    memcpy(bytes + pos, config->config_text, cfg_len);
+    pos += cfg_len;
+  }
+  return pos;
+}
+
+bool vt_ipc_decode_open(const uint8_t *bytes, size_t length, vt_ipc_open *out) {
+  if (!bytes || !out || length < 24) {
+    return false;
+  }
+  *out = (vt_ipc_open){0};
+  uint32_t mode = vt_get32(bytes + 12);
+  uint16_t app_len = vt_get16(bytes + 16);
+  uint16_t save_len = vt_get16(bytes + 18);
+  uint32_t cfg_len = vt_get32(bytes + 20);
+  if (mode > 1 || app_len >= sizeof(out->app_id) ||
+      save_len >= sizeof(out->save_dir) ||
+      (size_t)24 + app_len + save_len + cfg_len != length) {
+    return false;
+  }
+  size_t pos = 24;
+  if (memchr(bytes + pos, 0, app_len) ||
+      memchr(bytes + pos + app_len, 0, save_len) ||
+      memchr(bytes + pos + app_len + save_len, 0, cfg_len)) {
+    return false;
+  }
+  out->width = vt_get32(bytes);
+  out->height = vt_get32(bytes + 4);
+  out->layout = (vt_layout)vt_get32(bytes + 8);
+  out->manual_clock = mode != 0;
+  if (app_len) {
+    memcpy(out->app_id, bytes + pos, app_len);
+    pos += app_len;
+  }
+  if (save_len) {
+    memcpy(out->save_dir, bytes + pos, save_len);
+    pos += save_len;
+  }
+  if (cfg_len) {
+    out->config_text = malloc((size_t)cfg_len + 1);
+    if (!out->config_text) {
+      return false;
+    }
+    memcpy(out->config_text, bytes + pos, cfg_len);
+    out->config_text[cfg_len] = '\0';
+  }
+  return true;
+}
+
 bool vt_ipc_encode_video(vt_ipc_tx *tx, uint64_t generation, uint64_t lease,
                          const vt_video *video) {
-  if (!video->pixels || !video->width || !video->height ||
+  if (!tx || !video->pixels || !video->width || !video->height ||
       video->width > VT_VIDEO_PIXELS / video->height ||
       video->pitch_bytes != 2 * video->width ||
       video->echo_count > VT_MAX_ENDPOINTS) {
@@ -214,7 +357,7 @@ bool vt_ipc_decode_video(const vt_ipc_rx *rx, const vt_manifest *manifest,
 
 bool vt_ipc_encode_audio(vt_ipc_tx *tx, uint64_t generation, uint64_t lease,
                          const vt_audio *audio) {
-  if (!audio->samples || audio->frame_count == 0 ||
+  if (!tx || !audio->samples || audio->frame_count == 0 ||
       audio->frame_count > VT_AUDIO_FRAMES) {
     return false;
   }
@@ -264,5 +407,120 @@ bool vt_ipc_decode_audio(const vt_ipc_rx *rx, int16_t *samples,
   for (size_t index = 0; index < 2 * frames; index++) {
     samples[index] = vt_get_s16(fields + 20 + 2 * index);
   }
+  return true;
+}
+
+bool vt_ipc_encode_streams_declare(vt_ipc_tx *tx, uint64_t generation,
+                                   const vt_stream_offer *offers,
+                                   size_t count) {
+  if (!tx || !generation || count > VT_CATALOG_TRACKS || (count && !offers)) {
+    return false;
+  }
+  vt_stream_catalog catalog = {
+      .generation = generation, .revision = 1, .count = count};
+  for (size_t i = 0; i < count; i++) {
+    catalog.tracks[i] = offers[i];
+    if (!catalog.tracks[i].binding) {
+      catalog.tracks[i].binding = i + 1;
+    }
+  }
+  uint8_t encoded[VT_CATALOG_BYTES];
+  size_t length = vt_catalog_encode(&catalog, encoded, sizeof(encoded));
+  if (!length) {
+    return false;
+  }
+  uint8_t *dst =
+      vt_ipc_record(tx, (vt_ipc_header){VT_IPC_STREAMS_DECLARE,
+                                        (uint32_t)length, generation, 0});
+  if (!dst) {
+    return false;
+  }
+  memcpy(dst, encoded, length);
+  return true;
+}
+
+bool vt_ipc_encode_stream_sample(vt_ipc_tx *tx, uint64_t generation,
+                                 uint32_t slot, uint64_t sequence,
+                                 uint64_t pts_ns, bool keyframe,
+                                 const void *data, size_t size) {
+  if (!tx || !generation || !sequence || !data || !size ||
+      size > VT_IPC_SAMPLE_MAX || slot >= VT_CATALOG_TRACKS) {
+    return false;
+  }
+  uint8_t *dst =
+      vt_ipc_record(tx, (vt_ipc_header){VT_IPC_STREAM_SAMPLE,
+                                        (uint32_t)(24 + size), generation, 0});
+  if (!dst) {
+    return false;
+  }
+  vt_put32(dst, slot);
+  vt_put32(dst + 4, keyframe ? 1u : 0u);
+  vt_put64(dst + 8, sequence);
+  vt_put64(dst + 16, pts_ns);
+  memcpy(dst + 24, data, size);
+  return true;
+}
+
+bool vt_ipc_decode_stream_sample(const vt_ipc_rx *rx, uint32_t *slot,
+                                 uint64_t *sequence, uint64_t *pts_ns,
+                                 bool *keyframe, const uint8_t **data,
+                                 size_t *size) {
+  if (!rx || !rx->payload || rx->header.kind != VT_IPC_STREAM_SAMPLE ||
+      rx->header.length <= 24 || !slot || !sequence || !pts_ns || !keyframe ||
+      !data || !size) {
+    return false;
+  }
+  uint32_t s = vt_get32(rx->payload);
+  uint32_t flags = vt_get32(rx->payload + 4);
+  uint64_t seq = vt_get64(rx->payload + 8);
+  if (s >= VT_CATALOG_TRACKS || flags > 1 || !seq) {
+    return false;
+  }
+  *slot = s;
+  *keyframe = flags != 0;
+  *sequence = seq;
+  *pts_ns = vt_get64(rx->payload + 16);
+  *data = rx->payload + 24;
+  *size = rx->header.length - 24;
+  return true;
+}
+
+bool vt_ipc_encode_notice(vt_ipc_tx *tx, uint64_t generation,
+                          vt_notice_level level, const char *message) {
+  if (!tx || !generation || !message || !*message) {
+    return false;
+  }
+  size_t len = strnlen(message, VT_NOTICE_MAX);
+  if (!len || len > VT_NOTICE_MAX) {
+    return false;
+  }
+  uint8_t *dst = vt_ipc_record(
+      tx, (vt_ipc_header){VT_IPC_NOTICE, (uint32_t)(4 + len), generation, 0});
+  if (!dst) {
+    return false;
+  }
+  vt_put32(dst, (uint32_t)level);
+  memcpy(dst + 4, message, len);
+  return true;
+}
+
+bool vt_ipc_decode_notice(const vt_ipc_rx *rx, vt_notice_level *level,
+                          char *message, size_t capacity) {
+  if (!rx || !rx->payload || rx->header.kind != VT_IPC_NOTICE ||
+      rx->header.length < 5 || !level || !message || capacity < 2) {
+    return false;
+  }
+  uint32_t lvl = vt_get32(rx->payload);
+  size_t len = rx->header.length - 4;
+  if (lvl > VT_NOTICE_ERROR || len > VT_NOTICE_MAX ||
+      memchr(rx->payload + 4, 0, len)) {
+    return false;
+  }
+  if (len >= capacity) {
+    len = capacity - 1;
+  }
+  *level = (vt_notice_level)lvl;
+  memcpy(message, rx->payload + 4, len);
+  message[len] = '\0';
   return true;
 }

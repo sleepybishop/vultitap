@@ -84,7 +84,14 @@ static int headless_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
   return 0;
 }
 
-static void headless_close(vt_app *app) { (void)app; }
+static bool emit_close_notice;
+static void headless_close(vt_app *app) {
+  (void)app;
+  if (emit_close_notice && headless_outputs.notice)
+    headless_outputs.notice(headless_outputs.context,
+                            headless_outputs.generation, VT_NOTICE_ERROR,
+                            "save failed during close");
+}
 
 static const vt_app_ops_v1 headless_ops = {
     .version = VT_APP_VERSION,
@@ -384,6 +391,34 @@ int main(void) {
   CHECK(!vt_session_status(session).switching);
   check_view(session, NULL, 1);
   CHECK(vt_session_select_begin(session, "headless") == VT_SELECT_PENDING);
+  vt_session_destroy(session);
+  vt_wake_close(&wake);
+  /* closing diagnostics survive unloading and switching to another worker */
+  emit_close_notice = true;
+  vt_notice_level level;
+  char notice[VT_NOTICE_MAX + 1];
+  session = vt_session_create(catalog, sizeof(catalog) / sizeof(*catalog));
+  CHECK(vt_session_select(session, "headless") == VT_SELECT_OK);
+  CHECK(vt_session_unload(session));
+  CHECK(vt_session_take_notice(session, &level, notice, sizeof(notice)));
+  CHECK(level == VT_NOTICE_ERROR &&
+        !strcmp(notice, "[headless] save failed during close"));
+  vt_session_destroy(session);
+
+  CHECK(vt_wake_open(&wake));
+  session = vt_session_create(catalog, sizeof(catalog) / sizeof(*catalog));
+  vt_session_use_app_thread(session, wake.write_fd);
+  CHECK(vt_session_select(session, "headless") == VT_SELECT_OK);
+  CHECK(vt_session_select_begin(session, "dual-pad") == VT_SELECT_PENDING);
+  fd = (struct pollfd){.fd = wake.read_fd, .events = POLLIN};
+  while (!vt_session_select_take(session, &id, &result)) {
+    CHECK(poll(&fd, 1, 3000) == 1);
+    vt_wake_drain(wake.read_fd);
+  }
+  CHECK(result == VT_SELECT_OK);
+  CHECK(vt_session_take_notice(session, &level, notice, sizeof(notice)));
+  CHECK(level == VT_NOTICE_ERROR &&
+        !strcmp(notice, "[headless] save failed during close"));
   vt_session_destroy(session);
   vt_wake_close(&wake);
   puts("Native session switch passed with held input, stale output and failed "

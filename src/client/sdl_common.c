@@ -4,7 +4,9 @@
 
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 enum {
   AUDIO_QUEUE_MS = 100,
@@ -326,4 +328,25 @@ void vt_sdl_ui_paint_controller(SDL_Renderer *r, SDL_Gamepad *pad,
   }
   SDL_SetRenderDrawColor(r, 160, 170, 185, 255);
   SDL_RenderDebugText(r, 50, 290, "Enter/A: Rebind   Esc/B: Back");
+}
+
+void vt_sdl_signal_ready(void) {
+  static bool signaled = false;
+  if (signaled) {
+    return;
+  }
+  signaled = true;
+  const char *env = getenv("VULTITAP_READY_FD");
+  if (!env || !*env) {
+    return;
+  }
+  char *end = NULL;
+  long fd = strtol(env, &end, 10);
+  if (!end || *end || fd < 0 || fd > 1024) {
+    return;
+  }
+  static const char msg[] = "READY\n";
+  ssize_t ignored = write((int)fd, msg, sizeof(msg) - 1);
+  (void)ignored;
+  close((int)fd);
 }

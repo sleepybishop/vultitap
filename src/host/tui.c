@@ -712,9 +712,13 @@ static bool handle_key(vt_host_tui *tui, int key, uint64_t now_ns) {
         tui->cursor = (tui->cursor + 1) % (int)count;
       }
     } else if (key == KEY_ENTER && count) {
+      if ((size_t)tui->cursor >= count)
+        tui->cursor = 0;
       const char *id = entries[tui->cursor].id;
       vt_select_result res = vt_session_select_begin(tui->config.session, id);
       if (res == VT_SELECT_OK || res == VT_SELECT_PENDING) {
+        if (tui->config.on_select_started)
+          tui->config.on_select_started(tui->config.context, id, NULL);
         char msg[128];
         snprintf(msg, sizeof(msg),
                  res == VT_SELECT_OK ? "Now playing %s" : "Switching to %s",

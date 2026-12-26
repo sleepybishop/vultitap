@@ -50,4 +50,7 @@ void vt_sdl_ui_paint_controller(SDL_Renderer *r, SDL_Gamepad *pad,
                                 const vt_client_prefs *prefs, int cursor,
                                 int rebind_slot);
 
+/* signal display handoff readiness to VULTITAP_READY_FD (once per process) */
+void vt_sdl_signal_ready(void);
+
 #endif

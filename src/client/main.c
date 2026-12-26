@@ -73,6 +73,10 @@ typedef struct {
   const char *sample_file;
   uint64_t sample_interval, next_sample, played_generation;
   bool discover, discovery_failed;
+  bool local_observer, data_dashboard, ready_signaled;
+  bool have_data_sample;
+  uint64_t data_sequence;
+  char data_text[256];
   uint64_t discovery_count, discovery_limit;
   vt_discovery_status selection_status;
   uint64_t selected_generation;
@@ -92,7 +96,7 @@ static bool gameplay_paused(const client *viewer) {
 }
 
 static void push_toast(client *viewer, vt_toast_level level, const char *text) {
-  if (!viewer->rt->observe) {
+  if (!viewer->rt->observe && !viewer->local_observer) {
     vt_toasts_push(&viewer->toasts, vt_ipc_now(), 0, level, text);
     viewer->dirty = true;
   }
@@ -265,6 +269,9 @@ static bool apply_texture_scale(client *viewer) {
 }
 
 static void clear_texture(client *viewer) {
+  viewer->have_data_sample = false;
+  viewer->data_sequence = 0;
+  viewer->data_text[0] = '\0';
   if (viewer->texture) {
     SDL_DestroyTexture(viewer->texture);
     viewer->texture = NULL;
@@ -434,6 +441,24 @@ static void on_rt_stream_record(void *opaque, const vt_stream_offer *offer,
                                 const uint8_t *data, size_t size) {
   client *viewer = opaque;
   if (viewer->discovery_failed || discovery_complete(viewer)) {
+    return;
+  }
+  if (!viewer->rt->observe) {
+    size_t copy = size < sizeof(viewer->data_text) - 1
+                      ? size
+                      : sizeof(viewer->data_text) - 1;
+    const unsigned char *src = (const unsigned char *)data;
+    for (size_t i = 0; i < copy; i++) {
+      unsigned char c = src[i];
+      viewer->data_text[i] =
+          (c == '\n' || (c >= 32 && c <= 126)) ? (char)c : ' ';
+    }
+    viewer->data_text[copy] = '\0';
+    viewer->data_sequence = sequence;
+    viewer->have_data_sample = true;
+    viewer->new_frame = true;
+    viewer->dirty = true;
+    viewer->discovery_count++;
     return;
   }
   viewer->discovery_failed = !vt_cli_record(viewer->rt->state.generation, offer,
@@ -615,15 +640,12 @@ static void disconnect_session(client *viewer) {
 
 static bool invite_compatible(const client *viewer, const vt_invite *invite,
                               char *error, size_t error_size) {
-  if (!invite || !invite->app_id[0] || viewer->rt->follow ||
-      viewer->rt->observe || viewer->discover) {
-    return true;
-  }
-  if (!strcmp(invite->app_id, "nds") || !strcmp(invite->app_id, "nds-test")) {
+  if (invite && !viewer->rt->follow && !viewer->rt->observe &&
+      !viewer->discover && !strcmp(invite->app_profile, "dual-screen-v1")) {
     snprintf(error, error_size,
-             "This invitation targets %s. Open it with vultitap-ds (or pass "
-             "--follow).",
-             invite->app_id);
+             "This invitation targets %s (profile %s). Open it with a "
+             "dual-screen client such as vultitap-ds (or pass --follow).",
+             invite->app_id, invite->app_profile);
     return false;
   }
   return true;
@@ -1050,6 +1072,17 @@ static bool local_events(client *viewer, bool *quit) {
   vt_client_runtime *rt = viewer->rt;
   SDL_Event event;
   while (SDL_PollEvent(&event)) {
+    if (viewer->local_observer) {
+      if (event.type == SDL_EVENT_QUIT) {
+        *quit = true;
+        return true;
+      }
+      if (event.type == SDL_EVENT_WINDOW_EXPOSED ||
+          event.type == SDL_EVENT_WINDOW_RESIZED) {
+        viewer->dirty = true;
+      }
+      continue;
+    }
     switch (event.type) {
     case SDL_EVENT_QUIT:
       *quit = true;
@@ -1719,6 +1752,29 @@ static bool paint_hud_and_toasts(client *viewer, uint64_t now_ns) {
   return true;
 }
 
+static bool paint_telemetry_dashboard(client *viewer) {
+  SDL_Renderer *r = viewer->renderer;
+  if (!begin_ui_layer(viewer)) {
+    return false;
+  }
+  vt_sdl_ui_box(r, (SDL_FRect){28, 36, 328, 240}, 36, 42, 54, 240);
+  SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
+  SDL_RenderDebugTextFormat(r, 44, 54, "Telemetry Dashboard");
+  SDL_SetRenderDrawColor(r, 180, 190, 205, 255);
+  SDL_RenderDebugTextFormat(r, 44, 80, "Stream: %.32s",
+                            viewer->selected.stream[0] ? viewer->selected.stream
+                                                       : "waiting");
+  SDL_RenderDebugTextFormat(r, 44, 100, "Sample: #%" PRIu64,
+                            viewer->data_sequence);
+  SDL_SetRenderDrawColor(r, 163, 190, 140, 255);
+  vt_sdl_ui_message(r, 44, 132,
+                    viewer->have_data_sample ? viewer->data_text
+                                             : "Waiting for telemetry...",
+                    36);
+  end_ui_layer(viewer);
+  return true;
+}
+
 static bool present(client *viewer) {
   vt_client_runtime *rt = viewer->rt;
   uint64_t now_ns = vt_ipc_now();
@@ -1735,7 +1791,11 @@ static bool present(client *viewer) {
       return false;
     }
   } else {
-    if (rt->have_video && viewer->texture) {
+    if (viewer->data_dashboard && viewer->have_data_sample) {
+      if (!paint_telemetry_dashboard(viewer)) {
+        return false;
+      }
+    } else if (rt->have_video && viewer->texture) {
       if (!SDL_RenderTexture(viewer->renderer, viewer->texture, NULL, NULL)) {
         return false;
       }
@@ -1763,6 +1823,10 @@ static bool present(client *viewer) {
   if (viewer->new_frame) {
     if (!viewer->discover) {
       trace_presentation(viewer, &rt->presentation);
+    }
+    if (viewer->local_observer && !viewer->ready_signaled) {
+      viewer->ready_signaled = true;
+      vt_sdl_signal_ready();
     }
     viewer->new_frame = false;
     if (rt->follow && viewer->played_generation != rt->state.generation) {
@@ -1958,7 +2022,66 @@ static bool looks_like_vti_path(const char *arg) {
   return access(arg, R_OK) == 0;
 }
 
+static int run_waiting_screen(void) {
+  struct sigaction action = {.sa_handler = stop_client};
+  if (sigemptyset(&action.sa_mask) != 0 ||
+      sigaction(SIGINT, &action, NULL) != 0 ||
+      sigaction(SIGTERM, &action, NULL) != 0) {
+    return EXIT_FAILURE;
+  }
+  if (!SDL_Init(SDL_INIT_VIDEO)) {
+    fprintf(stderr, "Waiting screen video init failed: %s\n", SDL_GetError());
+    return EXIT_FAILURE;
+  }
+  SDL_Window *window = NULL;
+  SDL_Renderer *renderer = NULL;
+  if (!SDL_CreateWindowAndRenderer("Vultitap", 640, 360, SDL_WINDOW_FULLSCREEN,
+                                   &window, &renderer)) {
+    fprintf(stderr, "Waiting screen window failed: %s\n", SDL_GetError());
+    SDL_Quit();
+    return EXIT_FAILURE;
+  }
+  SDL_HideCursor();
+  bool first_paint = true;
+  bool dirty = true;
+  while (!stop_requested) {
+    SDL_Event ev;
+    while (SDL_PollEvent(&ev)) {
+      if (ev.type == SDL_EVENT_QUIT) {
+        stop_requested = 1;
+      } else if (ev.type == SDL_EVENT_WINDOW_EXPOSED ||
+                 ev.type == SDL_EVENT_WINDOW_RESIZED) {
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      SDL_SetRenderLogicalPresentation(renderer, 384, 216,
+                                       SDL_LOGICAL_PRESENTATION_LETTERBOX);
+      SDL_SetRenderDrawColor(renderer, 36, 42, 54, 255);
+      SDL_RenderClear(renderer);
+      SDL_SetRenderDrawColor(renderer, 136, 192, 208, 255);
+      SDL_RenderDebugText(renderer, 152, 98, "VULTITAP");
+      SDL_SetRenderDrawColor(renderer, 140, 150, 168, 255);
+      SDL_RenderDebugText(renderer, 138, 118, "Ready for app");
+      SDL_RenderPresent(renderer);
+      dirty = false;
+      if (first_paint) {
+        first_paint = false;
+        vt_sdl_signal_ready();
+      }
+    }
+    SDL_Delay(20);
+  }
+  SDL_DestroyRenderer(renderer);
+  SDL_DestroyWindow(window);
+  SDL_Quit();
+  return EXIT_SUCCESS;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "--waiting-screen")) {
+    return run_waiting_screen();
+  }
   vt_invite invite = {0};
   int options = 1;
   bool launch_screen =
@@ -2023,6 +2146,7 @@ int main(int argc, char **argv) {
   size_t intent_count = 0;
   uint32_t seat = invite.seat_hint;
   bool mute = false, observe = false, follow = false, pixel_art = false;
+  bool local_observer = getenv("VULTITAP_LOCAL_OBSERVER") != NULL;
   bool cli_mute = false, cli_pixel = false;
   const char *multicast_env = getenv("VULTITAP_MULTICAST");
   const char *multicast_iface = getenv("VULTITAP_MULTICAST_INTERFACE");
@@ -2051,6 +2175,8 @@ int main(int argc, char **argv) {
   for (int i = options; i < argc; i++) {
     if (!strcmp(argv[i], "--observe")) {
       observe = true;
+    } else if (!strcmp(argv[i], "--local-observer")) {
+      local_observer = true;
     } else if (!strcmp(argv[i], "--list-streams")) {
       list_streams = true;
     } else if (!strcmp(argv[i], "--intent") && i + 1 < argc) {
@@ -2101,11 +2227,18 @@ int main(int argc, char **argv) {
   bool discover = list_streams || intent_count;
   bool single_video = intent_count == 1 && !intents[0].all &&
                       intents[0].type == QLINQ_CONTENT_VIDEO;
-  if (discover && (!observe || sample_file || sample_hz) && !single_video) {
-    fputs("The window and image sampler require one video intent with "
-          "select=one. Use --observe for other requests.\n",
+  bool single_data = intent_count == 1 && !intents[0].all &&
+                     intents[0].type == QLINQ_CONTENT_DATA;
+  if (discover && (!observe || sample_file || sample_hz) && !single_video &&
+      !(single_data && !observe && !sample_file && !sample_hz)) {
+    fputs("The window requires one video or data intent with select=one, and "
+          "the image sampler requires one video intent. Use --observe for "
+          "other requests.\n",
           stderr);
     goto usage;
+  }
+  if (local_observer) {
+    seat = 0;
   }
   if ((observe && (!invited || seat || pixel_art)) ||
       (!observe && (sample_file || sample_hz)) ||
@@ -2193,8 +2326,9 @@ int main(int argc, char **argv) {
               .on_playback_refresh = on_rt_playback_refresh,
               .on_state = on_rt_state,
               .on_discovery = discover ? on_rt_discovery : NULL,
-              .on_stream_record =
-                  discover && observe ? on_rt_stream_record : NULL,
+              .on_stream_record = discover && (observe || single_data)
+                                      ? on_rt_stream_record
+                                      : NULL,
               .on_stream_video = discover ? on_rt_stream_video : NULL,
               .on_roster = on_rt_roster,
               .on_toast = on_rt_toast,
@@ -2223,6 +2357,8 @@ int main(int argc, char **argv) {
              "%s", bind_address);
   }
   viewer->discover = discover;
+  viewer->local_observer = local_observer;
+  viewer->data_dashboard = !observe && single_data;
   viewer->discovery_limit = discover ? frame_limit : 0;
   viewer->rt = vt_client_create(&rt_cfg);
   if (invited && !launch_screen && viewer->rt) {
@@ -2249,16 +2385,22 @@ int main(int argc, char **argv) {
   }
   setvbuf(stdout, NULL, _IOLBF, 0);
   struct sigaction action = {.sa_handler = stop_client};
+  SDL_InitFlags sdl_flags = SDL_INIT_VIDEO |
+                            (local_observer ? 0 : SDL_INIT_GAMEPAD) |
+                            (mute ? 0 : SDL_INIT_AUDIO);
+  SDL_WindowFlags win_flags =
+      local_observer ? SDL_WINDOW_FULLSCREEN : SDL_WINDOW_RESIZABLE;
   bool ok = viewer->rt != NULL && sigemptyset(&action.sa_mask) == 0 &&
             sigaction(SIGINT, &action, NULL) == 0 &&
             sigaction(SIGTERM, &action, NULL) == 0 &&
-            (observe ||
-             (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD |
-                       (mute ? 0 : SDL_INIT_AUDIO)) &&
-              SDL_CreateWindowAndRenderer("Vultitap", UI_CANVAS_W, UI_CANVAS_H,
-                                          SDL_WINDOW_RESIZABLE, &viewer->window,
-                                          &viewer->renderer)));
+            (observe || (SDL_Init(sdl_flags) &&
+                         SDL_CreateWindowAndRenderer(
+                             "Vultitap", UI_CANVAS_W, UI_CANVAS_H, win_flags,
+                             &viewer->window, &viewer->renderer)));
   if (ok && !observe) {
+    if (local_observer) {
+      SDL_HideCursor();
+    }
     viewer->dialog = calloc(1, sizeof(*viewer->dialog));
     if (viewer->dialog) {
       viewer->dialog->lock = SDL_CreateMutex();

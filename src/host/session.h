@@ -41,10 +41,13 @@ typedef struct {
       input_dropped;
 } vt_app_thread_stats;
 
-/* catalog outlives the session; the caller owns routing and media consumption
- */
+/* catalog outlives the session unless ref-counted via vt_session_set_catalog */
 vt_session *vt_session_create(const vt_catalog_entry *catalog, size_t count);
 void vt_session_destroy(vt_session *);
+/* atomically replace the catalog while pinning any active app or switch job */
+void vt_session_set_catalog(vt_session *, const vt_catalog_entry *catalog,
+                            size_t count, void *catalog_owner,
+                            void (*retain)(void *), void (*release)(void *));
 /* enable before selecting an app; the caller owns the wake write fd */
 void vt_session_use_app_thread(vt_session *, int wake_fd);
 vt_app_thread_stats vt_session_app_stats(const vt_session *);
@@ -56,6 +59,13 @@ vt_select_result vt_session_select(vt_session *, const char *id);
  * worker, close and open run in order off the service thread */
 vt_select_result vt_session_select_begin(vt_session *, const char *id);
 bool vt_session_select_take(vt_session *, const char **id, vt_select_result *);
+/* unload the active app and return to idle without closing the session */
+bool vt_session_unload(vt_session *);
+/* apply live configuration to the active app if supported */
+bool vt_session_reconfigure(vt_session *, const char *config_text);
+/* pop the next app-emitted diagnostic notice, if any */
+bool vt_session_take_notice(vt_session *, vt_notice_level *level, char *message,
+                            size_t capacity);
 /* with an app worker, completion is delivered via its wake fd */
 vt_checkpoint_result vt_session_checkpoint(vt_session *, const char *path,
                                            bool load);

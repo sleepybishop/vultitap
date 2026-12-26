@@ -108,9 +108,10 @@ static bool valid_delivery(qlinq_delivery_t delivery) {
 }
 
 static bool reserved_name(const char *name) {
-  static const char *const reserved[] = {"session/state", "session/request",
-                                         "input/state", "input/events",
-                                         "vultitap/catalog"};
+  static const char *const reserved[] = {
+      "session/state",    "session/request", "input/state",    "input/events",
+      "vultitap/catalog", "admin/request",   "admin/response",
+  };
   for (size_t i = 0; i < COUNT(reserved); ++i) {
     if (!strcmp(name, reserved[i])) {
       return true;

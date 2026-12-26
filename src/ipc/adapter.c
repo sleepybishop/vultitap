@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "ipc/adapter.h"
+#include "fabric/stream_source.h"
 #include "ipc/codec.h"
 #include "platform/platform.h"
 
@@ -10,11 +11,14 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ;
 
 enum { INPUT_RECORD = VT_IPC_HEADER + 32, MAX_QUEUED_INPUTS = 64 };
 
@@ -24,6 +28,7 @@ typedef struct {
   pid_t child;
   uint64_t next_request;
   vt_outputs outputs;
+  vt_stream_source *streams;
   vt_manifest manifest;
   vt_ipc_rx control_rx;
   vt_ipc_tx input_tx;
@@ -41,6 +46,26 @@ static void close_fd(int fd) {
   if (fd >= 0) {
     close(fd);
   }
+}
+
+static void build_child_env(char *out[], size_t cap) {
+  /* keep child environment minimal while preserving sanitizer/loader hints */
+  static const char *const keep[] = {
+      "ASAN_OPTIONS=",    "UBSAN_OPTIONS=",     "LSAN_OPTIONS=",
+      "LD_LIBRARY_PATH=", "DYLD_LIBRARY_PATH=", "TMPDIR=",
+  };
+  size_t count = 0;
+  if (environ) {
+    for (char **p = environ; *p && count + 1 < cap; p++) {
+      for (size_t i = 0; i < sizeof(keep) / sizeof(*keep); i++) {
+        if (!strncmp(*p, keep[i], strlen(keep[i]))) {
+          out[count++] = *p;
+          break;
+        }
+      }
+    }
+  }
+  out[count] = NULL;
 }
 
 static pid_t launch(const char *path, int fd[2]) {
@@ -72,7 +97,8 @@ static pid_t launch(const char *path, int fd[2]) {
   sigemptyset(&empty_mask);
   sigfillset(&default_sigs);
   char *const argv[] = {(char *)path, NULL};
-  char *const environment[] = {NULL};
+  char *environment[16];
+  build_child_env(environment, sizeof(environment) / sizeof(*environment));
   if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP |
                                           POSIX_SPAWN_SETSIGMASK |
                                           POSIX_SPAWN_SETSIGDEF) == 0 &&
@@ -110,12 +136,15 @@ done:
   return pid;
 }
 
-static int receive_media(uds_app *app) {
-  for (unsigned budget = 0; budget < 8; budget++) {
+static int receive_media(uds_app *app, bool allow_eof, unsigned limit) {
+  for (unsigned budget = 0; budget < limit; budget++) {
     vt_ipc_rx *rx = &app->media_rx;
-    int ready = vt_ipc_read(app->media, rx, VT_IPC_VIDEO, VT_IPC_AUDIO);
-    if (ready <= 0) {
-      return ready;
+    int ready = vt_ipc_read(app->media, rx, VT_IPC_VIDEO, VT_IPC_NOTICE);
+    if (ready < 0) {
+      return allow_eof ? 0 : -1;
+    }
+    if (ready == 0) {
+      return 0;
     }
     if (rx->header.generation != app->outputs.generation ||
         rx->header.request != 0) {
@@ -130,7 +159,7 @@ static int receive_media(uds_app *app) {
         app->outputs.video(app->outputs.context, app->outputs.generation,
                            &video);
       }
-    } else {
+    } else if (rx->header.kind == VT_IPC_AUDIO) {
       vt_audio audio;
       if (!app->manifest.audio_rate ||
           !vt_ipc_decode_audio(rx, app->samples, &audio)) {
@@ -140,6 +169,38 @@ static int receive_media(uds_app *app) {
         app->outputs.audio(app->outputs.context, app->outputs.generation,
                            &audio);
       }
+    } else if (rx->header.kind == VT_IPC_STREAMS_DECLARE) {
+      if (app->streams &&
+          !vt_stream_source_declare_vtc1(app->streams, app->outputs.generation,
+                                         rx->payload, rx->header.length)) {
+        return -1;
+      }
+    } else if (rx->header.kind == VT_IPC_STREAM_SAMPLE) {
+      uint32_t slot;
+      uint64_t seq, pts_ns;
+      bool keyframe;
+      const uint8_t *data;
+      size_t size;
+      if (!vt_ipc_decode_stream_sample(rx, &slot, &seq, &pts_ns, &keyframe,
+                                       &data, &size)) {
+        return -1;
+      }
+      if (app->streams) {
+        (void)vt_stream_source_post(app->streams, app->outputs.generation, slot,
+                                    seq, pts_ns, keyframe, data, size);
+      }
+    } else if (rx->header.kind == VT_IPC_NOTICE) {
+      vt_notice_level level;
+      char message[VT_NOTICE_MAX + 1];
+      if (!vt_ipc_decode_notice(rx, &level, message, sizeof(message))) {
+        return -1;
+      }
+      if (app->outputs.notice) {
+        app->outputs.notice(app->outputs.context, app->outputs.generation,
+                            level, message);
+      }
+    } else {
+      return -1;
     }
     vt_ipc_consume(rx);
   }
@@ -147,11 +208,13 @@ static int receive_media(uds_app *app) {
 }
 
 static int wait_control(uds_app *app, vt_ipc_kind kind, uint64_t deadline,
-                        bool drain_media) {
+                        bool drain_media, bool allow_media_eof) {
   struct pollfd events[] = {{app->control, POLLIN, 0}, {app->media, POLLIN, 0}};
   for (;;) {
     int result = vt_ipc_read(app->control, &app->control_rx, kind, kind);
-    if (drain_media && receive_media(app) < 0) {
+    if (drain_media &&
+        receive_media(app, allow_media_eof && result == 1,
+                      allow_media_eof && result == 1 ? 256 : 32) < 0) {
       return -1;
     }
     if (result != 0) {
@@ -195,8 +258,9 @@ static int finish_input(uds_app *app) {
 
 /* nonzero status is an app error; payload stays borrowed until next control
  * read */
-static int request(uds_app *app, vt_ipc_kind kind, const uint8_t *data,
-                   uint32_t length, uint32_t reply_length) {
+static int request_ex(uds_app *app, vt_ipc_kind kind, const uint8_t *data,
+                      uint32_t length, uint32_t reply_length,
+                      uint64_t timeout_ms, bool soft_error) {
   if (app->failed || app->next_request == UINT64_MAX) {
     return -1;
   }
@@ -206,22 +270,41 @@ static int request(uds_app *app, vt_ipc_kind kind, const uint8_t *data,
   }
   uint64_t id = ++app->next_request;
   uint64_t generation = app->outputs.generation;
-  uint64_t deadline = vt_ipc_deadline();
+  uint64_t deadline = vt_ipc_deadline_ms(timeout_ms);
   vt_ipc_header outgoing = {kind, length, generation, id};
+  /* control and media use independent sockets; the first frame may be
+   * readable before we install the DESCRIBE reply, so leave it queued
+   * until the first step; OPEN may still need to flush stream declarations */
+  bool drain_media = kind != VT_IPC_DESCRIBE;
   if (vt_ipc_send(app->control, outgoing, data, deadline) != 0 ||
-      wait_control(app, VT_IPC_REPLY, deadline, kind == VT_IPC_TICK) != 0) {
+      wait_control(app, VT_IPC_REPLY, deadline, drain_media,
+                   kind == VT_IPC_CLOSE) != 0) {
     app->failed = true;
     return -1;
   }
   vt_ipc_rx *rx = &app->control_rx;
   vt_ipc_consume(rx);
-  if (rx->header.request != id || rx->header.generation != generation ||
-      vt_get32(rx->payload) != 0 ||
-      (reply_length && rx->header.length != reply_length)) {
+  if (rx->header.request != id || rx->header.generation != generation) {
+    app->failed = true;
+    return -1;
+  }
+  if (vt_get32(rx->payload) != 0) {
+    if (!soft_error) {
+      app->failed = true;
+    }
+    return -1;
+  }
+  if (reply_length && rx->header.length != reply_length) {
     app->failed = true;
     return -1;
   }
   return 0;
+}
+
+static int request(uds_app *app, vt_ipc_kind kind, const uint8_t *data,
+                   uint32_t length, uint32_t reply_length) {
+  return request_ex(app, kind, data, length, reply_length, VT_IPC_TIMEOUT_MS,
+                    false);
 }
 
 static void reap_child(pid_t child, bool acknowledged) {
@@ -282,6 +365,7 @@ static int uds_open(const vt_config *config, const vt_outputs *outputs,
     return -1;
   }
   app->outputs = *outputs;
+  app->streams = config->streams;
   app->manual_clock = config->manual_clock;
   app->input_tx = (vt_ipc_tx){.bytes = app->input_bytes,
                               .capacity = sizeof(app->input_bytes)};
@@ -295,23 +379,30 @@ static int uds_open(const vt_config *config, const vt_outputs *outputs,
   app->media = fd[1];
   vt_ipc_rx *rx = &app->control_rx;
   uint64_t deadline = vt_ipc_deadline();
-  if (wait_control(app, VT_IPC_REGISTER, deadline, false) != 0 ||
-      rx->header.generation != 0 || rx->header.request == 0 ||
-      vt_get32(rx->payload) != 1) {
+  if (wait_control(app, VT_IPC_REGISTER, deadline, false, false) != 0 ||
+      rx->header.generation != 0 || rx->header.request == 0) {
+    goto fail;
+  }
+  if (vt_get32(rx->payload) == 0) {
     goto fail;
   }
   vt_ipc_header reply = {VT_IPC_REPLY, 4, outputs->generation,
                          rx->header.request};
-  uint8_t data[16] = {0};
-  if (vt_ipc_send(app->control, reply, data, deadline) != 0) {
+  uint8_t status_ok[4] = {0};
+  if (vt_ipc_send(app->control, reply, status_ok, deadline) != 0) {
     goto fail;
   }
   vt_ipc_consume(rx);
-  vt_put32(data, config->width);
-  vt_put32(data + 4, config->height);
-  vt_put32(data + 8, (uint32_t)config->layout);
-  vt_put32(data + 12, (uint32_t)config->manual_clock);
-  if (request(app, VT_IPC_OPEN, data, sizeof(data), 4) != 0) {
+  uint8_t *open_buf = malloc(VT_IPC_CONTROL_MAX);
+  if (!open_buf) {
+    goto fail;
+  }
+  size_t open_len = vt_ipc_encode_open(open_buf, VT_IPC_CONTROL_MAX, config);
+  int rc = open_len ? request_ex(app, VT_IPC_OPEN, open_buf, (uint32_t)open_len,
+                                 4, VT_IPC_SLOW_TIMEOUT_MS, false)
+                    : -1;
+  free(open_buf);
+  if (rc != 0) {
     goto fail;
   }
   *result = (vt_app *)app;
@@ -325,8 +416,11 @@ fail:
 
 static int uds_describe(vt_app *opaque, vt_manifest *manifest) {
   uds_app *app = (uds_app *)opaque;
-  if (request(app, VT_IPC_DESCRIBE, NULL, 0, 0) != 0 ||
-      !vt_ipc_decode_manifest(app->control_rx.payload + 4,
+  if (request(app, VT_IPC_DESCRIBE, NULL, 0, 0) != 0) {
+    app->failed = true;
+    return -1;
+  }
+  if (!vt_ipc_decode_manifest(app->control_rx.payload + 4,
                               app->control_rx.header.length - 4,
                               &app->manifest)) {
     app->failed = true;
@@ -417,7 +511,7 @@ static int uds_step(vt_app *opaque, uint64_t now_ns, uint64_t *next_wake_ns) {
   if (!app->failed) {
     app->failed = flush_input(app) < 0 ||
                   vt_ipc_flush(app->media, &app->media_tx) < 0 ||
-                  receive_media(app) < 0;
+                  receive_media(app, false, 32) < 0;
   }
   if (!app->failed) {
     uint8_t unexpected;
@@ -460,6 +554,50 @@ static int uds_step(vt_app *opaque, uint64_t now_ns, uint64_t *next_wake_ns) {
   return 0;
 }
 
+static void *uds_snapshot(vt_app *opaque, size_t *length) {
+  uds_app *app = (uds_app *)opaque;
+  *length = 0;
+  if (!app->manifest.checkpoints) {
+    return NULL;
+  }
+  if (request_ex(app, VT_IPC_SNAPSHOT, NULL, 0, 0, VT_IPC_SLOW_TIMEOUT_MS,
+                 true) != 0 ||
+      app->control_rx.header.length <= 4) {
+    return NULL;
+  }
+  size_t size = app->control_rx.header.length - 4;
+  void *copy = malloc(size);
+  if (!copy) {
+    return NULL;
+  }
+  memcpy(copy, app->control_rx.payload + 4, size);
+  *length = size;
+  return copy;
+}
+
+static bool uds_restore(vt_app *opaque, const void *data, size_t length) {
+  uds_app *app = (uds_app *)opaque;
+  if (!app->manifest.checkpoints || !data || !length ||
+      length > VT_IPC_CHECKPOINT_MAX) {
+    return false;
+  }
+  return request_ex(app, VT_IPC_RESTORE, data, (uint32_t)length, 4,
+                    VT_IPC_SLOW_TIMEOUT_MS, true) == 0;
+}
+
+static bool uds_reconfigure(vt_app *opaque, const char *config_text) {
+  uds_app *app = (uds_app *)opaque;
+  if (!app->manifest.reconfigure || !config_text) {
+    return false;
+  }
+  size_t len = strlen(config_text);
+  if (len > VT_IPC_CONTROL_MAX) {
+    return false;
+  }
+  return request_ex(app, VT_IPC_CONFIGURE, (const uint8_t *)config_text,
+                    (uint32_t)len, 4, VT_IPC_TIMEOUT_MS, true) == 0;
+}
+
 static void uds_close(vt_app *opaque) { close_app((uds_app *)opaque); }
 
 const vt_app_ops_v1 vt_uds_ops = {
@@ -472,4 +610,7 @@ const vt_app_ops_v1 vt_uds_ops = {
     .media = uds_media,
     .step = uds_step,
     .close = uds_close,
+    .snapshot = uds_snapshot,
+    .restore = uds_restore,
+    .reconfigure = uds_reconfigure,
 };

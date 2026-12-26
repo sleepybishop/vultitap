@@ -4,6 +4,7 @@
 #include "fabric/discovery.h"
 #include "fabric/invite.h"
 #include "fabric/outputs.h"
+#include "host/provision.h"
 #include "host/session.h"
 #include "media/codecs.h"
 #include "qlinq.h"
@@ -186,6 +187,14 @@ vt_net_host *vt_net_host_open(qlinq_context_t *,
 vt_net_host *vt_net_host_open_invites(qlinq_context_t *,
                                       const qlinq_endpoint_config_t *,
                                       vt_session *, vt_invites *);
+typedef void (*vt_net_admin_handler)(void *context, uint32_t operator_id,
+                                     const char *operator_name,
+                                     const char *command, char *reply,
+                                     size_t reply_cap);
+void vt_net_host_set_operators(vt_net_host *, vt_operators *,
+                               vt_net_admin_handler, void *context);
+void vt_net_host_revoke_local_observer(vt_net_host *);
+bool vt_net_host_revoke_operator(vt_net_host *, uint32_t operator_id);
 bool vt_net_host_remove_member(vt_net_host *, uint32_t member_id);
 bool vt_net_host_release_seat(vt_net_host *, uint32_t seat);
 bool vt_net_host_release_member_seat(vt_net_host *, uint32_t member_id);

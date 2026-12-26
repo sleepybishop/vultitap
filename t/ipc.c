@@ -42,6 +42,16 @@ static void check_framing(void) {
   CHECK(rx.header.generation == 42 && rx.header.request == 10 &&
         vt_get32(rx.payload) == 2);
   vt_ipc_consume(&rx);
+  /* a well-formed record tagged with any other wire version must fail */
+  for (unsigned version = VT_IPC_VERSION - 1; version <= VT_IPC_VERSION + 1;
+       ++version) {
+    if (version == VT_IPC_VERSION)
+      continue;
+    vt_put16(record + 4, version);
+    CHECK(write(fd[0], record, VT_IPC_HEADER) == VT_IPC_HEADER);
+    CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_RESET_SEAT, VT_IPC_RESET_SEAT) == -1);
+  }
+  vt_put16(record + 4, VT_IPC_VERSION);
   vt_put32(record, UINT32_MAX);
   CHECK(write(fd[0], record, VT_IPC_HEADER) == VT_IPC_HEADER);
   CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_RESET_SEAT, VT_IPC_RESET_SEAT) == -1);
@@ -107,9 +117,9 @@ static void check_framing(void) {
 
 static void compare_manifest(const vt_manifest *native,
                              const vt_manifest *child) {
-  uint8_t first[VT_IPC_CONTROL_MAX], second[VT_IPC_CONTROL_MAX];
-  size_t length = vt_ipc_encode_manifest(first, native);
-  CHECK(vt_ipc_encode_manifest(second, child) == length &&
+  uint8_t first[VT_IPC_MANIFEST_MAX], second[VT_IPC_MANIFEST_MAX];
+  size_t length = vt_ipc_encode_manifest(first, sizeof(first), native);
+  CHECK(vt_ipc_encode_manifest(second, sizeof(second), child) == length &&
         memcmp(first, second, length) == 0);
 }
 
@@ -329,8 +339,7 @@ static void check_stalled_reader(void) {
   vt_session_destroy(session);
 }
 
-static void peer_reply(vt_ipc_rx *rx, vt_ipc_kind kind, uint64_t generation,
-                       const uint8_t *data, uint32_t length) {
+static void peer_read(vt_ipc_rx *rx, vt_ipc_kind kind) {
   uint64_t deadline = vt_ipc_deadline();
   int ready;
   do {
@@ -341,11 +350,16 @@ static void peer_reply(vt_ipc_rx *rx, vt_ipc_kind kind, uint64_t generation,
     }
   } while (ready == 0);
   CHECK(ready == 1);
+}
+
+static void peer_reply(vt_ipc_rx *rx, vt_ipc_kind kind, uint64_t generation,
+                       const uint8_t *data, uint32_t length) {
+  peer_read(rx, kind);
   if (kind != VT_IPC_REPLY) {
     CHECK(vt_ipc_send(VT_IPC_CONTROL_FD,
                       (vt_ipc_header){VT_IPC_REPLY, length, generation,
                                       rx->header.request},
-                      data, deadline) == 0);
+                      data, vt_ipc_deadline()) == 0);
   }
   vt_ipc_consume(rx);
 }
@@ -365,7 +379,7 @@ static void fake_peer(const char *name) {
     return;
   }
 
-  uint8_t bytes[VT_IPC_CONTROL_MAX] = {0};
+  uint8_t bytes[4 + VT_IPC_MANIFEST_MAX] = {0};
   vt_put32(bytes, 1);
   CHECK(vt_ipc_send(VT_IPC_CONTROL_FD,
                     (vt_ipc_header){VT_IPC_REGISTER, 4, 0, 1}, bytes,
@@ -381,7 +395,38 @@ static void fake_peer(const char *name) {
                           .audio_rate = 48000,
                           .endpoint_count = 1,
                           .endpoints = {{1, 1, VT_DEVICE_GAMEPAD}}};
-  size_t length = vt_ipc_encode_manifest(bytes + 4, &manifest);
+  size_t length =
+      vt_ipc_encode_manifest(bytes + 4, sizeof(bytes) - 4, &manifest);
+  CHECK(length);
+  if (strstr(name, "early-pcm")) {
+    /* make the first audio block readable before the host can consume
+     * DESCRIBE, independently of how the processes were scheduled */
+    peer_read(&rx, VT_IPC_DESCRIBE);
+    int16_t samples[] = {123, -456};
+    vt_audio first = {samples, 1, 0, 0};
+    vt_ipc_tx tx = {0};
+    CHECK(vt_ipc_encode_audio(&tx, generation, 0, &first));
+    CHECK(vt_ipc_write(VT_IPC_MEDIA_FD, &tx) == 1);
+    free(tx.bytes);
+    vt_ipc_header reply = {VT_IPC_REPLY, 4 + (uint32_t)length, generation,
+                           rx.header.request};
+    CHECK(vt_ipc_send(VT_IPC_CONTROL_FD, reply, bytes, vt_ipc_deadline()) == 0);
+    vt_ipc_consume(&rx);
+    peer_reply(&rx, VT_IPC_RESET_SEAT, generation, bytes, 4);
+    peer_read(&rx, VT_IPC_CLOSE);
+    vt_ipc_tx ntx = {0};
+    CHECK(vt_ipc_encode_notice(&ntx, generation, VT_NOTICE_WARN,
+                               "helper close notice"));
+    CHECK(vt_ipc_write(VT_IPC_MEDIA_FD, &ntx) == 1);
+    free(ntx.bytes);
+    vt_ipc_header close_reply = {VT_IPC_REPLY, 4, generation,
+                                 rx.header.request};
+    CHECK(vt_ipc_send(VT_IPC_CONTROL_FD, close_reply, bytes,
+                      vt_ipc_deadline()) == 0);
+    vt_ipc_consume(&rx);
+    vt_ipc_rx_free(&rx);
+    return;
+  }
   peer_reply(&rx, VT_IPC_DESCRIBE, generation, bytes, 4 + (uint32_t)length);
   vt_ipc_rx_free(&rx);
   if (strstr(name, "stall")) {
@@ -396,16 +441,17 @@ static void fake_peer(const char *name) {
   CHECK(write(VT_IPC_MEDIA_FD, partial, sizeof(partial)) == sizeof(partial));
 }
 
-static void check_bad_peers(void) {
+static void check_helper_lifecycle(void) {
   char directory[] = "/tmp/vultitap-peers.XXXXXX";
   CHECK(mkdtemp(directory));
   char executable[1024];
   CHECK(vt_executable_path(executable, sizeof(executable)));
-  const char *modes[] = {"timeout", "version", "partial", "stall"};
-  char paths[4][128];
-  vt_catalog_entry entries[6];
+  const char *modes[] = {"timeout", "version", "partial", "stall", "early-pcm"};
+  enum { peer_count = sizeof(modes) / sizeof(modes[0]) };
+  char paths[peer_count][128];
+  vt_catalog_entry entries[peer_count + 2];
   entries[0] = vt_builtin_catalog[0];
-  for (size_t index = 0; index < 4; index++) {
+  for (size_t index = 0; index < peer_count; index++) {
     snprintf(paths[index], sizeof(paths[index]), "%s/%s", directory,
              modes[index]);
     CHECK(symlink(executable, paths[index]) == 0);
@@ -415,12 +461,12 @@ static void check_bad_peers(void) {
         {.width = 256, .height = 224, .helper_path = paths[index]},
     };
   }
-  entries[5] = (vt_catalog_entry){
+  entries[peer_count + 1] = (vt_catalog_entry){
       "bad-open",
       &vt_uds_ops,
       {.width = 320, .height = 224, .layout = VT_LAYOUT_DUAL_PAD},
   };
-  vt_session *session = vt_session_create(entries, 6);
+  vt_session *session = vt_session_create(entries, peer_count + 2);
   CHECK(session);
   for (size_t index = 0; index < 2; index++) {
     CHECK(vt_session_select(session, modes[index]) == VT_SELECT_FAILED);
@@ -438,6 +484,17 @@ static void check_bad_peers(void) {
   }
   CHECK(!vt_session_status(session).app_id &&
         !vt_session_take_video(session, &generation));
+  CHECK(vt_session_select(session, "early-pcm") == VT_SELECT_OK);
+  CHECK(vt_session_step(session, vt_ipc_now(), &next) == 0);
+  const vt_audio *first = vt_session_take_audio(session, &generation);
+  CHECK(first && first->frame_count == 1 && first->samples[0] == 123 &&
+        first->samples[1] == -456);
+  CHECK(vt_session_unload(session));
+  vt_notice_level nlevel = VT_NOTICE_INFO;
+  char nmsg[VT_NOTICE_MAX + 1] = {0};
+  CHECK(vt_session_take_notice(session, &nlevel, nmsg, sizeof(nmsg)));
+  CHECK(nlevel == VT_NOTICE_WARN &&
+        !strcmp(nmsg, "[early-pcm] helper close notice"));
   CHECK(vt_session_select(session, "stall") == VT_SELECT_OK);
   vt_grant grant;
   CHECK(vt_session_claim(session, 1, 1, &grant));
@@ -457,19 +514,19 @@ static void check_bad_peers(void) {
   CHECK(vt_session_select(session, entries[0].id) == VT_SELECT_OK);
   vt_session_destroy(session);
   CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
-  for (size_t index = 0; index < 4; index++) {
+  for (size_t index = 0; index < peer_count; index++) {
     CHECK(unlink(paths[index]) == 0);
   }
   CHECK(rmdir(directory) == 0);
 }
 
 static void check_optional_media_manifests(void) {
-  uint8_t bytes[VT_IPC_CONTROL_MAX];
+  uint8_t bytes[VT_IPC_MANIFEST_MAX];
   vt_manifest out;
 
   /* no video, no audio, no tick rate */
   vt_manifest empty = {0};
-  size_t len = vt_ipc_encode_manifest(bytes, &empty);
+  size_t len = vt_ipc_encode_manifest(bytes, sizeof(bytes), &empty);
   CHECK(vt_ipc_decode_manifest(bytes, len, &out));
   CHECK(!out.width && !out.height && !out.ticks_per_second && !out.audio_rate &&
         !out.endpoint_count);
@@ -477,29 +534,105 @@ static void check_optional_media_manifests(void) {
   /* video only (no audio) */
   vt_manifest video_only = {
       .width = 256, .height = 224, .ticks_per_second = 60};
-  len = vt_ipc_encode_manifest(bytes, &video_only);
+  len = vt_ipc_encode_manifest(bytes, sizeof(bytes), &video_only);
   CHECK(vt_ipc_decode_manifest(bytes, len, &out));
   CHECK(out.width == 256 && out.height == 224 && out.audio_rate == 0);
 
   /* audio only (no video) */
   vt_manifest audio_only = {.audio_rate = 48000};
-  len = vt_ipc_encode_manifest(bytes, &audio_only);
+  len = vt_ipc_encode_manifest(bytes, sizeof(bytes), &audio_only);
   CHECK(vt_ipc_decode_manifest(bytes, len, &out));
   CHECK(!out.width && !out.height && out.audio_rate == 48000);
 
   /* half-specified video dimensions must fail */
   vt_manifest half = {.width = 256, .height = 0};
-  len = vt_ipc_encode_manifest(bytes, &half);
+  len = vt_ipc_encode_manifest(bytes, sizeof(bytes), &half);
   CHECK(!vt_ipc_decode_manifest(bytes, len, &out));
 
   /* camera without video and microphone without audio must fail */
   vt_manifest bad_cam = {.camera = true};
-  len = vt_ipc_encode_manifest(bytes, &bad_cam);
+  len = vt_ipc_encode_manifest(bytes, sizeof(bytes), &bad_cam);
   CHECK(!vt_ipc_decode_manifest(bytes, len, &out));
 
   vt_manifest bad_mic = {.microphone = true};
-  len = vt_ipc_encode_manifest(bytes, &bad_mic);
+  len = vt_ipc_encode_manifest(bytes, sizeof(bytes), &bad_mic);
   CHECK(!vt_ipc_decode_manifest(bytes, len, &out));
+}
+
+static void check_codec(void) {
+  uint8_t buf[512];
+  vt_config cfg = {
+      .width = 256,
+      .height = 192,
+      .layout = VT_LAYOUT_DUAL_PAD,
+      .app_id = "demo-app",
+      .save_dir = "/tmp/demo-saves",
+      .config_text = "mode=raw\nflag=1\n",
+      .manual_clock = true,
+  };
+  size_t olen = vt_ipc_encode_open(buf, sizeof(buf), &cfg);
+  CHECK(olen > 24);
+  vt_ipc_open dec = {0};
+  CHECK(vt_ipc_decode_open(buf, olen, &dec));
+  CHECK(dec.width == 256 && dec.height == 192 && dec.manual_clock &&
+        !strcmp(dec.app_id, "demo-app") &&
+        !strcmp(dec.save_dir, "/tmp/demo-saves") && dec.config_text &&
+        !strcmp(dec.config_text, "mode=raw\nflag=1\n"));
+  free(dec.config_text);
+
+  vt_manifest m = {
+      .ticks_per_second = 60,
+      .audio_rate = 32000,
+      .native_video_fps = 30,
+      .checkpoints = true,
+      .reconfigure = true,
+      .microphone = true,
+      .profile = "dual-screen-v1",
+  };
+  size_t mlen = vt_ipc_encode_manifest(buf, sizeof(buf), &m);
+  CHECK(mlen > 24);
+  vt_manifest mout = {0};
+  CHECK(!vt_ipc_decode_manifest(buf, 24, &mout));
+  CHECK(vt_ipc_decode_manifest(buf, mlen, &mout));
+  CHECK(mout.native_video_fps == 30 && mout.checkpoints && mout.reconfigure &&
+        !strcmp(mout.profile, "dual-screen-v1"));
+
+  int fd[2];
+  CHECK(vt_socketpair_nonblock(fd));
+  vt_ipc_queue q = {0};
+  CHECK(vt_ipc_encode_notice(vt_ipc_enqueue_ordered(&q), 7, VT_NOTICE_WARN,
+                             "disk space low"));
+  const char sample_payload[] = "{\"v\":42}";
+  CHECK(vt_ipc_encode_stream_sample(vt_ipc_latest(&q, 2), 7, 0, 99, 12345, true,
+                                    sample_payload,
+                                    sizeof(sample_payload) - 1));
+  CHECK(vt_ipc_flush(fd[0], &q) == 1);
+
+  vt_ipc_rx rx = {0};
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_NOTICE) == 1);
+  CHECK(rx.header.kind == VT_IPC_NOTICE);
+  vt_notice_level lvl = VT_NOTICE_INFO;
+  char msg[64] = {0};
+  CHECK(vt_ipc_decode_notice(&rx, &lvl, msg, sizeof(msg)));
+  CHECK(lvl == VT_NOTICE_WARN && !strcmp(msg, "disk space low"));
+  vt_ipc_consume(&rx);
+
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_NOTICE) == 1);
+  CHECK(rx.header.kind == VT_IPC_STREAM_SAMPLE);
+  uint32_t slot = 9;
+  uint64_t seq = 0, pts = 0;
+  bool key = false;
+  const uint8_t *data = NULL;
+  size_t dlen = 0;
+  CHECK(
+      vt_ipc_decode_stream_sample(&rx, &slot, &seq, &pts, &key, &data, &dlen));
+  CHECK(slot == 0 && seq == 99 && pts == 12345 && key &&
+        dlen == sizeof(sample_payload) - 1 &&
+        !memcmp(data, sample_payload, dlen));
+  vt_ipc_rx_free(&rx);
+  vt_ipc_queue_free(&q);
+  close(fd[0]);
+  close(fd[1]);
 }
 
 int main(int argc, char **argv) {
@@ -509,6 +642,7 @@ int main(int argc, char **argv) {
   }
   check_framing();
   check_optional_media_manifests();
+  check_codec();
   const vt_layout layouts[] = {VT_LAYOUT_DUAL_PAD, VT_LAYOUT_KEYBOARD_POINTER};
   for (size_t index = 0; index < 2; index++) {
     check_replay((vt_config){.width = 256,
@@ -521,7 +655,7 @@ int main(int argc, char **argv) {
                              .manual_clock = true});
   }
   check_stalled_reader();
-  check_bad_peers();
+  check_helper_lifecycle();
   puts("UDS replay, inbound media, backpressure and helper recovery passed.");
   return 0;
 }

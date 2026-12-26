@@ -6,11 +6,12 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
-enum { INPUT_SLOTS = 512, AUDIO_SLOTS = 4, MIC_SLOTS = 8 };
+enum { INPUT_SLOTS = 512, AUDIO_SLOTS = 4, MIC_SLOTS = 8, NOTICE_SLOTS = 8 };
 
 typedef struct {
   vt_video frame;
@@ -26,6 +27,7 @@ typedef struct {
   uint64_t lease;
   vt_media_endpoint endpoint;
   const vt_media_input *input;
+  const char *reconfig_text;
   bool ok;
 } app_call;
 
@@ -35,6 +37,11 @@ typedef struct {
   uint64_t restored_ns;
   bool load, ok;
 } app_checkpoint;
+
+typedef struct {
+  vt_notice_level level;
+  char message[VT_NOTICE_MAX + 1];
+} app_notice;
 
 struct vt_app_runner {
   const vt_catalog_entry *entry;
@@ -64,6 +71,8 @@ struct vt_app_runner {
   size_t media_head, media_count;
   uint64_t mic_lease;
   bool mic_bind_pending;
+  app_notice notices[NOTICE_SLOTS];
+  size_t notice_head, notice_count;
   app_call *control;
   app_checkpoint *checkpoint;
   vt_app_thread_stats stats;
@@ -123,6 +132,26 @@ static void output_audio(void *context, uint64_t generation,
   notify(runner);
 }
 
+static void output_notice(void *context, uint64_t generation,
+                          vt_notice_level level, const char *message) {
+  vt_app_runner *runner = context;
+  if (generation != runner->generation || !message || !*message) {
+    return;
+  }
+  pthread_mutex_lock(&runner->lock);
+  if (runner->notice_count == NOTICE_SLOTS) {
+    runner->notice_head = (runner->notice_head + 1) % NOTICE_SLOTS;
+    runner->notice_count--;
+  }
+  app_notice *slot =
+      &runner->notices[(runner->notice_head + runner->notice_count++) %
+                       NOTICE_SLOTS];
+  slot->level = level;
+  snprintf(slot->message, sizeof(slot->message), "%s", message);
+  pthread_mutex_unlock(&runner->lock);
+  notify(runner);
+}
+
 static void remove_seat_inputs(vt_app_runner *runner, uint32_t seat) {
   size_t kept = 0;
   for (size_t i = 0; i < runner->input_count; i++) {
@@ -178,6 +207,10 @@ static void close_app(vt_app_runner *runner) {
 
 static bool run_control(vt_app_runner *runner, const app_call *call) {
   const vt_app_ops_v1 *ops = runner->entry->ops;
+  if (call->reconfig_text) {
+    return ops->reconfigure &&
+           ops->reconfigure(runner->app, call->reconfig_text);
+  }
   return call->input
              ? ops->media(runner->app, call->lease, call->input)
              : ops->bind_media(runner->app, call->endpoint, call->lease) == 0;
@@ -187,7 +220,8 @@ static void *run_app(void *opaque) {
   vt_thread_set_interactive();
   vt_app_runner *runner = opaque;
   const vt_app_ops_v1 *ops = runner->entry->ops;
-  vt_outputs outputs = {runner, output_video, output_audio, runner->generation};
+  vt_outputs outputs = {runner, output_video, output_audio, runner->generation,
+                        output_notice};
   if (ops->open(&runner->entry->config, &outputs, &runner->app) != 0) {
     runner->app = NULL;
   }
@@ -252,6 +286,9 @@ static void *run_app(void *opaque) {
       ok = ops->input(runner->app, &inputs[i]);
     }
     bool control_ok = ok && call && run_control(runner, call);
+    if (call && call->reconfig_text && runner->entry->config.streams) {
+      notify(runner);
+    }
     if (checkpoint) {
       if (ok && checkpoint->load) {
         checkpoint->ok =
@@ -351,6 +388,13 @@ vt_app_runner *vt_app_runner_open(const vt_catalog_entry *entry,
 }
 
 void vt_app_runner_close(vt_app_runner *runner) {
+  vt_app_runner_close_notices(runner, NULL, NULL);
+}
+
+void vt_app_runner_close_notices(vt_app_runner *runner,
+                                 void (*receive)(void *, vt_notice_level,
+                                                 const char *),
+                                 void *context) {
   if (!runner) {
     return;
   }
@@ -359,6 +403,12 @@ void vt_app_runner_close(vt_app_runner *runner) {
   vt_cond_broadcast(runner->wake);
   pthread_mutex_unlock(&runner->lock);
   pthread_join(runner->thread, NULL);
+  if (receive) {
+    vt_notice_level level;
+    char message[VT_NOTICE_MAX + 1];
+    while (vt_app_runner_take_notice(runner, &level, message, sizeof(message)))
+      receive(context, level, message);
+  }
   vt_cond_destroy(runner->wake);
   pthread_mutex_destroy(&runner->lock);
   free(runner);
@@ -418,10 +468,38 @@ static bool call_app(vt_app_runner *runner, app_call *call) {
   return call->ok;
 }
 
+bool vt_app_runner_reconfigure(vt_app_runner *runner, const char *config_text) {
+  if (!runner || !config_text) {
+    return false;
+  }
+  app_call call = {.reconfig_text = config_text};
+  return call_app(runner, &call);
+}
+
+bool vt_app_runner_take_notice(vt_app_runner *runner, vt_notice_level *level,
+                               char *message, size_t capacity) {
+  if (!runner || !level || !message || capacity < 2) {
+    return false;
+  }
+  pthread_mutex_lock(&runner->lock);
+  if (!runner->notice_count) {
+    pthread_mutex_unlock(&runner->lock);
+    return false;
+  }
+  app_notice *slot = &runner->notices[runner->notice_head];
+  *level = slot->level;
+  snprintf(message, capacity, "%s", slot->message);
+  runner->notice_head = (runner->notice_head + 1) % NOTICE_SLOTS;
+  runner->notice_count--;
+  pthread_mutex_unlock(&runner->lock);
+  return true;
+}
+
 bool vt_app_runner_bind_media(vt_app_runner *runner, vt_media_endpoint endpoint,
                               uint64_t lease) {
-  if (endpoint != VT_MEDIA_MICROPHONE)
+  if (endpoint != VT_MEDIA_MICROPHONE) {
     return call_app(runner, &(app_call){.endpoint = endpoint, .lease = lease});
+  }
   pthread_mutex_lock(&runner->lock);
   runner->media_head = runner->media_count = 0;
   runner->mic_lease = lease;
@@ -434,11 +512,13 @@ bool vt_app_runner_bind_media(vt_app_runner *runner, vt_media_endpoint endpoint,
 
 bool vt_app_runner_media(vt_app_runner *runner, uint64_t lease,
                          const vt_media_input *input) {
-  if (input && input->endpoint != VT_MEDIA_MICROPHONE)
+  if (input && input->endpoint != VT_MEDIA_MICROPHONE) {
     return call_app(runner, &(app_call){.lease = lease, .input = input});
+  }
   if (!input || !input->data.audio.samples || !input->data.audio.frame_count ||
-      input->data.audio.frame_count > VT_AUDIO_FRAMES)
+      input->data.audio.frame_count > VT_AUDIO_FRAMES) {
     return false;
+  }
   pthread_mutex_lock(&runner->lock);
   bool ok = !runner->failed && !runner->stopping && lease &&
             lease == runner->mic_lease && runner->media_count < MIC_SLOTS;

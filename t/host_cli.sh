@@ -25,7 +25,7 @@ if "$host" --select missing </dev/null >/dev/null 2>&1; then
 fi
 
 help_out=$("$host" --help)
-if [ "$help_out" != 'usage: vultitap-host [--select <id>]' ]; then
+if [ "$help_out" != 'usage: vultitap-host [--catalog <file>] [--empty-catalog] [--service] [--select <id>]' ]; then
     printf 'Unexpected --help output: %s\n' "$help_out" >&2
     exit 1
 fi
@@ -35,7 +35,7 @@ if "$host" --bogus </dev/null >/dev/null 2>&1; then
     exit 1
 fi
 
-long_line=$(awk 'BEGIN { for (i = 0; i < 300; i++) printf "a"; printf "\n" }')
+long_line=$(awk 'BEGIN { for (i = 0; i < 600; i++) printf "a"; printf "\n" }')
 idle_out=$(printf 'list\n%s\nselect dual-pad\nlist\nstop\n' "$long_line" | "$host" 2>&1)
 idle_expected='dual-pad
 quad-pad

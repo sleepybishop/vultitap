@@ -34,30 +34,24 @@ jobs:
       - name: Build qlinq
         run: make -C deps/qlinq WITH_FLEXICAST=1 CODEC_TARGET=portable libqlinq.a
 
-      - name: Fetch libretro header
+      - name: Build all targets and SDK
         run: |
-          mkdir -p /tmp/libretro-include
-          curl -fsSL https://raw.githubusercontent.com/libretro/libretro-common/master/include/libretro.h \
-            -o /tmp/libretro-include/libretro.h
-
-      - name: Build all targets including SNES and SDL3 client
-        run: |
-          make all qlinq client LIBRETRO_INCLUDE=/tmp/libretro-include
+          make all qlinq client sdk
 
       - name: Run standard test suites
         run: |
           make check
           make check-qlinq
-          make check-nds LIBRETRO_INCLUDE=/tmp/libretro-include
           make check-client
           make check-invite
+          make check-provision
           make check-multicast
           make check-multicast-client
           make check-network
 
       - name: Run sanitizer test suites
         run: |
-          make SANITIZE=1 BUILD_DIR=build-san LIBRETRO_INCLUDE=/tmp/libretro-include check check-qlinq check-nds check-multicast
+          make SANITIZE=1 BUILD_DIR=build-san check check-qlinq check-provision check-multicast
           rm -rf build-san
 
   macos:
@@ -85,19 +79,13 @@ jobs:
           export PKG_CONFIG_PATH="/tmp/sdl3-install/lib/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig:$(brew --prefix zstd)/lib/pkgconfig"
           make -C deps/qlinq WITH_FLEXICAST=1 CODEC_TARGET=portable libqlinq.a
 
-      - name: Fetch libretro header
-        run: |
-          mkdir -p /tmp/libretro-include
-          curl -fsSL https://raw.githubusercontent.com/libretro/libretro-common/master/include/libretro.h \
-            -o /tmp/libretro-include/libretro.h
-
       - name: Build and test macOS targets
         run: |
           export PATH="$(brew --prefix make)/libexec/gnubin:$(brew --prefix openssl@3)/bin:$PATH"
           export PKG_CONFIG_PATH="/tmp/sdl3-install/lib/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig:$(brew --prefix zstd)/lib/pkgconfig"
-          make all qlinq client LIBRETRO_INCLUDE=/tmp/libretro-include LDFLAGS="-Wl,-rpath,/tmp/sdl3-install/lib"
+          make all qlinq client sdk LDFLAGS="-Wl,-rpath,/tmp/sdl3-install/lib"
           make check
           make check-qlinq
-          make check-nds LIBRETRO_INCLUDE=/tmp/libretro-include
           make check-client
           make check-invite
+          make check-provision

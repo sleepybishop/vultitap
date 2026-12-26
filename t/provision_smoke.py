@@ -1,0 +1,810 @@
+"""End-to-end host provisioning, admin pairing, local display, and external UDS v2 rover checks."""
+
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def pick_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return str(s.getsockname()[1])
+
+
+def run_admin(admin_bin, args, env, expect_ok=True):
+    res = subprocess.run(
+        [admin_bin] + args, env=env, capture_output=True, text=True, timeout=15
+    )
+    if expect_ok:
+        assert res.returncode == 0, f"admin failed ({args}): {res.stdout}{res.stderr}"
+    else:
+        assert res.returncode != 0, f"admin unexpectedly succeeded ({args}): {res.stdout}"
+    line = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else "{}"
+    return json.loads(line) if line.startswith("{") else {"raw": line}
+
+
+def wait_status(admin_bin, conn_args, env, predicate, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    last = {}
+    while time.monotonic() < deadline:
+        last = run_admin(admin_bin, conn_args + ["status"], env)
+        if predicate(last):
+            return last
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for host status: {last!r}")
+
+
+def start_host(host_bin, args, env):
+    proc = subprocess.Popen(
+        [host_bin] + args,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    seen = []
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            err = proc.stderr.read()
+            raise AssertionError(
+                f"host exited before ready: seen={seen!r} err={err!r}"
+            )
+        seen.append(line)
+        if line.startswith("ready "):
+            return proc
+
+
+def stop_host(proc, admin_bin, sock):
+    if proc.poll() is None:
+        try:
+            subprocess.run(
+                [admin_bin, "--socket", str(sock), "shutdown"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+def check_local_service(host_bin, admin_bin, client_bin, root, env):
+    """The local socket must be usable even without a configured listener."""
+    state = root / "local-only"
+    sock = state / "control.sock"
+    base = ["--service", "--state-dir", str(state)]
+    local = ["--socket", str(sock)]
+
+    def command(*args, ok=True):
+        return run_admin(admin_bin, local + list(args), env, expect_ok=ok)
+
+    proc = start_host(host_bin, base + ["--empty-catalog"], env)
+    try:
+        assert command("status")["idle"]
+        assert not command("list")["apps"]
+        command("deploy-app", "first", "builtin:dual-pad")
+        command("deploy-app", "second", "builtin:quad-pad")
+        command("catalog-rollback")
+        staged = root / "staged.ini"
+        staged.write_text("[app.later]\ntype = builtin\nbuiltin = dual-pad\n")
+        command("catalog-stage", str(staged))
+        command("deploy-app", "other", "builtin:quad-pad", ok=False)
+        command("deploy-observer", "viewer", client_bin, ok=False)
+        assert command("status")["has_staged"]
+        assert [app["id"] for app in command("list")["apps"]] == ["first"]
+        command("catalog-discard")
+        assert not command("status")["has_staged"]
+        # Pipelined commands in one write must all receive JSON replies.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(5.0)
+            s.connect(str(sock))
+            s.sendall(b"status\nlist\n")
+            buf = b""
+            while buf.count(b"\n") < 2:
+                chunk = s.recv(4096)
+                assert chunk
+                buf += chunk
+            lines = buf.decode().splitlines()
+            assert len(lines) == 2
+            assert json.loads(lines[0])["ok"] is True
+            assert json.loads(lines[1])["ok"] is True
+        # Validation checks: invalid profile, config without '=', newline injection.
+        command("deploy-app", "badprof", "builtin:dual-pad", "profile=bad/prof", ok=False)
+        command("deploy-app", "badcfg", "builtin:dual-pad", "config.noequals", ok=False)
+        command("status\nshutdown", ok=False)
+        # remove-app, remove-observer, and default-app commands.
+        command("deploy-observer", "temp-obs", client_bin)
+        command("remove-observer", "temp-obs")
+        command("deploy-app", "temp-app", "builtin:quad-pad")
+        command("default-app", "temp-app")
+        command("default-app", "none")
+        command("remove-app", "temp-app")
+        assert [app["id"] for app in command("list")["apps"]] == ["first"]
+        # Staging a helper must not create its save_dir until activated.
+        staged_helper = root / "staged-helper.ini"
+        staged_helper.write_text(
+            f"[app.ghost]\ntype = helper\nexecutable = {client_bin}\n"
+        )
+        command("catalog-stage", str(staged_helper))
+        assert not (state / "saves" / "ghost").exists()
+        command("catalog-discard")
+        assert not (state / "saves" / "ghost").exists()
+        command("shutdown")
+        assert proc.wait(timeout=3) == 0
+    finally:
+        stop_host(proc, admin_bin, sock)
+
+    # Relocating state_dir works because default paths are derived rather than frozen.
+    relocated = root / "local-relocated"
+    state.rename(relocated)
+    state = relocated
+    sock = state / "control.sock"
+    base = ["--service", "--state-dir", str(state)]
+    local = ["--socket", str(sock)]
+
+    # Invalid --tls-name must be rejected before creating device.crt.
+    bad_tls_dir = root / "bad-tls"
+    bad_tls = subprocess.run(
+        [host_bin, "--service", "--state-dir", str(bad_tls_dir), "--port", pick_port(),
+         "--tls-name", "bad,DNS:evil.com"],
+        env=env, capture_output=True, text=True, timeout=5,
+    )
+    assert bad_tls.returncode != 0 and not (bad_tls_dir / "device.crt").exists()
+
+    proc = start_host(host_bin, base, env)
+    try:
+        assert [app["id"] for app in command("list")["apps"]] == ["first"]
+        command("select", "first")
+        assert command("status")["app"] == "first"
+        command("stop-app")
+        # Force rename failure even when the suite runs as root.
+        catalog = state / "catalog.ini"
+        saved = state / "saved.ini"
+        catalog.rename(saved)
+        catalog.mkdir()
+        try:
+            command("deploy-app", "lost", "builtin:dual-pad", ok=False)
+            assert not command("status")["has_staged"]
+            assert [app["id"] for app in command("list")["apps"]] == ["first"]
+        finally:
+            catalog.rmdir()
+            saved.rename(catalog)
+    finally:
+        stop_host(proc, admin_bin, sock)
+
+    # Losing an optional viewer between boots must not take down the app or block later deploys.
+    catalog.write_text(
+        f"[observer.stale]\nexecutable = {root / 'absent-viewer'}\n"
+        "[app.first]\ntype = builtin\nbuiltin = dual-pad\nobserver = stale\n"
+    )
+    proc = start_host(host_bin, base + ["--no-local-display"], env)
+    try:
+        command("select", "first")
+        assert command("status")["app"] == "first"
+        command("deploy-app", "second", "builtin:quad-pad")
+        command("deploy-observer", "newbad", str(root / "still-absent"), ok=False)
+    finally:
+        stop_host(proc, admin_bin, sock)
+
+
+def check_exclusive_display_handoff(host_bin, admin_bin, root, env):
+    """Simulate a KMS/DRM exclusive display where only one process may hold the device lock."""
+    drm_lock = root / "drm.lock"
+    drm_log = root / "drm.log"
+    mock_disp = root / "mock_drm_display.py"
+    mock_disp.write_text(
+        "#!/usr/bin/env python3\n"
+        "import fcntl, os, signal, sys, time\n"
+        f"lock_path = {str(drm_lock)!r}\n"
+        f"log_path = {str(drm_log)!r}\n"
+        "stop = False\n"
+        "def on_sig(s, f):\n"
+        "    global stop\n"
+        "    stop = True\n"
+        "signal.signal(signal.SIGTERM, on_sig)\n"
+        "signal.signal(signal.SIGINT, on_sig)\n"
+        "fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)\n"
+        "try:\n"
+        "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "except BlockingIOError:\n"
+        "    sys.exit(2)\n"
+        "tag = 'waiting' if '--waiting-screen' in sys.argv else sys.argv[-1]\n"
+        "with open(log_path, 'a') as lf:\n"
+        "    lf.write(tag + '\\n')\n"
+        "ready_fd = os.environ.get('VULTITAP_READY_FD')\n"
+        "if ready_fd:\n"
+        "    os.write(int(ready_fd), b'READY\\n')\n"
+        "    os.close(int(ready_fd))\n"
+        "while not stop:\n"
+        "    time.sleep(0.01)\n"
+        "time.sleep(0.04)\n"
+        "os.close(fd)\n"
+    )
+    mock_disp.chmod(0o755)
+    state = root / "exclusive-drm"
+    sock = state / "control.sock"
+    port = pick_port()
+    excl_env = dict(env, VULTITAP_DISPLAY_EXCLUSIVE="1")
+    proc = start_host(
+        host_bin,
+        [
+            "--service",
+            "--state-dir",
+            str(state),
+            "--port",
+            port,
+            "--local-display",
+            "--waiting-bin",
+            str(mock_disp),
+        ],
+        excl_env,
+    )
+    try:
+        local = ["--socket", str(sock)]
+        st = wait_status(
+            admin_bin,
+            local,
+            excl_env,
+            lambda s: s["display_state"] == "waiting" and s["waiting_pid"] > 0,
+        )
+        wait_pid = st["waiting_pid"]
+        # Calling observer-stop while already in waiting must not kill the waiting screen.
+        run_admin(admin_bin, local + ["observer-stop"], excl_env)
+        st2 = run_admin(admin_bin, local + ["status"], excl_env)
+        assert st2["display_state"] == "waiting" and st2["waiting_pid"] == wait_pid
+
+        run_admin(
+            admin_bin,
+            local + ["deploy-observer", "obs-a", str(mock_disp), "args=obs-a"],
+            excl_env,
+        )
+        run_admin(
+            admin_bin,
+            local + ["deploy-observer", "obs-b", str(mock_disp), "args=obs-b"],
+            excl_env,
+        )
+        run_admin(
+            admin_bin,
+            local + ["deploy-app", "app-a", "builtin:dual-pad", "observer=obs-a"],
+            excl_env,
+        )
+        run_admin(
+            admin_bin,
+            local + ["deploy-app", "app-b", "builtin:quad-pad", "observer=obs-b"],
+            excl_env,
+        )
+        # Select app-a -> waiting releases DRM lock -> obs-a acquires it.
+        run_admin(admin_bin, local + ["select", "app-a"], excl_env)
+        st = wait_status(
+            admin_bin,
+            local,
+            excl_env,
+            lambda s: s["display_state"] == "active"
+            and s["observer"] == "obs-a"
+            and s["waiting_pid"] < 0,
+        )
+        # Live swap obs-a -> obs-b releases DRM lock directly without spawning waiting in between.
+        before_waits = drm_log.read_text().splitlines().count("waiting")
+        run_admin(admin_bin, local + ["observer-attach", "obs-b"], excl_env)
+        st = wait_status(
+            admin_bin,
+            local,
+            excl_env,
+            lambda s: s["display_state"] == "active"
+            and s["observer"] == "obs-b"
+            and s["waiting_pid"] < 0,
+        )
+        assert drm_log.read_text().splitlines().count("waiting") == before_waits
+        obs_pid = st["observer_pid"]
+        # App switch app-a -> app-b hands off cleanly to obs-b without DRM contention.
+        run_admin(admin_bin, local + ["select", "app-b"], excl_env)
+        st = wait_status(
+            admin_bin,
+            local,
+            excl_env,
+            lambda s: not s["switching"]
+            and s["app"] == "app-b"
+            and s["display_state"] == "active"
+            and s["observer"] == "obs-b",
+        )
+        # Crash observer -> waiting screen re-acquires DRM lock cleanly.
+        os.kill(st["observer_pid"], signal.SIGKILL)
+        wait_status(
+            admin_bin,
+            local,
+            excl_env,
+            lambda s: s["display_state"] == "waiting"
+            and s["waiting_pid"] > 0
+            and s["observer_crash_count"] >= 1,
+        )
+        # Reattach obs-a then stop-app -> waiting screen returns cleanly.
+        run_admin(admin_bin, local + ["observer-attach", "obs-a"], excl_env)
+        wait_status(
+            admin_bin,
+            local,
+            excl_env,
+            lambda s: s["display_state"] == "active" and s["observer"] == "obs-a",
+        )
+        run_admin(admin_bin, local + ["stop-app"], excl_env)
+        wait_status(
+            admin_bin,
+            local,
+            excl_env,
+            lambda s: s["idle"] and s["display_state"] == "waiting" and s["waiting_pid"] > 0,
+        )
+        assert obs_pid > 0
+    finally:
+        stop_host(proc, admin_bin, sock)
+
+
+def main(host_bin, admin_bin, client_bin, rover_helper):
+    host_bin = os.path.abspath(host_bin)
+    admin_bin = os.path.abspath(admin_bin)
+    client_bin = os.path.abspath(client_bin)
+    rover_helper = os.path.abspath(rover_helper)
+
+    env = dict(
+        os.environ,
+        SDL_VIDEO_DRIVER="dummy",
+        SDL_AUDIO_DRIVER="dummy",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="vultitap-prov-") as tmp:
+        root = Path(tmp)
+        check_local_service(host_bin, admin_bin, client_bin, root, env)
+        check_exclusive_display_handoff(host_bin, admin_bin, root, env)
+        state_dir = root / "state"
+        sock = state_dir / "control.sock"
+        admin_profile = root / "operator.profile"
+        admin2_profile = root / "operator2.profile"
+        port = pick_port()
+
+        # 1. Boot idle in service mode with closed stdin, empty catalog, and local display.
+        host_args = [
+            "--service",
+            "--state-dir",
+            str(state_dir),
+            "--empty-catalog",
+            "--port",
+            port,
+            "--tls-name",
+            "testbox.example",
+            "--local-display",
+            "--waiting-bin",
+            client_bin,
+        ]
+        host = start_host(host_bin, host_args, env)
+        try:
+            st = wait_status(
+                admin_bin,
+                ["--socket", str(sock)],
+                env,
+                lambda s: s["idle"] and s["display_state"] == "waiting" and s["waiting_pid"] > 0,
+            )
+            device_id = st["device_id"]
+            assert len(device_id) == 32, st
+            assert (state_dir / "device.crt").exists() and (state_dir / "device.key").exists()
+
+            # 2. Pair two remote operators over QLINQ; verify single-use token cannot be reused.
+            pair1 = run_admin(admin_bin, ["--socket", str(sock), "pair-create", "ops1"], env)
+            assert pair1["token"].startswith("VTA1-"), pair1
+            p1 = run_admin(
+                admin_bin,
+                ["pair", pair1["token"], "--profile", str(admin_profile)],
+                env,
+            )
+            assert p1["ok"] and p1["device_id"] == device_id
+            # Second redemption of same one-time token must fail.
+            run_admin(
+                admin_bin,
+                ["pair", pair1["token"], "--profile", str(root / "dup.profile")],
+                env,
+                expect_ok=False,
+            )
+
+            pair2 = run_admin(admin_bin, ["--socket", str(sock), "pair-create", "ops2"], env)
+            run_admin(
+                admin_bin,
+                ["pair", pair2["token"], "--profile", str(admin2_profile)],
+                env,
+            )
+            ops = run_admin(admin_bin, ["--profile", str(admin_profile), "operators"], env)
+            assert len(ops["operators"]) == 2, ops
+            # Concurrent vultitap-admin calls using the same operator profile must all succeed.
+            burst = [
+                subprocess.Popen(
+                    [admin_bin, "--profile", str(admin_profile), "status"],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                for _ in range(5)
+            ]
+            for bp in burst:
+                bout, berr = bp.communicate(timeout=10)
+                assert bp.returncode == 0 and json.loads(bout.strip())["ok"], bout + berr
+        finally:
+            stop_host(host, admin_bin, sock)
+
+        # 3. Restart host: persisted device identity and paired operator trust survive reboot.
+        host = start_host(host_bin, ["--service", "--state-dir", str(state_dir)], env)
+        try:
+            st = run_admin(admin_bin, ["--profile", str(admin_profile), "status"], env)
+            assert st["device_id"] == device_id and st["idle"]
+            assert st["display_state"] != "disabled"
+            assert not run_admin(admin_bin, ["--socket", str(sock), "list"], env)["apps"]
+
+            # Revoke operator #2 and verify immediate rejection.
+            ops = run_admin(admin_bin, ["--profile", str(admin_profile), "operators"], env)
+            op2_id = next(o["id"] for o in ops["operators"] if o["name"] == "ops2")
+            run_admin(
+                admin_bin,
+                ["--profile", str(admin_profile), "operator-revoke", str(op2_id)],
+                env,
+            )
+            run_admin(
+                admin_bin,
+                ["--profile", str(admin2_profile), "status"],
+                env,
+                expect_ok=False,
+            )
+
+            # 4. Deploy observers and apps from remote admin; validate bad catalog rejection & rollback.
+            run_admin(
+                admin_bin,
+                [
+                    "--profile",
+                    str(admin_profile),
+                    "deploy-observer",
+                    "video-viewer",
+                    client_bin,
+                    "profile=av-v1",
+                    "args=--local-observer --mute",
+                ],
+                env,
+            )
+            run_admin(
+                admin_bin,
+                [
+                    "--profile",
+                    str(admin_profile),
+                    "deploy-observer",
+                    "cam-viewer",
+                    client_bin,
+                    "args=--local-observer --intent type=video,purpose=camera,facing=front",
+                ],
+                env,
+            )
+            run_admin(
+                admin_bin,
+                [
+                    "--profile",
+                    str(admin_profile),
+                    "deploy-observer",
+                    "telemetry-dash",
+                    client_bin,
+                    "args=--local-observer --intent type=data,purpose=telemetry,aggregation=combined",
+                ],
+                env,
+            )
+            run_admin(
+                admin_bin,
+                [
+                    "--profile",
+                    str(admin_profile),
+                    "deploy-app",
+                    "dual-pad",
+                    "builtin:dual-pad",
+                    "profile=av-v1",
+                ],
+                env,
+            )
+            run_admin(
+                admin_bin,
+                [
+                    "--profile",
+                    str(admin_profile),
+                    "deploy-app",
+                    "rover-ext",
+                    f"helper:{rover_helper}",
+                    "profile=telemetry-v1",
+                    "config.mode=both",
+                ],
+                env,
+            )
+
+            assert (state_dir / "saves" / "rover-ext").is_dir()
+
+            # The presentation hint must work for operator-defined app IDs.
+            # Use a catalog-only entry and leave the invite unredeemed.
+            local = ["--socket", str(sock)]
+            run_admin(admin_bin, local + ["deploy-app", "two-screens",
+                      "builtin:dual-pad", "profile=dual-screen-v1"], env)
+            guest = run_admin(admin_bin, local + ["invite", "watch", "two-screens"], env)
+            wrong = subprocess.run(
+                [client_bin, guest["token"], "--frames", "1"],
+                env=env, capture_output=True, text=True, timeout=5,
+            )
+            assert wrong.returncode and "vultitap-ds" in wrong.stderr, wrong.stderr
+            pending = run_admin(admin_bin, local + ["invites"], env)["invites"]
+            assert any(i["id"] == guest["id"] for i in pending)
+
+            # Invalid catalog file must be rejected without disturbing active revision.
+            bad_cat = root / "bad.ini"
+            bad_cat.write_text("[app.bad]\ntype = helper\nexecutable = /nonexistent/bin\n")
+            before_rev = run_admin(admin_bin, ["--profile", str(admin_profile), "status"], env)[
+                "catalog_revision"
+            ]
+            run_admin(
+                admin_bin,
+                ["--profile", str(admin_profile), "catalog-reload", str(bad_cat)],
+                env,
+                expect_ok=False,
+            )
+            assert (
+                run_admin(admin_bin, ["--profile", str(admin_profile), "status"], env)[
+                    "catalog_revision"
+                ]
+                == before_rev
+            )
+
+            # Test rollback after staging a valid catalog change.
+            run_admin(
+                admin_bin,
+                [
+                    "--profile",
+                    str(admin_profile),
+                    "deploy-app",
+                    "quad-pad",
+                    "builtin:quad-pad",
+                ],
+                env,
+            )
+            lst = run_admin(admin_bin, ["--profile", str(admin_profile), "list"], env)
+            assert any(a["id"] == "quad-pad" for a in lst["apps"]), lst
+            run_admin(
+                admin_bin,
+                ["--profile", str(admin_profile), "catalog-rollback"],
+                env,
+            )
+            lst = run_admin(admin_bin, ["--profile", str(admin_profile), "list"], env)
+            assert not any(a["id"] == "quad-pad" for a in lst["apps"]), lst
+
+            # Failed app startup must leave host alive and manageable in idle.
+            broken_bin = root / "broken.sh"
+            broken_bin.write_text("#!/bin/sh\nexit 1\n")
+            broken_bin.chmod(0o755)
+            run_admin(
+                admin_bin,
+                [
+                    "--profile",
+                    str(admin_profile),
+                    "deploy-app",
+                    "broken",
+                    f"helper:{broken_bin}",
+                ],
+                env,
+            )
+            run_admin(admin_bin, ["--profile", str(admin_profile), "select", "broken"], env)
+            wait_status(
+                admin_bin,
+                ["--profile", str(admin_profile)],
+                env,
+                lambda s: not s["switching"] and s["idle"] and s["display_state"] == "waiting",
+            )
+
+            # 5. Run dual-pad remotely WITHOUT a local observer: waiting screen stays visible.
+            run_admin(admin_bin, ["--profile", str(admin_profile), "select", "dual-pad"], env)
+            st = wait_status(
+                admin_bin,
+                ["--profile", str(admin_profile)],
+                env,
+                lambda s: not s["switching"] and s["app"] == "dual-pad",
+            )
+            gen_pad = st["generation"]
+            assert st["display_state"] == "waiting" and st["waiting_pid"] > 0
+
+            inv = run_admin(
+                admin_bin,
+                ["--profile", str(admin_profile), "invite", "player", "dual-pad", "1", "nick=RemoteP1"],
+                env,
+            )
+            with subprocess.Popen(
+                [client_bin, inv["token"], "--follow", "--mute", "--name", "RemoteP1"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as player:
+                try:
+                    # Wait for RemoteP1 to hold Seat 1.
+                    deadline = time.monotonic() + 8.0
+                    while time.monotonic() < deadline:
+                        m = run_admin(admin_bin, ["--profile", str(admin_profile), "members"], env)
+                        if any(x["name"] == "RemoteP1" and x["seat"] == 1 for x in m["members"]):
+                            break
+                        time.sleep(0.05)
+                    else:
+                        raise AssertionError("RemoteP1 did not claim seat 1")
+
+                    # Attach local observer while RemoteP1 holds seat 1.
+                    run_admin(
+                        admin_bin,
+                        ["--profile", str(admin_profile), "observer-attach", "video-viewer"],
+                        env,
+                    )
+                    st = wait_status(
+                        admin_bin,
+                        ["--profile", str(admin_profile)],
+                        env,
+                        lambda s: s["display_state"] == "active" and s["observer"] == "video-viewer",
+                    )
+                    assert st["generation"] == gen_pad and st["observer_pid"] > 0
+                    obs_pid = st["observer_pid"]
+                    run_admin(admin_bin, ["--socket", str(sock), "select", "missing"],
+                              env, expect_ok=False)
+                    unchanged = run_admin(admin_bin, ["--socket", str(sock), "status"], env)
+                    assert unchanged["generation"] == gen_pad
+                    assert unchanged["observer_pid"] == obs_pid
+                    assert unchanged["display_state"] == "active"
+                    m = run_admin(admin_bin, ["--profile", str(admin_profile), "members"], env)
+                    assert any(x["name"] == "RemoteP1" and x["seat"] == 1 for x in m["members"])
+
+                    # Crash (SIGKILL) local observer: generation & seat survive, waiting screen returns!
+                    os.kill(obs_pid, signal.SIGKILL)
+                    st = wait_status(
+                        admin_bin,
+                        ["--profile", str(admin_profile)],
+                        env,
+                        lambda s: s["display_state"] == "waiting" and s["observer_crash_count"] >= 1,
+                    )
+                    assert st["generation"] == gen_pad and st["waiting_pid"] > 0
+                    m = run_admin(admin_bin, ["--profile", str(admin_profile), "members"], env)
+                    assert any(x["name"] == "RemoteP1" and x["seat"] == 1 for x in m["members"])
+                finally:
+                    player.terminate()
+                    player.wait(timeout=5)
+
+            # 6. External out-of-process rover over UDS v2: live reconfigure + observer swap (camera -> telemetry)!
+            run_admin(
+                admin_bin,
+                ["--profile", str(admin_profile), "select", "rover-ext", "cam-viewer"],
+                env,
+            )
+            st = wait_status(
+                admin_bin,
+                ["--profile", str(admin_profile)],
+                env,
+                lambda s: not s["switching"]
+                and s["app"] == "rover-ext"
+                and s["display_state"] == "active"
+                and s["observer"] == "cam-viewer",
+            )
+            gen_rover = st["generation"]
+
+            # Verify external rover publishes telemetry to a headless observer and supports live reconfigure.
+            tel_inv = run_admin(
+                admin_bin,
+                ["--profile", str(admin_profile), "invite", "watch", "rover-ext"],
+                env,
+            )
+            tel_obs = subprocess.run(
+                [
+                    client_bin,
+                    tel_inv["token"],
+                    "--observe",
+                    "--intent",
+                    "type=data,purpose=telemetry,aggregation=combined",
+                    "--frames",
+                    "2",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=12,
+            )
+            assert tel_obs.returncode == 0 and "speed_mm_s" in tel_obs.stdout, (
+                tel_obs.stdout + tel_obs.stderr
+            )
+            run_admin(
+                admin_bin,
+                ["--profile", str(admin_profile), "reconfigure", "mode=front"],
+                env,
+            )
+            run_admin(
+                admin_bin,
+                ["--profile", str(admin_profile), "reconfigure", "mode=both"],
+                env,
+            )
+
+            # Swap camera viewer observer for telemetry dashboard WITHOUT restarting rover!
+            run_admin(
+                admin_bin,
+                ["--profile", str(admin_profile), "observer-attach", "telemetry-dash"],
+                env,
+            )
+            st = wait_status(
+                admin_bin,
+                ["--profile", str(admin_profile)],
+                env,
+                lambda s: s["display_state"] == "active" and s["observer"] == "telemetry-dash",
+            )
+            assert st["generation"] == gen_rover, st
+
+            # Unload app -> returns to idle + waiting screen, listener stays up!
+            run_admin(admin_bin, ["--profile", str(admin_profile), "stop-app"], env)
+            st = wait_status(
+                admin_bin,
+                ["--profile", str(admin_profile)],
+                env,
+                lambda s: s["idle"] and s["display_state"] == "waiting",
+            )
+        finally:
+            stop_host(host, admin_bin, sock)
+
+        # 7. Verify HDMI unplugged / display unavailable AND display disabled still serve remote play!
+        for mode_name, extra_args, expected_disp in [
+            ("unavailable", ["--local-display", "--waiting-bin", client_bin, "--display-driver", "nonexistent_drv_xyz"], "unavailable"),
+            ("disabled", ["--no-local-display"], "disabled"),
+        ]:
+            p2 = pick_port()
+            s2 = root / f"state-{mode_name}"
+            sock2 = s2 / "control.sock"
+            h2 = start_host(
+                host_bin,
+                [
+                    "--service",
+                    "--state-dir",
+                    str(s2),
+                    "--port",
+                    p2,
+                    "--select",
+                    "dual-pad",
+                ]
+                + extra_args,
+                env,
+            )
+            try:
+                st2 = wait_status(
+                    admin_bin,
+                    ["--socket", str(sock2)],
+                    env,
+                    lambda s: s["display_state"] == expected_disp and s["app"] == "dual-pad",
+                )
+                inv2 = run_admin(
+                    admin_bin,
+                    ["--socket", str(sock2), "invite", "watch", "dual-pad"],
+                    env,
+                )
+                cli = subprocess.run(
+                    [client_bin, inv2["token"], "--mute", "--frames", "6"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=12,
+                )
+                assert cli.returncode == 0 and "Presented 6 frames" in cli.stdout, (
+                    cli.stdout + cli.stderr
+                )
+            finally:
+                stop_host(h2, admin_bin, sock2)
+
+    print(
+        "Host provisioning checks passed: idle service, persisted pairing across reboot, "
+        "catalog validation/rollback, failed-start recovery, external UDS v2 rover, "
+        "waiting screen, observer crash recovery/swap, and display-unavailable fallback."
+    )
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

@@ -1,6 +1,7 @@
 /build/
 /build-san/
 /saves/
+/scratch/
 /CONVO.md
 *.vti
 /deps/*
