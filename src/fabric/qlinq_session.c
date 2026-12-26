@@ -35,6 +35,7 @@ enum {
   REFRESH_SIZE = 32,
   VIDEO_PARITY_PERCENT = 2,
   LOSS_TOLERANT_MIN_PARITY = 2,
+  PEER_MAP_SIZE = 2048,
 };
 /* coalesce requests from all viewers at the encoder; 50 ms still allows a
  * second recovery attempt inside the 100 ms deadline without IDR storms */
@@ -215,6 +216,8 @@ struct vt_net_host {
   uint16_t multicast_port;
   char multicast_interface[64];
   participant peers[QLINQ_MAX_CONNECTIONS];
+  size_t peer_count;
+  uint16_t peer_map[PEER_MAP_SIZE]; /* slot + 1, or 0 if empty */
   input_lease input_leases[VT_MAX_ENDPOINTS];
   uint64_t video_sequence, audio_sequence;
   uint64_t switch_heartbeat, rate_generation;
@@ -522,7 +525,7 @@ void vt_net_host_close(vt_net_host *host) {
       if (host->outputs) {
         vt_outputs_net_close(host->outputs);
       }
-      for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
+      for (size_t i = 0; i < host->peer_count; i++) {
         vt_session_disconnect(host->session, host->peers[i].peer_id);
         if (host->invites) {
           vt_invites_detach(host->invites, host->peers[i].peer_id);
@@ -1076,15 +1079,102 @@ bool vt_net_predictive_payload(const vt_net_state *state, const uint8_t *bytes,
   return true;
 }
 
+static size_t peer_map_hash(uint32_t id) {
+  return (size_t)((id * UINT32_C(2654435761)) & (PEER_MAP_SIZE - 1));
+}
+
 static participant *find_peer(vt_net_host *host, uint32_t id) {
-  if (id) {
-    for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
-      if (host->peers[i].peer_id == id) {
-        return &host->peers[i];
-      }
-    }
+  if (!id) {
+    return NULL;
   }
-  return NULL;
+  size_t pos = peer_map_hash(id);
+  for (;;) {
+    uint16_t entry = host->peer_map[pos];
+    if (!entry) {
+      return NULL;
+    }
+    participant *peer = &host->peers[entry - 1];
+    if (peer->peer_id == id) {
+      return peer;
+    }
+    pos = (pos + 1) & (PEER_MAP_SIZE - 1);
+  }
+}
+
+static const participant *find_peer_const(const vt_net_host *host,
+                                          uint32_t id) {
+  return find_peer((vt_net_host *)host, id);
+}
+
+static void peer_map_insert(vt_net_host *host, uint32_t id, size_t slot) {
+  size_t pos = peer_map_hash(id);
+  while (host->peer_map[pos]) {
+    pos = (pos + 1) & (PEER_MAP_SIZE - 1);
+  }
+  host->peer_map[pos] = (uint16_t)(slot + 1);
+}
+
+static void peer_map_set_slot(vt_net_host *host, uint32_t id, size_t slot) {
+  size_t pos = peer_map_hash(id);
+  while (host->peer_map[pos]) {
+    if (host->peers[host->peer_map[pos] - 1].peer_id == id) {
+      host->peer_map[pos] = (uint16_t)(slot + 1);
+      return;
+    }
+    pos = (pos + 1) & (PEER_MAP_SIZE - 1);
+  }
+}
+
+static void peer_map_remove(vt_net_host *host, uint32_t id) {
+  size_t pos = peer_map_hash(id);
+  while (host->peer_map[pos]) {
+    if (host->peers[host->peer_map[pos] - 1].peer_id == id) {
+      /* backward-shift cluster entries to keep probes tombstone-free */
+      size_t hole = pos;
+      size_t cur = (hole + 1) & (PEER_MAP_SIZE - 1);
+      while (host->peer_map[cur]) {
+        uint32_t key = host->peers[host->peer_map[cur] - 1].peer_id;
+        size_t home = peer_map_hash(key);
+        size_t dist_cur = (cur - home) & (PEER_MAP_SIZE - 1);
+        size_t dist_hole = (hole - home) & (PEER_MAP_SIZE - 1);
+        if (dist_hole < dist_cur) {
+          host->peer_map[hole] = host->peer_map[cur];
+          hole = cur;
+        }
+        cur = (cur + 1) & (PEER_MAP_SIZE - 1);
+      }
+      host->peer_map[hole] = 0;
+      return;
+    }
+    pos = (pos + 1) & (PEER_MAP_SIZE - 1);
+  }
+}
+
+static participant *add_peer(vt_net_host *host, uint32_t id) {
+  if (!id || host->peer_count >= QLINQ_MAX_CONNECTIONS) {
+    return NULL;
+  }
+  size_t slot = host->peer_count++;
+  participant *peer = &host->peers[slot];
+  *peer = (participant){.peer_id = id};
+  peer_map_insert(host, id, slot);
+  return peer;
+}
+
+static void remove_peer(vt_net_host *host, participant *peer) {
+  if (!peer || !peer->peer_id) {
+    return;
+  }
+  size_t slot = (size_t)(peer - host->peers);
+  peer_map_remove(host, peer->peer_id);
+  size_t last = --host->peer_count;
+  if (slot != last) {
+    uint32_t moved_id = host->peers[last].peer_id;
+    host->peers[slot] = host->peers[last];
+    /* update moved peer's map entry before clearing tail slot */
+    peer_map_set_slot(host, moved_id, slot);
+  }
+  host->peers[last] = (participant){0};
 }
 
 static void release_mic_grant(vt_net_host *host) {
@@ -1106,7 +1196,7 @@ static void close_peer(vt_net_host *host, uint32_t peer_id,
     vt_session_disconnect(host->session, peer_id);
     participant *peer = find_peer(host, peer_id);
     if (peer) {
-      *peer = (participant){0};
+      remove_peer(host, peer);
     }
   }
 }
@@ -1294,24 +1384,19 @@ static void build_roster(const vt_net_host *host, vt_net_roster *roster,
       strcpy(entry->nickname, member->nickname);
       if (member->peer_id) {
         online++;
-        for (size_t p = 0; p < QLINQ_MAX_CONNECTIONS; p++) {
-          if (host->peers[p].peer_id == member->peer_id) {
-            entry->observer = host->peers[p].observer;
-            if (!entry->nickname[0] && host->peers[p].nickname[0]) {
-              strcpy(entry->nickname, host->peers[p].nickname);
-            }
-            copy_peer_quality(entry, &host->peers[p], now_ns);
-            break;
+        const participant *peer = find_peer_const(host, member->peer_id);
+        if (peer) {
+          entry->observer = peer->observer;
+          if (!entry->nickname[0] && peer->nickname[0]) {
+            strcpy(entry->nickname, peer->nickname);
           }
+          copy_peer_quality(entry, peer, now_ns);
         }
       }
     }
   } else {
-    for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
+    for (size_t i = 0; i < host->peer_count; i++) {
       const participant *peer = &host->peers[i];
-      if (!peer->peer_id) {
-        continue;
-      }
       online++;
       if (roster->count >= VT_NET_ROSTER_MAX) {
         continue;
@@ -1546,13 +1631,9 @@ static bool membership_can_play(const vt_net_host *host, uint32_t peer_id) {
 }
 
 static bool can_play(const vt_net_host *host, uint32_t peer_id) {
-  for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
-    if (host->peers[i].peer_id == peer_id) {
-      if (host->peers[i].observer) {
-        return false;
-      }
-      break;
-    }
+  const participant *peer = find_peer_const(host, peer_id);
+  if (peer && peer->observer) {
+    return false;
   }
   return membership_can_play(host, peer_id);
 }
@@ -1845,9 +1926,9 @@ static void evaluate_adaptation(vt_net_host *host, uint64_t now_ns) {
   size_t reporting_players = 0;
   bool any_degraded = false;
   bool all_healthy = true;
-  for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
+  for (size_t i = 0; i < host->peer_count; i++) {
     const participant *peer = &host->peers[i];
-    if (!peer->peer_id || peer->observer || !peer->has_quality ||
+    if (peer->observer || !peer->has_quality ||
         now_ns - peer->quality_at_ns > UINT64_C(3000000000)) {
       continue;
     }
@@ -1948,7 +2029,7 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
                              host->invites, event->peer_id, participant_id)) {
       return;
     }
-    for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
+    for (size_t i = 0; i < host->peer_count; i++) {
       if (&host->peers[i] != peer &&
           (host->peers[i].participant == participant_id ||
            host->peers[i].decision.participant == participant_id)) {
@@ -2032,7 +2113,7 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
                                    request.participant)) {
     return;
   }
-  for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
+  for (size_t i = 0; i < host->peer_count; i++) {
     if (&host->peers[i] != peer &&
         (host->peers[i].participant == request.participant ||
          host->peers[i].decision.participant == request.participant)) {
@@ -2094,17 +2175,13 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event) {
   if (event->type == QLINQ_EVENT_PEER_READY) {
     close_displaced_peers(host);
     if (!find_peer(host, event->peer_id)) {
-      for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
-        if (!host->peers[i].peer_id) {
-          participant *peer = &host->peers[i];
-          peer->peer_id = event->peer_id;
-          qlinq_peer_info_t info;
-          if (qlinq_endpoint_get_peer(host->listener, peer->peer_id, &info)) {
-            peer->record_limit = info.max_reliable_record_bytes;
-            peer->catalog_capable = peer->record_limit >= VT_CATALOG_BYTES &&
-                                    info.max_subscriptions_per_peer >= 2;
-          }
-          break;
+      participant *peer = add_peer(host, event->peer_id);
+      if (peer) {
+        qlinq_peer_info_t info;
+        if (qlinq_endpoint_get_peer(host->listener, peer->peer_id, &info)) {
+          peer->record_limit = info.max_reliable_record_bytes;
+          peer->catalog_capable = peer->record_limit >= VT_CATALOG_BYTES &&
+                                  info.max_subscriptions_per_peer >= 2;
         }
       }
     }
@@ -2119,7 +2196,7 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event) {
     participant *peer = find_peer(host, event->peer_id);
     if (peer) {
       vt_session_disconnect(host->session, event->peer_id);
-      *peer = (participant){0};
+      remove_peer(host, peer);
     }
     host->roster_pending = true;
   } else if ((event->type == QLINQ_EVENT_SUBSCRIBER_JOINED ||
@@ -2161,7 +2238,7 @@ uint64_t vt_net_host_retry_at(const vt_net_host *host) {
   uint64_t next = vt_outputs_net_retry_at(host->outputs);
   if (host->switch_heartbeat && host->switch_heartbeat < next)
     next = host->switch_heartbeat;
-  for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
+  for (size_t i = 0; i < host->peer_count; i++) {
     const participant *peer = &host->peers[i];
     if (peer->state.retry_at && peer->state.retry_at < next) {
       next = peer->state.retry_at;
@@ -2400,7 +2477,7 @@ static bool publish_control(vt_net_host *host, vt_session_view view) {
     host->measured_fps = host->measured_bps = 0;
     host->adapt_eval_at_ns = 0;
     host->adapt_bad_streak = host->adapt_good_streak = 0;
-    for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
+    for (size_t i = 0; i < host->peer_count; i++) {
       host->peers[i].has_quality = false;
       host->peers[i].quality_at_ns = 0;
     }
@@ -2439,11 +2516,8 @@ static bool publish_control(vt_net_host *host, vt_session_view view) {
     host->switch_heartbeat = now + UINT64_C(1000000000);
   else if (!view.switching)
     host->switch_heartbeat = 0;
-  for (size_t i = 0; i < QLINQ_MAX_CONNECTIONS; i++) {
+  for (size_t i = 0; i < host->peer_count; i++) {
     participant *peer = &host->peers[i];
-    if (!peer->peer_id) {
-      continue;
-    }
     if (view.switching)
       peer->catalog.retry_at = peer->catalog.delay_ns = 0;
     if (refresh)
