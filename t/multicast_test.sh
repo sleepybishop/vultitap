@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+# Never inherit a developer device profile into a test host.
+unset VULTITAP_STATE_DIR
+
 TEST_BIN="$1"
 HOST_BIN="$2"
 

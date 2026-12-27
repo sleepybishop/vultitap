@@ -196,6 +196,15 @@ static void handle_status(vt_control_env *env, char *reply, size_t cap) {
             (long)disp.observer_pid, (long)disp.waiting_pid, disp.ready_count,
             disp.crash_count);
   jb_string(&jb, disp.last_error);
+  vt_selection_status selection = vt_session_selection_status(env->session);
+  jb_append(&jb, ",\"selection\":{\"app\":");
+  jb_string(&jb, selection.app_id);
+  jb_printf(&jb,
+            ",\"generation\":%" PRIu64 ",\"result\":", selection.generation);
+  jb_string(&jb, selection.result);
+  jb_append(&jb, ",\"error\":");
+  jb_string(&jb, selection.error);
+  jb_append(&jb, "}");
   jb_append(&jb, ",\"last_notice\":");
   jb_string(&jb, env->last_notice);
   if (env->network) {
@@ -313,6 +322,8 @@ static void handle_select(vt_control_env *env, const char *app_id,
       strcmp(observer_override, "none") != 0) {
     if (!env->catalog ||
         !vt_catalog_store_find_observer(env->catalog, observer_override)) {
+      vt_session_selection_rejected(env->session, app_id, VT_SELECT_INVALID,
+                                    "unknown observer id");
       reply_error(reply, cap, "unknown observer id");
       return;
     }
@@ -322,17 +333,23 @@ static void handle_select(vt_control_env *env, const char *app_id,
   if (def && def->artifact_sha256[0]) {
     int state = vt_catalog_store_artifact_state(env->catalog, def);
     if (state == VT_ARTIFACT_CHECKING) {
+      vt_session_selection_rejected(env->session, app_id, VT_SELECT_VERIFYING,
+                                    NULL);
       reply_checking(reply, cap);
       return;
     }
     if (state != VT_ARTIFACT_INSTALLED) {
-      reply_error(reply, cap,
-                  state == VT_ARTIFACT_INVALID
-                      ? "app artifact failed verification"
-                      : "app executable unavailable");
+      const char *error = state == VT_ARTIFACT_INVALID
+                              ? "app artifact failed verification"
+                              : "app executable unavailable";
+      vt_session_selection_rejected(env->session, app_id, VT_SELECT_INVALID,
+                                    error);
+      reply_error(reply, cap, error);
       return;
     }
   } else if (def && !vt_catalog_store_app_available(env->catalog, app_id)) {
+    vt_session_selection_rejected(env->session, app_id, VT_SELECT_INVALID,
+                                  "app executable unavailable");
     reply_error(reply, cap, "app executable unavailable");
     return;
   }
@@ -479,6 +496,18 @@ static void execute(vt_control_env *env, const char *command, char *reply,
         if (def && !vt_catalog_executable_available(def->executable)) {
           reply_error(reply, reply_cap,
                       "approved observer executable unavailable");
+          return;
+        }
+        const vt_observer_def *active =
+            vt_catalog_store_find_observer(env->catalog, argv[1]);
+        if (def && active && !vt_catalog_store_needs_recovery(env->catalog) &&
+            !strcmp(def->id, active->id) &&
+            !strcmp(def->executable, active->executable) &&
+            !strcmp(def->args, active->args) &&
+            !strcmp(def->profile, active->profile)) {
+          snprintf(reply, reply_cap,
+                   "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
+                   vt_catalog_store_revision(env->catalog));
           return;
         }
         if (def)

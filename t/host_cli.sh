@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+# Never inherit a developer device profile into a test host.
+unset VULTITAP_STATE_DIR
+
 host=$1
 output=$(printf 'list\nselect missing\nlist\nselect quad-pad\nlist\nstop\nselect dual-pad\n' |
     "$host" --select dual-pad 2>&1)

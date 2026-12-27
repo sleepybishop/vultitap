@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+# Never inherit a developer device profile into a test host.
+unset VULTITAP_STATE_DIR
+
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=Vultitap loopback' \

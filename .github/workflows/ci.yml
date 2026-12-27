@@ -40,6 +40,7 @@ jobs:
 
       - name: Run standard test suites
         run: |
+          make check-build-config
           make check
           make check-qlinq
           make check-client

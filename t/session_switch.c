@@ -381,6 +381,9 @@ int main(void) {
   CHECK(session);
   vt_session_use_app_thread(session, wake.write_fd);
   CHECK(vt_session_select_begin(session, "failed-open") == VT_SELECT_PENDING);
+  CHECK(vt_session_select_begin(session, "headless") == VT_SELECT_BUSY);
+  CHECK(!strcmp(vt_session_selection_status(session).result, "pending"));
+  CHECK(!strcmp(vt_session_selection_status(session).app_id, "failed-open"));
   const char *id;
   vt_select_result result;
   struct pollfd fd = {.fd = wake.read_fd, .events = POLLIN};
@@ -389,6 +392,15 @@ int main(void) {
     vt_wake_drain(wake.read_fd);
   }
   CHECK(!strcmp(id, "failed-open") && result == VT_SELECT_FAILED);
+  vt_selection_status selected = vt_session_selection_status(session);
+  CHECK(!strcmp(selected.app_id, "failed-open"));
+  CHECK(selected.generation == 1 && !strcmp(selected.result, "failed"));
+  CHECK(selected.error[0] && !strchr(selected.error, '/'));
+  CHECK(vt_session_unload(session));
+  CHECK(!strcmp(vt_session_selection_status(session).result, "none"));
+  CHECK(vt_session_select(session, "/private/path") == VT_SELECT_UNKNOWN);
+  CHECK(!vt_session_selection_status(session).app_id[0]);
+  CHECK(!vt_session_selection_status(session).generation);
   CHECK(!vt_session_status(session).switching);
   check_view(session, NULL, 1);
   CHECK(vt_session_select_begin(session, "headless") == VT_SELECT_PENDING);
@@ -435,6 +447,8 @@ int main(void) {
   CHECK(vt_session_claim(session, 99, 1, &held));
   uint64_t gen_before = vt_session_status(session).generation;
   CHECK(vt_session_select(session, "offline-helper") == VT_SELECT_INVALID);
+  CHECK(!strcmp(vt_session_selection_status(session).app_id, "offline-helper"));
+  CHECK(!strcmp(vt_session_selection_status(session).result, "invalid"));
   CHECK(vt_session_status(session).app_id &&
         !strcmp(vt_session_status(session).app_id, "dual-pad") &&
         vt_session_status(session).generation == gen_before &&

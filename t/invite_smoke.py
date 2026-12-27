@@ -165,7 +165,8 @@ def run_test(host_binary, client_binary, probe, stream_helper=None):
             port = str(socket_probe.getsockname()[1])
         env = dict(os.environ, VULTITAP_BIND_ADDRESS="127.0.0.1",
                    SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy")
-        for variable in ("VULTITAP_SESSION_SECRET", "VULTITAP_TLS_SERVER_NAME",
+        for variable in ("VULTITAP_STATE_DIR", "VULTITAP_SESSION_SECRET",
+                         "VULTITAP_TLS_SERVER_NAME",
                          "VULTITAP_INVITE_ADDRESS", "VULTITAP_CODECS", "VULTITAP_VIDEO_FPS"):
             env.pop(variable, None)
 

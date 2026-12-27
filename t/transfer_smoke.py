@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+from select import select as wait_readable
 import signal
 import subprocess
 import sys
@@ -37,6 +38,7 @@ def main(host, admin, client, stream_helper, pattern):
     with tempfile.TemporaryDirectory(prefix="vt-push-") as tmp:
         env = dict(os.environ, SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy",
                    XDG_CONFIG_HOME=tmp)
+        env.pop("VULTITAP_STATE_DIR", None)
         root = Path(tmp)
         state = root / "device"
         profile = ["--profile", str(root / "field.profile")]
@@ -83,13 +85,28 @@ def main(host, admin, client, stream_helper, pattern):
                                   env=env, text=True, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as upload:
                 try:
-                    eventually(lambda: any(f.stat().st_size for f in partial.iterdir()),
-                               "upload never started")
+                    # On loopback a 10 ms file poll can miss the whole upload.
+                    # Stop at the sender's first acknowledged write, before
+                    # the final data and FINISH can both be in flight.
+                    deadline = time.monotonic() + 8
+                    progress = b""
+                    while b"transferred " not in progress:
+                        timeout = max(0, deadline - time.monotonic())
+                        assert wait_readable([upload.stderr], [], [], timeout)[0], progress
+                        data = os.read(upload.stderr.fileno(), 4096)
+                        assert data, progress
+                        progress += data
                     upload.send_signal(signal.SIGSTOP)
+                    stopped = 0
                     try:
+                        _, stopped = os.waitpid(upload.pid, os.WUNTRACED)
+                        assert os.WIFSTOPPED(stopped), progress
+                        assert any(0 < f.stat().st_size < large.stat().st_size
+                                   for f in partial.iterdir()), progress
                         action(upload)
                     finally:
-                        upload.send_signal(signal.SIGCONT)
+                        if os.WIFSTOPPED(stopped):
+                            upload.send_signal(signal.SIGCONT)
                     out, err = upload.communicate(timeout=15)
                     assert upload.returncode != 0, (out, err)
                     reply = json.loads(out)
@@ -237,6 +254,32 @@ def main(host, admin, client, stream_helper, pattern):
             assert row("list")["profile"] == "updated-v1"
             owner("catalog-rollback")
             assert row("list")["profile"] != "updated-v1"
+
+            # Replay an entire observer-first upgrade, then actually try the
+            # new build. A failed helper must leave the old build restorable.
+            broken = root / "broken"
+            broken.write_text("#!/bin/sh\nexit 1\n")
+            viewer = f"[observer.viewer]\nexecutable = {Path(client).resolve()}\n"
+            approval.write_text(viewer + base + definition("survey", broken) +
+                                "observer = viewer\n")
+            push("survey", broken, "committed")
+            remote("deploy-observer", "viewer")
+            rev = remote("deploy-app", "survey")["catalog_revision"]
+            assert remote("deploy-observer", "viewer")["catalog_revision"] == rev
+            assert remote("deploy-app", "survey")["catalog_revision"] == rev
+            attempt = remote("select", "survey", "none")
+            failed = wait_status(admin, profile, env, lambda s: not s["switching"])
+            selection = failed["selection"]
+            assert failed["idle"] and selection["result"] == "failed", failed
+            assert selection["app"] == "survey" and selection["error"]
+            assert selection["generation"] == attempt["generation"] == failed["generation"]
+            assert str(root) not in str(selection)
+            owner("catalog-rollback")
+            assert row("list")["artifact_sha256"] == digest(source)
+            remote("select", "survey", "none")
+            restored = status("survey")
+            assert restored["running_artifact_sha256"] == digest(source)
+            assert restored["selection"]["result"] == "ok" and not restored["selection"]["error"]
             owner("default-app", "survey")
             assert not list((store / "partial").iterdir())
         finally:

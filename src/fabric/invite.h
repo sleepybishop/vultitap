@@ -75,6 +75,7 @@ bool vt_invite_encode(const vt_invite *, char text[VT_INVITE_TEXT_SIZE]);
 bool vt_invite_decode(const char *text, vt_invite *);
 bool vt_invite_read(const char *path, vt_invite *);
 bool vt_invite_write_file(const char *path, const char *text);
+bool vt_invite_valid_endpoint(const char *host, const char *tls_name);
 bool vt_invites_init(vt_invites *, const char *address, uint16_t port,
                      const char *tls_name, const char *trust_file);
 bool vt_invites_create(vt_invites *, const char *app_id, bool player,

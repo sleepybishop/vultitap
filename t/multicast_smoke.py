@@ -47,7 +47,8 @@ def main(host_binary, client_binary):
 
         env = dict(os.environ, VULTITAP_BIND_ADDRESS="127.0.0.1",
                    SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy")
-        for var in ("VULTITAP_SESSION_SECRET", "VULTITAP_TLS_SERVER_NAME",
+        for var in ("VULTITAP_STATE_DIR", "VULTITAP_SESSION_SECRET",
+                    "VULTITAP_TLS_SERVER_NAME",
                     "VULTITAP_INVITE_ADDRESS", "VULTITAP_CODECS",
                     "VULTITAP_LOSS_TOLERANT", "VULTITAP_VIDEO_FPS",
                     "VULTITAP_APP_THREAD", "VULTITAP_MULTICAST",

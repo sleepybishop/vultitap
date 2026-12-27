@@ -27,6 +27,7 @@ def main(host_binary, client_binary, mode=None):
             VULTITAP_BIND_ADDRESS="127.0.0.1",
             SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy",
         )
+        env.pop("VULTITAP_STATE_DIR", None)
         env["VULTITAP_CODECS"] = {None: "0", "--codecs": "1", "--codecs-444": "444", "--codecs-zmbv": "zmbv"}[mode]
         codecs = mode is not None
         invite = str(Path(directory) / "watch.vti")

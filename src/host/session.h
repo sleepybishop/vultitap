@@ -21,6 +21,13 @@ typedef enum {
   VT_SELECT_VERIFYING,
 } vt_select_result;
 
+typedef struct {
+  char app_id[64];
+  uint64_t generation;
+  const char *result;
+  const char *error;
+} vt_selection_status;
+
 typedef enum {
   VT_CHECKPOINT_OK,
   VT_CHECKPOINT_PENDING,
@@ -60,6 +67,10 @@ void vt_session_use_app_thread(vt_session *, int wake_fd);
 vt_app_thread_stats vt_session_app_stats(const vt_session *);
 bool vt_session_audio_pending(const vt_session *);
 vt_session_view vt_session_status(const vt_session *);
+vt_selection_status vt_session_selection_status(const vt_session *);
+/* preflight errors must be path-free string literals, or NULL for default */
+void vt_session_selection_rejected(vt_session *, const char *, vt_select_result,
+                                   const char *error);
 const vt_catalog_entry *vt_session_catalog(const vt_session *, size_t *count);
 vt_select_result vt_session_select(vt_session *, const char *id);
 /* interactive selection retires the old generation immediately; with a

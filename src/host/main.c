@@ -927,6 +927,17 @@ int main(int argc, char *argv[]) {
     return help ? EXIT_SUCCESS : EXIT_FAILURE;
   }
 
+  /* explicit certificate listeners and provisioned devices have separate
+   * identities; accepting both would save a profile that cannot restart */
+  if (config.port && ((state_dir && *state_dir) || service_port)) {
+    fputs("--listen-invites cannot be combined with --state-dir or --port\n",
+          stderr);
+    return EXIT_FAILURE;
+  }
+  if (service_port && (!state_dir || !*state_dir)) {
+    fputs("--port requires --state-dir\n", stderr);
+    return EXIT_FAILURE;
+  }
   if (host.service_mode) {
     no_tui = true;
   }
@@ -948,6 +959,10 @@ int main(int argc, char *argv[]) {
   }
 #define PROFILE_OVERRIDE(field, value)                                         \
   do {                                                                         \
+    if ((value) && strlen(value) >= sizeof(host.profile.field)) {              \
+      fputs(#field " is too long\n", stderr);                                  \
+      return EXIT_FAILURE;                                                     \
+    }                                                                          \
     if ((value) && *(value))                                                   \
       snprintf(host.profile.field, sizeof(host.profile.field), "%s", (value)); \
   } while (0)
@@ -964,15 +979,83 @@ int main(int argc, char *argv[]) {
     host.profile.port = service_port ? service_port : config.port;
   if (local_display_set)
     host.profile.display_enabled = local_display;
+
+  /* check the effective listener before creating the device certificate or
+   * saving the profile; VT1 has narrower address rules than the transport */
+  bind_address =
+      host.profile.bind_address[0] ? host.profile.bind_address : "127.0.0.1";
+  advertise = host.profile.advertise_address;
+  const char *adv = *advertise ? advertise : bind_address;
+  const char *name = host.profile.tls_name[0] ? host.profile.tls_name : adv;
+  if (host.profile.port || (state_dir && *state_dir)) {
+    if (!vt_net_valid_ip_address(bind_address)) {
+      fprintf(stderr, "invalid bind address: %s\n", bind_address);
+      return EXIT_FAILURE;
+    }
+    if (!vt_invite_valid_endpoint(adv, name)) {
+      fputs("listener requires a unicast IPv4 address and valid TLS name; "
+            "use --advertise with a wildcard bind\n",
+            stderr);
+      return EXIT_FAILURE;
+    }
+  }
+  qlinq_group_delivery_config_t group_delivery = {0};
+  if (multicast_group) {
+    if (!host.profile.port) {
+      fputs("--multicast-group requires --listen-invites or --port\n", stderr);
+      return EXIT_FAILURE;
+    }
+    if (!*multicast_group || !vt_net_valid_multicast_address(multicast_group)) {
+      fprintf(stderr, "invalid SSM multicast group address: %s\n",
+              multicast_group);
+      return EXIT_FAILURE;
+    }
+    uint16_t mport = 0;
+    if (multicast_port_str) {
+      if (!parse_port_arg(multicast_port_str, &mport)) {
+        fprintf(stderr, "invalid multicast port: %s\n", multicast_port_str);
+        return EXIT_FAILURE;
+      }
+    } else if (host.profile.port < UINT16_MAX) {
+      mport = (uint16_t)(host.profile.port + 1);
+    } else {
+      fputs("specify --multicast-port when listener port is 65535\n", stderr);
+      return EXIT_FAILURE;
+    }
+    if (mport == host.profile.port) {
+      fputs("multicast port must differ from the listener port\n", stderr);
+      return EXIT_FAILURE;
+    }
+    const char *miface = multicast_iface ? multicast_iface : bind_address;
+    if (!*miface || !vt_net_valid_interface_address(miface)) {
+      fprintf(stderr, "invalid multicast interface address: %s\n", miface);
+      return EXIT_FAILURE;
+    }
+    if (!vt_net_same_address_family(multicast_group, miface) ||
+        !vt_net_same_address_family(multicast_group, bind_address)) {
+      fputs("multicast group, interface, and bind address must use the same "
+            "IP version\n",
+            stderr);
+      return EXIT_FAILURE;
+    }
+    group_delivery = (qlinq_group_delivery_config_t){
+        .enabled = true,
+        .group_address = multicast_group,
+        .port = mport,
+        .interface_address = miface,
+    };
+  } else if (multicast_port_str || multicast_iface) {
+    fputs("--multicast-port and --multicast-interface require "
+          "--multicast-group\n",
+          stderr);
+    return EXIT_FAILURE;
+  }
+
   if (state_dir && *state_dir &&
       !vt_provision_init_dir(state_dir, &host.profile, err, sizeof(err))) {
     fprintf(stderr, "%s\n", err);
     return EXIT_FAILURE;
   }
-  bind_address =
-      host.profile.bind_address[0] ? host.profile.bind_address : "127.0.0.1";
-  advertise = host.profile.advertise_address;
-  tls_name = host.profile.tls_name;
   catalog_path = host.profile.catalog_path;
   control_socket = host.profile.control_socket;
   local_display = host.profile.display_enabled;
@@ -996,14 +1079,9 @@ int main(int argc, char *argv[]) {
   }
 
   if (config.port) {
-    if (!vt_net_valid_ip_address(bind_address)) {
-      fprintf(stderr, "invalid bind address: %s\n", bind_address);
-      return EXIT_FAILURE;
-    }
     config.bind_addresses[0] = bind_address;
-    const char *adv = advertise && *advertise ? advertise : bind_address;
-    if (!vt_invites_init(&host.invites, adv, config.port,
-                         tls_name && *tls_name ? tls_name : adv, trust_arg)) {
+    config.group_delivery = group_delivery;
+    if (!vt_invites_init(&host.invites, adv, config.port, name, trust_arg)) {
       fputs("could not configure the invite address or public trust "
             "certificate\n",
             stderr);
@@ -1015,8 +1093,7 @@ int main(int argc, char *argv[]) {
                host.profile.state_dir);
     }
     if (!vt_operators_init(&host.operators, op_store[0] ? op_store : NULL, adv,
-                           config.port, tls_name && *tls_name ? tls_name : adv,
-                           trust_arg)) {
+                           config.port, name, trust_arg)) {
       fputs("could not initialize operator trust store\n", stderr);
       return EXIT_FAILURE;
     }
@@ -1028,58 +1105,6 @@ int main(int argc, char *argv[]) {
               "or set VULTITAP_BIND_ADDRESS for remote guests\n",
               bind_address);
     }
-  }
-  if (multicast_group) {
-    if (!config.port) {
-      fputs("--multicast-group requires --listen-invites or --port\n", stderr);
-      return EXIT_FAILURE;
-    }
-    if (!*multicast_group || !vt_net_valid_multicast_address(multicast_group)) {
-      fprintf(stderr, "invalid SSM multicast group address: %s\n",
-              multicast_group);
-      return EXIT_FAILURE;
-    }
-    uint16_t mport = 0;
-    if (multicast_port_str) {
-      if (!parse_port_arg(multicast_port_str, &mport)) {
-        fprintf(stderr, "invalid multicast port: %s\n", multicast_port_str);
-        return EXIT_FAILURE;
-      }
-    } else if (config.port < UINT16_MAX) {
-      mport = (uint16_t)(config.port + 1);
-    } else {
-      fputs("specify --multicast-port when listener port is 65535\n", stderr);
-      return EXIT_FAILURE;
-    }
-    if (mport == config.port) {
-      fputs("multicast port must differ from the listener port\n", stderr);
-      return EXIT_FAILURE;
-    }
-    const char *miface =
-        multicast_iface ? multicast_iface : config.bind_addresses[0];
-    if (!*miface || !vt_net_valid_interface_address(miface)) {
-      fprintf(stderr, "invalid multicast interface address: %s\n", miface);
-      return EXIT_FAILURE;
-    }
-    if (!vt_net_same_address_family(multicast_group, miface) ||
-        !vt_net_same_address_family(multicast_group,
-                                    config.bind_addresses[0])) {
-      fputs("multicast group, interface, and bind address must use the same "
-            "IP version\n",
-            stderr);
-      return EXIT_FAILURE;
-    }
-    config.group_delivery = (qlinq_group_delivery_config_t){
-        .enabled = true,
-        .group_address = multicast_group,
-        .port = mport,
-        .interface_address = miface,
-    };
-  } else if (multicast_port_str || multicast_iface) {
-    fputs("--multicast-port and --multicast-interface require "
-          "--multicast-group\n",
-          stderr);
-    return EXIT_FAILURE;
   }
   if (!install_signals()) {
     perror("sigaction");

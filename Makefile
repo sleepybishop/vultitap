@@ -1,3 +1,5 @@
+.DEFAULT_GOAL := all
+
 BUILD_DIR ?= build
 UNAME_S := $(shell uname -s)
 CFLAGS ?= -O2 -g
@@ -49,12 +51,16 @@ CODEC_PACKAGES = libavcodec libavutil libswscale libswresample opus
 CODECS := $(shell pkg-config --exists $(CODEC_PACKAGES) && echo 1 || echo 0)
 ifeq ($(CODECS),1)
 CODEC_CPPFLAGS = -DVT_WITH_CODECS
+ifndef CODEC_CFLAGS
 CODEC_CFLAGS := $(shell pkg-config --cflags $(CODEC_PACKAGES))
+endif
+ifndef CODEC_LDLIBS
 CODEC_LDLIBS := $(shell pkg-config --libs $(CODEC_PACKAGES))
 endif
+endif
 
-SDL_CFLAGS ?= $(shell pkg-config --cflags sdl3)
-SDL_LIBS ?= $(shell pkg-config --libs sdl3)
+SDL_CFLAGS ?= $(shell pkg-config --cflags sdl3 2>/dev/null)
+SDL_LIBS ?= $(shell pkg-config --libs sdl3 2>/dev/null)
 
 PATTERN_SMOKE = $(BUILD_DIR)/pattern-smoke
 PATTERN_SOURCE = src/apps/pattern/pattern.c
@@ -96,18 +102,31 @@ CODEC_SENSITIVE = src/fabric/qlinq_session.c src/media/codecs.c src/client/runti
 SDL_SENSITIVE = src/client/sdl_common.c src/client/main.c
 to_objs = $(foreach s,$(1),$(if $(filter $(s),$(SDL_SENSITIVE)),$(BUILD_DIR)/sdl/$(s:.c=.o),$(if $(filter $(s),$(CODEC_SENSITIVE)),$(BUILD_DIR)/codec/$(s:.c=.o),$(BUILD_DIR)/obj/$(s:.c=.o))))
 
+# Compare the complete effective configuration before reusing objects. A single
+# stamp also covers flags shared by the SDK, host and client object sets.
+CONFIG_STAMP = $(BUILD_DIR)/.build-config
+.PHONY: FORCE
+FORCE:
+
+# Quote values as shell data, including user-supplied quotes and dollar signs.
+quote = '$(subst ','"'"',$(1))'
+CONFIG_VARS = CC AR CPPFLAGS CFLAGS VULTITAP_CFLAGS LDFLAGS LDLIBS QLINQ_LIB QLINQ_INC QLINQ_CPPFLAGS QLINQ_LDLIBS CRYPTO_CPPFLAGS CRYPTO_LDLIBS ZSTD_LDLIBS CODECS CODEC_TARGET CODEC_CPPFLAGS CODEC_CFLAGS CODEC_LDLIBS SDL_CFLAGS SDL_LIBS
+$(CONFIG_STAMP): FORCE | $(BUILD_DIR)
+	@printf '%s\n' $(foreach v,$(CONFIG_VARS),$(call quote,$(v)=$($(v)))) > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@
+
 $(BUILD_DIR):
 	mkdir -p -- $@
 
-$(BUILD_DIR)/obj/%.o: %.c $(COMMON_HEADERS) | $(BUILD_DIR)
+$(BUILD_DIR)/obj/%.o: %.c $(CONFIG_STAMP) $(COMMON_HEADERS) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/codec/%.o: %.c $(COMMON_HEADERS) | $(BUILD_DIR)
+$(BUILD_DIR)/codec/%.o: %.c $(CONFIG_STAMP) $(COMMON_HEADERS) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/sdl/%.o: %.c $(COMMON_HEADERS) $(CLIENT_HEADERS) | $(BUILD_DIR)
+$(BUILD_DIR)/sdl/%.o: %.c $(CONFIG_STAMP) $(COMMON_HEADERS) $(CLIENT_HEADERS) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(SDL_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -c $< -o $@
 
@@ -161,8 +180,12 @@ check-sdk-headers:
 $(APP_SDK_LIB): $(APP_SDK_OBJS)
 	$(AR) rcs $@ $^
 
-$(CLIENT_SDK_LIB): $(CLIENT_SDK_OBJS)
-	$(AR) rcs $@ $^
+CLIENT_SDK_LIBS = $(BUILD_DIR)/vultitap-client.libs
+$(CLIENT_SDK_LIBS): $(CONFIG_STAMP)
+	@printf '%s\n' $(call quote,$(CODEC_LDLIBS)) > $@
+
+$(CLIENT_SDK_LIB): $(CLIENT_SDK_OBJS) $(CLIENT_SDK_LIBS)
+	$(AR) rcs $@ $(filter %.o,$^)
 
 .PHONY: qlinq check-qlinq check-network check-network-codecs check-provision
 qlinq: $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_LOOPBACK) $(PATTERN_HELPER)
@@ -180,7 +203,7 @@ $(BUILD_DIR)/obj/t/stream_fixture_main.o $(BUILD_DIR)/obj/t/stream_fixture.o $(B
 $(BUILD_DIR)/obj/t/dual_screen_fixture.o $(BUILD_DIR)/obj/t/client_runtime_test.o: t/dual_screen_fixture.h
 
 OUTPUT_PACING_WIRE = $(BUILD_DIR)/output-pacing-wire.o
-$(OUTPUT_PACING_WIRE): src/ipc/wire.c src/ipc/wire.h $(PLATFORM_HEADERS) | $(BUILD_DIR)
+$(OUTPUT_PACING_WIRE): src/ipc/wire.c src/ipc/wire.h $(PLATFORM_HEADERS) $(CONFIG_STAMP) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Dvt_ipc_now=vt_wire_ipc_now -Isrc $(QLINQ_INC) $(CFLAGS) $(VULTITAP_CFLAGS) -c $< -o $@
 
 OUTPUT_PACING_TEST = $(BUILD_DIR)/output-pacing-test
@@ -247,7 +270,7 @@ $(SENDER_TEST): $(call to_objs,t/transfer_sender.c src/admin/push_app.c $(TRANSF
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(CRYPTO_LDLIBS) $(LDLIBS)
 
 ARTIFACT_TEST = $(BUILD_DIR)/artifact-store-test
-$(ARTIFACT_TEST): t/artifact_store.c src/host/artifact.c src/host/artifact.h | $(BUILD_DIR)
+$(ARTIFACT_TEST): t/artifact_store.c src/host/artifact.c src/host/artifact.h $(CONFIG_STAMP) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -DVT_ARTIFACT_TEST_HOOKS -Isrc $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(CRYPTO_LDLIBS) $(LDLIBS)
 
 .PHONY: check-transfer-protocol check-transfer check-artifact-store
@@ -282,3 +305,7 @@ $(INVITE_PROBE): $(call to_objs,t/invite_probe.c $(QLINQ_SOURCES) $(SESSION_SOUR
 
 $(MULTICAST_TEST): $(call to_objs,t/multicast_test.c $(QLINQ_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+
+.PHONY: check-build-config
+check-build-config:
+	sh t/build_config.sh

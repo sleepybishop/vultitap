@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+# Never inherit a developer device profile into a test host.
+unset VULTITAP_STATE_DIR
+
 BENCH_BIN="$1"
 export VULTITAP_CODECS="${2:-0}"
 

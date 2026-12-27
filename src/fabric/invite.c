@@ -29,13 +29,20 @@ static bool valid_label(const char *text, size_t length) {
   return true;
 }
 
-static bool valid_profile(const vt_invite *invite) {
+bool vt_invite_valid_endpoint(const char *host, const char *tls_name) {
   struct in_addr address;
-  return inet_pton(AF_INET, invite->address, &address) == 1 &&
-         address.s_addr != htonl(INADDR_ANY) && invite->port &&
-         invite->tls_name[0] &&
-         valid_label(invite->tls_name, strlen(invite->tls_name)) &&
-         valid_label(invite->app_id, strlen(invite->app_id)) &&
+  if (!host || inet_pton(AF_INET, host, &address) != 1)
+    return false;
+  uint32_t ip = ntohl(address.s_addr);
+  return ip != INADDR_ANY && ip != INADDR_BROADCAST &&
+         (ip & 0xF0000000U) != 0xE0000000U && tls_name && *tls_name &&
+         strlen(tls_name) < VT_INVITE_NAME_SIZE &&
+         valid_label(tls_name, strlen(tls_name));
+}
+
+static bool valid_profile(const vt_invite *invite) {
+  return vt_invite_valid_endpoint(invite->address, invite->tls_name) &&
+         invite->port && valid_label(invite->app_id, strlen(invite->app_id)) &&
          valid_label(invite->app_profile, strlen(invite->app_profile)) &&
          invite->seat_hint <= VT_MAX_ENDPOINTS && invite->trust_size &&
          invite->trust_size <= sizeof(invite->trust);

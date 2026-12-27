@@ -146,6 +146,14 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
     finally:
         stop_host(proc, admin_bin, sock)
 
+    # Even with a real, writable device in the environment the CLI smoke test
+    # must only perform its temporary startup selections in memory.
+    saved_profile = (state / "host.conf").read_bytes()
+    subprocess.run(["sh", str(Path(__file__).with_name("host_cli.sh")), host_bin],
+                   env=dict(env, VULTITAP_STATE_DIR=str(state)),
+                   check=True, timeout=15, capture_output=True, text=True)
+    assert (state / "host.conf").read_bytes() == saved_profile
+
     # Relocating state_dir works because default paths are derived rather than frozen.
     relocated = root / "local-relocated"
     state.rename(relocated)
@@ -153,6 +161,37 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
     sock = state / "control.sock"
     base = ["--service", "--state-dir", str(state)]
     local = ["--socket", str(sock)]
+
+    # Reject inconsistent listeners before any device identity is persisted.
+    for name, extra in [
+        ("wildcard", ["--port", pick_port(), "--bind", "0.0.0.0"]),
+        ("local-wildcard", ["--bind", "0.0.0.0"]),
+        ("broadcast", ["--port", pick_port(), "--advertise", "255.255.255.255"]),
+        ("bad-advertise", ["--port", pick_port(), "--advertise", "0.0.0.0"]),
+        ("ipv6-advertise", ["--port", pick_port(), "--advertise", "::1"]),
+        ("bad-multicast", ["--port", pick_port(), "--multicast-group", "127.0.0.1"]),
+        ("long-name", ["--port", pick_port(), "--tls-name", "a" * 254]),
+        ("mixed", ["--listen-invites", pick_port(), "absent.crt", "absent.key", "absent.crt"]),
+    ]:
+        invalid_state = root / ("invalid-" + name)
+        # --listen-invites is a positional prefix.
+        args = (extra + ["--service", "--state-dir", str(invalid_state)]
+                if name == "mixed" else
+                ["--service", "--state-dir", str(invalid_state)] + extra)
+        result = subprocess.run([host_bin] + args, env=env,
+                                capture_output=True, text=True, timeout=5)
+        assert result.returncode != 0, (name, result.stdout, result.stderr)
+        assert not (invalid_state / "host.conf").exists()
+        assert not (invalid_state / "device.crt").exists()
+        assert not (invalid_state / "device.key").exists()
+    for args in [
+        ["--service", "--port", pick_port()],
+        ["--listen-invites", pick_port(), "absent.crt", "absent.key", "absent.crt",
+         "--port", pick_port()],
+    ]:
+        result = subprocess.run([host_bin] + args, env=env,
+                                capture_output=True, text=True, timeout=5)
+        assert result.returncode != 0
 
     # Invalid --tls-name must be rejected before creating device.crt.
     bad_tls_dir = root / "bad-tls"
@@ -216,6 +255,7 @@ def check_catalog_recovery(host_bin, admin_bin, helper, root, env):
     try:
         command("deploy-app", "good", "builtin:dual-pad")
         command("deploy-app", "external", f"helper:{installed}")
+        command("default-app", "external")
         command("deploy-app", "explicit", f"helper:{helper}", f"save_dir={custom}")
         catalog = (state / "catalog.ini").read_text()
         assert str(state / "saves") not in catalog and str(custom) in catalog
@@ -230,6 +270,11 @@ def check_catalog_recovery(host_bin, admin_bin, helper, root, env):
     installed.unlink()
     host = boot()
     try:
+        failed = command("status")
+        assert failed["idle"] and failed["selection"]["app"] == "external"
+        assert failed["selection"]["result"] == "invalid"
+        assert failed["selection"]["error"] and str(root) not in str(failed["selection"])
+        command("default-app", "none")
         assert (state / "saves" / "external").is_dir()
         assert not (root / "before").exists()
         assert not command("status")["has_previous"]
@@ -448,6 +493,7 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
         SDL_AUDIO_DRIVER="dummy",
     )
 
+    env.pop("VULTITAP_STATE_DIR", None)
     with tempfile.TemporaryDirectory(prefix="vultitap-prov-") as tmp:
         root = Path(tmp)
         check_local_service(host_bin, admin_bin, client_bin, root, env)
@@ -606,8 +652,17 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
                 run_admin(admin_bin, remote + ["deploy-observer", viewer], env)
             for app in ("dual-pad", "sensors"):
                 run_admin(admin_bin, remote + ["deploy-app", app], env)
-            # Removing approval stops redeployment immediately without changing active entries.
+            # Only identical deployments are no-ops. Changing the observer's
+            # arguments alone must publish the approved revision.
             allowed = approved.read_text()
+            before = run_admin(admin_bin, remote + ["status"], env)["catalog_revision"]
+            deploy_viewer = remote + ["deploy-observer", "video-viewer"]
+            approved.write_text(allowed.replace("--local-observer --mute", "--local-observer", 1))
+            changed = run_admin(admin_bin, deploy_viewer, env)["catalog_revision"]
+            assert changed > before
+            approved.write_text(allowed)
+            assert run_admin(admin_bin, deploy_viewer, env)["catalog_revision"] > changed
+            # Removing approval stops redeployment immediately without changing active entries.
             approved.write_text(allowed + "[observer.too-long]\nexecutable = " + client_bin +
                                 "\nargs = " + "a" * 512 + "\n")
             run_admin(admin_bin, remote + ["deploy-observer", "too-long"], env, expect_ok=False)
@@ -748,6 +803,9 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
                     run_admin(admin_bin, ["--socket", str(sock), "select", "missing"],
                               env, expect_ok=False)
                     unchanged = run_admin(admin_bin, ["--socket", str(sock), "status"], env)
+                    assert unchanged["selection"]["app"] == "missing"
+                    assert unchanged["selection"]["result"] == "unknown"
+                    assert unchanged["selection"]["error"] == "unknown app"
                     assert unchanged["generation"] == gen_pad
                     assert unchanged["observer_pid"] == obs_pid
                     assert unchanged["display_state"] == "active"

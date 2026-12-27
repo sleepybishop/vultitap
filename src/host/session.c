@@ -41,6 +41,7 @@ typedef struct {
 
 struct vt_session {
   app_switch transition;
+  vt_selection_status selection;
   char completed_id[64];
   const char *closing_id;
   uint64_t closing_generation;
@@ -517,12 +518,72 @@ static vt_select_result select_app(vt_session *session, const char *id,
   return VT_SELECT_OK;
 }
 
+static void selection_result(vt_session *session, vt_select_result result) {
+  static const struct {
+    const char *result, *error;
+  } status[] = {
+      [VT_SELECT_OK] = {"ok", ""},
+      [VT_SELECT_UNKNOWN] = {"unknown", "unknown app"},
+      [VT_SELECT_INVALID] =
+          {"invalid", "invalid app definition or unavailable executable"},
+      [VT_SELECT_FAILED] = {"failed", "app startup failed"},
+      [VT_SELECT_BUSY] = {"busy", "app switch or checkpoint in progress"},
+      [VT_SELECT_PENDING] = {"pending", ""},
+      [VT_SELECT_VERIFYING] = {"verifying",
+                               "artifact verification in progress"},
+  };
+  session->selection.result = status[result].result;
+  session->selection.error = status[result].error;
+}
+
+/* a rejected request has no generation; keep paths and malformed IDs out of
+ * status, which is also readable by paired operators */
+static void selection_begin(vt_session *session, const char *id) {
+  session->selection = (vt_selection_status){0};
+  if (id && !strpbrk(id, "/\\") &&
+      strlen(id) < sizeof(session->selection.app_id))
+    strcpy(session->selection.app_id, id);
+}
+
+void vt_session_selection_rejected(vt_session *session, const char *id,
+                                   vt_select_result result, const char *error) {
+  if (session->transition.entry)
+    return;
+  selection_begin(session, id);
+  selection_result(session, result);
+  if (error)
+    session->selection.error = error;
+}
+
+vt_selection_status vt_session_selection_status(const vt_session *session) {
+  vt_selection_status status = session->selection;
+  if (!status.result) {
+    status.result = "none";
+    status.error = "";
+  }
+  return status;
+}
+
+static vt_select_result select_recorded(vt_session *session, const char *id,
+                                        bool async) {
+  /* a rejected concurrent request must not overwrite the pending job */
+  if (session->transition.entry)
+    return select_app(session, id, async);
+  selection_begin(session, id);
+  uint64_t generation = session->router.generation;
+  vt_select_result result = select_app(session, id, async);
+  if (session->router.generation != generation)
+    session->selection.generation = session->router.generation;
+  selection_result(session, result);
+  return result;
+}
+
 vt_select_result vt_session_select(vt_session *session, const char *id) {
-  return select_app(session, id, false);
+  return select_recorded(session, id, false);
 }
 
 vt_select_result vt_session_select_begin(vt_session *session, const char *id) {
-  return select_app(session, id, true);
+  return select_recorded(session, id, true);
 }
 
 bool vt_session_select_take(vt_session *session, const char **id,
@@ -553,6 +614,7 @@ bool vt_session_select_take(vt_session *session, const char **id,
     release_ref(&job->entry_owner, &job->entry_release);
   }
   *result = job->next ? VT_SELECT_OK : VT_SELECT_FAILED;
+  selection_result(session, *result);
   job->entry = NULL;
   return true;
 }
@@ -561,6 +623,7 @@ bool vt_session_unload(vt_session *session) {
   if (!session || session->checkpoint_path || session->transition.entry) {
     return false;
   }
+  session->selection = (vt_selection_status){0};
   if (!session->entry) {
     return true;
   }
