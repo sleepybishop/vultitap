@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -87,6 +88,28 @@ static bool mkdir_p(const char *dir) {
     }
   }
   return mkdir(tmp, 0700) == 0 || errno == EEXIST;
+}
+
+int vt_provision_lock_dir(const char *state_dir, char *err, size_t err_cap) {
+  if (!state_dir || !mkdir_p(state_dir)) {
+    set_err(err, err_cap, "could not create state directory");
+    return -1;
+  }
+  /* lock the directory itself so aliases contend and no lock file can go stale;
+   * never pass the lock to certificate generation, helpers or observers */
+  int fd = open(state_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0) {
+    set_err(err, err_cap, "could not open state directory");
+    return -1;
+  }
+  if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+    set_err(err, err_cap,
+            errno == EWOULDBLOCK ? "state directory already in use"
+                                 : "could not lock state directory");
+    close(fd);
+    return -1;
+  }
+  return fd;
 }
 
 static void hex_encode(const uint8_t *in, size_t n, char *out) {

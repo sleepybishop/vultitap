@@ -3,6 +3,7 @@
 
 #include "fabric/invite.h"
 #include "fabric/qlinq_session.h"
+#include "host/artifact.h"
 #include "host/catalog_store.h"
 #include "host/display.h"
 #include "host/provision.h"
@@ -18,6 +19,7 @@ typedef struct {
   vt_catalog_store *catalog;
   /* owner-maintained definitions, reloaded strictly for each remote deploy */
   vt_catalog_store *approved;
+  vt_artifact_store *artifacts;
   const char *approved_path;
   vt_host_profile *profile;
   vt_net_host *network;
@@ -32,6 +34,9 @@ typedef struct {
   char last_notice[VT_NOTICE_MAX + 1];
   vt_notice_level last_notice_level;
 } vt_control_env;
+
+bool vt_control_load_approvals(vt_catalog_store *, const char *, char *,
+                               size_t);
 
 /* execute one typed management command and write a single-line JSON reply */
 void vt_control_execute(vt_control_env *env, const char *command, char *reply,

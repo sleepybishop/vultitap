@@ -1,0 +1,168 @@
+/* test admission and readback independently of the paired sender */
+#define _POSIX_C_SOURCE 200809L
+#include "host/artifact.h"
+
+#include <assert.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+
+/* the test build routes statvfs here so no filesystem needs to be filled */
+static uint64_t available;
+int vt_test_statvfs(const char *path, struct statvfs *v) {
+  (void)path;
+  memset(v, 0, sizeof *v);
+  v->f_frsize = 4096;
+  v->f_bavail = available / v->f_frsize;
+  return 0;
+}
+
+static vt_artifact_store store;
+static const char sha[] =
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+static char msg[128], tmp[1024], staged[1024], installed[1024];
+static int fail_after;
+static bool probe_during_sync;
+static unsigned sync_count;
+
+static bool install(void) {
+  return vt_artifact_install(&store, sha, 3, installed, sizeof installed, msg,
+                             sizeof msg);
+}
+
+/* observe the store at the exact point that a new link is visible but
+ * not yet durable; exercise a retryable failure at each sync boundary */
+int vt_test_fsync(int fd) {
+  ++sync_count;
+  if (probe_during_sync) {
+    probe_during_sync = false;
+    assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_CHECKING);
+    assert(vt_artifact_status(&store, sha, 3, NULL) == VT_ARTIFACT_CHECKING);
+    assert(!install());
+  }
+  if (fail_after > 0 && --fail_after == 0) {
+    errno = EIO;
+    return -1;
+  }
+  return fsync(fd);
+}
+
+static void seal(const char *payload) {
+  int fd = vt_artifact_begin(&store, sha, 3, tmp, sizeof tmp, msg, sizeof msg);
+  assert(fd >= 0);
+  assert(write(fd, payload, 3) == 3);
+  assert(!fchmod(fd, 0400) && !fsync(fd) && !close(fd));
+}
+
+static void test_publish(void) {
+  assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_MISSING);
+  for (int i = 0; i < 5; ++i) {
+    seal(i ? "abc" : "bad");
+    atomic_bool cancelled = i == 1;
+    fail_after = (i == 2 || i == 3) ? i - 1 : 0;
+    probe_during_sync = i >= 2;
+    bool ok =
+        vt_artifact_commit(&store, tmp, sha, 3, msg, sizeof msg, &cancelled);
+    assert(!probe_during_sync && !fail_after);
+    assert(ok == (i == 4));
+    if (!ok) {
+      assert(vt_artifact_status(&store, sha, 3, NULL) == VT_ARTIFACT_MISSING);
+      assert(!unlink(tmp) || errno == ENOENT);
+    }
+  }
+  assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_STAGED);
+  assert(vt_artifact_status(&store, sha, 3, NULL) == VT_ARTIFACT_STAGED);
+}
+
+static void test_cold_cache(void) {
+  /* a stable digest failure stays cached only for that exact inode */
+  seal("bad");
+  assert(!rename(tmp, staged));
+  assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_CHECKING);
+  assert(vt_artifact_status(&store, sha, 3, NULL) == VT_ARTIFACT_INVALID);
+  assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_INVALID);
+  seal("abc");
+  assert(!rename(tmp, staged));
+  unsigned count = sync_count;
+  assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_CHECKING);
+  assert(!install() && sync_count == count);
+  assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_CHECKING);
+  fail_after = 2;
+  assert(vt_artifact_status(&store, sha, 3, NULL) == VT_ARTIFACT_CHECKING);
+  assert(!fail_after && !install());
+  assert(vt_artifact_status(&store, sha, 3, NULL) == VT_ARTIFACT_STAGED);
+  count = sync_count;
+  assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_STAGED);
+  assert(vt_artifact_status(&store, sha, 3, NULL) == VT_ARTIFACT_STAGED);
+  assert(sync_count == count);
+}
+
+static void test_promotion(void) {
+  struct stat sealed, promoted;
+  assert(!stat(staged, &sealed) && !(sealed.st_mode & 0111));
+  /* fail after linking, after unlinking, and after chmod, in that order */
+  for (int step = 1; step <= 3; ++step) {
+    fail_after = step;
+    probe_during_sync = true;
+    assert(!install());
+    assert(!probe_during_sync && !fail_after);
+    assert(!stat(installed, &promoted) && promoted.st_ino == sealed.st_ino);
+    assert((access(staged, F_OK) == 0) == (step == 1));
+    if (step < 3) {
+      assert(!(promoted.st_mode & 0111));
+      assert(vt_artifact_status(&store, sha, 3, NULL) == VT_ARTIFACT_STAGED);
+    }
+  }
+  assert(promoted.st_mode & 0100);
+  assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_CHECKING);
+  assert(!install());
+  fail_after = 1;
+  assert(vt_artifact_status(&store, sha, 3, NULL) == VT_ARTIFACT_CHECKING);
+  assert(!fail_after && !install());
+  assert(vt_artifact_status(&store, sha, 3, NULL) == VT_ARTIFACT_INSTALLED);
+  assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_INSTALLED);
+  assert(install());
+  /* the default app may be started before the first background scan */
+  seal("abc");
+  assert(!chmod(tmp, 0500) && !rename(tmp, installed));
+  assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_CHECKING);
+  atomic_bool cancelled = true;
+  assert(!vt_artifact_verify(installed, sha, 3, true, &cancelled));
+  assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_CHECKING);
+  fail_after = 2;
+  assert(!vt_artifact_verify(installed, sha, 3, true, NULL) && !fail_after);
+  assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_CHECKING);
+  assert(vt_artifact_verify(installed, sha, 3, true, NULL));
+  assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_INSTALLED);
+  assert(!unlink(installed));
+}
+
+int main(void) {
+  char root[] = "/tmp/vt-artifact-XXXXXX";
+  assert(mkdtemp(root));
+  assert(vt_artifact_init(&store, root, msg, sizeof msg));
+  assert(vt_artifact_path(&store, sha, false, staged, sizeof staged));
+  assert(!vt_artifact_identity(sha, 0));
+  assert(!vt_artifact_identity(sha, VT_ARTIFACT_MAX_BYTES + 1));
+  available = 16 * 1024 * 1024;
+  assert(vt_artifact_begin(&store, sha, 3, tmp, sizeof tmp, msg, sizeof msg) <
+         0);
+  assert(!tmp[0] && strstr(msg, "insufficient"));
+  available += 4096;
+  test_publish();
+  test_cold_cache();
+  test_promotion();
+  const char *dirs[] = {"partial", "staged", "installed"};
+  for (size_t i = 0; i < 3; ++i) {
+    snprintf(tmp, sizeof tmp, "%s/%s", store.root, dirs[i]);
+    assert(!rmdir(tmp));
+  }
+  assert(!rmdir(store.root) && !rmdir(root));
+  puts("Artifact reserve, verification, cancellation, publication and sync "
+       "recovery passed.");
+  return 0;
+}

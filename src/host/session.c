@@ -25,6 +25,7 @@ typedef struct {
   pthread_t thread;
   atomic_bool done;
   const vt_catalog_entry *entry;
+  const struct vt_app_def *definition;
   void *entry_owner;
   void (*entry_release)(void *);
   void *previous_owner;
@@ -43,6 +44,7 @@ struct vt_session {
   char completed_id[64];
   const char *closing_id;
   uint64_t closing_generation;
+  vt_catalog_resolver catalog_resolve;
   const vt_catalog_entry *catalog;
   size_t catalog_count;
   void *catalog_owner;
@@ -50,6 +52,7 @@ struct vt_session {
   void (*catalog_release)(void *);
 
   const vt_catalog_entry *entry;
+  const struct vt_app_def *definition;
   void *entry_owner;
   void (*entry_release)(void *);
 
@@ -196,6 +199,7 @@ static void release_ref(void **owner, void (**release)(void *)) {
 static void clear_app(vt_session *session, uint64_t generation) {
   session->runner = NULL;
   session->entry = NULL;
+  session->definition = NULL;
   session->app = NULL;
   session->router = (vt_router){.generation = generation};
   session->revision++;
@@ -277,9 +281,16 @@ void vt_session_set_catalog(vt_session *session,
   release_ref(&session->catalog_owner, &session->catalog_release);
   session->catalog = catalog;
   session->catalog_count = count;
+  session->catalog_resolve = NULL;
   session->catalog_owner = catalog_owner;
   session->catalog_retain = retain;
   session->catalog_release = release;
+}
+
+void vt_session_set_catalog_resolver(vt_session *s,
+                                     vt_catalog_resolver resolve) {
+  if (s)
+    s->catalog_resolve = resolve;
 }
 
 void vt_session_destroy(vt_session *session) {
@@ -324,6 +335,7 @@ vt_session_view vt_session_status(const vt_session *session) {
                           .switching = session->transition.entry != NULL};
   if (session->entry) {
     view.app_id = session->entry->id;
+    view.definition = session->definition;
     view.streams = session->entry->config.streams;
     view.manifest = &router->manifest;
     for (size_t i = 0; i < router->manifest.endpoint_count; i++) {
@@ -422,6 +434,14 @@ static vt_select_result select_app(vt_session *session, const char *id,
     return VT_SELECT_INVALID;
   }
 
+  const struct vt_app_def *definition = NULL;
+  if (session->catalog_resolve) {
+    vt_select_result result = session->catalog_resolve(
+        session->catalog_owner, entry->id, async, &definition);
+    if (result != VT_SELECT_OK)
+      return result;
+  }
+
   void *new_owner = session->catalog_owner;
   void (*new_release)(void *) = session->catalog_release;
   if (new_owner && session->catalog_retain) {
@@ -432,6 +452,7 @@ static vt_select_result select_app(vt_session *session, const char *id,
   if (async && session->app_wake_fd >= 0) {
     app_switch *job = &session->transition;
     job->entry = entry;
+    job->definition = definition;
     job->entry_owner = new_owner;
     job->entry_release = new_release;
     job->previous = session->runner;
@@ -490,6 +511,7 @@ static vt_select_result select_app(vt_session *session, const char *id,
   populate_manifest_defaults(entry, &manifest);
   session->router.manifest = manifest;
   session->entry = entry;
+  session->definition = definition;
   session->entry_owner = new_owner;
   session->entry_release = new_release;
   return VT_SELECT_OK;
@@ -520,6 +542,7 @@ bool vt_session_select_take(vt_session *session, const char **id,
   if (job->next) {
     session->runner = job->next;
     session->entry = job->entry;
+    session->definition = job->definition;
     session->entry_owner = job->entry_owner;
     session->entry_release = job->entry_release;
     job->entry_owner = NULL;

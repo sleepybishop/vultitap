@@ -34,8 +34,8 @@ HELPER_SDK_HEADERS = src/ipc/helper.h src/apps/checkpoint.h $(IPC_HEADERS) $(PAT
 SESSION_TEST = $(BUILD_DIR)/session-switch
 APP_RUNNER_TEST = $(BUILD_DIR)/app-runner-test
 IPC_TEST = $(BUILD_DIR)/ipc-test
-SESSION_SOURCES = $(PATTERN_SOURCE) src/apps/checkpoint.c src/host/session.c src/host/app_runner.c src/host/catalog.c src/host/catalog_store.c src/fabric/router.c src/ipc/adapter.c $(IPC_SOURCES)
-SESSION_HEADERS = $(PATTERN_HEADERS) src/apps/checkpoint.h src/host/session.h src/host/app_runner.h src/host/catalog_store.h src/fabric/router.h src/ipc/adapter.h $(IPC_HEADERS)
+SESSION_SOURCES = $(PATTERN_SOURCE) src/apps/checkpoint.c src/host/session.c src/host/app_runner.c src/host/catalog.c src/host/catalog_store.c src/host/artifact_check.c src/host/artifact.c src/fabric/router.c src/ipc/adapter.c $(IPC_SOURCES)
+SESSION_HEADERS = $(PATTERN_HEADERS) src/apps/checkpoint.h src/host/session.h src/host/app_runner.h src/host/catalog_store.h src/host/artifact_check.h src/host/artifact.h src/fabric/router.h src/ipc/adapter.h $(IPC_HEADERS)
 
 .PHONY: all check clean indent sdk
 all: $(HOST) $(PATTERN_HELPER) $(PATTERN_SMOKE) $(SESSION_TEST) $(IPC_TEST)
@@ -62,16 +62,16 @@ $(PATTERN_HELPER): src/ipc/pattern_main.c $(PATTERN_SOURCE) $(HELPER_SDK_SOURCES
 	$(CC) $(CPPFLAGS) -Isrc $(QLINQ_INC) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 $(HOST): src/host/main.c $(SESSION_SOURCES) $(SESSION_HEADERS) | $(BUILD_DIR) $(PATTERN_HELPER)
-	$(CC) $(CPPFLAGS) -Isrc $(QLINQ_INC) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc $(QLINQ_INC) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(CRYPTO_LDLIBS) $(LDLIBS)
 
 $(APP_RUNNER_TEST): t/app_runner_test.c src/host/app_runner.c src/ipc/wire.c $(PLATFORM_SOURCES) $(SESSION_HEADERS) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Isrc $(QLINQ_INC) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 $(SESSION_TEST): t/session_switch.c $(SESSION_SOURCES) $(SESSION_HEADERS) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) -Isrc $(QLINQ_INC) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc $(QLINQ_INC) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(CRYPTO_LDLIBS) $(LDLIBS)
 
 $(IPC_TEST): t/ipc.c $(SESSION_SOURCES) $(SESSION_HEADERS) | $(BUILD_DIR) $(PATTERN_HELPER)
-	$(CC) $(CPPFLAGS) -Isrc $(QLINQ_INC) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc $(QLINQ_INC) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(CRYPTO_LDLIBS) $(LDLIBS)
 
 $(BUILD_DIR):
 	mkdir -p -- $@
@@ -96,6 +96,10 @@ $(QLINQ_LIB): check-qlinq-config
 	$(MAKE) -C $(QLINQ_DIR) WITH_FLEXICAST=1 CODEC_TARGET=$(CODEC_TARGET) libqlinq.a
 endif
 
+# Offline catalogs verify managed helper digests without linking libqlinq.
+CRYPTO_CPPFLAGS ?= $(shell pkg-config --cflags libcrypto 2>/dev/null || echo $(if $(OPENSSL_PREFIX),-I$(OPENSSL_PREFIX)/include))
+CRYPTO_LDLIBS ?= $(shell pkg-config --libs libcrypto 2>/dev/null || echo $(if $(OPENSSL_PREFIX),-L$(OPENSSL_PREFIX)/lib) -lcrypto)
+
 CODEC_PACKAGES = libavcodec libavutil libswscale libswresample opus
 CODECS := $(shell pkg-config --exists $(CODEC_PACKAGES) && echo 1 || echo 0)
 ifeq ($(CODECS),1)
@@ -117,10 +121,12 @@ CLIENT_SOURCES = src/client/runtime.c src/client/streams.c src/client/intent_cli
 CLIENT_HEADERS = src/client/runtime.h src/client/streams.h src/client/intent_cli.h src/client/sdl_common.h $(CLIENT_UI_HEADERS)
 QLINQ_HOST = $(BUILD_DIR)/vultitap-host-qlinq
 ADMIN_CLI = $(BUILD_DIR)/vultitap-admin
-QLINQ_SOURCES = src/fabric/outputs.c src/fabric/qlinq_session.c src/fabric/invite.c src/fabric/frame_worker.c src/media/codecs.c src/host/provision.c
-QLINQ_HEADERS = src/fabric/outputs.h src/fabric/qlinq_session.h src/fabric/invite.h src/fabric/frame_worker.h src/media/codecs.h src/host/provision.h $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/repair_policy.h $(QLINQ_DIR)/src/common/qlinq_scheduler.h
-HOST_PROVISION_SOURCES = src/host/display.c src/host/control.c
-HOST_PROVISION_HEADERS = src/host/display.h src/host/control.h
+TRANSFER_SOURCES = src/fabric/transfer.c
+TRANSFER_HEADERS = src/fabric/transfer.h
+QLINQ_SOURCES = $(TRANSFER_SOURCES) src/fabric/outputs.c src/fabric/qlinq_session.c src/fabric/invite.c src/fabric/frame_worker.c src/media/codecs.c src/host/provision.c
+QLINQ_HEADERS = src/fabric/qlinq_provisioned.h $(TRANSFER_HEADERS) src/fabric/outputs.h src/fabric/qlinq_session.h src/fabric/invite.h src/fabric/frame_worker.h src/media/codecs.h src/host/provision.h $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/repair_policy.h $(QLINQ_DIR)/src/common/qlinq_scheduler.h
+HOST_PROVISION_SOURCES = src/host/display.c src/host/control.c src/host/app_upload.c
+HOST_PROVISION_HEADERS = src/host/display.h src/host/control.h src/host/app_upload.h
 
 APP_SDK_LIB = $(BUILD_DIR)/libvultitap-app.a
 CLIENT_SDK_LIB = $(BUILD_DIR)/libvultitap-client.a
@@ -129,6 +135,13 @@ CLIENT_SDK_SRCS = $(CLIENT_RUNTIME_SOURCES) src/client/prefs.c src/client/sdl_co
 CLIENT_SDK_OBJS = $(patsubst %.c,$(BUILD_DIR)/sdk_client/%.o,$(CLIENT_SDK_SRCS))
 
 sdk: $(APP_SDK_LIB) $(CLIENT_SDK_LIB)
+
+.PHONY: check-sdk-headers
+check-sdk-headers:
+	@for std in c++17 c++20; do \
+		printf '%s\n' 'extern "C" {' '#include "client/runtime.h"' '}' | \
+		$(CXX) $(CPPFLAGS) -Isrc $(QLINQ_INC) -std=$$std -x c++ -fsyntax-only - || exit 1; \
+	done
 
 $(BUILD_DIR)/sdk_app/%.o: %.c $(HELPER_SDK_HEADERS) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
@@ -193,7 +206,7 @@ $(NETWORK_BENCH): t/network_bench.c $(CLIENT_RUNTIME_SOURCES) $(CLIENT_RUNTIME_H
 $(QLINQ_HOST): src/host/main.c src/host/tui.c src/host/tui.h $(HOST_PROVISION_SOURCES) $(HOST_PROVISION_HEADERS) $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)
 	$(CC) $(CPPFLAGS) -Isrc $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) -DVT_WITH_QLINQ $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
-$(ADMIN_CLI): src/admin/main.c src/host/provision.c src/host/provision.h src/fabric/invite.c src/fabric/invite.h src/apps/checkpoint.c src/apps/checkpoint.h src/ipc/wire.c src/ipc/wire.h $(PLATFORM_SOURCES) $(PLATFORM_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
+$(ADMIN_CLI): src/admin/main.c src/admin/push_app.c src/admin/push_app.h src/host/artifact.h $(TRANSFER_SOURCES) $(TRANSFER_HEADERS) src/host/provision.c src/host/provision.h src/fabric/invite.c src/fabric/invite.h src/apps/checkpoint.c src/apps/checkpoint.h src/ipc/wire.c src/ipc/wire.h $(PLATFORM_SOURCES) $(PLATFORM_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Isrc $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(QLINQ_LIB) $(QLINQ_LDLIBS) $(LDLIBS)
 
 $(QLINQ_LOOPBACK): t/qlinq_loopback.c src/client/pad_latch.h $(QLINQ_SOURCES) $(SESSION_SOURCES) $(SESSION_HEADERS) $(QLINQ_HEADERS) $(QLINQ_LIB) | $(BUILD_DIR) $(IPC_TEST) $(PATTERN_HELPER)
@@ -216,7 +229,30 @@ check-client: $(QLINQ_CLIENT) $(QLINQ_HOST) $(PATTERN_HELPER)
 check-client-codecs: $(QLINQ_CLIENT) $(QLINQ_HOST) $(PATTERN_HELPER)
 	python3 t/client_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) --codecs
 
-check-provision: $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(ROVER_HELPER) $(PATTERN_HELPER)
+TRANSFER_TEST = $(BUILD_DIR)/transfer-protocol-test
+$(TRANSFER_TEST): t/transfer_protocol.c $(TRANSFER_SOURCES) $(TRANSFER_HEADERS) $(OUTPUT_PACING_WIRE) $(PLATFORM_SOURCES) $(QLINQ_HEADERS) $(IPC_HEADERS) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) -Isrc $(QLINQ_INC) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c %.o,$^) $(LDLIBS)
+
+SENDER_TEST = $(BUILD_DIR)/transfer-sender-test
+$(SENDER_TEST): t/transfer_sender.c src/admin/push_app.c src/admin/push_app.h src/host/artifact.h $(TRANSFER_SOURCES) $(OUTPUT_PACING_WIRE) $(PLATFORM_SOURCES) $(QLINQ_HEADERS) $(IPC_HEADERS) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc $(QLINQ_INC) $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c %.o,$^) $(CRYPTO_LDLIBS) $(LDLIBS)
+
+ARTIFACT_TEST = $(BUILD_DIR)/artifact-store-test
+$(ARTIFACT_TEST): t/artifact_store.c src/host/artifact.c src/host/artifact.h | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -DVT_ARTIFACT_TEST_HOOKS -Isrc $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(CRYPTO_LDLIBS) $(LDLIBS)
+
+.PHONY: check-transfer-protocol check-transfer check-artifact-store
+check-artifact-store: $(ARTIFACT_TEST)
+	$(ARTIFACT_TEST)
+
+check-transfer-protocol: $(TRANSFER_TEST) $(SENDER_TEST)
+	$(TRANSFER_TEST)
+	$(SENDER_TEST)
+
+check-transfer: check-transfer-protocol check-artifact-store $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(ROVER_HELPER) $(PATTERN_HELPER)
+	python3 -B t/transfer_smoke.py $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(ROVER_HELPER) $(PATTERN_HELPER)
+
+check-provision: check-transfer $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(ROVER_HELPER) $(PATTERN_HELPER)
 	python3 t/provision_smoke.py $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(ROVER_HELPER)
 
 INVITE_PROBE = $(BUILD_DIR)/invite-probe

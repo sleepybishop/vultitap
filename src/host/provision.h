@@ -67,6 +67,10 @@ typedef struct {
   size_t evicted_count;
 } vt_operators;
 
+/* acquire before reading host.conf; close after the host and its workers exit
+ */
+int vt_provision_lock_dir(const char *state_dir, char *err, size_t err_cap);
+
 /* initialize/load persisted state directory, device identity and TLS cert */
 bool vt_provision_init_dir(const char *state_dir, vt_host_profile *profile,
                            char *err, size_t err_cap);

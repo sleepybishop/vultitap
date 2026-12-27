@@ -1,6 +1,7 @@
 #ifndef VULTITAP_CATALOG_STORE_H
 #define VULTITAP_CATALOG_STORE_H
 
+#include "host/artifact_check.h"
 #include "host/session.h"
 
 enum {
@@ -19,11 +20,13 @@ typedef struct {
   char profile[VT_PROFILE_MAX];
 } vt_observer_def;
 
-typedef struct {
+typedef struct vt_app_def {
   char id[VT_CATALOG_ID_MAX];
   bool is_helper;
   char builtin[VT_CATALOG_ID_MAX];
   char executable[VT_CATALOG_PATH_MAX];
+  char artifact_sha256[65];
+  uint64_t artifact_bytes;
   char save_dir[VT_CATALOG_PATH_MAX];
   char profile[VT_PROFILE_MAX];
   char default_observer[VT_CATALOG_ID_MAX];
@@ -32,8 +35,11 @@ typedef struct {
   vt_layout layout;
 } vt_app_def;
 
+bool vt_app_def_equal(const vt_app_def *, const vt_app_def *);
 typedef struct vt_catalog_rev vt_catalog_rev;
 typedef struct vt_catalog_store vt_catalog_store;
+bool vt_catalog_store_app_active(const vt_catalog_store *,
+                                 const vt_session_view *, const char *id);
 
 /* create an empty or builtin-seeded declarative catalog store */
 vt_catalog_store *vt_catalog_store_create(const vt_catalog_entry *builtins,
@@ -60,6 +66,11 @@ bool vt_catalog_store_stage_remove_observer(vt_catalog_store *, const char *id,
 
 void vt_catalog_store_allow_missing_observers(vt_catalog_store *, bool allow);
 void vt_catalog_store_set_storage_root(vt_catalog_store *, const char *root);
+void vt_catalog_store_set_artifacts(vt_catalog_store *,
+                                    const vt_artifact_store *);
+void vt_catalog_store_set_checker(vt_catalog_store *, vt_artifact_checker *);
+int vt_catalog_store_artifact_state(const vt_catalog_store *,
+                                    const vt_app_def *);
 void vt_catalog_store_set_path(vt_catalog_store *, const char *path);
 
 /* activate staged revision (preserving active as previous for rollback) */

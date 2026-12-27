@@ -171,6 +171,10 @@ static void handle_status(vt_control_env *env, char *reply, size_t cap) {
   jb_printf(&jb, ",\"idle\":%s,\"switching\":%s,\"app\":",
             view.app_id ? "false" : "true", view.switching ? "true" : "false");
   jb_string(&jb, view.app_id ? view.app_id : "");
+  if (view.definition && view.definition->artifact_sha256[0]) {
+    jb_append(&jb, ",\"running_artifact_sha256\":");
+    jb_string(&jb, view.definition->artifact_sha256);
+  }
   jb_append(&jb, ",\"profile\":");
   jb_string(&jb, view.manifest ? view.manifest->profile : "");
   jb_printf(
@@ -207,7 +211,8 @@ static void handle_status(vt_control_env *env, char *reply, size_t cap) {
 static void handle_list(vt_control_env *env, const vt_catalog_store *catalog,
                         bool owner, bool include_revision, char *reply,
                         size_t cap) {
-  const char *active = vt_session_status(env->session).app_id;
+  vt_session_view view = vt_session_status(env->session);
+  const char *active = view.app_id;
   json_buf jb = {.buf = reply, .cap = cap};
   if (include_revision) {
     jb_printf(&jb, "{\"ok\":true,\"catalog_revision\":%" PRIu64 ",\"apps\":[",
@@ -224,13 +229,28 @@ static void handle_list(vt_control_env *env, const vt_catalog_store *catalog,
       }
       jb_append(&jb, "{\"id\":");
       jb_string(&jb, a->id);
+      bool running = vt_catalog_store_app_active(catalog, &view, a->id);
       jb_printf(&jb, ",\"type\":\"%s\",\"active\":%s,\"profile\":",
                 a->is_helper ? "helper" : "builtin",
-                (active && !strcmp(active, a->id)) ? "true" : "false");
+                running ? "true" : "false");
       jb_string(&jb, a->profile);
-      jb_printf(&jb, ",\"available\":%s",
-                vt_catalog_store_app_available(catalog, a->id) ? "true"
-                                                               : "false");
+      int status = vt_catalog_store_artifact_state(catalog, a);
+      bool available = a->artifact_sha256[0]
+                           ? status == VT_ARTIFACT_INSTALLED
+                           : vt_catalog_store_app_available(catalog, a->id);
+      jb_printf(&jb, ",\"available\":%s", available ? "true" : "false");
+      if (a->artifact_sha256[0]) {
+        jb_printf(&jb,
+                  ",\"artifact_state\":\"%s\",\"artifact_bytes\":%" PRIu64
+                  ",\"artifact_sha256\":",
+                  status == VT_ARTIFACT_INSTALLED  ? "installed"
+                  : status == VT_ARTIFACT_STAGED   ? "staged"
+                  : status == VT_ARTIFACT_CHECKING ? "checking"
+                  : status == VT_ARTIFACT_INVALID  ? "invalid"
+                                                   : "missing",
+                  a->artifact_bytes);
+        jb_string(&jb, a->artifact_sha256);
+      }
       jb_append(&jb, ",\"observer\":");
       jb_string(&jb, a->default_observer);
       jb_append(&jb, "}");
@@ -274,6 +294,14 @@ static void handle_list(vt_control_env *env, const vt_catalog_store *catalog,
   jb_finish(&jb);
 }
 
+/* only send this reply before any mutation; the admin may issue the
+ * command again, with the current identity, catalog and owner approval */
+static void reply_checking(char *reply, size_t cap) {
+  snprintf(
+      reply, cap,
+      "{\"ok\":false,\"checking\":true,\"error\":\"verifying app artifact\"}");
+}
+
 static void handle_select(vt_control_env *env, const char *app_id,
                           const char *observer_override, char *reply,
                           size_t cap) {
@@ -289,12 +317,30 @@ static void handle_select(vt_control_env *env, const char *app_id,
       return;
     }
   }
-  if (env->catalog && vt_catalog_store_find_app(env->catalog, app_id) &&
-      !vt_catalog_store_app_available(env->catalog, app_id)) {
+  const vt_app_def *def =
+      env->catalog ? vt_catalog_store_find_app(env->catalog, app_id) : NULL;
+  if (def && def->artifact_sha256[0]) {
+    int state = vt_catalog_store_artifact_state(env->catalog, def);
+    if (state == VT_ARTIFACT_CHECKING) {
+      reply_checking(reply, cap);
+      return;
+    }
+    if (state != VT_ARTIFACT_INSTALLED) {
+      reply_error(reply, cap,
+                  state == VT_ARTIFACT_INVALID
+                      ? "app artifact failed verification"
+                      : "app executable unavailable");
+      return;
+    }
+  } else if (def && !vt_catalog_store_app_available(env->catalog, app_id)) {
     reply_error(reply, cap, "app executable unavailable");
     return;
   }
   vt_select_result res = vt_session_select_begin(env->session, app_id);
+  if (res == VT_SELECT_VERIFYING) {
+    reply_checking(reply, cap);
+    return;
+  }
   if (res == VT_SELECT_OK || res == VT_SELECT_PENDING) {
     if (env->on_select_started)
       env->on_select_started(env->context, app_id, observer_override);
@@ -319,12 +365,17 @@ static void handle_select(vt_control_env *env, const char *app_id,
 
 /* read the owner file on every request; a failed read must never fall back to
  * previously approved entries; missing binaries only disable their own IDs */
+bool vt_control_load_approvals(vt_catalog_store *store, const char *path,
+                               char *err, size_t cap) {
+  return store && path && *path &&
+         vt_catalog_store_load_initial_file(store, path, NULL, err, cap);
+}
+
 static bool read_approvals(vt_control_env *env, bool owner, char *reply,
                            size_t cap) {
   char err[256] = {0};
-  if (env->approved && env->approved_path && *env->approved_path &&
-      vt_catalog_store_load_initial_file(env->approved, env->approved_path,
-                                         NULL, err, sizeof(err)))
+  if (vt_control_load_approvals(env->approved, env->approved_path, err,
+                                sizeof err))
     return true;
   reply_error(reply, cap,
               owner && err[0] ? err : "approved definitions unavailable");
@@ -384,8 +435,39 @@ static void execute(vt_control_env *env, const char *command, char *reply,
       if (!strcmp(cmd, "deploy-app")) {
         const vt_app_def *def =
             vt_catalog_store_find_app(env->approved, argv[1]);
+        if (def && def->artifact_sha256[0]) {
+          int state = vt_catalog_store_artifact_state(env->approved, def);
+          if (state == VT_ARTIFACT_CHECKING) {
+            reply_checking(reply, reply_cap);
+            return;
+          }
+          if (state == VT_ARTIFACT_INVALID) {
+            reply_error(reply, reply_cap,
+                        "invalid artifact, owner repair required");
+            return;
+          }
+          char installed[VT_CATALOG_PATH_MAX];
+          if (!env->artifacts ||
+              !vt_artifact_install(env->artifacts, def->artifact_sha256,
+                                   def->artifact_bytes, installed,
+                                   sizeof installed, err, sizeof err)) {
+            reply_error(reply, reply_cap,
+                        err[0] ? err : "artifact store unavailable");
+            return;
+          }
+        }
         if (def && !vt_catalog_store_app_available(env->approved, argv[1])) {
           reply_error(reply, reply_cap, "approved app executable unavailable");
+          return;
+        }
+        /* a lost reply must not consume the rollback slot; check availability
+         * first so re-delivery of a missing binary can still repair the app */
+        if (def && !vt_catalog_store_needs_recovery(env->catalog) &&
+            vt_app_def_equal(
+                def, vt_catalog_store_find_app(env->catalog, argv[1]))) {
+          snprintf(reply, reply_cap,
+                   "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
+                   vt_catalog_store_revision(env->catalog));
           return;
         }
         if (def)

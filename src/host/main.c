@@ -5,7 +5,8 @@
 
 #ifdef VT_WITH_QLINQ
 #include "fabric/invite.h"
-#include "fabric/qlinq_session.h"
+#include "fabric/qlinq_provisioned.h"
+#include "host/app_upload.h"
 #include "host/control.h"
 #include "host/display.h"
 #include "host/provision.h"
@@ -58,6 +59,9 @@ static bool report_select(vt_session *session, const char *id,
   case VT_SELECT_INVALID:
     fprintf(stderr, "invalid catalog entry: %s\n", id);
     break;
+  case VT_SELECT_VERIFYING:
+    fprintf(stderr, "Verifying %s. Retry select shortly.\n", id);
+    break;
   case VT_SELECT_BUSY:
     fputs("A checkpoint or app switch is in progress.\n", stderr);
     break;
@@ -88,6 +92,9 @@ typedef struct {
   vt_control_server *control_server;
   vt_control_env control_env;
   vt_catalog_store *approved;
+  vt_artifact_store artifacts;
+  vt_artifact_checker *artifact_checker;
+  vt_app_upload upload;
   char approved_path[VT_CATALOG_PATH_MAX + 32];
   vt_host_tui *tui;
   vt_wake app_wake;
@@ -358,13 +365,14 @@ static bool run_command(runtime *host, char *line) {
   }
   const char *argument = strtok(NULL, space);
   if (strcmp(command, "list") == 0 && !argument) {
-    const char *active = vt_session_status(session).app_id;
+    vt_session_view view = vt_session_status(session);
     size_t count;
     const vt_catalog_entry *catalog = vt_session_catalog(session, &count);
     for (size_t index = 0; index < count; index++) {
       const char *id = catalog[index].id;
       printf("%s%s\n", id,
-             active && strcmp(id, active) == 0 ? " (active)" : "");
+             vt_catalog_store_app_active(host->catalog, &view, id) ? " (active)"
+                                                                   : "");
     }
   } else if (strcmp(command, "select") == 0 && argument &&
              !strtok(NULL, space)) {
@@ -732,11 +740,16 @@ static int run(runtime *host) {
       bool pause_console = console_pending && !host->tui;
       struct pollfd fds[16];
       size_t nfds = 0;
-      int app_idx = -1, in_idx = -1;
+      int app_idx = -1, xfer_idx = -1, in_idx = -1;
+      int xfer_fd = vt_net_host_transfer_wake_fd(host->network);
       if (host->app_wake.read_fd >= 0) {
         app_idx = (int)nfds;
         fds[nfds++] =
             (struct pollfd){.fd = host->app_wake.read_fd, .events = POLLIN};
+      }
+      if (xfer_fd >= 0) {
+        xfer_idx = (int)nfds;
+        fds[nfds++] = (struct pollfd){.fd = xfer_fd, .events = POLLIN};
       }
       if (!host->service_mode && !pause_console && !console_closed) {
         in_idx = (int)nfds;
@@ -772,6 +785,9 @@ static int run(runtime *host) {
       }
       if (app_idx >= 0 && (fds[app_idx].revents & POLLIN)) {
         vt_wake_drain(host->app_wake.read_fd);
+      }
+      if (xfer_idx >= 0 && (fds[xfer_idx].revents & POLLIN)) {
+        vt_wake_drain(xfer_fd);
       }
       if (host->control_server && ctl_count) {
         vt_control_server_service(host->control_server, &host->control_env,
@@ -1022,7 +1038,13 @@ int main(int argc, char *argv[]) {
     no_tui = true;
   }
   char err[256] = {0};
+  int state_lock = -1;
   if (state_dir && *state_dir) {
+    state_lock = vt_provision_lock_dir(state_dir, err, sizeof(err));
+    if (state_lock < 0) {
+      fprintf(stderr, "%s\n", err);
+      return EXIT_FAILURE;
+    }
     char saved[600];
     snprintf(saved, sizeof(saved), "%s/host.conf", state_dir);
     if (access(saved, R_OK) == 0 &&
@@ -1199,6 +1221,18 @@ int main(int argc, char *argv[]) {
   }
 #ifdef VT_WITH_QLINQ
   vt_catalog_store_set_storage_root(host.catalog, host.profile.storage_root);
+  host.upload.fd = -1;
+  if (host.profile.state_dir[0]) {
+    snprintf(host.approved_path, sizeof(host.approved_path), "%s/approved.ini",
+             host.profile.state_dir);
+    char error[160] = {0};
+    if (!vt_artifact_init(&host.artifacts, host.profile.state_dir, error,
+                          sizeof(error))) {
+      fprintf(stderr, "Helper uploads unavailable: %s\n", error);
+      host.artifacts.root[0] = '\0';
+    }
+    vt_catalog_store_set_artifacts(host.catalog, &host.artifacts);
+  }
 #endif
   vt_catalog_store_allow_missing_observers(host.catalog, host.service_mode);
   if (catalog_path && *catalog_path) {
@@ -1225,9 +1259,19 @@ int main(int argc, char *argv[]) {
     fputs("could not allocate session\n", stderr);
     return EXIT_FAILURE;
   }
-  vt_catalog_store_bind_session(host.catalog, session);
   host.session = session;
   int status = EXIT_FAILURE;
+#ifdef VT_WITH_QLINQ
+  if (host.artifacts.root[0]) {
+    host.artifact_checker = vt_artifact_checker_open(&host.artifacts);
+    if (!host.artifact_checker) {
+      fputs("Could not start artifact verifier.\n", stderr);
+      goto done;
+    }
+    vt_catalog_store_set_checker(host.catalog, host.artifact_checker);
+  }
+#endif
+  vt_catalog_store_bind_session(host.catalog, session);
 #ifdef VT_WITH_QLINQ
   if (config.port) {
     if (!configure_app_thread(&host)) {
@@ -1235,10 +1279,18 @@ int main(int argc, char *argv[]) {
     }
     host.context = qlinq_context_create(NULL);
     if (host.context) {
-      host.network = invite_mode
-                         ? vt_net_host_open_invites(host.context, &config,
-                                                    session, &host.invites)
-                         : vt_net_host_open(host.context, &config, session);
+      if (invite_mode && host.artifacts.root[0]) {
+        host.upload = (vt_app_upload){.store = &host.artifacts,
+                                      .approved_path = host.approved_path,
+                                      .fd = -1};
+        host.network = vt_net_host_open_provisioned(
+            host.context, &config, session, &host.invites, vt_app_upload_handle,
+            &host.upload);
+      } else if (invite_mode)
+        host.network = vt_net_host_open_invites(host.context, &config, session,
+                                                &host.invites);
+      else
+        host.network = vt_net_host_open(host.context, &config, session);
     }
     if (!host.network) {
       fputs("could not open QLINQ listener\n", stderr);
@@ -1290,13 +1342,15 @@ int main(int argc, char *argv[]) {
     goto done;
   }
   vt_catalog_store_allow_missing_observers(host.approved, true);
-  if (host.profile.state_dir[0])
-    snprintf(host.approved_path, sizeof(host.approved_path), "%s/approved.ini",
-             host.profile.state_dir);
+  if (host.profile.state_dir[0]) {
+    vt_catalog_store_set_artifacts(host.approved, &host.artifacts);
+    vt_catalog_store_set_checker(host.approved, host.artifact_checker);
+  }
   host.control_env = (vt_control_env){
       .session = session,
       .catalog = host.catalog,
       .approved = host.approved,
+      .artifacts = host.artifacts.root[0] ? &host.artifacts : NULL,
       .approved_path = host.approved_path,
       .profile = &host.profile,
       .network = host.network,
@@ -1335,6 +1389,7 @@ int main(int argc, char *argv[]) {
     if (host.network && !no_tui) {
       vt_host_tui_config tui_cfg = {
           .session = session,
+          .catalog = host.catalog,
           .network = host.network,
           .invites = invite_mode ? &host.invites : NULL,
           .address = display_address,
@@ -1363,6 +1418,8 @@ done:
     fprintf(stderr, "%s\n", host.fatal_error);
   }
   vt_net_host_close(host.network);
+  vt_app_upload_reset(&host.upload);
+  vt_artifact_checker_close(host.artifact_checker);
   if (host.trace) {
     fclose(host.trace);
   }
@@ -1377,6 +1434,8 @@ done:
   vt_catalog_store_destroy(host.catalog);
 #ifdef VT_WITH_QLINQ
   vt_wake_close(&host.app_wake);
+  if (state_lock >= 0)
+    close(state_lock);
 #endif
   return status;
 }

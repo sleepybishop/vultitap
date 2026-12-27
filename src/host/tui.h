@@ -12,6 +12,7 @@ typedef struct vt_host_tui vt_host_tui;
 
 typedef struct {
   vt_session *session;
+  const struct vt_catalog_store *catalog;
   vt_net_host *network;
   vt_invites *invites;
   const char *address;

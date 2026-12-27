@@ -18,6 +18,7 @@ typedef enum {
   VT_SELECT_FAILED,
   VT_SELECT_BUSY,
   VT_SELECT_PENDING,
+  VT_SELECT_VERIFYING,
 } vt_select_result;
 
 typedef enum {
@@ -31,6 +32,7 @@ typedef struct {
   uint64_t generation, revision;
   uint64_t leases[VT_MAX_ENDPOINTS]; /* zero for endpoints on a free seat */
   const char *app_id;
+  const struct vt_app_def *definition;
   const vt_manifest *manifest;
   struct vt_stream_source *streams;
   bool switching;
@@ -48,6 +50,11 @@ void vt_session_destroy(vt_session *);
 void vt_session_set_catalog(vt_session *, const vt_catalog_entry *catalog,
                             size_t count, void *catalog_owner,
                             void (*retain)(void *), void (*release)(void *));
+/* resolve an available definition from a pinned catalog revision */
+typedef vt_select_result (*vt_catalog_resolver)(void *, const char *,
+                                                bool async,
+                                                const struct vt_app_def **);
+void vt_session_set_catalog_resolver(vt_session *, vt_catalog_resolver);
 /* enable before selecting an app; the caller owns the wake write fd */
 void vt_session_use_app_thread(vt_session *, int wake_fd);
 vt_app_thread_stats vt_session_app_stats(const vt_session *);

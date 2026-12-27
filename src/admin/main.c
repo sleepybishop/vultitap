@@ -1,8 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "admin/push_app.h"
 #include "host/provision.h"
 #include "ipc/wire.h"
 #include "qlinq.h"
+#include <fcntl.h>
 
 #include <errno.h>
 #include <openssl/crypto.h>
@@ -17,11 +19,13 @@
 #include <unistd.h>
 
 static void usage(FILE *out) {
-  fputs("usage:\n"
-        "  vultitap-admin --socket <control.sock> <command...>\n"
-        "  vultitap-admin pair <VTA1-token-or-file> --profile <admin.profile>\n"
-        "  vultitap-admin --profile <admin.profile> <command...>\n",
-        out);
+  fputs(
+      "usage:\n"
+      "  vultitap-admin --socket <control.sock> <command...>\n"
+      "  vultitap-admin pair <VTA1-token-or-file> --profile <admin.profile>\n"
+      "  vultitap-admin --profile <admin.profile> push-app <id> <local-file>\n"
+      "  vultitap-admin --profile <admin.profile> <command...>\n",
+      out);
 }
 
 static bool join_args(int argc, char *argv[], int start, char *out,
@@ -55,7 +59,16 @@ static bool reply_is_ok(const char *reply) {
   return reply && strncmp(reply, "{\"ok\":true", 10) == 0;
 }
 
-static int run_local_socket(const char *sock_path, const char *command) {
+/* only a preflight check can ask for another attempt; a lost reply or
+ * transport error must never replay a command that could have executed */
+static bool reply_checking(const char *reply) {
+  static const char prefix[] = "{\"ok\":false,\"checking\":true,";
+  return !strncmp(reply, prefix, sizeof(prefix) - 1);
+}
+
+enum { ADMIN_CHECKING = 2 };
+static int run_local_socket(const char *sock_path, const char *command,
+                            uint64_t deadline) {
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0) {
     perror("socket");
@@ -113,6 +126,8 @@ static int run_local_socket(const char *sock_path, const char *command) {
     fputs("no reply from host control socket\n", stderr);
     return EXIT_FAILURE;
   }
+  if (reply_checking(reply) && vt_ipc_now() < deadline)
+    return ADMIN_CHECKING;
   fputs(reply, stdout);
   if (reply[got - 1] != '\n') {
     putchar('\n');
@@ -120,6 +135,26 @@ static int run_local_socket(const char *sock_path, const char *command) {
   return reply_is_ok(reply) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
+static qlinq_endpoint_config_t admin_config(const vt_admin_profile *p,
+                                            const uint8_t *auth,
+                                            size_t auth_size,
+                                            unsigned idle_ms) {
+  qlinq_endpoint_config_t cfg = {
+      .bind_addresses = {"0.0.0.0"},
+      .bind_address_count = 1,
+      .remote_addresses = {p->address},
+      .remote_address_count = 1,
+      .port = p->port,
+      .idle_timeout_ms = idle_ms,
+      .security = {.trust_store_pem = {.data = p->trust, .size = p->trust_size},
+                   .tls_server_name = p->tls_name,
+                   .verify_peer = true,
+                   .shared_secret = (const char *)auth,
+                   .shared_secret_size = auth_size}};
+  if (strchr(p->address, ':'))
+    cfg.bind_addresses[0] = "::";
+  return cfg;
+}
 static int run_qlinq_admin(const vt_admin_profile *profile,
                            const uint8_t *auth_bytes, size_t auth_size,
                            const char *command, bool *connected_out) {
@@ -131,24 +166,8 @@ static int run_qlinq_admin(const vt_admin_profile *profile,
     fputs("could not create QLINQ context\n", stderr);
     return EXIT_FAILURE;
   }
-  qlinq_endpoint_config_t cfg = {
-      .bind_addresses = {"0.0.0.0"},
-      .bind_address_count = 1,
-      .remote_addresses = {profile->address},
-      .remote_address_count = 1,
-      .port = profile->port,
-      .idle_timeout_ms = 5000,
-      .security = {
-          .trust_store_pem = {.data = profile->trust,
-                              .size = profile->trust_size},
-          .tls_server_name = profile->tls_name,
-          .verify_peer = true,
-          .shared_secret = (const char *)auth_bytes,
-          .shared_secret_size = auth_size,
-      }};
-  if (strchr(profile->address, ':')) {
-    cfg.bind_addresses[0] = "::";
-  }
+  qlinq_endpoint_config_t cfg =
+      admin_config(profile, auth_bytes, auth_size, 5000);
   qlinq_endpoint_t *ep = qlinq_connect(ctx, &cfg);
   if (!ep) {
     fputs("could not connect to host\n", stderr);
@@ -165,7 +184,7 @@ static int run_qlinq_admin(const vt_admin_profile *profile,
   }
 
   uint64_t deadline = vt_ipc_now() + UINT64_C(8000000000);
-  uint64_t req_id = 1;
+  uint64_t req_id = 1, retry_at = 0;
   bool ready = false;
   bool sent = false;
   bool got_reply = false;
@@ -198,6 +217,15 @@ static int run_qlinq_admin(const vt_admin_profile *profile,
             memcpy(text, (const uint8_t *)ev.record.data + 8, len);
           }
           text[len] = '\0';
+          if (reply_checking(text) &&
+              vt_ipc_now() + UINT64_C(200000000) < deadline) {
+            sent = false;
+            ++req_id;
+            retry_at = vt_ipc_now() + UINT64_C(100000000);
+            free(text);
+            qlinq_event_release(&ev);
+            continue;
+          }
           printf("%s\n", text);
           rc = reply_is_ok(text) ? EXIT_SUCCESS : EXIT_FAILURE;
           free(text);
@@ -208,7 +236,7 @@ static int run_qlinq_admin(const vt_admin_profile *profile,
       }
       qlinq_event_release(&ev);
     }
-    if (ready && !sent) {
+    if (ready && !sent && vt_ipc_now() >= retry_at) {
       size_t clen = strlen(command);
       uint8_t *buf = malloc(8 + clen);
       if (!buf) {
@@ -218,8 +246,8 @@ static int run_qlinq_admin(const vt_admin_profile *profile,
       if (clen) {
         memcpy(buf + 8, command, clen);
       }
-      qlinq_record_t rec = {.sequence = 1,
-                            .group_id = 1,
+      qlinq_record_t rec = {.sequence = req_id,
+                            .group_id = req_id,
                             .data = buf,
                             .size = 8 + clen,
                             .priority = 128};
@@ -282,7 +310,11 @@ int main(int argc, char *argv[]) {
       fputs("invalid or overly long command\n", stderr);
       return EXIT_FAILURE;
     }
-    return run_local_socket(argv[2], cmd);
+    uint64_t deadline = vt_ipc_now() + UINT64_C(8000000000);
+    int rc;
+    while ((rc = run_local_socket(argv[2], cmd, deadline)) == ADMIN_CHECKING)
+      poll(NULL, 0, 100);
+    return rc;
   }
   if (!strcmp(argv[1], "pair")) {
     if (argc != 5 || strcmp(argv[3], "--profile") != 0) {
@@ -337,21 +369,31 @@ int main(int argc, char *argv[]) {
       usage(stderr);
       return EXIT_FAILURE;
     }
+    bool push = !strcmp(argv[3], "push-app");
     vt_admin_profile prof;
     if (!vt_admin_profile_load(argv[2], &prof)) {
-      fputs("could not load operator profile\n", stderr);
-      return EXIT_FAILURE;
-    }
-    char cmd[8192];
-    if (!join_args(argc, argv, 3, cmd, sizeof(cmd))) {
-      OPENSSL_cleanse(&prof, sizeof(prof));
-      fputs("invalid or overly long command\n", stderr);
+      if (push)
+        puts("{\"ok\":false,\"error\":\"could not load operator profile\"}");
+      else
+        fputs("could not load operator profile\n", stderr);
       return EXIT_FAILURE;
     }
     uint8_t auth[VT_OPERATOR_AUTH_KEY_SIZE];
     memcpy(auth, "VTAD", 4);
     memcpy(auth + 4, prof.key, VT_OPERATOR_KEY_SIZE);
-    int rc = run_qlinq_admin(&prof, auth, sizeof(auth), cmd, NULL);
+    int rc = EXIT_FAILURE;
+    if (push) {
+      /* never serialize a sender-local path into a remote command */
+      qlinq_endpoint_config_t cfg =
+          admin_config(&prof, auth, sizeof(auth), 30000);
+      rc = vt_admin_push_app(&cfg, argc - 4, argv + 4);
+    } else {
+      char cmd[8192];
+      if (join_args(argc, argv, 3, cmd, sizeof(cmd)))
+        rc = run_qlinq_admin(&prof, auth, sizeof(auth), cmd, NULL);
+      else
+        fputs("invalid or overly long command\n", stderr);
+    }
     OPENSSL_cleanse(auth, sizeof(auth));
     OPENSSL_cleanse(&prof, sizeof(prof));
     return rc;

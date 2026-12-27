@@ -1,5 +1,5 @@
-#include "fabric/qlinq_session.h"
 #include "fabric/frame_worker.h"
+#include "fabric/qlinq_provisioned.h"
 #include "ipc/codec.h"
 #include "media/codecs.h"
 
@@ -199,6 +199,7 @@ struct vt_net_host {
   qlinq_endpoint_t *listener;
   qlinq_stream_t *catalog;
   qlinq_stream_t *admin_request, *admin_response;
+  vt_transfer *transfer;
   vt_operators *operators;
   vt_net_admin_handler admin_handler;
   void *admin_context;
@@ -288,7 +289,9 @@ static bool parse_range(const char *value, unsigned long min, unsigned long max,
 
 static vt_net_host *open_host(qlinq_context_t *context,
                               const qlinq_endpoint_config_t *config,
-                              vt_session *session, vt_invites *invites) {
+                              vt_session *session, vt_invites *invites,
+                              vt_transfer_handler upload,
+                              void *upload_context) {
   vt_net_host *host = calloc(1, sizeof(*host));
   if (!host) {
     return NULL;
@@ -456,6 +459,15 @@ static vt_net_host *open_host(qlinq_context_t *context,
       !transport.limits.max_reliable_record_bytes ||
       transport.limits.max_reliable_record_bytes >= VT_CATALOG_BYTES;
   if (host->listener) {
+    /* QLINQ activates subscriptions newest first; prioritize the existing
+     * session subscriptions on peers with a small negotiated limit */
+    if (upload) {
+      host->transfer = vt_transfer_open(host->listener, upload, upload_context);
+      if (!host->transfer) {
+        vt_net_host_close(host);
+        return NULL;
+      }
+    }
     host->state = qlinq_publish(host->listener, &vt_net_state_stream);
     if (invites) {
       host->admin_request =
@@ -536,18 +548,33 @@ static vt_net_host *open_host(qlinq_context_t *context,
 vt_net_host *vt_net_host_open(qlinq_context_t *context,
                               const qlinq_endpoint_config_t *config,
                               vt_session *session) {
-  return open_host(context, config, session, NULL);
+  return open_host(context, config, session, NULL, NULL, NULL);
 }
 
 vt_net_host *vt_net_host_open_invites(qlinq_context_t *context,
                                       const qlinq_endpoint_config_t *config,
                                       vt_session *session,
                                       vt_invites *invites) {
-  return invites ? open_host(context, config, session, invites) : NULL;
+  return invites ? open_host(context, config, session, invites, NULL, NULL)
+                 : NULL;
+}
+
+vt_net_host *vt_net_host_open_provisioned(qlinq_context_t *context,
+                                          const qlinq_endpoint_config_t *config,
+                                          vt_session *session,
+                                          vt_invites *invites,
+                                          vt_transfer_handler fn, void *ctx) {
+  return invites && fn ? open_host(context, config, session, invites, fn, ctx)
+                       : NULL;
+}
+
+int vt_net_host_transfer_wake_fd(const vt_net_host *host) {
+  return host && host->transfer ? vt_transfer_wake_fd(host->transfer) : -1;
 }
 
 void vt_net_host_close(vt_net_host *host) {
   if (host) {
+    vt_transfer_close(host->transfer);
     if (host->listener) {
       if (host->outputs) {
         vt_outputs_net_close(host->outputs);
@@ -1272,6 +1299,21 @@ void vt_net_host_revoke_local_observer(vt_net_host *host) {
   }
 }
 
+static uint32_t transfer_operator(void *ctx, uint32_t peer_id) {
+  vt_net_host *host = ctx;
+  const vt_operator_entry *entry =
+      vt_operators_find_peer(host->operators, peer_id);
+  return entry ? entry->id : 0;
+}
+
+static void poll_transfer(vt_net_host *host) {
+  uint32_t peer = vt_transfer_peer(host->transfer);
+  if (peer)
+    vt_transfer_poll(host->transfer, transfer_operator(host, peer));
+  if (host->transfer)
+    vt_transfer_poll_refusals(host->transfer, transfer_operator, host);
+}
+
 bool vt_net_host_revoke_operator(vt_net_host *host, uint32_t operator_id) {
   if (!host || !host->operators) {
     return false;
@@ -1282,6 +1324,7 @@ bool vt_net_host_revoke_operator(vt_net_host *host, uint32_t operator_id) {
                            &live_count)) {
     return false;
   }
+  poll_transfer(host);
   for (size_t p = 0; p < live_count; p++) {
     uint32_t peer_id = live_peers[p];
     qlinq_endpoint_disconnect_peer_with_error(
@@ -2346,6 +2389,20 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event) {
   if (event->endpoint != host->listener || !event->peer_id) {
     return;
   }
+  if (event->type == QLINQ_EVENT_RECORD &&
+      vt_transfer_receives(host->transfer, event->stream)) {
+    uint32_t id = transfer_operator(host, event->peer_id);
+    if (id && !vt_transfer_peer(host->transfer)) {
+      qlinq_peer_info_t info;
+      if (!qlinq_endpoint_get_peer(host->listener, event->peer_id, &info) ||
+          info.max_reliable_record_bytes < VT_XFER_OFFER_BYTES ||
+          info.max_subscriptions_per_peer < VT_XFER_SUBSCRIPTIONS)
+        return;
+      vt_transfer_record_limit(host->transfer, info.max_reliable_record_bytes);
+    }
+    vt_transfer_event(host->transfer, event, id);
+    return;
+  }
   if (event->type == QLINQ_EVENT_PEER_READY) {
     close_displaced_peers(host);
     if (host->operators &&
@@ -2373,6 +2430,7 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event) {
       host->roster_pending = true;
     }
   } else if (event->type == QLINQ_EVENT_PEER_DISCONNECTED) {
+    vt_transfer_event(host->transfer, event, 0);
     bool was_operator =
         host->operators &&
         vt_operators_find_peer(host->operators, event->peer_id) != NULL;
@@ -2454,6 +2512,11 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event) {
 
 uint64_t vt_net_host_retry_at(const vt_net_host *host) {
   uint64_t next = vt_outputs_net_retry_at(host->outputs);
+  if (host->transfer) {
+    uint64_t transfer_retry = vt_transfer_retry_at(host->transfer);
+    if (transfer_retry < next)
+      next = transfer_retry;
+  }
   if (host->switch_heartbeat && host->switch_heartbeat < next)
     next = host->switch_heartbeat;
   for (size_t i = 0; i < host->peer_count; i++) {
@@ -2799,6 +2862,7 @@ static bool publish_control(vt_net_host *host, vt_session_view view) {
     }
   }
   host->roster_pending = false;
+  poll_transfer(host);
   flush_admin_replies(host, now);
   return true;
 }

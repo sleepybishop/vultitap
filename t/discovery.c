@@ -263,6 +263,10 @@ static void test_tlv(void) {
   CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
   strcpy(c.tracks[0].name, "vultitap/catalog");
   CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
+  strcpy(c.tracks[0].name, "transfer/control");
+  CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
+  strcpy(c.tracks[0].name, "transfer/data");
+  CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
   c = single;
   c.count = 2;
   c.tracks[1] = c.tracks[0];

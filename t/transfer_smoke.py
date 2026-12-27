@@ -1,0 +1,288 @@
+"""Deliver helpers over a paired admin connection to an empty device."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+from provision_smoke import pick_port, run_admin, start_host, stop_host, wait_status
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def definition(app, path):
+    return (f"[app.{app}]\ntype = helper\nartifact_sha256 = {digest(path)}\n"
+            f"artifact_bytes = {path.stat().st_size}\n")
+
+
+def eventually(predicate, message):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError(message)
+
+
+def main(host, admin, client, rover, pattern):
+    rover, pattern = Path(rover), Path(pattern)
+    with tempfile.TemporaryDirectory(prefix="vt-push-") as tmp:
+        env = dict(os.environ, SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy",
+                   XDG_CONFIG_HOME=tmp)
+        root = Path(tmp)
+        state = root / "device"
+        profile = ["--profile", str(root / "field.profile")]
+        approval = state / "approved.ini"
+        store = state / "artifacts"
+        staged = store / "staged" / digest(rover)
+        installed = store / "installed" / digest(rover)
+        source = root / "sender only"
+        source.write_bytes(rover.read_bytes())
+        # Several credit windows, with a short final record.
+        large = root / "large"
+        large.write_bytes(b"vt" * (1024 * 1024) + b"!")
+        base = "[app.dual-pad]\ntype = builtin\nbuiltin = dual-pad\n"
+        allowed = base + definition("survey", source) + definition("large", large)
+
+        def owner(*args):
+            return run_admin(admin, ["--socket", str(state / "control.sock"), *args], env)
+
+        def remote(*args, ok=True):
+            return run_admin(admin, [*profile, *map(str, args)], env, expect_ok=ok)
+
+        def status(app):
+            return wait_status(admin, profile, env,
+                               lambda s: s["app"] == app and not s["switching"])
+
+        def row(command, app="survey"):
+            return next(e for e in remote(command)["apps"] if e["id"] == app)
+
+        def approved(app):
+            entry = row("list-approved", app)
+            assert "executable" not in entry and str(state) not in str(entry)
+            return entry["artifact_state"]
+
+        def push(app, path, result):
+            reply = remote("push-app", app, path)
+            assert reply["transfer"] == result, reply
+            assert reply["artifact_sha256"] == digest(path), reply
+            assert reply["artifact_bytes"] == path.stat().st_size, reply
+            assert str(path) not in str(reply)
+
+        def interrupt_upload(action, expected_error, sender=profile):
+            partial = store / "partial"
+            with subprocess.Popen([admin, *sender, "push-app", "large", large],
+                                  env=env, text=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as upload:
+                try:
+                    eventually(lambda: any(f.stat().st_size for f in partial.iterdir()),
+                               "upload never started")
+                    upload.send_signal(signal.SIGSTOP)
+                    try:
+                        action(upload)
+                    finally:
+                        upload.send_signal(signal.SIGCONT)
+                    out, err = upload.communicate(timeout=15)
+                    assert upload.returncode != 0, (out, err)
+                    reply = json.loads(out)
+                    assert not reply["ok"] and expected_error in reply["error"], reply
+                finally:
+                    if upload.poll() is None:
+                        upload.kill()
+            eventually(lambda: not list(partial.iterdir()), "partial file retained")
+            assert not (store / "staged" / digest(large)).exists()
+
+        proc = start_host(host, ["--service", "--state-dir", str(state),
+                                 "--empty-catalog", "--port", pick_port()], env)
+        try:
+            pair = owner("pair-create", "field")
+            run_admin(admin, ["pair", pair["token"], *profile], env)
+            assert not remote("list")["apps"]
+            for bad in (allowed + "executable = /ignored\n",
+                        allowed.replace("artifact_bytes = ", "artifact_bytes = -"),
+                        allowed.replace(digest(rover), "abcd"),
+                        allowed.replace(digest(rover), ""),
+                        allowed.replace(str(source.stat().st_size) + "\n", "536870913\n")):
+                approval.write_text(bad)
+                remote("list-approved", ok=False)
+            approval.write_text(allowed)
+            assert approved("survey") == "missing"
+            remote("deploy-app", "survey", ok=False)
+            for name in ("unknown", "dual-pad", "large"):
+                remote("push-app", name, source, ok=False)
+            wrong = root / "wrong"
+            wrong.write_bytes(b"!" + source.read_bytes()[1:])
+            remote("push-app", "survey", wrong, ok=False)
+            remote("push-app", "survey", source, "/ignored", ok=False)
+            assert not staged.exists() and not installed.exists()
+
+            fifo = root / "fifo"
+            os.mkfifo(fifo)
+            for item in (fifo, root, root / "absent"):
+                reply = remote("push-app", "survey", item, ok=False)
+                assert not reply["ok"] and str(root) not in str(reply)
+
+            def busy_then_cancel(upload):
+                # A second service must fail before cleaning the live upload.
+                other_host = subprocess.run([host, "--service", "--state-dir", state],
+                                            env=env, text=True, capture_output=True, timeout=5)
+                assert other_host.returncode and "state directory already in use" in other_host.stderr
+                assert any(f.stat().st_size for f in (store / "partial").iterdir())
+                assert "busy" in remote("push-app", "survey", source, ok=False)["error"]
+                upload.send_signal(signal.SIGINT)
+
+            interrupt_upload(busy_then_cancel, "cancelled")
+            interrupt_upload(lambda _: approval.write_text(base), "unapproved")
+            approval.write_text(allowed)
+            interrupt_upload(lambda _: large.write_bytes(large.read_bytes() + b"x"),
+                             "changed")
+            large.write_bytes(large.read_bytes()[:-1])
+            other = ["--profile", str(root / "other.profile")]
+            pair = owner("pair-create", "other")
+            run_admin(admin, ["pair", pair["token"], *other], env)
+            op = next(o for o in owner("operators")["operators"] if o["name"] == "other")
+            interrupt_upload(lambda _: owner("operator-revoke", str(op["id"])),
+                             "disconnect", other)
+            push("survey", source, "committed")
+            assert approved("survey") == "staged"
+            assert not installed.exists() and not remote("list")["apps"]
+            assert staged.read_bytes() == source.read_bytes()
+            assert not staged.stat().st_mode & 0o111
+            push("survey", source, "have")
+            approval.write_text(base)
+            remote("deploy-app", "survey", ok=False)
+            remote("push-app", "survey", source, ok=False)
+            approval.write_text(allowed)
+            # A conflict leaves both objects and the catalog intact. A
+            # power loss after the staging name disappears remains resumable.
+            installed.write_bytes(wrong.read_bytes())
+            installed.chmod(0o500)
+            remote("deploy-app", "survey", ok=False)
+            assert approved("survey") == "invalid"
+            assert not remote("list")["apps"] and installed.read_bytes() == wrong.read_bytes()
+            installed.unlink()
+            staged.rename(installed)
+            assert approved("survey") == "checking"
+            eventually(lambda: approved("survey") == "staged", "cold check failed")
+            push("survey", source, "have")
+            assert not staged.exists()
+            remote("deploy-app", "dual-pad")
+            remote("select", "dual-pad")
+            pad = status("dual-pad")
+            invite = remote("invite", "player", "dual-pad", "1", "nick=TransferP1")
+            with subprocess.Popen([client, invite["token"], "--follow", "--frames", "240",
+                                   "--name", "TransferP1"], env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as guest:
+                def seated():
+                    return any(m["seat"] == 1 and m["name"] == "TransferP1"
+                               for m in owner("members")["members"])
+                try:
+                    eventually(seated, "player did not get seat 1")
+                    push("large", large, "committed")
+                    assert (store / "staged" / digest(large)).read_bytes() == large.read_bytes()
+                    assert status("dual-pad")["catalog_revision"] == pad["catalog_revision"]
+                    remote("deploy-app", "survey")
+                    assert status("dual-pad")["generation"] == pad["generation"]
+                    assert guest.poll() is None and seated()
+                    out, _ = guest.communicate(timeout=12)
+                    result = re.search(r"Presented (\d+) frames and received (\d+) (?:PCM|Opus) blocks", out)
+                    assert guest.returncode == 0 and result, out
+                    assert int(result[1]) >= 240 and int(result[2]) > 0, out
+                finally:
+                    if guest.poll() is None:
+                        guest.terminate()
+                        guest.wait(timeout=5)
+            assert not staged.exists()
+            assert installed.read_bytes() == source.read_bytes()
+            assert installed.stat().st_mode & 0o100 and not installed.stat().st_mode & 0o222
+            assert approved("survey") == "installed"
+            push("survey", source, "have")
+            remote("select", "survey", "none")
+            active = status("survey")
+
+            # Pin the old revision while another build of the same ID arrives.
+            approval.write_text(base + definition("survey", pattern) +
+                                "width = 256\nheight = 224\n")
+            assert active["running_artifact_sha256"] == digest(source)
+            assert not row("list-approved")["active"] and row("list")["active"]
+            push("survey", pattern, "committed")
+            rev = remote("deploy-app", "survey")["catalog_revision"]
+            assert remote("deploy-app", "survey")["catalog_revision"] == rev
+            assert not row("list")["active"]
+            running = status("survey")
+            assert running["generation"] == active["generation"]
+            assert running["running_artifact_sha256"] == digest(source)
+            assert installed.read_bytes() == source.read_bytes()
+            remote("select", "dual-pad")
+            status("dual-pad")
+            remote("select", "survey")
+            assert status("survey")["running_artifact_sha256"] == digest(pattern)
+            assert row("list")["active"]
+            owner("catalog-rollback")
+            assert not row("list")["active"]
+            assert status("survey")["running_artifact_sha256"] == digest(pattern)
+            assert digest(source) in (state / "catalog.ini").read_text()
+            assert str(state) not in (state / "catalog.ini").read_text()
+            # Changing only the approved profile is a real deployment.
+            approval.write_text(base + definition("survey", source) + "profile = updated-v1\n")
+            remote("deploy-app", "survey")
+            assert row("list")["profile"] == "updated-v1"
+            owner("catalog-rollback")
+            assert row("list")["profile"] != "updated-v1"
+            owner("default-app", "survey")
+            assert not list((store / "partial").iterdir())
+        finally:
+            stop_host(proc, admin, state / "control.sock")
+
+        source.unlink()
+        orphan = store / "partial" / "upload-abandoned"
+        orphan.write_bytes(b"incomplete")
+        moved = root / "moved"
+        state.rename(moved)
+        state = moved
+        proc = start_host(host, ["--service", "--state-dir", str(state)], env)
+        try:
+            assert not (state / "artifacts" / "partial" / orphan.name).exists()
+            assert status("survey")["running_artifact_sha256"] == digest(rover)
+            remote("select", "dual-pad")
+            status("dual-pad")
+            damaged = state / "artifacts" / "installed" / digest(rover)
+            # Both admin transports wait for an explicit cold preflight.
+            for select in (remote, owner):
+                damaged.chmod(0o700)
+                damaged.chmod(0o500)
+                select("select", "survey")
+                status("survey")
+                remote("select", "dual-pad")
+                pad = status("dual-pad")
+            damaged.chmod(0o700)
+            damaged.write_bytes(wrong.read_bytes())
+            damaged.chmod(0o500)
+            remote("select", "survey", ok=False)
+            assert status("dual-pad")["generation"] == pad["generation"]
+            owner("default-app", "dual-pad")
+        finally:
+            stop_host(proc, admin, state / "control.sock")
+
+        # The interactive console is a separate selection path. After repair,
+        # its first cold selection must report verification, not a bad entry.
+        damaged.unlink()
+        damaged.write_bytes(rover.read_bytes())
+        damaged.chmod(0o500)
+        console = subprocess.run([host, "--state-dir", state, "--no-tui"],
+                                 env=env, input="select survey\n", text=True,
+                                 capture_output=True, timeout=10)
+        assert console.returncode == 0 and "Verifying survey" in console.stderr, console.stderr
+    print("Verified helper transfer, seated playback, deployment retries, rollback and relocation passed.")
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

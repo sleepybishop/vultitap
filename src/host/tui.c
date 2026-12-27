@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "host/tui.h"
+#include "host/catalog_store.h"
 #include "ipc/wire.h"
 #include "platform/platform.h"
 
@@ -725,6 +726,9 @@ static bool handle_key(vt_host_tui *tui, int key, uint64_t now_ns) {
                  id);
         vt_host_tui_toast(tui, false, msg);
         tui->view = VIEW_MAIN;
+      } else if (res == VT_SELECT_VERIFYING) {
+        vt_host_tui_toast(tui, false,
+                          "Verifying app. Press Enter again shortly.");
       } else if (res == VT_SELECT_BUSY) {
         vt_host_tui_toast(tui, true,
                           "A checkpoint or app switch is in progress.");
@@ -1126,7 +1130,8 @@ static void draw_apps(const vt_host_tui *tui, screen_buf *sb, uint64_t now_ns) {
   sb_append(sb, " \033[1mSwitch app\033[0m\r\n");
   sb_rule(sb, width);
   for (size_t i = 0; i < count; i++) {
-    bool active = view.app_id && strcmp(view.app_id, entries[i].id) == 0;
+    bool active =
+        vt_catalog_store_app_active(tui->config.catalog, &view, entries[i].id);
     sb_printf(sb, " %s %-24s %s\r\n",
               (int)i == tui->cursor ? "\033[36m>\033[0m" : " ", entries[i].id,
               active ? "\033[32m(active)\033[0m" : "");
