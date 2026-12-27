@@ -23,16 +23,17 @@ def main(host_binary, client_binary, mode=None):
             probe.bind(("127.0.0.1", 0))
             port = str(probe.getsockname()[1])
         env = dict(
-            os.environ, VULTITAP_SESSION_SECRET="vultitap-client-test",
+            os.environ,
             VULTITAP_BIND_ADDRESS="127.0.0.1",
             SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy",
         )
         env["VULTITAP_CODECS"] = {None: "0", "--codecs": "1", "--codecs-444": "444", "--codecs-zmbv": "zmbv"}[mode]
         codecs = mode is not None
+        invite = str(Path(directory) / "watch.vti")
         trace = Path(directory) / "client.jsonl"
         host_trace = Path(directory) / "host.jsonl"
         with subprocess.Popen(
-            [host_binary, "--listen", port, cert, key, cert, "--select", "dual-pad"],
+            [host_binary, "--listen-invites", port, cert, key, cert, "--no-tui", "--select", "dual-pad"],
             env=dict(env, VULTITAP_TRACE_FILE=str(host_trace)),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         ) as host:
@@ -41,8 +42,13 @@ def main(host_binary, client_binary, mode=None):
                 ready = host.stdout.readline()
                 if not ready.startswith("running dual-pad"):
                     raise RuntimeError(f"host did not start dual-pad: {ready!r}")
+                host.stdin.write(f"invite watch dual-pad {invite}\n")
+                host.stdin.flush()
+                wrote = host.stdout.readline()
+                if not wrote.startswith("wrote watch invite"):
+                    raise RuntimeError(f"host did not issue invite: {wrote!r}")
                 result = subprocess.run(
-                    [client_binary, "127.0.0.1", port, cert, key, cert, "--frames", "12"],
+                    [client_binary, "--invite-file", invite, "--frames", "12"],
                     env=dict(env, VULTITAP_TRACE_FILE=str(trace)),
                     capture_output=True, text=True, timeout=15,
                 )

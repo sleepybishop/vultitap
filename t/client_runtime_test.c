@@ -1,7 +1,6 @@
 #define _GNU_SOURCE
 
 #include "apps/pattern/pattern.h"
-#include "apps/rover.h"
 #include "client/runtime.h"
 #include "dual_screen_fixture.h"
 #include "fabric/invite.h"
@@ -9,6 +8,7 @@
 #include "host/session.h"
 #include "ipc/codec.h"
 #include "platform/platform.h"
+#include "stream_fixture.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -623,8 +623,9 @@ static bool camera_frame(void *ctx, const vt_stream_offer *o,
   discovery_probe *p = ctx;
   assert(!p->logger && seq && frame->index == seq && frame->pts_ns);
   assert(p->status == VT_DISCOVERY_READY && p->selected);
-  assert(!strcmp(o->purpose, "camera") && frame->width == 96 &&
-         frame->height == 64);
+  assert(!strcmp(o->purpose, "camera") &&
+         frame->width == VT_STREAM_FIXTURE_WIDTH &&
+         frame->height == VT_STREAM_FIXTURE_HEIGHT);
   if (!strcmp(o->facing, "aft")) {
     assert(frame->pixels[0] == 0xf800);
     p->aft++;
@@ -651,15 +652,14 @@ static void telemetry(void *ctx, const vt_stream_offer *o, uint64_t seq,
 }
 
 static void test_stream_discovery(const char *cert, const char *key) {
-  vt_rover_config cfg = {0};
   vt_stream_source *source = vt_stream_source_create();
   assert(source);
-  vt_catalog_entry apps[] = {{.id = "rover",
-                              .ops = &vt_rover_ops,
-                              .config = {.options = &cfg, .streams = source}},
+  vt_catalog_entry apps[] = {{.id = "sensors",
+                              .ops = &vt_stream_fixture_ops,
+                              .config = {.streams = source}},
                              vt_builtin_catalog[0]};
   vt_session *session = vt_session_create(apps, 2);
-  assert(session && vt_session_select(session, "rover") == VT_SELECT_OK);
+  assert(session && vt_session_select(session, "sensors") == VT_SELECT_OK);
   uint16_t port = pick_udp_port();
   vt_invites invites;
   assert(vt_invites_init(&invites, "127.0.0.1", port, "127.0.0.1", cert));
@@ -695,7 +695,7 @@ static void test_stream_discovery(const char *cert, const char *key) {
     probe[i].grid = i == 1;
     char token[VT_INVITE_TEXT_SIZE], error[160];
     vt_invite invite;
-    assert(vt_invites_create(&invites, "rover", false, 0, NULL,
+    assert(vt_invites_create(&invites, "sensors", false, 0, NULL,
                              UINT64_C(60000000000), vt_ipc_now(), token, NULL));
     assert(vt_invite_decode(token, &invite));
     vt_client_config client_cfg = {
@@ -736,23 +736,23 @@ static void test_stream_discovery(const char *cert, const char *key) {
   assert(vt_client_set_intents(rt, duplicates, 2));
   assert(panel->status == VT_DISCOVERY_READY && panel->selected == 1);
   assert(vt_client_set_intents(rt, &aft, 1));
-  assert(vt_rover_set_mode(&cfg, "raw"));
+  assert(vt_session_reconfigure(session, "mode=raw"));
   WAIT_UNTIL(!strcmp(panel->aft_name, "cam/2/raw"));
   uint64_t raw_binding = panel->binding;
-  assert(vt_rover_set_mode(&cfg, "front"));
+  assert(vt_session_reconfigure(session, "mode=front"));
   WAIT_UNTIL(panel->status == VT_DISCOVERY_UNAVAILABLE &&
              cameras->selected == 1);
   unsigned old = panel->aft, front = cameras->front;
   WAIT_UNTIL(cameras->front >= front + 2);
   assert(!rt->have_video && panel->aft == old && !panel->front);
-  assert(vt_rover_set_mode(&cfg, "renamed"));
+  assert(vt_session_reconfigure(session, "mode=renamed"));
   WAIT_UNTIL(!strcmp(panel->aft_name, "camera/rear/raw") &&
              cameras->selected == 2);
   assert(panel->binding != raw_binding && panel->generation == 1);
-  assert(vt_rover_set_mode(&cfg, "empty"));
+  assert(vt_session_reconfigure(session, "mode=empty"));
   WAIT_UNTIL(!panel->selected && !cameras->selected && !logger->selected);
   assert(panel->status == VT_DISCOVERY_UNAVAILABLE && !rt->have_video);
-  assert(vt_rover_set_mode(&cfg, "raw"));
+  assert(vt_session_reconfigure(session, "mode=raw"));
   WAIT_UNTIL(!strcmp(panel->aft_name, "cam/2/raw") && logger->selected == 1);
   assert(panel->binding != raw_binding && panel->revision > 2);
   grid.all = false;
@@ -763,6 +763,8 @@ static void test_stream_discovery(const char *cert, const char *key) {
   assert(vt_client_set_intents(rt, &aft, 1));
   old = panel->aft;
   WAIT_UNTIL(panel->aft > old);
+  assert(vt_session_reconfigure(session, "mode=both"));
+  WAIT_UNTIL(!strcmp(panel->aft_name, "cam/2/zstd"));
   assert(vt_session_select(session, "dual-pad") == VT_SELECT_OK);
   WAIT_UNTIL(panel->generation == 2 && logger->generation == 2 &&
              cameras->generation == 2);
@@ -790,7 +792,7 @@ static void test_stream_discovery(const char *cert, const char *key) {
       !vt_stream_source_post(source, 2, 0, 1, 1, false, large, sizeof(large)));
   assert(vt_outputs_net_update(outputs, source, 2));
   assert(vt_outputs_net_catalog(outputs)->count == base_count + 1);
-  assert(vt_session_select(session, "rover") == VT_SELECT_OK);
+  assert(vt_session_select(session, "sensors") == VT_SELECT_OK);
   old = panel->aft;
   unsigned samples = logger->samples;
   WAIT_UNTIL(panel->generation == 3 && panel->aft > old &&

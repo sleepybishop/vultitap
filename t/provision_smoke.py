@@ -1,4 +1,4 @@
-"""End-to-end host provisioning, admin pairing, local display, and external UDS v2 rover checks."""
+"""Check host provisioning, admin pairing, local display and UDS v2 streams."""
 
 import json
 import os
@@ -436,11 +436,11 @@ def check_exclusive_display_handoff(host_bin, admin_bin, root, env):
         stop_host(proc, admin_bin, sock)
 
 
-def main(host_bin, admin_bin, client_bin, rover_helper):
+def main(host_bin, admin_bin, client_bin, stream_helper):
     host_bin = os.path.abspath(host_bin)
     admin_bin = os.path.abspath(admin_bin)
     client_bin = os.path.abspath(client_bin)
-    rover_helper = os.path.abspath(rover_helper)
+    stream_helper = os.path.abspath(stream_helper)
 
     env = dict(
         os.environ,
@@ -451,7 +451,7 @@ def main(host_bin, admin_bin, client_bin, rover_helper):
     with tempfile.TemporaryDirectory(prefix="vultitap-prov-") as tmp:
         root = Path(tmp)
         check_local_service(host_bin, admin_bin, client_bin, root, env)
-        check_catalog_recovery(host_bin, admin_bin, rover_helper, root, env)
+        check_catalog_recovery(host_bin, admin_bin, stream_helper, root, env)
         check_exclusive_display_handoff(host_bin, admin_bin, root, env)
         state_dir = root / "state"
         sock = state_dir / "control.sock"
@@ -585,17 +585,17 @@ def main(host_bin, admin_bin, client_bin, rover_helper):
                 f"[observer.telemetry-dash]\nexecutable = {client_bin}\n"
                 "args = --local-observer --intent type=data,purpose=telemetry,aggregation=combined\n"
                 "[app.dual-pad]\ntype = builtin\nbuiltin = dual-pad\nprofile = av-v1\n"
-                f"[app.rover-ext]\ntype = helper\nexecutable = {rover_helper}\n"
+                f"[app.sensors]\ntype = helper\nexecutable = {stream_helper}\n"
                 "profile = telemetry-v1\nconfig.mode = both\n"
             )
             choices = run_admin(admin_bin, remote + ["list-approved"], env)
-            assert {a["id"] for a in choices["apps"]} == {"dual-pad", "rover-ext"}
+            assert {a["id"] for a in choices["apps"]} == {"dual-pad", "sensors"}
             assert all("executable" not in o for o in choices["observers"])
             for command in (
                 ["deploy-app", "unknown"],
                 ["deploy-observer", "unknown"],
-                ["deploy-app", "rover-ext", f"helper:{rover_helper}"],
-                ["deploy-app", "rover-ext", "config.mode=front"],
+                ["deploy-app", "sensors", f"helper:{stream_helper}"],
+                ["deploy-app", "sensors", "config.mode=front"],
                 ["deploy-app", "dual-pad", "builtin:quad-pad"],
                 ["deploy-observer", "video-viewer", client_bin, "args=--mute"],
             ):
@@ -604,7 +604,7 @@ def main(host_bin, admin_bin, client_bin, rover_helper):
             assert not empty["apps"] and not empty["observers"]
             for viewer in ("video-viewer", "cam-viewer", "telemetry-dash"):
                 run_admin(admin_bin, remote + ["deploy-observer", viewer], env)
-            for app in ("dual-pad", "rover-ext"):
+            for app in ("dual-pad", "sensors"):
                 run_admin(admin_bin, remote + ["deploy-app", app], env)
             # Removing approval stops redeployment immediately without changing active entries.
             allowed = approved.read_text()
@@ -612,13 +612,13 @@ def main(host_bin, admin_bin, client_bin, rover_helper):
                                 "\nargs = " + "a" * 512 + "\n")
             run_admin(admin_bin, remote + ["deploy-observer", "too-long"], env, expect_ok=False)
             approved.write_text("# no approvals\n")
-            run_admin(admin_bin, remote + ["deploy-app", "rover-ext"], env, expect_ok=False)
+            run_admin(admin_bin, remote + ["deploy-app", "sensors"], env, expect_ok=False)
             assert len(run_admin(admin_bin, remote + ["list"], env)["apps"]) == 2
             approved.unlink()
             run_admin(admin_bin, remote + ["deploy-observer", "video-viewer"], env, expect_ok=False)
             approved.write_text(allowed + "[app.quad-pad]\ntype = builtin\nbuiltin = quad-pad\n")
 
-            assert (state_dir / "saves" / "rover-ext").is_dir()
+            assert (state_dir / "saves" / "sensors").is_dir()
 
             # The presentation hint must work for operator-defined app IDs.
             # Use a catalog-only entry and leave the invite unredeemed.
@@ -769,10 +769,10 @@ def main(host_bin, admin_bin, client_bin, rover_helper):
                     player.terminate()
                     player.wait(timeout=5)
 
-            # 6. External out-of-process rover over UDS v2: live reconfigure + observer swap (camera -> telemetry)!
+            # 6. Reconfigure the external helper and switch observers over UDS v2.
             run_admin(
                 admin_bin,
-                ["--profile", str(admin_profile), "select", "rover-ext", "cam-viewer"],
+                ["--profile", str(admin_profile), "select", "sensors", "cam-viewer"],
                 env,
             )
             st = wait_status(
@@ -780,16 +780,16 @@ def main(host_bin, admin_bin, client_bin, rover_helper):
                 ["--profile", str(admin_profile)],
                 env,
                 lambda s: not s["switching"]
-                and s["app"] == "rover-ext"
+                and s["app"] == "sensors"
                 and s["display_state"] == "active"
                 and s["observer"] == "cam-viewer",
             )
-            gen_rover = st["generation"]
+            gen_sensors = st["generation"]
 
-            # Verify external rover publishes telemetry to a headless observer and supports live reconfigure.
+            # Read telemetry from a headless observer, then reconfigure the helper.
             tel_inv = run_admin(
                 admin_bin,
-                ["--profile", str(admin_profile), "invite", "watch", "rover-ext"],
+                ["--profile", str(admin_profile), "invite", "watch", "sensors"],
                 env,
             )
             tel_obs = subprocess.run(
@@ -821,7 +821,7 @@ def main(host_bin, admin_bin, client_bin, rover_helper):
                 env,
             )
 
-            # Swap camera viewer observer for telemetry dashboard WITHOUT restarting rover!
+            # Swap the camera viewer for a telemetry dashboard in the same generation.
             run_admin(
                 admin_bin,
                 ["--profile", str(admin_profile), "observer-attach", "telemetry-dash"],
@@ -833,7 +833,7 @@ def main(host_bin, admin_bin, client_bin, rover_helper):
                 env,
                 lambda s: s["display_state"] == "active" and s["observer"] == "telemetry-dash",
             )
-            assert st["generation"] == gen_rover, st
+            assert st["generation"] == gen_sensors, st
 
             # Unload app -> returns to idle + waiting screen, listener stays up!
             run_admin(admin_bin, ["--profile", str(admin_profile), "stop-app"], env)
@@ -895,7 +895,7 @@ def main(host_bin, admin_bin, client_bin, rover_helper):
 
     print(
         "Host provisioning checks passed: idle service, persisted pairing across reboot, "
-        "catalog validation/rollback, failed-start recovery, external UDS v2 rover, "
+        "catalog validation/rollback, failed-start recovery, external UDS v2 streams, "
         "waiting screen, observer crash recovery/swap, and display-unavailable fallback."
     )
 

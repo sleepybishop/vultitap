@@ -12,7 +12,7 @@
     }                                                                          \
   } while (0)
 
-static const vt_stream_catalog rover = {
+static const vt_stream_catalog camera_catalog = {
     .generation = 42,
     .revision = 8,
     .count = 4,
@@ -82,7 +82,7 @@ static void test_selection(void) {
                              .aggregation = "combined",
                              .schema = "samples-v1"};
   uint8_t bytes[VT_CATALOG_BYTES];
-  size_t n = vt_catalog_encode(&rover, bytes, sizeof(bytes));
+  size_t n = vt_catalog_encode(&camera_catalog, bytes, sizeof(bytes));
   CHECK(n > 0);
   vt_stream_catalog c;
   CHECK(vt_catalog_decode(bytes, n, &c));
@@ -115,14 +115,14 @@ static void test_selection(void) {
   s = vt_resolve_intent(&c, &grid, NULL, NULL);
   CHECK(s.status == VT_DISCOVERY_AMBIGUOUS && !s.count);
   strcpy(grid.stream, "camera/aft");
-  c.tracks[2] = rover.tracks[1];
-  c.tracks[1] = rover.tracks[2];
+  c.tracks[2] = camera_catalog.tracks[1];
+  c.tracks[1] = camera_catalog.tracks[2];
   s = vt_resolve_intent(&c, &grid, NULL, NULL);
   CHECK(s.status == VT_DISCOVERY_READY && s.count == 1 && s.tracks[0] == 2);
   c.count = 1;
   CHECK(vt_resolve_intent(&c, &rear, NULL, NULL).status ==
         VT_DISCOVERY_UNAVAILABLE);
-  c.tracks[1] = rover.tracks[1];
+  c.tracks[1] = camera_catalog.tracks[1];
   c.count = 2;
   strcpy(c.tracks[1].name, "new/rear");
   c.tracks[1].binding = 10;
@@ -171,7 +171,7 @@ static void test_tlv(void) {
   CHECK(base_len > 28);
 
   /* invalid decode leaves output untouched */
-  vt_stream_catalog c = rover;
+  vt_stream_catalog c = camera_catalog;
   uint8_t bad[VT_CATALOG_BYTES + 16];
 
   /* truncated header and truncated body */
@@ -278,14 +278,14 @@ static void test_tlv(void) {
 }
 
 static void test_native_bounds(void) {
-  vt_stream_catalog c = rover;
+  vt_stream_catalog c = camera_catalog;
   uint8_t bytes[VT_CATALOG_BYTES];
   strcpy(c.tracks[2].facing, "front");
   CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
-  c = rover;
+  c = camera_catalog;
   c.tracks[1].height = 0;
   CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
-  c = rover;
+  c = camera_catalog;
   memset(c.tracks[1].name, 'a', sizeof(c.tracks[1].name));
   CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
   c.tracks[1].name[63] = 0;

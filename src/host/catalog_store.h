@@ -48,8 +48,6 @@ vt_catalog_store *vt_catalog_store_create(const vt_catalog_entry *builtins,
 void vt_catalog_store_destroy(vt_catalog_store *);
 
 /* parse and validate a declarative INI catalog without activating it */
-bool vt_catalog_store_stage_text(vt_catalog_store *, const char *text,
-                                 char *err, size_t err_cap);
 bool vt_catalog_store_stage_file(vt_catalog_store *, const char *path,
                                  char *err, size_t err_cap);
 /* copy active (or staged) revision, upsert an app or observer, validate, stage

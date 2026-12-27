@@ -25,10 +25,13 @@ if "$host" --select missing </dev/null >/dev/null 2>&1; then
 fi
 
 help_out=$("$host" --help)
-if [ "$help_out" != 'usage: vultitap-host [--catalog <file>] [--empty-catalog] [--service] [--select <id>]' ]; then
+case "$help_out" in
+'usage: vultitap-host-qlinq ['*'--select <id>]') ;;
+*)
     printf 'Unexpected --help output: %s\n' "$help_out" >&2
     exit 1
-fi
+    ;;
+esac
 
 if "$host" --bogus </dev/null >/dev/null 2>&1; then
     printf 'The host accepted an unknown option.\n' >&2

@@ -26,7 +26,6 @@ typedef struct {
 void vt_client_prefs_defaults(vt_client_prefs *prefs);
 void vt_client_prefs_reset_bindings(vt_client_prefs *prefs);
 const char *vt_pad_button_label(size_t index);
-bool vt_client_prefs_default_path(char *buffer, size_t capacity);
 bool vt_client_prefs_load(vt_client_prefs *prefs, const char *path_override);
 bool vt_client_prefs_save(const vt_client_prefs *prefs,
                           const char *path_override);

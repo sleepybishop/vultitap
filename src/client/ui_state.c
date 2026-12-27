@@ -138,8 +138,7 @@ void vt_friendly_disconnect_error(bool invited, bool was_ready, bool rejected,
         out, capacity,
         "Invitation expired, revoked, or already used. Ask for a new one.");
   } else if (rejected) {
-    snprintf(out, capacity,
-             "Host rejected credentials. Check VULTITAP_SESSION_SECRET.");
+    snprintf(out, capacity, "Host rejected credentials.");
   } else if (!was_ready) {
     if (reason && *reason && strcmp(reason, "unspecified") != 0) {
       snprintf(out, capacity, "Could not connect to host: %s", reason);

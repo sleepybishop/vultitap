@@ -174,7 +174,6 @@ void vt_client_set_trace(vt_client_runtime *rt, FILE *trace);
 void vt_client_set_report_interval(vt_client_runtime *rt, uint64_t interval_ns);
 
 void vt_client_request_seat(vt_client_runtime *rt, uint32_t seat);
-void vt_client_request_any_seat(vt_client_runtime *rt);
 void vt_client_release_seat(vt_client_runtime *rt);
 void vt_client_suspend_seat(vt_client_runtime *rt);
 
@@ -191,7 +190,6 @@ void vt_client_neutralize_input(vt_client_runtime *rt);
 
 bool vt_client_wants_app(const vt_client_runtime *rt);
 bool vt_client_can_present(const vt_client_runtime *rt);
-bool vt_client_uses_predictive(const vt_client_runtime *rt);
 bool vt_client_uses_opus(const vt_client_runtime *rt);
 const char *vt_client_codec_label(const vt_client_runtime *rt);
 const char *vt_client_video_stream_name(const vt_client_runtime *rt);

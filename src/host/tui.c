@@ -338,8 +338,8 @@ static bool ensure_invite_created(vt_host_tui *tui, uint64_t now_ns) {
   if (tui->inv_token[0]) {
     return true;
   }
-  if (!tui->config.invite_mode || !tui->config.invites) {
-    vt_host_tui_toast(tui, true, "Invitations require --listen-invites mode.");
+  if (!tui->config.invites) {
+    vt_host_tui_toast(tui, true, "Invitations require a network listener.");
     return false;
   }
   const char *app_id = "";
@@ -437,7 +437,7 @@ static int players_item_count(const vt_host_tui *tui, uint64_t now_ns,
     *member_count_out = members;
   }
   size_t invites = 0;
-  if (tui->config.invite_mode && tui->config.invites) {
+  if (tui->config.invites) {
     for (size_t i = 0; i < VT_INVITE_CAPACITY; i++) {
       if (tui->config.invites->entries[i].expires_ns > now_ns) {
         invites++;
@@ -563,10 +563,9 @@ static bool handle_key(vt_host_tui *tui, int key, uint64_t now_ns) {
     if (key == 'q' || key == 'Q' || key == 4) {
       return false;
     } else if (key == 'i' || key == 'I') {
-      if (!tui->config.invite_mode || !tui->config.invites) {
-        vt_host_tui_toast(
-            tui, true,
-            "Start host with --listen-invites to create invitations.");
+      if (!tui->config.invites) {
+        vt_host_tui_toast(tui, true,
+                          "Start host with a listener to create invitations.");
       } else {
         clear_invite_token(tui, true, now_ns);
         tui->inv_nick[0] = '\0';
@@ -769,16 +768,13 @@ static bool handle_key(vt_host_tui *tui, int key, uint64_t now_ns) {
         start_prompt(tui, PROMPT_NICKNAME, VIEW_PLAYERS,
                      "Participant nickname:", p->nickname);
       } else if (key == 'x' || key == 'X') {
-        if (tui->config.invite_mode &&
-            vt_net_host_remove_member(tui->config.network, p->member_id)) {
+        if (vt_net_host_remove_member(tui->config.network, p->member_id)) {
           vt_host_tui_toast(tui, false, "Removed participant.");
         } else {
-          vt_host_tui_toast(tui, true,
-                            "Removing members requires --listen-invites mode.");
+          vt_host_tui_toast(tui, true, "Could not remove participant.");
         }
       }
-    } else if (total > 0 && (key == 'x' || key == 'X') &&
-               tui->config.invite_mode && tui->config.invites) {
+    } else if (total > 0 && (key == 'x' || key == 'X') && tui->config.invites) {
       size_t target = (size_t)tui->cursor - member_count;
       size_t seen = 0;
       for (size_t i = 0; i < VT_INVITE_CAPACITY; i++) {
@@ -916,11 +912,10 @@ static void draw_main(const vt_host_tui *tui, screen_buf *sb, uint64_t now_ns) {
   const char *bound =
       tui->config.bind_address ? tui->config.bind_address : addr;
   bool loopback = vt_net_is_loopback_address(bound);
-  sb_printf(sb,
-            " \033[2mSession\033[0m         %s:%u  \033[2m(%s%s)\033[0m\r\n",
-            addr, (unsigned)tui->config.port,
-            tui->config.invite_mode ? "VT1 invites" : "shared secret",
-            loopback ? " · loopback only" : "");
+  sb_printf(
+      sb,
+      " \033[2mSession\033[0m         %s:%u  \033[2m(VT1 invites%s)\033[0m\r\n",
+      addr, (unsigned)tui->config.port, loopback ? " · loopback only" : "");
   if (info.video_fps_cap) {
     sb_printf(sb,
               " \033[2mStreaming\033[0m       %s \xc2\xb7 %.0f FPS (cap %u%s) "
@@ -989,7 +984,7 @@ static void draw_main(const vt_host_tui *tui, screen_buf *sb, uint64_t now_ns) {
     }
   }
 
-  if (tui->config.invite_mode && tui->config.invites) {
+  if (tui->config.invites) {
     sb_append(sb, "\r\n \033[1mINVITATIONS\033[0m\r\n");
     sb_rule(sb, width);
     size_t active_invites = 0;
@@ -1165,7 +1160,7 @@ static void draw_players(const vt_host_tui *tui, screen_buf *sb,
               : p->seat  ? "\033[32mPlaying\033[0m"
                          : "\033[36mWatching\033[0m");
   }
-  if (tui->config.invite_mode && tui->config.invites) {
+  if (tui->config.invites) {
     for (size_t i = 0; i < VT_INVITE_CAPACITY; i++) {
       const vt_invite_entry *entry = &tui->config.invites->entries[i];
       if (entry->expires_ns <= now_ns) {

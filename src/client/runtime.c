@@ -172,7 +172,7 @@ bool vt_client_wants_app(const vt_client_runtime *rt) {
          (!rt->target_app[0] || !strcmp(rt->target_app, rt->state.app_id));
 }
 
-bool vt_client_uses_predictive(const vt_client_runtime *rt) {
+static bool vt_client_uses_predictive(const vt_client_runtime *rt) {
   if (!rt) {
     return false;
   }
@@ -868,17 +868,6 @@ void vt_client_request_seat(vt_client_runtime *rt, uint32_t seat) {
     rt->seat = seat;
   }
   rt->want_any_seat = false;
-  rt->priv->claim_at = 0;
-  rt->priv->occupied_notified = false;
-  notify_dirty(rt);
-}
-
-void vt_client_request_any_seat(vt_client_runtime *rt) {
-  if (!rt || !rt->priv || (rt->priv->streams && !rt->priv->allow_play)) {
-    return;
-  }
-  rt->seat = 0;
-  rt->want_any_seat = true;
   rt->priv->claim_at = 0;
   rt->priv->occupied_notified = false;
   notify_dirty(rt);

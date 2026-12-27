@@ -139,17 +139,17 @@ def check_network_reconnect(client_binary, invite, healthy_invite, port, env, di
             relay.join()
 
 
-def run_test(host_binary, client_binary, probe, rover_helper=None):
+def run_test(host_binary, client_binary, probe, stream_helper=None):
     with tempfile.TemporaryDirectory(prefix="vultitap-vt1-") as directory:
         path = Path(directory)
-        if rover_helper is None:
-            rover_helper = str(Path(host_binary).resolve().parent / "vultitap-rover")
-        rover_helper = os.path.abspath(rover_helper)
+        if stream_helper is None:
+            stream_helper = str(Path(host_binary).resolve().parent / "stream-fixture")
+        stream_helper = os.path.abspath(stream_helper)
         catalog_path = path / "catalog.ini"
         catalog_path.write_text(
             "[app.dual-pad]\ntype = builtin\nbuiltin = dual-pad\n\n"
             "[app.quad-pad]\ntype = builtin\nbuiltin = quad-pad\n\n"
-            f"[app.rover]\ntype = helper\nexecutable = {rover_helper}\n"
+            f"[app.sensors]\ntype = helper\nexecutable = {stream_helper}\n"
             "profile = telemetry-v1\n"
         )
         cert = str(path / "host.crt")
@@ -323,10 +323,10 @@ def run_test(host_binary, client_binary, probe, rover_helper=None):
                         if joined.poll() is None:
                             joined.terminate()
 
-                host.stdin.write("select rover\n")
+                host.stdin.write("select sensors\n")
                 host.stdin.flush()
-                assert host_line() == "running rover (generation 2)\n"
-                telemetry = run([client_binary, str(issue("rover.vti", app="rover")),
+                assert host_line() == "running sensors (generation 2)\n"
+                telemetry = run([client_binary, str(issue("sensors.vti", app="sensors")),
                                  "--observe", "--intent", "type=data,purpose=telemetry,aggregation=combined",
                                  "--frames", "3"], env)
                 assert telemetry.returncode == 0, telemetry.stdout + telemetry.stderr
@@ -338,7 +338,7 @@ def run_test(host_binary, client_binary, probe, rover_helper=None):
                     assert record["generation"] == 2 and record["stream"] == "telemetry/samples"
                     assert record["samples"]["speed_mm_s"] > 0 and record["samples"]["battery_mv"] > 0
                 print("Telemetry-only observer received speed and battery samples.")
-                panel = run([client_binary, str(issue("rear.vti", app="rover")),
+                panel = run([client_binary, str(issue("rear.vti", app="sensors")),
                              "--intent", "type=video,purpose=camera,facing=aft,prefer=zstd|rgb565",
                              "--frames", "3"], env)
                 assert panel.returncode == 0, panel.stdout + panel.stderr

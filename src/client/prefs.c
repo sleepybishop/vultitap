@@ -63,7 +63,7 @@ void vt_client_prefs_defaults(vt_client_prefs *prefs) {
   vt_client_prefs_reset_bindings(prefs);
 }
 
-bool vt_client_prefs_default_path(char *buffer, size_t capacity) {
+static bool vt_client_prefs_default_path(char *buffer, size_t capacity) {
   return vt_config_path(buffer, capacity, "client.conf");
 }
 

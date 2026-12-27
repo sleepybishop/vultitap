@@ -607,8 +607,9 @@ too_long:
   return false;
 }
 
-bool vt_catalog_store_stage_text(vt_catalog_store *store, const char *text,
-                                 char *err, size_t err_cap) {
+static bool vt_catalog_store_stage_text(vt_catalog_store *store,
+                                        const char *text, char *err,
+                                        size_t err_cap) {
   if (!store || !text) {
     set_err(err, err_cap, "invalid arguments");
     return false;

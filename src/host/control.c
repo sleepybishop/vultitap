@@ -1042,8 +1042,8 @@ static void execute(vt_control_env *env, const char *command, char *reply,
   }
 }
 
-void vt_control_execute(vt_control_env *env, const char *command, char *reply,
-                        size_t reply_cap) {
+static void vt_control_execute(vt_control_env *env, const char *command,
+                               char *reply, size_t reply_cap) {
   execute(env, command, reply, reply_cap, true);
 }
 

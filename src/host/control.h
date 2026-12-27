@@ -38,10 +38,6 @@ typedef struct {
 bool vt_control_load_approvals(vt_catalog_store *, const char *, char *,
                                size_t);
 
-/* execute one typed management command and write a single-line JSON reply */
-void vt_control_execute(vt_control_env *env, const char *command, char *reply,
-                        size_t reply_cap);
-
 /* paired QLINQ operators have session authority, never device ownership */
 void vt_control_execute_operator(vt_control_env *env, const char *command,
                                  char *reply, size_t reply_cap);

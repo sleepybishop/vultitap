@@ -32,8 +32,8 @@ def eventually(predicate, message):
     raise AssertionError(message)
 
 
-def main(host, admin, client, rover, pattern):
-    rover, pattern = Path(rover), Path(pattern)
+def main(host, admin, client, stream_helper, pattern):
+    stream_helper, pattern = Path(stream_helper), Path(pattern)
     with tempfile.TemporaryDirectory(prefix="vt-push-") as tmp:
         env = dict(os.environ, SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy",
                    XDG_CONFIG_HOME=tmp)
@@ -42,10 +42,10 @@ def main(host, admin, client, rover, pattern):
         profile = ["--profile", str(root / "field.profile")]
         approval = state / "approved.ini"
         store = state / "artifacts"
-        staged = store / "staged" / digest(rover)
-        installed = store / "installed" / digest(rover)
+        staged = store / "staged" / digest(stream_helper)
+        installed = store / "installed" / digest(stream_helper)
         source = root / "sender only"
-        source.write_bytes(rover.read_bytes())
+        source.write_bytes(stream_helper.read_bytes())
         # Several credit windows, with a short final record.
         large = root / "large"
         large.write_bytes(b"vt" * (1024 * 1024) + b"!")
@@ -108,8 +108,8 @@ def main(host, admin, client, rover, pattern):
             assert not remote("list")["apps"]
             for bad in (allowed + "executable = /ignored\n",
                         allowed.replace("artifact_bytes = ", "artifact_bytes = -"),
-                        allowed.replace(digest(rover), "abcd"),
-                        allowed.replace(digest(rover), ""),
+                        allowed.replace(digest(stream_helper), "abcd"),
+                        allowed.replace(digest(stream_helper), ""),
                         allowed.replace(str(source.stat().st_size) + "\n", "536870913\n")):
                 approval.write_text(bad)
                 remote("list-approved", ok=False)
@@ -251,10 +251,10 @@ def main(host, admin, client, rover, pattern):
         proc = start_host(host, ["--service", "--state-dir", str(state)], env)
         try:
             assert not (state / "artifacts" / "partial" / orphan.name).exists()
-            assert status("survey")["running_artifact_sha256"] == digest(rover)
+            assert status("survey")["running_artifact_sha256"] == digest(stream_helper)
             remote("select", "dual-pad")
             status("dual-pad")
-            damaged = state / "artifacts" / "installed" / digest(rover)
+            damaged = state / "artifacts" / "installed" / digest(stream_helper)
             # Both admin transports wait for an explicit cold preflight.
             for select in (remote, owner):
                 damaged.chmod(0o700)
@@ -275,7 +275,7 @@ def main(host, admin, client, rover, pattern):
         # The interactive console is a separate selection path. After repair,
         # its first cold selection must report verification, not a bad entry.
         damaged.unlink()
-        damaged.write_bytes(rover.read_bytes())
+        damaged.write_bytes(stream_helper.read_bytes())
         damaged.chmod(0o500)
         console = subprocess.run([host, "--state-dir", state, "--no-tui"],
                                  env=env, input="select survey\n", text=True,

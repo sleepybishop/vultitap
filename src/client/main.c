@@ -2097,12 +2097,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Invalid VULTITAP_BIND_ADDRESS: %s\n", bind_address);
     return EXIT_FAILURE;
   }
-  qlinq_endpoint_config_t config = {
-      .bind_addresses = {bind_address && *bind_address ? bind_address
-                                                       : "0.0.0.0"},
-      .bind_address_count = 1,
-      .remote_address_count = 1,
-  };
+  const char *remote_addr = NULL;
   if (launch_screen) {
     options = 1;
   } else if (invited) {
@@ -2114,27 +2109,7 @@ int main(int argc, char **argv) {
       return EXIT_FAILURE;
     }
     options = from_file ? 3 : 2;
-    config.remote_addresses[0] = invite.address;
-    config.port = invite.port;
-  } else if (argc >= 6) {
-    unsigned long port = number(argv[2]);
-    const char *secret = getenv("VULTITAP_SESSION_SECRET");
-    const char *server_name = getenv("VULTITAP_TLS_SERVER_NAME");
-    if (!port || port > UINT16_MAX || !secret || !*secret) {
-      goto usage;
-    }
-    options = 6;
-    config.remote_addresses[0] = argv[1];
-    config.port = (uint16_t)port;
-    config.security = (qlinq_security_config_t){
-        .certificate_file = argv[3],
-        .private_key_file = argv[4],
-        .trust_store_file = argv[5],
-        .verify_peer = true,
-        .tls_server_name = server_name && *server_name ? server_name : NULL,
-        .shared_secret = secret,
-        .shared_secret_size = strlen(secret),
-    };
+    remote_addr = invite.address;
   } else {
     goto usage;
   }
@@ -2245,39 +2220,29 @@ int main(int argc, char **argv) {
       (launch_screen && (observe || seat || frame_limit))) {
     goto usage;
   }
-  if (!launch_screen && config.remote_addresses[0] &&
-      (!bind_address || !*bind_address) &&
-      vt_net_same_address_family(config.remote_addresses[0], "::1")) {
-    config.bind_addresses[0] = "::";
+  const char *effective_bind =
+      bind_address && *bind_address ? bind_address : "0.0.0.0";
+  if (!launch_screen && remote_addr && (!bind_address || !*bind_address) &&
+      vt_net_same_address_family(remote_addr, "::1")) {
+    effective_bind = "::";
   }
   if (multicast_iface && !vt_net_valid_interface_address(multicast_iface)) {
     fprintf(stderr, "Invalid multicast interface address: %s\n",
             multicast_iface);
     goto usage;
   }
-  if (!launch_screen && config.remote_addresses[0] &&
-      !vt_net_same_address_family(config.bind_addresses[0],
-                                  config.remote_addresses[0])) {
+  if (!launch_screen && remote_addr &&
+      !vt_net_same_address_family(effective_bind, remote_addr)) {
     fputs("Bind address and remote host must use the same IP version.\n",
           stderr);
     goto usage;
   }
-  if (multicast) {
-    config.group_delivery.enabled = true;
-    if (multicast_iface) {
-      if (!launch_screen && config.remote_addresses[0] &&
-          !vt_net_same_address_family(multicast_iface,
-                                      config.remote_addresses[0])) {
-        fputs("Multicast interface and remote host must use the same IP "
-              "version.\n",
-              stderr);
-        goto usage;
-      }
-      config.group_delivery.interface_address = multicast_iface;
-    } else if (bind_address && *bind_address &&
-               vt_net_valid_interface_address(bind_address)) {
-      config.group_delivery.interface_address = bind_address;
-    }
+  if (multicast && multicast_iface && !launch_screen && remote_addr &&
+      !vt_net_same_address_family(multicast_iface, remote_addr)) {
+    fputs("Multicast interface and remote host must use the same IP "
+          "version.\n",
+          stderr);
+    goto usage;
   }
   if (pixel_art && (!SDL_VERSION_ATLEAST(3, 4, 0) ||
                     SDL_GetVersion() < SDL_VERSIONNUM(3, 4, 0))) {
@@ -2419,12 +2384,7 @@ int main(int argc, char **argv) {
   }
   if (ok && !launch_screen) {
     char err[160] = {0};
-    if (invited) {
-      ok = vt_client_connect_invite(viewer->rt, &invite, err, sizeof(err));
-    } else {
-      ok = vt_client_connect_config(viewer->rt, &config, NULL, false, seat,
-                                    false, err, sizeof(err));
-    }
+    ok = vt_client_connect_invite(viewer->rt, &invite, err, sizeof(err));
     if (!ok && err[0]) {
       fprintf(stderr, "%s\n", err);
     }
@@ -2482,11 +2442,7 @@ usage:
           "  Repeat --intent for several views. Quote codec lists. "
           "--frames N counts records across views.\n"
           "  Try --intent type=video,purpose=display or "
-          "--intent type=data,purpose=telemetry,aggregation=combined\n"
-          "legacy: set VULTITAP_SESSION_SECRET and run %s <IPv4 host> <port> "
-          "<cert> <key> <trust> [--name <nick>] [--seat 1..4] [--mute] "
-          "[--multicast] [--multicast-interface <ip>] [--pixel-art] "
-          "[--frames N]\n",
-          argv[0], argv[0]);
+          "--intent type=data,purpose=telemetry,aggregation=combined\n",
+          argv[0]);
   return EXIT_FAILURE;
 }
