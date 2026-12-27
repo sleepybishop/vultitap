@@ -54,8 +54,9 @@ def main(host, admin, client, stream_helper, pattern):
         base = "[app.dual-pad]\ntype = builtin\nbuiltin = dual-pad\n"
         allowed = base + definition("survey", source) + definition("large", large)
 
-        def owner(*args):
-            return run_admin(admin, ["--socket", str(state / "control.sock"), *args], env)
+        def owner(*args, ok=True):
+            return run_admin(admin, ["--socket", str(state / "control.sock"), *args],
+                             env, expect_ok=ok)
 
         def remote(*args, ok=True):
             return run_admin(admin, [*profile, *map(str, args)], env, expect_ok=ok)
@@ -280,6 +281,62 @@ def main(host, admin, client, stream_helper, pattern):
             restored = status("survey")
             assert restored["running_artifact_sha256"] == digest(source)
             assert restored["selection"]["result"] == "ok" and not restored["selection"]["error"]
+
+            # Artifact GC is owner-only, fails closed on bad approvals, keeps
+            # staged approved builds, active/previous catalog entries and the
+            # running helper binary, and reclaims unreferenced builds.
+            remote("artifact-gc", ok=False)
+            broken_approval = approval.read_text()
+            approval.write_text("[app.survey]\nartifact_bytes = -1\n")
+            owner("artifact-gc", ok=False)
+            assert (store / "installed" / digest(pattern)).exists()
+            approval.write_text(broken_approval)
+            gc = owner("artifact-gc")
+            assert gc["removed"] == 2 and gc["kept"] == 2 and gc["skipped"] == 0, gc
+            assert gc["reclaimed_bytes"] == (large.stat().st_size +
+                                             Path(pattern).stat().st_size), gc
+            assert not (store / "staged" / digest(large)).exists()
+            assert not (store / "installed" / digest(pattern)).exists()
+            assert (store / "installed" / digest(source)).exists()
+            assert (store / "installed" / digest(broken)).exists()
+
+            # Stage an approved build; active (source), previous (broken) and
+            # approved staged (extra) must all be kept.
+            extra = root / "extra"
+            extra.write_text("#!/bin/sh\nexit 2\n")
+            approval.write_text(viewer + base + definition("survey", extra) +
+                                "observer = viewer\n")
+            push("survey", extra, "committed")
+            gc = owner("artifact-gc")
+            assert gc["removed"] == 0 and gc["kept"] == 3 and gc["skipped"] == 0, gc
+            assert (store / "staged" / digest(extra)).exists()
+            # Deploying extra evicts broken from the rollback slot so GC reclaims it.
+            remote("deploy-app", "survey")
+            gc = owner("artifact-gc")
+            assert gc["removed"] == 1 and gc["kept"] == 2 and gc["skipped"] == 0, gc
+            assert gc["reclaimed_bytes"] == broken.stat().st_size, gc
+            assert not (store / "installed" / digest(broken)).exists()
+            # Re-push and deploy broken: active is broken, previous is extra,
+            # and the running session still pins source, so all 3 stay kept.
+            approval.write_text(viewer + base + definition("survey", broken) +
+                                "observer = viewer\n")
+            push("survey", broken, "committed")
+            remote("deploy-app", "survey")
+            assert status("survey")["running_artifact_sha256"] == digest(source)
+            gc = owner("artifact-gc")
+            assert gc["removed"] == 0 and gc["kept"] == 3 and gc["skipped"] == 0, gc
+            # Restore source as active so extra falls out of the rollback slot.
+            approval.write_text(viewer + base + definition("survey", source) +
+                                "observer = viewer\n")
+            push("survey", source, "have")
+            remote("deploy-app", "survey")
+            gc = owner("artifact-gc")
+            assert gc["removed"] == 1 and gc["kept"] == 2 and gc["skipped"] == 0, gc
+            assert gc["reclaimed_bytes"] == extra.stat().st_size, gc
+            assert not (store / "installed" / digest(extra)).exists()
+            assert (store / "installed" / digest(source)).exists()
+            assert (store / "installed" / digest(broken)).exists()
+
             owner("default-app", "survey")
             assert not list((store / "partial").iterdir())
         finally:

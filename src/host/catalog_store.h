@@ -108,5 +108,9 @@ const vt_observer_def *vt_catalog_store_observer_at(const vt_catalog_store *,
                                                     size_t idx);
 const vt_observer_def *vt_catalog_store_find_observer(const vt_catalog_store *,
                                                       const char *id);
+/* collect artifact digests referenced by active, previous and staged revisions
+ */
+size_t vt_catalog_store_collect_artifacts(const vt_catalog_store *,
+                                          const char **out, size_t cap);
 
 #endif

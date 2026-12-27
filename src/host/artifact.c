@@ -55,6 +55,15 @@ static bool directory(const char *p) {
          !(st.st_mode & 0022);
 }
 
+static bool sync_dir(const char *dir) {
+  int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0)
+    return false;
+  bool ok = artifact_fsync(fd) == 0;
+  close(fd);
+  return ok;
+}
+
 static bool sync_parent(const char *p) {
   char b[1024];
   snprintf(b, sizeof b, "%s", p);
@@ -62,12 +71,7 @@ static bool sync_parent(const char *p) {
   if (!q)
     return false;
   *q = 0;
-  int fd = open(b, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (fd < 0)
-    return false;
-  bool ok = artifact_fsync(fd) == 0;
-  close(fd);
-  return ok;
+  return sync_dir(b);
 }
 
 bool vt_artifact_init(vt_artifact_store *s, const char *d, char *e, size_t n) {
@@ -193,6 +197,14 @@ static void remember(const struct stat *st, const char *sha,
   memcpy(v->sha, sha, sizeof v->sha);
   v->st = *st;
   v->result = result;
+  pthread_mutex_unlock(&state_mutex);
+}
+
+static void forget(const struct stat *st, const char *sha) {
+  pthread_mutex_lock(&state_mutex);
+  verified_entry *v = find_entry(st, sha);
+  if (v)
+    memset(v, 0, sizeof *v);
   pthread_mutex_unlock(&state_mutex);
 }
 
@@ -496,4 +508,87 @@ done:
                     state == VT_ARTIFACT_CHECKING
                         ? "artifact verification pending"
                         : "artifact installation failed or conflicts");
+}
+
+static bool keep_contains(const char *const *keep_shas, size_t keep_count,
+                          const char *sha) {
+  for (size_t i = 0; i < keep_count; i++)
+    if (keep_shas[i] && !strcmp(keep_shas[i], sha))
+      return true;
+  return false;
+}
+
+bool vt_artifact_gc(const vt_artifact_store *s, const char *const *keep_shas,
+                    size_t keep_count, vt_artifact_gc_stats *out, char *e,
+                    size_t ec) {
+  vt_artifact_gc_stats stats = {0};
+  if (out)
+    *out = stats;
+  if (!s || !s->root[0])
+    return fail(e, ec, "artifact store unavailable");
+  for (int installed = 0; installed <= 1; installed++) {
+    char dir_path[1024];
+    int n = snprintf(dir_path, sizeof dir_path, "%s/%s", s->root,
+                     installed ? "installed" : "staged");
+    if (n < 0 || (size_t)n >= sizeof dir_path)
+      return fail(e, ec, "artifact path too long");
+    DIR *dir = opendir(dir_path);
+    if (!dir)
+      return fail(e, ec, "cannot scan artifact store");
+    bool dirty = false;
+    struct dirent *de;
+    while ((de = readdir(dir))) {
+      if (!vt_artifact_identity(de->d_name, 1))
+        continue;
+      char path[1024];
+      if (!vt_artifact_path(s, de->d_name, installed, path, sizeof path)) {
+        stats.skipped++;
+        continue;
+      }
+      struct stat st;
+      if (lstat(path, &st)) {
+        if (errno != ENOENT)
+          stats.skipped++;
+        continue;
+      }
+      if (!S_ISREG(st.st_mode)) {
+        stats.skipped++;
+        continue;
+      }
+      if (keep_contains(keep_shas, keep_count, de->d_name)) {
+        stats.kept++;
+        continue;
+      }
+      operation op;
+      if (!claim(&op, s, de->d_name)) {
+        stats.skipped++;
+        continue;
+      }
+      if (lstat(path, &st)) {
+        if (errno != ENOENT)
+          stats.skipped++;
+      } else if (!S_ISREG(st.st_mode)) {
+        stats.skipped++;
+      } else if (unlink(path) == 0) {
+        forget(&st, de->d_name);
+        stats.removed++;
+        /* only count reclaimed bytes when removing the final link */
+        if (st.st_nlink <= 1)
+          stats.reclaimed_bytes += (uint64_t)st.st_size;
+        dirty = true;
+      } else if (errno != ENOENT) {
+        stats.skipped++;
+      }
+      release(&op);
+    }
+    closedir(dir);
+    if (dirty && !sync_dir(dir_path)) {
+      if (out)
+        *out = stats;
+      return fail(e, ec, "cannot sync artifact store");
+    }
+  }
+  if (out)
+    *out = stats;
+  return true;
 }

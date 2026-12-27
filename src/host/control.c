@@ -388,6 +388,67 @@ bool vt_control_load_approvals(vt_catalog_store *store, const char *path,
          vt_catalog_store_load_initial_file(store, path, NULL, err, cap);
 }
 
+static void handle_artifact_gc(vt_control_env *env, char *reply, size_t cap) {
+  if (!env->artifacts || !env->artifacts->root[0]) {
+    reply_error(reply, cap, "artifact store unavailable");
+    return;
+  }
+  if (!env->catalog) {
+    reply_error(reply, cap, "catalog store unavailable");
+    return;
+  }
+  if (vt_catalog_store_needs_recovery(env->catalog)) {
+    reply_error(reply, cap, "catalog recovery required before artifact gc");
+    return;
+  }
+  vt_session_view view = vt_session_status(env->session);
+  if (view.switching) {
+    reply_error(reply, cap, "app switch in progress");
+    return;
+  }
+  bool has_approved = false;
+  if (env->approved && env->approved_path && env->approved_path[0]) {
+    struct stat st;
+    if (lstat(env->approved_path, &st) == 0) {
+      char aerr[256] = {0};
+      if (!vt_control_load_approvals(env->approved, env->approved_path, aerr,
+                                     sizeof(aerr))) {
+        reply_error(reply, cap,
+                    aerr[0] ? aerr : "approved definitions unavailable");
+        return;
+      }
+      has_approved = true;
+    } else if (errno != ENOENT) {
+      reply_error(reply, cap, "approved definitions unavailable");
+      return;
+    }
+  }
+  const char *keep[4 * VT_CATALOG_MAX_APPS + 2];
+  size_t keep_cap = sizeof(keep) / sizeof(keep[0]);
+  size_t keep_count =
+      vt_catalog_store_collect_artifacts(env->catalog, keep, keep_cap);
+  if (has_approved && keep_count < keep_cap) {
+    keep_count += vt_catalog_store_collect_artifacts(
+        env->approved, keep + keep_count, keep_cap - keep_count);
+  }
+  if (view.definition && view.definition->artifact_sha256[0] &&
+      keep_count < keep_cap) {
+    keep[keep_count++] = view.definition->artifact_sha256;
+  }
+  vt_artifact_gc_stats stats = {0};
+  char err[256] = {0};
+  if (!vt_artifact_gc(env->artifacts, keep, keep_count, &stats, err,
+                      sizeof(err))) {
+    reply_error(reply, cap, err[0] ? err : "artifact gc failed");
+    return;
+  }
+  json_buf jb = {.buf = reply, .cap = cap};
+  jb_printf(&jb,
+            "{\"ok\":true,\"removed\":%zu,\"kept\":%zu,\"skipped\":%zu,"
+            "\"reclaimed_bytes\":%" PRIu64 "}",
+            stats.removed, stats.kept, stats.skipped, stats.reclaimed_bytes);
+}
+
 static bool read_approvals(vt_control_env *env, bool owner, char *reply,
                            size_t cap) {
   char err[256] = {0};
@@ -1060,6 +1121,12 @@ static void execute(vt_control_env *env, const char *command, char *reply,
       reply_error(reply, reply_cap, "operator not found");
     } else {
       reply_ok_msg(reply, reply_cap, "operator revoked");
+    }
+  } else if (!strcmp(cmd, "artifact-gc")) {
+    if (argc != 1) {
+      reply_error(reply, reply_cap, "usage: artifact-gc");
+    } else {
+      handle_artifact_gc(env, reply, reply_cap);
     }
   } else if (!strcmp(cmd, "shutdown")) {
     if (env->on_shutdown) {

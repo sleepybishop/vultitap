@@ -38,6 +38,17 @@ bool vt_artifact_commit(const vt_artifact_store *, const char *, const char *,
                         uint64_t, char *, size_t, const atomic_bool *cancelled);
 bool vt_artifact_install(const vt_artifact_store *, const char *, uint64_t,
                          char *, size_t, char *, size_t);
+typedef struct {
+  size_t removed;
+  size_t kept;
+  size_t skipped;
+  uint64_t reclaimed_bytes;
+} vt_artifact_gc_stats;
+
 bool vt_artifact_path(const vt_artifact_store *, const char *, bool, char *,
                       size_t);
+/* prune unreferenced digests from staged and installed directories; never
+ * touches partial uploads or digests with an active operation */
+bool vt_artifact_gc(const vt_artifact_store *, const char *const *keep_shas,
+                    size_t keep_count, vt_artifact_gc_stats *, char *, size_t);
 #endif

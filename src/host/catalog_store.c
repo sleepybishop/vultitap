@@ -1260,3 +1260,34 @@ bool vt_catalog_store_app_available(const vt_catalog_store *store,
                             VT_ARTIFACT_INSTALLED
                       : vt_catalog_executable_available(def->executable)));
 }
+
+static void collect_rev_artifacts(const vt_catalog_rev *rev, const char **out,
+                                  size_t cap, size_t *count) {
+  if (!rev)
+    return;
+  for (size_t i = 0; i < rev->app_count; i++) {
+    const char *sha = rev->app_defs[i].artifact_sha256;
+    if (!sha[0])
+      continue;
+    bool dup = false;
+    for (size_t j = 0; j < *count; j++) {
+      if (!strcmp(out[j], sha)) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup && *count < cap)
+      out[(*count)++] = sha;
+  }
+}
+
+size_t vt_catalog_store_collect_artifacts(const vt_catalog_store *store,
+                                          const char **out, size_t cap) {
+  if (!store || !out || !cap)
+    return 0;
+  size_t count = 0;
+  collect_rev_artifacts(store->active, out, cap, &count);
+  collect_rev_artifacts(store->previous, out, cap, &count);
+  collect_rev_artifacts(store->staged, out, cap, &count);
+  return count;
+}

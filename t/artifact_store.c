@@ -24,9 +24,12 @@ int vt_test_statvfs(const char *path, struct statvfs *v) {
 static vt_artifact_store store;
 static const char sha[] =
     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+static const char sha2[] =
+    "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589";
 static char msg[128], tmp[1024], staged[1024], installed[1024];
 static int fail_after;
 static bool probe_during_sync;
+static bool gc_during_sync;
 static unsigned sync_count;
 
 static bool install(void) {
@@ -38,6 +41,12 @@ static bool install(void) {
  * not yet durable; exercise a retryable failure at each sync boundary */
 int vt_test_fsync(int fd) {
   ++sync_count;
+  if (gc_during_sync) {
+    gc_during_sync = false;
+    vt_artifact_gc_stats st = {0};
+    assert(vt_artifact_gc(&store, NULL, 0, &st, msg, sizeof msg));
+    assert(st.removed == 0 && st.skipped == 1);
+  }
   if (probe_during_sync) {
     probe_during_sync = false;
     assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_CHECKING);
@@ -51,12 +60,16 @@ int vt_test_fsync(int fd) {
   return fsync(fd);
 }
 
-static void seal(const char *payload) {
-  int fd = vt_artifact_begin(&store, sha, 3, tmp, sizeof tmp, msg, sizeof msg);
+static void seal_for(const char *digest, const char *payload) {
+  size_t len = strlen(payload);
+  int fd =
+      vt_artifact_begin(&store, digest, len, tmp, sizeof tmp, msg, sizeof msg);
   assert(fd >= 0);
-  assert(write(fd, payload, 3) == 3);
+  assert(write(fd, payload, len) == (ssize_t)len);
   assert(!fchmod(fd, 0400) && !fsync(fd) && !close(fd));
 }
+
+static void seal(const char *payload) { seal_for(sha, payload); }
 
 static void test_publish(void) {
   assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_MISSING);
@@ -141,6 +154,59 @@ static void test_promotion(void) {
   assert(!unlink(installed));
 }
 
+static void test_gc(void) {
+  char staged2[1024], installed2[1024], partial_keep[1024], junk[1024];
+  assert(vt_artifact_path(&store, sha2, false, staged2, sizeof staged2));
+  assert(vt_artifact_path(&store, sha2, true, installed2, sizeof installed2));
+  /* concurrent commit holds claim; GC must skip it instead of unlinking */
+  seal("abc");
+  gc_during_sync = true;
+  assert(vt_artifact_commit(&store, tmp, sha, 3, msg, sizeof msg, NULL));
+  assert(!gc_during_sync);
+  assert(install());
+
+  /* leave a partial upload and a non-digest file; GC must ignore both */
+  seal_for(sha2, "abcd");
+  snprintf(partial_keep, sizeof partial_keep, "%s", tmp);
+  snprintf(junk, sizeof junk, "%s/staged/not-a-digest", store.root);
+  FILE *jf = fopen(junk, "w");
+  assert(jf && fputs("keep", jf) >= 0 && !fclose(jf));
+
+  /* commit sha2 as staged and keep sha installed */
+  seal_for(sha2, "abcd");
+  assert(vt_artifact_commit(&store, tmp, sha2, 4, msg, sizeof msg, NULL));
+  const char *keep_both[] = {sha, sha2};
+  vt_artifact_gc_stats st = {0};
+  assert(vt_artifact_gc(&store, keep_both, 2, &st, msg, sizeof msg));
+  assert(st.removed == 0 && st.kept == 2 && st.skipped == 0 &&
+         st.reclaimed_bytes == 0);
+
+  /* drop sha2 from keep set while preserving sha and partial/junk */
+  const char *keep_one[] = {sha};
+  assert(vt_artifact_gc(&store, keep_one, 1, &st, msg, sizeof msg));
+  assert(st.removed == 1 && st.kept == 1 && st.skipped == 0 &&
+         st.reclaimed_bytes == 4);
+  assert(vt_artifact_probe(&store, sha2, 4) == VT_ARTIFACT_MISSING);
+  assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_INSTALLED);
+  assert(access(partial_keep, F_OK) == 0 && access(junk, F_OK) == 0);
+
+  /* interrupted promotion hardlink in both dirs counts reclaimed bytes once */
+  assert(!link(installed, staged));
+  assert(vt_artifact_gc(&store, NULL, 0, &st, msg, sizeof msg));
+  assert(st.removed == 2 && st.kept == 0 && st.skipped == 0 &&
+         st.reclaimed_bytes == 3);
+  assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_MISSING);
+
+  /* surface directory sync failures */
+  seal("abc");
+  assert(vt_artifact_commit(&store, tmp, sha, 3, msg, sizeof msg, NULL));
+  fail_after = 1;
+  assert(!vt_artifact_gc(&store, NULL, 0, &st, msg, sizeof msg));
+  assert(!fail_after && st.removed == 1 && st.reclaimed_bytes == 3);
+
+  assert(!unlink(partial_keep) && !unlink(junk));
+}
+
 int main(void) {
   char root[] = "/tmp/vt-artifact-XXXXXX";
   assert(mkdtemp(root));
@@ -156,13 +222,14 @@ int main(void) {
   test_publish();
   test_cold_cache();
   test_promotion();
+  test_gc();
   const char *dirs[] = {"partial", "staged", "installed"};
   for (size_t i = 0; i < 3; ++i) {
     snprintf(tmp, sizeof tmp, "%s/%s", store.root, dirs[i]);
     assert(!rmdir(tmp));
   }
   assert(!rmdir(store.root) && !rmdir(root));
-  puts("Artifact reserve, verification, cancellation, publication and sync "
-       "recovery passed.");
+  puts("Artifact reserve, verification, cancellation, publication, sync "
+       "recovery and GC passed.");
   return 0;
 }
