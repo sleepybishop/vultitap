@@ -5,6 +5,7 @@
 #include "fabric/qlinq_session.h"
 #include "ipc/codec.h"
 #include "ipc/wire.h"
+#include "media/compact.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -58,6 +59,7 @@ typedef struct {
 
 typedef struct {
   qlinq_context_t *context;
+  vt_catalog_entry catalog[2];
   vt_session *session;
   vt_net_host *host;
   vt_invites invites;
@@ -135,7 +137,8 @@ static void handle_peer_event(harness *h, test_peer *peer,
         vt_video video;
         CHECK(vt_net_decode_video(&peer->state, event, h->scratch, h->pixels,
                                   &video));
-        CHECK(video.width == 256 && video.height == 224);
+        CHECK(video.width == h->catalog[0].config.width &&
+              video.height == h->catalog[0].config.height);
         peer->frames_received++;
         peer->last_frame_index = video.index;
         for (size_t i = 0; i < video.echo_count && i < 2; i++) {
@@ -146,7 +149,8 @@ static void handle_peer_event(harness *h, test_peer *peer,
           }
         }
         if (video.index < 64) {
-          peer->hashes[video.index] = fnv1a_pixels(h->pixels, 256 * 224);
+          peer->hashes[video.index] =
+              fnv1a_pixels(h->pixels, video.width * video.height);
           peer->saw_frame[video.index] = true;
         }
       } else if (event->content_type == QLINQ_CONTENT_AUDIO) {
@@ -204,31 +208,18 @@ static harness *open_harness(const char *cert, const char *key,
                              const char *group_addr, uint16_t *out_port) {
   harness *h = calloc(1, sizeof(*h));
   CHECK(h != NULL);
-  static const vt_catalog_entry catalog[] = {
-      {
-          .id = "dual-pad",
-          .ops = &vt_pattern_ops,
-          .config =
-              {
-                  .width = 256,
-                  .height = 224,
-                  .layout = VT_LAYOUT_DUAL_PAD,
-                  .manual_clock = true,
-              },
-      },
-      {
-          .id = "keyboard-pointer",
-          .ops = &vt_pattern_ops,
-          .config =
-              {
-                  .width = 256,
-                  .height = 224,
-                  .layout = VT_LAYOUT_KEYBOARD_POINTER,
-                  .manual_clock = true,
-              },
-      },
+  /* keep the four-viewer loss test within a single FEC block per frame */
+  vt_config config = {
+      .width = vt_compact_available() ? 256 : 64,
+      .height = vt_compact_available() ? 224 : 56,
+      .layout = VT_LAYOUT_DUAL_PAD,
+      .manual_clock = true,
   };
-  h->session = vt_session_create(catalog, 2);
+  h->catalog[0] = (vt_catalog_entry){"dual-pad", &vt_pattern_ops, config};
+  config.layout = VT_LAYOUT_KEYBOARD_POINTER;
+  h->catalog[1] =
+      (vt_catalog_entry){"keyboard-pointer", &vt_pattern_ops, config};
+  h->session = vt_session_create(h->catalog, 2);
   CHECK(h->session != NULL);
   CHECK(vt_session_select(h->session, "dual-pad") == VT_SELECT_OK);
 
@@ -346,7 +337,9 @@ static void join_peer(harness *h, size_t idx, const char *role, bool player,
     p->pad = qlinq_publish(p->endpoint, &vt_net_pad_stream);
     CHECK(p->pad != NULL);
   }
-  p->video = qlinq_subscribe(p->endpoint, &vt_net_compact_video_stream);
+  p->video = qlinq_subscribe(p->endpoint, vt_compact_available()
+                                              ? &vt_net_compact_video_stream
+                                              : &vt_net_video_stream);
   CHECK(p->video != NULL);
   if (!observer) {
     p->audio = qlinq_subscribe(p->endpoint, &vt_net_audio_stream);
@@ -880,6 +873,8 @@ int main(int argc, char **argv) {
     fprintf(stderr, "usage: %s <cert.pem> <key.pem>\n", argv[0]);
     return EXIT_FAILURE;
   }
+  puts(vt_compact_available() ? "Multicast test card: Zstd 256x224"
+                              : "Multicast test card: RGB565 64x56");
   test_identical_modes(argv[1], argv[2]);
   test_late_join_leave_and_rekey(argv[1], argv[2]);
   test_unavailable_multicast_fallback(argv[1], argv[2]);

@@ -27,14 +27,30 @@ PLATFORM_SOURCES = $(PLATFORM_BASE) $(PLATFORM_DIR)/os.c
 
 ifeq ($(UNAME_S),Darwin)
 OPENSSL_PREFIX ?= $(shell brew --prefix openssl@3 2>/dev/null || brew --prefix openssl 2>/dev/null || echo /opt/homebrew/opt/openssl)
-ZSTD_PREFIX ?= $(shell brew --prefix zstd 2>/dev/null || echo /opt/homebrew/opt/zstd)
-QLINQ_CPPFLAGS ?= $(shell pkg-config --cflags openssl 2>/dev/null || echo -I$(OPENSSL_PREFIX)/include) $(shell pkg-config --cflags libzstd 2>/dev/null || echo -I$(ZSTD_PREFIX)/include)
+QLINQ_CPPFLAGS ?= $(shell pkg-config --cflags openssl 2>/dev/null || echo -I$(OPENSSL_PREFIX)/include)
 QLINQ_LDLIBS ?= -lpthread -ldl -lm $(shell pkg-config --libs openssl 2>/dev/null || echo -L$(OPENSSL_PREFIX)/lib -lssl -lcrypto)
-ZSTD_LDLIBS ?= $(shell pkg-config --libs libzstd 2>/dev/null || echo -L$(ZSTD_PREFIX)/lib -lzstd)
 else
 QLINQ_CPPFLAGS ?=
 QLINQ_LDLIBS ?= -lpthread -lrt -ldl -lm -lssl -lcrypto
-ZSTD_LDLIBS ?= -lzstd
+endif
+
+# Only the opt-in adapter needs Zstandard headers or libraries.
+ZSTD ?= 0
+ifeq ($(ZSTD),1)
+COMPACT_SOURCE = src/optional/zstd.c
+ifeq ($(UNAME_S),Darwin)
+ZSTD_PREFIX ?= $(shell brew --prefix zstd 2>/dev/null || echo /opt/homebrew/opt/zstd)
+endif
+ZSTD_CFLAGS ?= $(shell pkg-config --cflags libzstd 2>/dev/null || echo $(if $(ZSTD_PREFIX),-I$(ZSTD_PREFIX)/include))
+ZSTD_LDLIBS ?= $(shell pkg-config --libs libzstd 2>/dev/null || echo $(if $(ZSTD_PREFIX),-L$(ZSTD_PREFIX)/lib) -lzstd)
+COMPACT_CFLAGS := $(ZSTD_CFLAGS)
+COMPACT_LIBS := $(ZSTD_LDLIBS)
+else ifeq ($(ZSTD),0)
+COMPACT_SOURCE = src/media/compact_none.c
+COMPACT_CFLAGS :=
+COMPACT_LIBS :=
+else
+$(error ZSTD must be 0 or 1)
 endif
 
 # Always let QLINQ compare its configuration stamp. A cached native archive
@@ -89,7 +105,7 @@ ADMIN_CLI = $(BUILD_DIR)/vultitap-admin
 TRANSFER_SOURCES = src/fabric/transfer.c
 # Both endpoints share the network protocol and codecs. Only hosts run apps,
 # manage membership and accept transfers.
-QLINQ_COMMON_SOURCES = src/fabric/qlinq_protocol.c src/fabric/invite.c src/fabric/frame_worker.c src/media/codecs.c
+QLINQ_COMMON_SOURCES = $(COMPACT_SOURCE) src/fabric/qlinq_protocol.c src/fabric/invite.c src/fabric/frame_worker.c src/media/codecs.c
 QLINQ_HOST_SOURCES = $(QLINQ_COMMON_SOURCES) $(TRANSFER_SOURCES) src/fabric/outputs.c src/fabric/qlinq_session.c src/fabric/invite_host.c src/host/provision.c
 QLINQ_HEADERS = $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/repair_policy.h $(QLINQ_DIR)/src/common/qlinq_scheduler.h
 HOST_PROVISION_SOURCES = src/host/display.c src/host/control.c src/host/app_upload.c
@@ -106,7 +122,7 @@ FORCE:
 
 # Quote values as shell data, including user-supplied quotes and dollar signs.
 quote = '$(subst ','"'"',$(1))'
-CONFIG_VARS = CC AR CPPFLAGS CFLAGS VULTITAP_CFLAGS LDFLAGS LDLIBS QLINQ_LIB QLINQ_INC QLINQ_CPPFLAGS QLINQ_LDLIBS CRYPTO_CPPFLAGS CRYPTO_LDLIBS ZSTD_LDLIBS CODECS CODEC_TARGET CODEC_CPPFLAGS CODEC_CFLAGS CODEC_LDLIBS
+CONFIG_VARS = CC AR CPPFLAGS CFLAGS VULTITAP_CFLAGS LDFLAGS LDLIBS QLINQ_LIB QLINQ_INC QLINQ_CPPFLAGS QLINQ_LDLIBS CRYPTO_CPPFLAGS CRYPTO_LDLIBS ZSTD COMPACT_CFLAGS COMPACT_LIBS CODECS CODEC_TARGET CODEC_CPPFLAGS CODEC_CFLAGS CODEC_LDLIBS
 $(CONFIG_STAMP): FORCE | $(BUILD_DIR)
 	@printf '%s\n' $(foreach v,$(CONFIG_VARS),$(call quote,$(v)=$($(v)))) > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@
@@ -125,6 +141,7 @@ $(SDL_STAMP): FORCE | $(BUILD_DIR)
 DEP_DIRS = $(addprefix $(BUILD_DIR)/,obj codec sdl)
 -include $(foreach d,$(DEP_DIRS),$(wildcard $(d)/t/*.d $(d)/src/*/*.d $(d)/src/*/*/*.d $(d)/src/*/*/*/*.d))
 
+$(BUILD_DIR)/obj/src/optional/zstd.o: private override CPPFLAGS += $(COMPACT_CFLAGS)
 $(BUILD_DIR)/obj/%.o: %.c Makefile $(CONFIG_STAMP) $(QLINQ_HEADERS) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
@@ -191,7 +208,7 @@ $(APP_SDK_LIB): $(APP_SDK_OBJS)
 
 CLIENT_SDK_LIBS = $(BUILD_DIR)/vultitap-client.libs
 $(CLIENT_SDK_LIBS): $(CONFIG_STAMP)
-	@printf '%s\n' $(call quote,$(CODEC_LDLIBS)) > $@
+	@printf '%s\n' $(call quote,$(strip $(COMPACT_LIBS) $(CODEC_LDLIBS))) > $@
 
 $(CLIENT_SDK_LIB): $(CLIENT_SDK_OBJS) $(CLIENT_SDK_LIBS)
 	@# Recreate the archive so removed or switched adapters cannot linger.
@@ -208,8 +225,8 @@ portable: $(QLINQ_HOST) $(ADMIN_CLI) $(PATTERN_HELPER)
 
 # External apps can run the same smoke tests with their own UDS helper.
 STREAM_HELPER ?= $(BUILD_DIR)/stream-fixture
-$(BUILD_DIR)/stream-fixture: $(call to_objs,t/stream_fixture_main.c t/stream_fixture.c) $(APP_SDK_LIB) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(ZSTD_LDLIBS) $(LDLIBS)
+$(BUILD_DIR)/stream-fixture: $(call to_objs,t/stream_fixture_main.c t/stream_fixture.c $(COMPACT_SOURCE)) $(APP_SDK_LIB) | $(BUILD_DIR)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(COMPACT_LIBS) $(LDLIBS)
 
 $(BUILD_DIR)/obj/t/stream_fixture_main.o $(BUILD_DIR)/obj/t/stream_fixture.o $(BUILD_DIR)/obj/t/client_runtime_test.o: t/stream_fixture.h
 $(BUILD_DIR)/obj/t/dual_screen_fixture.o $(BUILD_DIR)/obj/t/client_runtime_test.o: t/dual_screen_fixture.h
@@ -246,25 +263,25 @@ $(CLIENT_UI_TEST): $(call to_objs,t/client_ui_test.c $(CLIENT_UI_SOURCES) $(PLAT
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 $(CLIENT_RUNTIME_TEST): $(call to_objs,t/stream_fixture.c src/ipc/helper.c t/dual_screen_fixture.c t/client_runtime_test.c $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(NETWORK_BENCH): $(call to_objs,t/network_bench.c $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(QLINQ_HOST): $(call to_objs,src/host/main.c src/host/tui.c $(HOST_PROVISION_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(ADMIN_CLI): $(call to_objs,src/admin/main.c src/admin/push_app.c $(TRANSFER_SOURCES) src/host/provision.c src/fabric/invite.c src/fabric/invite_host.c src/apps/checkpoint.c src/ipc/record.c $(PLATFORM_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(LDLIBS)
 
 $(QLINQ_LOOPBACK): $(call to_objs,t/qlinq_loopback.c $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR) $(IPC_TEST) $(PATTERN_HELPER)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 .PHONY: client
 client: $(QLINQ_CLIENT)
 
 $(QLINQ_CLIENT): $(call to_objs,$(CLIENT_SOURCES)) $(CLIENT_SDK_LIB) $(QLINQ_LIB) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(SDL_LIBS) $(LDLIBS)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(SDL_LIBS) $(LDLIBS)
 
 .PHONY: check-client check-client-deps check-client-codecs
 check-client-deps: $(QLINQ_CLIENT) $(CLIENT_SDK_LIB)
@@ -307,7 +324,7 @@ MULTICAST_TEST = $(BUILD_DIR)/multicast-test
 
 .PHONY: check-invite check-multicast check-multicast-client
 check-invite: $(QLINQ_CLIENT) $(QLINQ_HOST) $(STREAM_HELPER) $(INVITE_PROBE) $(PATTERN_HELPER)
-	python3 t/invite_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) $(INVITE_PROBE) $(STREAM_HELPER)
+	python3 t/invite_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) $(INVITE_PROBE) $(STREAM_HELPER) $(ZSTD)
 
 check-multicast: $(MULTICAST_TEST) $(QLINQ_HOST) $(PATTERN_HELPER)
 	sh t/multicast_test.sh $(MULTICAST_TEST) $(QLINQ_HOST)
@@ -316,10 +333,10 @@ check-multicast-client: $(QLINQ_HOST) $(QLINQ_CLIENT) $(PATTERN_HELPER)
 	python3 t/multicast_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT)
 
 $(INVITE_PROBE): $(call to_objs,t/invite_probe.c $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(MULTICAST_TEST): $(call to_objs,t/multicast_test.c $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 .PHONY: check-build-config
 check-build-config:

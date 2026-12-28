@@ -2,10 +2,10 @@
 #include "fabric/stream_source.h"
 #include "ipc/helper.h"
 #include "ipc/wire.h"
+#include "media/compact.h"
 
 #include <stdlib.h>
 #include <string.h>
-#include <zstd.h>
 
 enum { SUMMARY, FRONT_RAW, AFT_RAW, AFT_ZSTD, TRACKS };
 enum {
@@ -18,7 +18,7 @@ struct vt_app {
   uint64_t generation, sequence, next_ns;
   size_t count, compressed_size;
   uint8_t front[FRAME_BYTES], aft[FRAME_BYTES];
-  uint8_t compressed[ZSTD_COMPRESSBOUND(FRAME_BYTES)];
+  uint8_t compressed[FRAME_BYTES];
 };
 
 static bool configure(vt_app *app, const char *text) {
@@ -60,7 +60,7 @@ static bool configure(vt_app *app, const char *text) {
   /* each mode exposes a prefix of the same sample slots */
   size_t count;
   if (!strcmp(mode, "both")) {
-    count = TRACKS;
+    count = app->compressed_size ? TRACKS : AFT_ZSTD;
   } else if (!strcmp(mode, "raw")) {
     count = AFT_ZSTD;
   } else if (!strcmp(mode, "front")) {
@@ -96,11 +96,19 @@ static int fixture_open(const vt_config *config, const vt_outputs *outputs,
     vt_put16(app->front + i, 0x001f);
     vt_put16(app->aft + i, 0xf800);
   }
-  app->compressed_size = ZSTD_compress(app->compressed, sizeof(app->compressed),
-                                       app->aft, sizeof(app->aft), 1);
+  if (vt_compact_available()) {
+    vt_compact_encoder *encoder = NULL;
+    app->compressed_size =
+        vt_compact_encode(&encoder, app->compressed, sizeof(app->compressed),
+                          app->aft, sizeof(app->aft));
+    vt_compact_close(encoder);
+    if (!app->compressed_size) {
+      free(app);
+      return -1;
+    }
+  }
   const char *text = config->config_text;
-  if (ZSTD_isError(app->compressed_size) ||
-      !configure(app, text && *text ? text : "mode=both")) {
+  if (!configure(app, text && *text ? text : "mode=both")) {
     free(app);
     return -1;
   }

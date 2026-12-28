@@ -5,6 +5,7 @@
 #include "fabric/qlinq_session.h"
 #include "ipc/adapter.h"
 #include "ipc/wire.h"
+#include "media/compact.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -88,7 +89,7 @@ static bool receive(client *viewer, qlinq_event_t *event) {
             pcm |= !strcmp(o->codec, "pcm16");
           }
         }
-        CHECK(raw && compact && pcm);
+        CHECK(raw && pcm && compact == vt_compact_available());
       }
       viewer->catalog_generation = c.generation;
       viewer->catalogs++;
@@ -100,8 +101,11 @@ static bool receive(client *viewer, qlinq_event_t *event) {
         viewer->announcements++;
         return false;
       }
-      if (vt_net_advertises_compact_video(&event->record) ||
-          vt_net_advertises_protected_audio(&event->record)) {
+      if (vt_net_advertises_compact_video(&event->record)) {
+        CHECK(vt_compact_available());
+        return false;
+      }
+      if (vt_net_advertises_protected_audio(&event->record)) {
         return false;
       }
       if (vt_net_decode_state(&event->record, &state)) {

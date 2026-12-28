@@ -16,7 +16,7 @@ def run(args, env):
     return subprocess.run(args, env=env, capture_output=True, text=True, timeout=16)
 
 
-def check_discovery(client_binary, issue, path, env):
+def check_discovery(client_binary, issue, path, env, video_track):
     def observe(invite, *args):
         return run([client_binary, str(invite), "--observe", *args], env)
 
@@ -43,14 +43,14 @@ def check_discovery(client_binary, issue, path, env):
     assert frame["stream"] == frame["track"] == "video/main" and frame["image"] == str(image)
     assert image.read_bytes().startswith(b"P6\n256 224\n255\n")
 
-    mixed = observe(issue("mixed.vti"), "--intent", "type=video,purpose=display,prefer=zstd",
+    mixed = observe(issue("mixed.vti"), "--intent", "type=video,purpose=display,prefer=zstd|rgb565",
                     "--intent", "type=video,purpose=camera,facing=aft", "--frames", "3")
     assert mixed.returncode == 0, mixed.stdout + mixed.stderr
     events = [json.loads(line) for line in mixed.stdout.splitlines()]
     picks = {e["intent"]: e for e in events if e["event"] == "selection"}
-    assert picks[0]["status"] == "ready" and picks[0]["tracks"] == ["video/compact"], picks
+    assert picks[0]["status"] == "ready" and picks[0]["tracks"] == [video_track], picks
     assert picks[1]["status"] == "unavailable" and not picks[1]["tracks"], picks
-    assert [e["track"] for e in events if e["event"] == "frame"] == ["video/compact"] * 3
+    assert [e["track"] for e in events if e["event"] == "frame"] == [video_track] * 3
     audio = observe(issue("audio.vti"), "--intent", "type=audio,purpose=sound", "--frames", "2")
     assert audio.returncode == 0, audio.stdout + audio.stderr
     events = [json.loads(line) for line in audio.stdout.splitlines()]
@@ -59,7 +59,7 @@ def check_discovery(client_binary, issue, path, env):
     print("Observer listed streams, selected display and sound, and kept an unavailable aft view separate.")
 
 
-def check_media_traces(host_path, client_path):
+def check_media_traces(host_path, client_path, video_track):
     def frames(path, event):
         return {(row["generation"], row["sequence"]): row
                 for line in path.read_text().splitlines()
@@ -74,7 +74,8 @@ def check_media_traces(host_path, client_path):
         assert 0 < tx["capture_ns"] <= tx["queued_ns"] <= tx["encode_start_ns"]
         assert tx["encode_start_ns"] <= tx["encode_end_ns"] <= tx["publish_ns"]
         assert 0 < rx["arrival_ns"] <= rx["decode_start_ns"] <= rx["decode_end_ns"] <= rx["present_ns"]
-        assert tx["compact_bytes"] > 0 and rx["payload_bytes"] > 0
+        assert tx["raw_bytes"] > 0 and rx["payload_bytes"] > 0
+        assert (tx["compact_bytes"] > 0) == (video_track == "video/compact")
         assert tx["app_steps"] >= 1 and tx["app_step_ns"] > 0
         assert rx["observer"] and rx["video_sequence_missing"] == 0
     print("Matched 14 observer frames to host capture and encode timings.")
@@ -105,7 +106,7 @@ def check_network_reconnect(client_binary, invite, healthy_invite, port, env, di
                     elif client and not blocked.is_set():
                         front.sendto(payload, client)
 
-        options = ["--intent", "type=video,purpose=display,prefer=zstd"] if discover else ["--mute"]
+        options = ["--intent", "type=video,purpose=display,prefer=zstd|rgb565"] if discover else ["--mute"]
         expected = "Presented 120 video frames." if discover else "Presented 120 frames"
         relay = threading.Thread(target=forward)
         relay.start()
@@ -139,7 +140,8 @@ def check_network_reconnect(client_binary, invite, healthy_invite, port, env, di
             relay.join()
 
 
-def run_test(host_binary, client_binary, probe, stream_helper=None):
+def run_test(host_binary, client_binary, probe, stream_helper=None, zstd="0"):
+    video_track = "video/compact" if zstd == "1" else "video/main"
     with tempfile.TemporaryDirectory(prefix="vultitap-vt1-") as directory:
         path = Path(directory)
         if stream_helper is None:
@@ -206,7 +208,7 @@ def run_test(host_binary, client_binary, probe, stream_helper=None):
             test_error = None
             try:
                 assert host_line() == "running dual-pad (generation 1)\n"
-                check_discovery(client_binary, issue, path, env)
+                check_discovery(client_binary, issue, path, env, video_track)
 
                 invalid = path / "bad.vti"
                 for bad_text in ("VT2-abcd", "VT1-!", "VT1-" + "A" * 7000):
@@ -241,7 +243,7 @@ def run_test(host_binary, client_binary, probe, stream_helper=None):
                 assert capped.returncode == 0, capped.stdout + capped.stderr
                 frames = [event for line in capped.stdout.splitlines()
                           if (event := json.loads(line))["event"] == "frame"]
-                assert len(frames) == 14 and frames[-1]["stream"] == "video/compact", frames
+                assert len(frames) == 14 and frames[-1]["stream"] == video_track, frames
                 first, last = frames[1], frames[-1]
                 elapsed = (last["pts_us"] - first["pts_us"]) / 1_000_000
                 video_fps = (len(frames) - 2) / elapsed
@@ -354,7 +356,7 @@ def run_test(host_binary, client_binary, probe, stream_helper=None):
                     out, err = host.communicate(timeout=5)
                 if host.returncode and test_error is None:
                     raise RuntimeError(out + err)
-        check_media_traces(host_trace, client_trace)
+        check_media_traces(host_trace, client_trace, video_track)
     print("VT1 checks passed: admission, Seat 2 input, busy seat, reconnect and member removal.")
 
 

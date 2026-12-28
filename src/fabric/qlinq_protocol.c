@@ -1,9 +1,9 @@
 #include "fabric/qlinq_protocol_internal.h"
 #include "ipc/codec.h"
+#include "media/compact.h"
 
 #include <arpa/inet.h>
 #include <string.h>
-#include <zstd.h>
 
 const qlinq_stream_config_t vt_net_state_stream = {
     .name = "session/state",
@@ -498,7 +498,8 @@ bool vt_net_media_current(const vt_net_state *state,
   }
   uint16_t kind = vt_get16(bytes + 6);
   return (event->content_type == QLINQ_CONTENT_VIDEO &&
-          (kind == VT_IPC_VIDEO || kind == VIDEO_ZSTD_KIND ||
+          (kind == VT_IPC_VIDEO ||
+           (kind == VIDEO_ZSTD_KIND && vt_compact_available()) ||
            kind == VT_NET_H264_KIND || kind == VT_NET_ZMBV_KIND)) ||
          (event->content_type == QLINQ_CONTENT_AUDIO &&
           (kind == VT_IPC_AUDIO || kind == VT_NET_OPUS_KIND));
@@ -527,8 +528,7 @@ bool vt_net_decode_video(const vt_net_state *state, const qlinq_event_t *event,
                     2 * (size_t)manifest->width * manifest->height;
   if (kind == VIDEO_ZSTD_KIND) {
     if (rx.header.length >= expected ||
-        ZSTD_decompress(scratch, expected, rx.payload, rx.header.length) !=
-            expected) {
+        !vt_compact_decode(scratch, expected, rx.payload, rx.header.length)) {
       return false;
     }
     rx.payload = scratch;

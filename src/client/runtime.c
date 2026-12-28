@@ -4,6 +4,7 @@
 #include "client/streams.h"
 
 #include "ipc/codec.h"
+#include "media/compact.h"
 #include "platform/base.h"
 
 #include <errno.h>
@@ -2071,7 +2072,7 @@ static bool handle_control_record(vt_client_runtime *rt,
     return true;
   }
   if (vt_net_advertises_compact_video(rec)) {
-    if (!rt->compact_video) {
+    if (!rt->compact_video && vt_compact_available()) {
       rt->compact_video = true;
       if (rt->video_stream && !vt_client_uses_predictive(rt)) {
         qlinq_stream_close(rt->video_stream);

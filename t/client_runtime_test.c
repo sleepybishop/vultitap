@@ -7,6 +7,7 @@
 #include "fabric/qlinq_session.h"
 #include "host/session.h"
 #include "ipc/codec.h"
+#include "media/compact.h"
 #include "platform/platform.h"
 #include "stream_fixture.h"
 
@@ -651,6 +652,16 @@ static void telemetry(void *ctx, const vt_stream_offer *o, uint64_t seq,
   p->samples++;
 }
 
+static size_t compact_tracks(vt_net_host *host) {
+  const vt_stream_catalog *catalog =
+      vt_outputs_net_catalog(vt_net_host_outputs(host));
+  size_t count = 0;
+  for (size_t i = 0; i < catalog->count; i++)
+    if (!strcmp(catalog->tracks[i].codec, "zstd"))
+      ++count;
+  return count;
+}
+
 static void test_stream_discovery(const char *cert, const char *key) {
   vt_stream_source *source = vt_stream_source_create();
   assert(source);
@@ -724,7 +735,9 @@ static void test_stream_discovery(const char *cert, const char *key) {
   } while (0)
   WAIT_UNTIL(panel->aft >= 2 && cameras->aft >= 2 && cameras->front >= 2 &&
              logger->samples >= 2);
-  assert(!strcmp(panel->aft_name, "cam/2/zstd") && panel->selected == 1 &&
+  const char *preferred = vt_compact_available() ? "cam/2/zstd" : "cam/2/raw";
+  assert(compact_tracks(host) == (vt_compact_available() ? 1U : 0U));
+  assert(!strcmp(panel->aft_name, preferred) && panel->selected == 1 &&
          cameras->selected == 2);
   assert(!rt->seat && !rt->grant.lease && !rt->pad_stream &&
          !rt->events_stream);
@@ -736,13 +749,20 @@ static void test_stream_discovery(const char *cert, const char *key) {
   assert(vt_client_set_intents(rt, duplicates, 2));
   assert(panel->status == VT_DISCOVERY_READY && panel->selected == 1);
   assert(vt_client_set_intents(rt, &aft, 1));
+  /* without compact video both modes use the same raw track; wait for the
+   * new catalog and a frame even when the selected name does not change */
+  uint64_t revision = panel->revision;
+  unsigned old = panel->aft;
   assert(vt_session_reconfigure(session, "mode=raw"));
-  WAIT_UNTIL(!strcmp(panel->aft_name, "cam/2/raw"));
+  WAIT_UNTIL(panel->revision > revision && panel->aft > old &&
+             !strcmp(panel->aft_name, "cam/2/raw"));
+  assert(!compact_tracks(host));
   uint64_t raw_binding = panel->binding;
   assert(vt_session_reconfigure(session, "mode=front"));
   WAIT_UNTIL(panel->status == VT_DISCOVERY_UNAVAILABLE &&
              cameras->selected == 1);
-  unsigned old = panel->aft, front = cameras->front;
+  old = panel->aft;
+  unsigned front = cameras->front;
   WAIT_UNTIL(cameras->front >= front + 2);
   assert(!rt->have_video && panel->aft == old && !panel->front);
   assert(vt_session_reconfigure(session, "mode=renamed"));
@@ -763,8 +783,12 @@ static void test_stream_discovery(const char *cert, const char *key) {
   assert(vt_client_set_intents(rt, &aft, 1));
   old = panel->aft;
   WAIT_UNTIL(panel->aft > old);
+  revision = panel->revision;
+  old = panel->aft;
   assert(vt_session_reconfigure(session, "mode=both"));
-  WAIT_UNTIL(!strcmp(panel->aft_name, "cam/2/zstd"));
+  WAIT_UNTIL(panel->revision > revision && panel->aft > old &&
+             !strcmp(panel->aft_name, preferred));
+  assert(compact_tracks(host) == (vt_compact_available() ? 1U : 0U));
   assert(vt_session_select(session, "dual-pad") == VT_SELECT_OK);
   WAIT_UNTIL(panel->generation == 2 && logger->generation == 2 &&
              cameras->generation == 2);
@@ -1114,10 +1138,13 @@ static void test_dual_screen_touch_mic(const char *cert, const char *key) {
   vt_invites invites;
   assert(vt_invites_init(&invites, "127.0.0.1", port, "127.0.0.1", cert));
   qlinq_context_t *hctx = qlinq_context_create(NULL);
+  /* seed BBR with loopback RTT so the late raw subscriber can drain its
+   * first subblock alongside the established player before the next send */
   qlinq_endpoint_config_t host_cfg = {
       .bind_addresses = {"127.0.0.1"},
       .bind_address_count = 1,
       .port = port,
+      .initial_rtt_ms = 1,
       .security = {.certificate_file = cert,
                    .private_key_file = key,
                    .allow_insecure_peer = true}};
@@ -1196,8 +1223,12 @@ static void test_dual_screen_touch_mic(const char *cert, const char *key) {
             probe.client.rt->grant.seat == 1 &&
             probe.client.rt->grant.lease != 0 && general.rt->have_welcome &&
             general.rt->have_state);
-  assert(!strcmp(probe.top_name, "screen/top/zstd"));
-  assert(!strcmp(probe.bot_name, "screen/bottom/zstd"));
+  bool compact = vt_compact_available();
+  assert(compact_tracks(host) == (compact ? 2U : 0U));
+  assert(
+      !strcmp(probe.top_name, compact ? "screen/top/zstd" : "screen/top/raw"));
+  assert(!strcmp(probe.bot_name,
+                 compact ? "screen/bottom/zstd" : "screen/bottom/raw"));
   assert(general.rt->grant.lease == 0);
 
   /* host receives non-zero DS FPS quality reports (~30 FPS) and zero bogus
@@ -1306,7 +1337,7 @@ static void test_dual_screen_touch_mic(const char *cert, const char *key) {
             probe.bot_px[2] <= 97);
 
   /* each raw display frame exceeds a single datagram queue; both streams
-   * must make progress alongside an existing compressed subscriber */
+   * must make progress alongside the existing player */
   vt_stream_intent raw_intents[] = {
       {.type = QLINQ_CONTENT_VIDEO,
        .stream = "screen/top",
@@ -1406,8 +1437,9 @@ static void test_dual_screen_touch_mic(const char *cert, const char *key) {
   vt_wake_close(&wake);
   vt_stream_source_destroy(source);
   unsetenv("VULTITAP_VIDEO_PARITY");
-  puts("Dual-screen raw and zstd, display stalls, audio, touch, mic and "
-       "app-switch gating passed.");
+  printf("Dual-screen raw%s, display stalls, audio, touch, mic and "
+         "app-switch gating passed.\n",
+         compact ? " and zstd" : "");
 }
 
 int main(int argc, char **argv) {

@@ -3,12 +3,12 @@
 #include "fabric/qlinq_provisioned.h"
 #include "ipc/codec.h"
 #include "media/codecs.h"
+#include "media/compact.h"
 
 #include <inttypes.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-#include <zstd.h>
 
 enum { PEER_MAP_SIZE = 2048 };
 /* coalesce requests from all viewers at the encoder; 50 ms still allows a
@@ -76,8 +76,8 @@ typedef struct {
   uint64_t predictive_sequence;
   bool keyframe;
   size_t raw_size, compressed_size, predictive_size;
-  uint8_t raw[VIDEO_RECORD_MAX], compressed[VIDEO_RECORD_MAX],
-      predictive[VIDEO_RECORD_MAX];
+  uint8_t raw[VIDEO_RECORD_MAX], predictive[VIDEO_RECORD_MAX];
+  uint8_t compressed[]; /* allocated only when video/compact is enabled */
 } encoded_video;
 
 typedef struct {
@@ -143,7 +143,7 @@ struct vt_net_host {
   vt_frame_worker *encoder;
   const encoded_video *video_sending;
   qlinq_send_result_t raw_send, compact_send, predictive_send;
-  ZSTD_CCtx *compressor;
+  vt_compact_encoder *compressor;
   uint64_t video_generation, video_interval, video_due, capped_frames;
   uint64_t video_budget_ns, video_deadline_skips;
   uint64_t audio_blocks, audio_payload_bytes, audio_backpressure;
@@ -326,8 +326,11 @@ static vt_net_host *open_host(qlinq_context_t *context,
   host->session = session;
   host->invites = invites;
   host->roster_pending = true;
-  host->encoder = vt_frame_worker_open(sizeof(video_job), sizeof(encoded_video),
-                                       encode_video, host);
+  bool compact_enabled = vt_compact_available();
+  size_t output_size =
+      sizeof(encoded_video) + (compact_enabled ? VIDEO_RECORD_MAX : 0);
+  host->encoder =
+      vt_frame_worker_open(sizeof(video_job), output_size, encode_video, host);
   if (!host->encoder) {
     free(host);
     return NULL;
@@ -405,7 +408,9 @@ static vt_net_host *open_host(qlinq_context_t *context,
                                       host->video_budget_ns);
     }
     host->video = qlinq_publish(host->listener, &video);
-    host->compact_video = qlinq_publish(host->listener, &compact);
+    if (compact_enabled) {
+      host->compact_video = qlinq_publish(host->listener, &compact);
+    }
     host->audio = qlinq_publish(host->listener, &vt_net_audio_stream);
     if (codecs) {
       qlinq_stream_config_t pred = host->codec_mode == VT_VIDEO_ZMBV
@@ -424,8 +429,8 @@ static vt_net_host *open_host(qlinq_context_t *context,
   }
   if ((discovery && (!host->catalog || !host->outputs)) || !host->state ||
       !host->request || !host->pad || !host->events || !host->microphone ||
-      !host->video || !host->compact_video || !host->audio ||
-      (codecs && !host->predictive) ||
+      !host->video || (compact_enabled && !host->compact_video) ||
+      !host->audio || (codecs && !host->predictive) ||
       ((codecs || host->audio_fec) && !host->opus)) {
     vt_net_host_close(host);
     return NULL;
@@ -437,7 +442,8 @@ static vt_net_host *open_host(qlinq_context_t *context,
     fprintf(stderr, "H.264 video target: %u kbps%s\n", host->h264_bitrate_kbps,
             host->audio_fec ? " (protected Opus FEC)" : "");
   } else if (host->audio_fec) {
-    fputs("Zstd video and protected Opus audio enabled\n", stderr);
+    fprintf(stderr, "%s video and protected Opus audio enabled\n",
+            compact_enabled ? "Zstd" : "Raw");
   }
   return host;
 }
@@ -496,7 +502,7 @@ void vt_net_host_close(vt_net_host *host) {
     }
     free(host->media.bytes);
     vt_frame_worker_close(host->encoder);
-    ZSTD_freeCCtx(host->compressor);
+    vt_compact_close(host->compressor);
     vt_predictive_close(&host->predictive_encoder);
     vt_opus_close(&host->opus_encoder);
     free(host);
@@ -1977,7 +1983,9 @@ static bool reset_catalog(vt_net_host *host, vt_session_view view) {
   const vt_manifest *m = view.manifest;
   if (m && m->width && m->height) {
     add_media_offer(&base, m, &vt_net_video_stream, "rgb565");
-    add_media_offer(&base, m, &vt_net_compact_video_stream, "zstd");
+    if (host->compact_video) {
+      add_media_offer(&base, m, &vt_net_compact_video_stream, "zstd");
+    }
     if (host->predictive && vt_predictive_dimensions_supported(
                                 host->codec_mode, m->width, m->height)) {
       if (host->codec_mode == VT_VIDEO_ZMBV) {
@@ -2009,7 +2017,7 @@ static bool send_announcements(vt_net_host *host, participant *peer,
       : host->codec_mode == VT_VIDEO_H264_444 ? CODEC_MEDIA_444
                                               : CODEC_MEDIA,
       host->audio_fec ? PROTECTED_AUDIO : 0,
-      COMPACT_VIDEO,
+      host->compact_video ? COMPACT_VIDEO : 0,
       host->catalog ? STREAM_CATALOG : 0,
   };
   for (; peer->next_announcement < sizeof(kinds) / sizeof(kinds[0]);
@@ -2271,15 +2279,12 @@ static bool encode_video(void *opaque, const void *input, void *output) {
    * the session wire version */
   write_media_header(frame->raw, VT_IPC_VIDEO, tx.length, job->generation);
   frame->raw_size = tx.length;
-  if (job->compact && !host->compressor) {
-    host->compressor = ZSTD_createCCtx();
-  }
-  if (job->compact && host->compressor) {
+  if (job->compact) {
     size_t payload = tx.length - VT_IPC_HEADER;
     size_t size =
-        ZSTD_compressCCtx(host->compressor, frame->compressed + VT_IPC_HEADER,
-                          payload, frame->raw + VT_IPC_HEADER, payload, 1);
-    if (!ZSTD_isError(size) && size < payload) {
+        vt_compact_encode(&host->compressor, frame->compressed + VT_IPC_HEADER,
+                          payload, frame->raw + VT_IPC_HEADER, payload);
+    if (size && size < payload) {
       memcpy(frame->compressed, frame->raw, VT_IPC_HEADER);
       vt_put32(frame->compressed, (uint32_t)size);
       vt_put16(frame->compressed + 6, VIDEO_ZSTD_KIND);

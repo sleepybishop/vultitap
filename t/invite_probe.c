@@ -1,6 +1,7 @@
 #include "fabric/invite.h"
 #include "fabric/qlinq_session.h"
 #include "ipc/wire.h"
+#include "media/compact.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -328,7 +329,10 @@ int main(int argc, char **argv) {
                    .shared_secret_size =
                        player ? sizeof(authorization) : VT_INVITE_KEY_SIZE},
   };
-  connection conn = connect_probe(&config, &vt_net_compact_video_stream);
+  const qlinq_stream_config_t *video = vt_compact_available()
+                                           ? &vt_net_compact_video_stream
+                                           : &vt_net_video_stream;
+  connection conn = connect_probe(&config, video);
   if (player) {
     vt_grant first = play_seat_two(conn, (vt_grant){0});
     close_probe(conn);
@@ -336,7 +340,7 @@ int main(int argc, char **argv) {
       puts("Seat 2 input echoed in the live video");
       return EXIT_SUCCESS;
     }
-    /* rejoin on the raw track while the SDL spectator stays on compact;
+    /* rejoin on the raw track while the SDL spectator uses its preferred track;
      * both must make progress even when raw needs multiple send attempts */
     conn = connect_probe(&config, &vt_net_video_stream);
     play_seat_two(conn, first);
@@ -344,7 +348,7 @@ int main(int argc, char **argv) {
     fflush(stdout);
     wait_removed(conn);
     qlinq_context_destroy(conn.context);
-    conn = connect_probe(&config, &vt_net_compact_video_stream);
+    conn = connect_probe(&config, video);
     check_watch(conn, false, 0);
   } else {
     check_watch(conn, watch || busy, busy ? 2 : 1);

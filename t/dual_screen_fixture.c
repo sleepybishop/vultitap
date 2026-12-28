@@ -3,10 +3,10 @@
 #include "dual_screen_fixture.h"
 #include "fabric/stream_source.h"
 #include "ipc/wire.h"
+#include "media/compact.h"
 
 #include <stdlib.h>
 #include <string.h>
-#include <zstd.h>
 
 enum {
   DF_W = 256,
@@ -30,7 +30,8 @@ struct vt_app {
   uint64_t mic_blocks;
   uint8_t top[DF_BYTES];
   uint8_t bottom[DF_BYTES];
-  uint8_t compressed[ZSTD_COMPRESSBOUND(DF_BYTES)];
+  vt_compact_encoder *encoder;
+  uint8_t compressed[DF_BYTES];
   int16_t pcm[DF_AUDIO_BLOCK * 2];
 };
 
@@ -49,33 +50,13 @@ static int df_open(const vt_config *config, const vt_outputs *outputs,
   app->outputs = *outputs;
   app->generation = outputs->generation;
 
-  vt_stream_offer offers[4] = {
-      {.name = "screen/top/zstd",
-       .stream = "screen/top",
-       .label = "Top display",
-       .purpose = "display",
-       .schema = "video-v1",
-       .codec = "zstd",
-       .type = QLINQ_CONTENT_VIDEO,
-       .delivery = QLINQ_DELIVERY_FIXEDRATE,
-       .width = DF_W,
-       .height = DF_H},
+  const vt_stream_offer raw[2] = {
       {.name = "screen/top/raw",
        .stream = "screen/top",
        .label = "Top display",
        .purpose = "display",
        .schema = "video-v1",
        .codec = "rgb565",
-       .type = QLINQ_CONTENT_VIDEO,
-       .delivery = QLINQ_DELIVERY_FIXEDRATE,
-       .width = DF_W,
-       .height = DF_H},
-      {.name = "screen/bottom/zstd",
-       .stream = "screen/bottom",
-       .label = "Bottom display",
-       .purpose = "display",
-       .schema = "video-v1",
-       .codec = "zstd",
        .type = QLINQ_CONTENT_VIDEO,
        .delivery = QLINQ_DELIVERY_FIXEDRATE,
        .width = DF_W,
@@ -91,7 +72,19 @@ static int df_open(const vt_config *config, const vt_outputs *outputs,
        .width = DF_W,
        .height = DF_H},
   };
-  if (!vt_stream_source_declare(app->streams, app->generation, offers, 4)) {
+  const char *compact_names[] = {"screen/top/zstd", "screen/bottom/zstd"};
+  vt_stream_offer offers[4];
+  size_t count = 0;
+  for (size_t i = 0; i < 2; ++i) {
+    if (vt_compact_available()) {
+      offers[count] = raw[i];
+      strcpy(offers[count].name, compact_names[i]);
+      strcpy(offers[count].codec, "zstd");
+      ++count;
+    }
+    offers[count++] = raw[i];
+  }
+  if (!vt_stream_source_declare(app->streams, app->generation, offers, count)) {
     free(app);
     return -1;
   }
@@ -190,23 +183,23 @@ static int df_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
     vt_put16(app->bottom + 2, (uint16_t)px);
     vt_put16(app->bottom + 4, (uint16_t)py);
 
-    size_t tz = ZSTD_compress(app->compressed, sizeof(app->compressed),
-                              app->top, sizeof(app->top), 1);
-    if (!ZSTD_isError(tz)) {
-      vt_stream_source_post(app->streams, app->generation, 0, app->tick, now_ns,
-                            true, app->compressed, tz);
-    }
-    vt_stream_source_post(app->streams, app->generation, 1, app->tick, now_ns,
-                          true, app->top, sizeof(app->top));
-    if (!app->config || !atomic_load(&app->config->pause_bottom)) {
-      size_t bz = ZSTD_compress(app->compressed, sizeof(app->compressed),
-                                app->bottom, sizeof(app->bottom), 1);
-      if (!ZSTD_isError(bz)) {
-        vt_stream_source_post(app->streams, app->generation, 2, app->tick,
-                              now_ns, true, app->compressed, bz);
+    const uint8_t *screens[] = {app->top, app->bottom};
+    size_t count =
+        app->config && atomic_load(&app->config->pause_bottom) ? 1 : 2;
+    size_t slot = 0;
+    for (size_t i = 0; i < count; ++i) {
+      if (vt_compact_available()) {
+        size_t size =
+            vt_compact_encode(&app->encoder, app->compressed,
+                              sizeof(app->compressed), screens[i], DF_BYTES);
+        if (!size || !vt_stream_source_post(app->streams, app->generation,
+                                            slot++, app->tick, now_ns, true,
+                                            app->compressed, size))
+          return -1;
       }
-      vt_stream_source_post(app->streams, app->generation, 3, app->tick, now_ns,
-                            true, app->bottom, sizeof(app->bottom));
+      if (!vt_stream_source_post(app->streams, app->generation, slot++,
+                                 app->tick, now_ns, true, screens[i], DF_BYTES))
+        return -1;
     }
     if (app->outputs.audio) {
       vt_audio block = {app->pcm, DF_AUDIO_BLOCK, app->first_sample, now_ns};
@@ -218,7 +211,10 @@ static int df_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
   return 0;
 }
 
-static void df_close(vt_app *app) { free(app); }
+static void df_close(vt_app *app) {
+  vt_compact_close(app->encoder);
+  free(app);
+}
 
 const vt_app_ops_v1 vt_dual_fixture_ops = {
     .version = VT_APP_VERSION,

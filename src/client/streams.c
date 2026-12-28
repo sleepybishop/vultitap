@@ -1,9 +1,9 @@
 #include "client/streams.h"
 #include "ipc/codec.h"
+#include "media/compact.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <zstd.h>
 
 typedef struct {
   qlinq_stream_t *handle;
@@ -128,8 +128,10 @@ static bool supported(const vt_client_runtime *rt, const vt_stream_offer *o) {
     if (strcmp(o->schema, "video-v1") || !o->height ||
         o->width > VT_VIDEO_PIXELS / o->height)
       return false;
-    if (!strcmp(o->codec, "rgb565") || !strcmp(o->codec, "zstd"))
+    if (!strcmp(o->codec, "rgb565"))
       return true;
+    if (!strcmp(o->codec, "zstd"))
+      return vt_compact_available();
     vt_video_codec mode = predictive(o->codec);
     return vt_predictive_dimensions_supported(mode, o->width, o->height) &&
            vt_predictive_can_decode(mode);
@@ -383,7 +385,7 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
   } else {
     size_t size = (size_t)o->width * o->height * 2;
     if (!strcmp(o->codec, "zstd")) {
-      if (ZSTD_decompress(scratch, size, sample.data, sample.size) != size)
+      if (!vt_compact_decode(scratch, size, sample.data, sample.size))
         return true;
       sample.data = scratch;
     } else if (sample.size != size)

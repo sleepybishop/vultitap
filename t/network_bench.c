@@ -6,6 +6,7 @@
 #include "fabric/qlinq_session.h"
 #include "host/session.h"
 #include "ipc/codec.h"
+#include "media/compact.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -52,6 +53,7 @@ typedef struct {
   impair_link spec_link;
   const char *cc_env;
   const char *video_parity_env;
+  bool full_size_raw;
   bool assert_clean_p1;
   bool assert_p1_seat_alive;
   bool assert_p1_majority_taps;
@@ -471,8 +473,18 @@ static bool run_scenario(const char *cert, const char *key,
   } else {
     unsetenv("VULTITAP_VIDEO_PARITY");
   }
+  const char *codecs = getenv("VULTITAP_CODECS");
+  bool h264 = codecs && !strcmp(codecs, "1");
+  /* exercise full-sized raw frames on clean links; under impairment keep the
+   * raw payload close to the compressed test card's wire size */
+  static const vt_catalog_entry small_card = {
+      "dual-pad",
+      &vt_pattern_ops,
+      {.width = 64, .height = 56, .layout = VT_LAYOUT_DUAL_PAD}};
+  bool small = !h264 && !vt_compact_available() && !spec->full_size_raw;
   vt_session *session =
-      vt_session_create(vt_builtin_catalog, vt_builtin_catalog_count);
+      small ? vt_session_create(&small_card, 1)
+            : vt_session_create(vt_builtin_catalog, vt_builtin_catalog_count);
   assert(session);
   assert(vt_session_select(session, "dual-pad") == VT_SELECT_OK);
 
@@ -642,18 +654,23 @@ static bool run_scenario(const char *cert, const char *key,
   }
   size_t missed = clients[0].tap_total - clients[0].tap_confirmed;
   snprintf(miss_str, sizeof(miss_str), "%zu/%zu", missed, clients[0].tap_total);
-  printf("%-20s %8s %8s %11s %8" PRIu32 "ms %10" PRIu64 " %9" PRIu64 "  %-9s\n",
-         spec->name, p50_str, p95_str, miss_str,
+  const vt_manifest *manifest = vt_session_status(session).manifest;
+  assert(manifest);
+  printf("%-20s %-6s %3ux%-3u %8s %8s %11s %8" PRIu32 "ms %10" PRIu64
+         " %9" PRIu64 "  %-9s\n",
+         spec->name,
+         h264                     ? "H.264"
+         : vt_compact_available() ? "Zstd"
+                                  : "RGB565",
+         manifest->width, manifest->height, p50_str, p95_str, miss_str,
          clients[0].window_max_freeze_ms, clients[0].window_audio_gaps,
          clients[1].window_frames, p1_quality);
   fflush(stdout);
 
   /* regression assertions */
   bool ok = true;
-  const char *codecs = getenv("VULTITAP_CODECS");
-  if (codecs && !strcmp(codecs, "1") &&
-      (!clients[0].received_opus || !clients[0].h264_frames ||
-       clients[0].h264_frames != clients[0].window_frames)) {
+  if (h264 && (!clients[0].received_opus || !clients[0].h264_frames ||
+               clients[0].h264_frames != clients[0].window_frames)) {
     fprintf(stderr, "FAIL [%s]: expected H.264 video and Opus audio\n",
             spec->name);
     ok = false;
@@ -723,6 +740,7 @@ int main(int argc, char **argv) {
   static const scenario_spec scenarios[] = {
       {
           .name = "Clean",
+          .full_size_raw = true,
           .assert_clean_p1 = true,
           .assert_p1_seat_alive = true,
           .assert_p1_majority_taps = true,
@@ -836,6 +854,7 @@ int main(int argc, char **argv) {
       },
       {
           .name = "Lossy spectator 10%",
+          .full_size_raw = true,
           .player_link = {.up = {0}, .down = {0}},
           .spec_link = {.up = {.loss_pct = 10, .delay_ms = 15},
                         .down = {.loss_pct = 10, .delay_ms = 15}},
@@ -848,11 +867,11 @@ int main(int argc, char **argv) {
       },
   };
 
-  printf("%-20s %8s %8s %11s %10s %10s %9s  %-9s\n", "Scenario", "In p50",
-         "In p95", "Missed taps", "Freeze max", "Audio gaps", "P2 frames",
-         "Quality");
+  printf("%-20s %-6s %-7s %8s %8s %11s %10s %10s %9s  %-9s\n", "Scenario",
+         "Codec", "Size", "In p50", "In p95", "Missed taps", "Freeze max",
+         "Audio gaps", "P2 frames", "Quality");
   puts("-----------------------------------------------------------------------"
-       "-----------------------");
+       "--------------------------------------");
   bool all_ok = true;
   for (size_t i = 0; i < sizeof(scenarios) / sizeof(*scenarios); i++) {
     if (!run_scenario(argv[1], argv[2], &scenarios[i],

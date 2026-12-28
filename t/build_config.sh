@@ -2,7 +2,8 @@
 set -eu
 # Each child make must see only the settings for its own test case.
 unset MAKEFLAGS MFLAGS MAKEOVERRIDES CPPFLAGS CFLAGS LDFLAGS LDLIBS SANITIZE \
-    CODECS CODEC_CPPFLAGS CODEC_CFLAGS CODEC_LDLIBS
+    CODECS CODEC_CPPFLAGS CODEC_CFLAGS CODEC_LDLIBS \
+    ZSTD ZSTD_CFLAGS ZSTD_LDLIBS
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM
 cat > "$scratch/cc" <<'CC'
@@ -43,8 +44,8 @@ build CODECS=0
 [ -f "$scratch/build/vultitap-pattern" ]
 [ "$(cat "$scratch/build/vultitap-client.libs")" = '' ]
 [ ! -f "$scratch/build/.sdl-config" ]
-if grep -Ei 'sdl_common|sdl3' "$BUILD_TEST_LOG"; then
-    echo 'Unexpected SDL dependency in the default build' >&2
+if grep -Ei 'sdl_common|sdl3|zstd' "$BUILD_TEST_LOG"; then
+    echo 'Unexpected SDL or Zstd dependency in the default build' >&2
     exit 1
 fi
 
@@ -55,6 +56,13 @@ build CODECS=0 SDL_CFLAGS=-Itest-sdl SDL_LIBS=-ltest-sdl client
 grep -q -- '-Itest-sdl .*src/client/sdl_common.c' "$BUILD_TEST_LOG"
 grep -q -- '-ltest-sdl' "$BUILD_TEST_LOG"
 
+# Switch the client SDK to compact video and back in the same build directory.
+build CODECS=0 ZSTD=1 ZSTD_CFLAGS=-Itest-zstd ZSTD_LDLIBS=-ltest-zstd
+grep -q -- '-Itest-zstd .*src/optional/zstd.c' "$BUILD_TEST_LOG"
+[ "$(cat "$scratch/build/vultitap-client.libs")" = '-ltest-zstd' ]
+build CODECS=0
+[ "$(cat "$scratch/build/vultitap-client.libs")" = '' ]
+grep 'rcs .*libvultitap-client.a' "$BUILD_TEST_LOG" | tail -1 | grep -q 'compact_none.o'
 before=$(wc -l < "$BUILD_TEST_LOG")
 build CODECS=1 CODEC_CPPFLAGS=-DVT_WITH_CODECS CODEC_CFLAGS=-Itest CODEC_LDLIBS=-ltest
 [ "$before" -lt "$(wc -l < "$BUILD_TEST_LOG")" ]
