@@ -11,13 +11,19 @@ uint64_t vt_ipc_now(void) { return now; }
 struct qlinq_stream {
   size_t slot;
 };
-static struct qlinq_stream streams[2] = {{0}, {1}};
-static unsigned calls[2];
-static uint64_t sequences[2], budgets[2];
-static qlinq_send_result_t results[2];
+static struct qlinq_stream streams[3] = {{0}, {1}, {2}};
+static unsigned calls[3];
+static uint64_t sequences[3], budgets[3];
+static qlinq_send_result_t results[3];
+static qlinq_send_result_t peer_results[8];
+static uint64_t peer_seqs[8][128];
+static uint32_t peer_flags[8][128];
+static size_t peer_counts[8];
 qlinq_stream_t *qlinq_publish(qlinq_endpoint_t *ep,
                               const qlinq_stream_config_t *cfg) {
   (void)ep;
+  if (strstr(cfg->name, "events"))
+    return &streams[2];
   return &streams[strstr(cfg->name, "bottom") != NULL];
 }
 void qlinq_stream_close(qlinq_stream_t *s) { (void)s; }
@@ -31,6 +37,20 @@ qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *s,
 qlinq_send_result_t qlinq_stream_send_independent(qlinq_stream_t *s,
                                                   const qlinq_record_t *r) {
   return qlinq_stream_send(s, r);
+}
+qlinq_send_result_t qlinq_stream_send_peer(qlinq_stream_t *s, uint32_t peer_id,
+                                           const qlinq_record_t *rec) {
+  (void)s;
+  assert(peer_id > 0 && peer_id < 8);
+  qlinq_send_result_t r = peer_results[peer_id];
+  if (r == QLINQ_SEND_SENT || r == QLINQ_SEND_BUFFERED) {
+    size_t idx = peer_counts[peer_id];
+    assert(idx < 128);
+    peer_seqs[peer_id][idx] = vt_get64((const uint8_t *)rec->data + 24);
+    peer_flags[peer_id][idx] = vt_get32((const uint8_t *)rec->data + 4);
+    peer_counts[peer_id]++;
+  }
+  return r;
 }
 static const vt_stream_offer offers[2] = {{.name = "display/top",
                                            .stream = "display/top",
@@ -199,9 +219,123 @@ static void anchors(void) {
   vt_stream_source_destroy(other);
   vt_stream_source_destroy(s);
 }
+static void ordered_contracts(void) {
+  vt_stream_offer ord[1] = {{
+      .name = "events/log",
+      .stream = "events/main",
+      .label = "Events",
+      .purpose = "events",
+      .schema = "events-v1",
+      .type = QLINQ_CONTENT_DATA,
+      .delivery = QLINQ_DELIVERY_RELIABLE,
+      .queue_mode = VT_STREAM_QUEUE_ORDERED,
+  }};
+  vt_stream_source *s = vt_stream_source_create();
+  assert(vt_stream_source_declare(s, 1, ord, 1));
+
+  /* producer backpressure at VT_STREAM_ORDERED_QUEUE and strict ordering */
+  for (uint64_t seq = 1; seq <= VT_STREAM_ORDERED_QUEUE; seq++) {
+    assert(vt_stream_source_post_ex(s, 1, 0, seq, seq * 10, false, "ev", 2) ==
+           VT_STREAM_POST_OK);
+  }
+  assert(vt_stream_source_post_ex(s, 1, 0, VT_STREAM_ORDERED_QUEUE + 1, 0,
+                                  false, "ev", 2) == VT_STREAM_POST_FULL);
+  /* duplicate or backward sequence rejected */
+  assert(vt_stream_source_post_ex(s, 1, 0, VT_STREAM_ORDERED_QUEUE, 0, false,
+                                  "ev", 2) == VT_STREAM_POST_ERROR);
+  vt_stream_sample_buf popped[4];
+  assert(vt_stream_source_take_ordered(s, 1, 0, popped, 1) == 1);
+  assert(vt_get64(popped[0].bytes + 24) == 1);
+  free(popped[0].bytes);
+  assert(vt_stream_source_post_ex(s, 1, 0, VT_STREAM_ORDERED_QUEUE + 1, 0,
+                                  false, "ev", 2) == VT_STREAM_POST_OK);
+
+  /* drain remaining before wiring outputs_net */
+  vt_stream_sample_buf drain[VT_STREAM_ORDERED_QUEUE];
+  size_t drained =
+      vt_stream_source_take_ordered(s, 1, 0, drain, VT_STREAM_ORDERED_QUEUE);
+  assert(drained == VT_STREAM_ORDERED_QUEUE);
+  for (size_t i = 0; i < drained; i++) {
+    assert(vt_get64(drain[i].bytes + 24) == i + 2);
+    free(drain[i].bytes);
+  }
+
+  /* multi-subscriber ordered delivery with stall recovery and overrun */
+  memset(peer_counts, 0, sizeof(peer_counts));
+  memset(peer_seqs, 0, sizeof(peer_seqs));
+  memset(peer_flags, 0, sizeof(peer_flags));
+  vt_outputs_net *n = vt_outputs_net_open(NULL);
+  vt_stream_catalog base = {.generation = 1, .revision = 1};
+  assert(vt_outputs_net_reset(n, &base));
+  assert(vt_stream_source_declare(s, 1, ord, 1));
+  now = 50000000;
+  update(n, s);
+  vt_outputs_net_subscriber(n, &streams[2], 1, true);
+  vt_outputs_net_subscriber(n, &streams[2], 2, true);
+  peer_results[1] = QLINQ_SEND_SENT;
+  peer_results[2] = QLINQ_SEND_WOULD_BLOCK;
+
+  /* transient stall on peer 2 within history window recovers without gap */
+  uint64_t next_seq = 100;
+  for (int i = 0; i < 5; i++) {
+    assert(vt_stream_source_post_ex(s, 1, 0, ++next_seq, 0, false, "ok", 2) ==
+           VT_STREAM_POST_OK);
+  }
+  update(n, s);
+  assert(peer_counts[1] == 5 && peer_counts[2] == 0);
+  assert(vt_outputs_net_retry_at(n) == now + 1000000);
+  peer_results[2] = QLINQ_SEND_SENT;
+  now += 1000000;
+  update(n, s);
+  assert(peer_counts[2] == 5);
+  for (size_t i = 0; i < 5; i++) {
+    assert(peer_seqs[1][i] == 101 + i && peer_flags[1][i] == 0);
+    assert(peer_seqs[2][i] == 101 + i && peer_flags[2][i] == 0);
+  }
+
+  /* prolonged stall past history window overruns peer 2 without stalling 1 */
+  peer_results[2] = QLINQ_SEND_WOULD_BLOCK;
+  uint64_t first_missed = next_seq + 1;
+  for (int i = 0; i < 74; i++) {
+    assert(vt_stream_source_post_ex(s, 1, 0, ++next_seq, 0, false, "ok", 2) ==
+           VT_STREAM_POST_OK);
+    now += 10000;
+    update(n, s);
+  }
+  assert(peer_counts[1] == 5 + 74);
+  for (size_t i = 0; i < 74; i++) {
+    assert(peer_seqs[1][5 + i] == first_missed + i &&
+           peer_flags[1][5 + i] == 0);
+  }
+  assert(peer_counts[2] == 5);
+
+  /* when peer 2 unblocks, it receives explicit overrun sentinel and stops */
+  peer_results[2] = QLINQ_SEND_SENT;
+  vt_outputs_net_writable(n, &streams[2]);
+  update(n, s);
+  assert(peer_counts[2] == 6);
+  assert(peer_flags[2][5] == VT_SAMPLE_FLAG_OVERRUN);
+  assert(peer_seqs[2][5] == first_missed);
+
+  /* further records keep going to peer 1 while overrun peer 2 gets no more */
+  assert(vt_stream_source_post_ex(s, 1, 0, ++next_seq, 0, false, "ok", 2) ==
+         VT_STREAM_POST_OK);
+  update(n, s);
+  assert(peer_counts[1] == 5 + 75 && peer_counts[2] == 6);
+
+  /* withdrawal clears ordered state cleanly */
+  assert(vt_stream_source_declare(s, 1, NULL, 0));
+  update(n, s);
+  assert(vt_outputs_net_retry_at(n) == UINT64_MAX);
+
+  vt_outputs_net_close(n);
+  vt_stream_source_destroy(s);
+}
+
 int main(void) {
   pacing();
   deadlines();
   anchors();
+  ordered_contracts();
   puts("output pacing and anchors: ok");
 }

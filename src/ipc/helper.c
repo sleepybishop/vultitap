@@ -27,6 +27,7 @@ typedef struct {
   bool running;
   bool closed;
   bool failed;
+  bool slot_ordered[VT_CATALOG_TRACKS];
 } helper_ctx;
 
 bool vt_app_config_get(const char *config_text, const char *key, char *out,
@@ -206,6 +207,10 @@ static bool on_stream_declare(void *context, uint64_t generation,
                               const vt_stream_offer *offers, size_t count) {
   helper_ctx *h = context;
   vt_ipc_drop_streams(&h->output);
+  memset(h->slot_ordered, 0, sizeof(h->slot_ordered));
+  for (size_t i = 0; i < count && i < VT_CATALOG_TRACKS; i++) {
+    h->slot_ordered[i] = offers[i].queue_mode == VT_STREAM_QUEUE_ORDERED;
+  }
   vt_ipc_tx *tx = vt_ipc_enqueue_ordered(&h->output);
   if (!tx || !vt_ipc_encode_streams_declare(tx, generation, offers, count)) {
     h->failed = true;
@@ -218,18 +223,47 @@ static bool on_stream_declare(void *context, uint64_t generation,
   return true;
 }
 
-static bool on_stream_post(void *context, uint64_t generation, size_t slot,
-                           uint64_t sequence, uint64_t pts_ns, bool keyframe,
-                           const void *data, size_t size) {
+static vt_stream_post_result on_stream_post_ex(void *context,
+                                               uint64_t generation, size_t slot,
+                                               uint64_t sequence,
+                                               uint64_t pts_ns, bool keyframe,
+                                               const void *data, size_t size) {
   helper_ctx *h = context;
+  if (slot < VT_CATALOG_TRACKS && h->slot_ordered[slot]) {
+    size_t wire_len = VT_IPC_HEADER + 24 + size;
+    vt_ipc_tx *tx = vt_ipc_enqueue_stream_ordered(&h->output, wire_len);
+    if (!tx) {
+      int flushed = vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output);
+      if (flushed < 0) {
+        h->failed = true;
+        return VT_STREAM_POST_ERROR;
+      }
+      tx = vt_ipc_enqueue_stream_ordered(&h->output, wire_len);
+      if (!tx) {
+        return VT_STREAM_POST_FULL;
+      }
+    }
+    if (!vt_ipc_encode_stream_sample(tx, generation, (uint32_t)slot, sequence,
+                                     pts_ns, keyframe, data, size)) {
+      vt_ipc_abort_stream_ordered(&h->output);
+      h->failed = true;
+      return VT_STREAM_POST_ERROR;
+    }
+    vt_ipc_commit_stream_ordered(&h->output, tx->length);
+    if (vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) < 0) {
+      h->failed = true;
+      return VT_STREAM_POST_ERROR;
+    }
+    return VT_STREAM_POST_OK;
+  }
   vt_ipc_tx *tx = vt_ipc_latest(&h->output, (unsigned)(2 + slot));
   if (!tx ||
       !vt_ipc_encode_stream_sample(tx, generation, (uint32_t)slot, sequence,
                                    pts_ns, keyframe, data, size)) {
     h->failed = true;
-    return false;
+    return VT_STREAM_POST_ERROR;
   }
-  return true;
+  return VT_STREAM_POST_OK;
 }
 
 static int receive_media(helper_ctx *h, bool *got_any) {
@@ -286,7 +320,7 @@ static int open_app(helper_ctx *h, const uint8_t *payload, uint32_t length) {
   vt_stream_sink sink = {
       .context = h,
       .on_declare = on_stream_declare,
-      .on_post = on_stream_post,
+      .on_post_ex = on_stream_post_ex,
   };
   vt_stream_source_set_sink(h->streams, &sink);
   vt_config cfg = {

@@ -22,6 +22,7 @@ enum {
   TAG_CODEC = 11,
   TAG_WIDTH = 12,
   TAG_HEIGHT = 13,
+  TAG_QUEUE_MODE = 16,
 };
 
 static void put16(uint8_t *p, uint16_t v) {
@@ -133,8 +134,13 @@ static bool valid_string(const char *s, size_t cap, bool required) {
   return valid_utf8((const uint8_t *)s, len);
 }
 
+static bool valid_queue_mode(vt_stream_queue_mode mode) {
+  return mode == VT_STREAM_QUEUE_LATEST || mode == VT_STREAM_QUEUE_ORDERED;
+}
+
 static bool valid_offer(const vt_stream_offer *o) {
-  if (!valid_type(o->type) || !valid_delivery(o->delivery) || !o->binding ||
+  if (!valid_type(o->type) || !valid_delivery(o->delivery) ||
+      !valid_queue_mode(o->queue_mode) || !o->binding ||
       !valid_string(o->name, sizeof(o->name), true) ||
       !valid_string(o->stream, sizeof(o->stream), true) ||
       !valid_string(o->label, sizeof(o->label), true) ||
@@ -145,6 +151,11 @@ static bool valid_offer(const vt_stream_offer *o) {
       !valid_string(o->codec, sizeof(o->codec),
                     o->type != QLINQ_CONTENT_DATA) ||
       reserved_name(o->name)) {
+    return false;
+  }
+  if (o->queue_mode == VT_STREAM_QUEUE_ORDERED &&
+      (o->type != QLINQ_CONTENT_DATA ||
+       o->delivery != QLINQ_DELIVERY_RELIABLE)) {
     return false;
   }
   return o->type == QLINQ_CONTENT_VIDEO ? o->width && o->height
@@ -244,6 +255,10 @@ static bool encode_offer(writer *w, const vt_stream_offer *o) {
        !write_u32_tlv(w, TAG_HEIGHT, o->height))) {
     return false;
   }
+  if (o->queue_mode == VT_STREAM_QUEUE_ORDERED &&
+      !write_u8_tlv(w, TAG_QUEUE_MODE, (uint8_t)o->queue_mode)) {
+    return false;
+  }
   size_t body_len = w->len - body_start;
   if (body_len > UINT16_MAX) {
     return false;
@@ -306,7 +321,7 @@ static bool decode_offer(const uint8_t *buf, size_t len, vt_stream_offer *o) {
     if (tag == 0) {
       return false;
     }
-    if (tag <= TAG_HEIGHT) {
+    if (tag <= TAG_HEIGHT || tag == TAG_QUEUE_MODE) {
       uint32_t bit = UINT32_C(1) << tag;
       if (seen & bit) {
         return false;
@@ -384,6 +399,12 @@ static bool decode_offer(const uint8_t *buf, size_t len, vt_stream_offer *o) {
       }
       o->height = get32(val);
       break;
+    case TAG_QUEUE_MODE:
+      if (vlen != 1 || val[0] != VT_STREAM_QUEUE_ORDERED) {
+        return false;
+      }
+      o->queue_mode = (vt_stream_queue_mode)val[0];
+      break;
     default:
       /* ignore unknown optional TLV tags for forward compatibility */
       break;
@@ -444,10 +465,11 @@ bool vt_catalog_decode(const uint8_t *bytes, size_t size,
 
 bool vt_offer_same_binding(const vt_stream_offer *a, const vt_stream_offer *b) {
   return a->type == b->type && !strcmp(a->name, b->name) &&
-         a->delivery == b->delivery && a->width == b->width &&
-         a->height == b->height && !strcmp(a->stream, b->stream) &&
-         !strcmp(a->purpose, b->purpose) && !strcmp(a->schema, b->schema) &&
-         !strcmp(a->codec, b->codec) && !strcmp(a->facing, b->facing) &&
+         a->delivery == b->delivery && a->queue_mode == b->queue_mode &&
+         a->width == b->width && a->height == b->height &&
+         !strcmp(a->stream, b->stream) && !strcmp(a->purpose, b->purpose) &&
+         !strcmp(a->schema, b->schema) && !strcmp(a->codec, b->codec) &&
+         !strcmp(a->facing, b->facing) &&
          !strcmp(a->aggregation, b->aggregation);
 }
 
@@ -536,15 +558,28 @@ vt_stream_selection vt_resolve_intent(const vt_stream_catalog *catalog,
 bool vt_stream_sample_decode(const qlinq_record_t *record, uint64_t generation,
                              uint64_t binding, vt_stream_sample *out) {
   const uint8_t *p = record ? record->data : NULL;
-  if (!p || !out || record->size <= VT_SAMPLE_HEADER ||
+  if (!p || !out || record->size < VT_SAMPLE_HEADER ||
       record->size > QLINQ_MAX_FEC_OBJECT_BYTES || memcmp(p, "VTS1", 4) ||
-      get32(p + 4) > 1 || get64(p + 8) != generation ||
-      get64(p + 16) != binding || !get64(p + 24)) {
+      get64(p + 8) != generation || get64(p + 16) != binding ||
+      !get64(p + 24)) {
+    return false;
+  }
+  uint32_t flags = get32(p + 4);
+  if (flags == VT_SAMPLE_FLAG_OVERRUN) {
+    if (record->size != VT_SAMPLE_HEADER) {
+      return false;
+    }
+    *out = (vt_stream_sample){
+        .sequence = get64(p + 24), .pts_ns = get64(p + 32), .overrun = true};
+    return true;
+  }
+  if ((flags & ~VT_SAMPLE_FLAG_KEYFRAME) != 0 ||
+      record->size == VT_SAMPLE_HEADER) {
     return false;
   }
   *out = (vt_stream_sample){.sequence = get64(p + 24),
                             .pts_ns = get64(p + 32),
-                            .keyframe = get32(p + 4) != 0,
+                            .keyframe = (flags & VT_SAMPLE_FLAG_KEYFRAME) != 0,
                             .data = p + VT_SAMPLE_HEADER,
                             .size = record->size - VT_SAMPLE_HEADER};
   return true;

@@ -636,6 +636,77 @@ static void check_codec(void) {
   close(fd[1]);
 }
 
+static void check_ordered_queue(void) {
+  int fd[2];
+  CHECK(vt_socketpair_nonblock(fd));
+  vt_ipc_queue q = {0};
+
+  /* bounded ordered stream queue rejects past VT_IPC_STREAM_ORDERED_SLOTS */
+  for (uint64_t seq = 1; seq <= VT_IPC_STREAM_ORDERED_SLOTS; seq++) {
+    uint8_t payload[8];
+    vt_put64(payload, seq);
+    vt_ipc_tx *tx = vt_ipc_enqueue_stream_ordered(&q, VT_IPC_HEADER + 32);
+    CHECK(tx);
+    CHECK(vt_ipc_encode_stream_sample(tx, 5, 0, seq, seq * 100, false, payload,
+                                      sizeof(payload)));
+    vt_ipc_commit_stream_ordered(&q, tx->length);
+  }
+  CHECK(!vt_ipc_enqueue_stream_ordered(&q, VT_IPC_HEADER + 32));
+
+  /* control-ordered declare stays independent and flushes first */
+  vt_stream_offer ord = {
+      .name = "events/log",
+      .stream = "events/main",
+      .label = "Events",
+      .purpose = "events",
+      .schema = "events-v1",
+      .type = QLINQ_CONTENT_DATA,
+      .delivery = QLINQ_DELIVERY_RELIABLE,
+      .queue_mode = VT_STREAM_QUEUE_ORDERED,
+  };
+  vt_ipc_tx *decl = vt_ipc_enqueue_ordered(&q);
+  CHECK(decl && vt_ipc_encode_streams_declare(decl, 5, &ord, 1));
+  CHECK(vt_ipc_flush(fd[0], &q) == 1);
+
+  vt_ipc_rx rx = {0};
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_NOTICE) == 1);
+  CHECK(rx.header.kind == VT_IPC_STREAMS_DECLARE);
+  vt_ipc_consume(&rx);
+
+  for (uint64_t seq = 1; seq <= VT_IPC_STREAM_ORDERED_SLOTS; seq++) {
+    CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_NOTICE) == 1);
+    CHECK(rx.header.kind == VT_IPC_STREAM_SAMPLE);
+    uint32_t slot = 9;
+    uint64_t got_seq = 0, pts = 0;
+    bool key = true;
+    const uint8_t *data = NULL;
+    size_t dlen = 0;
+    CHECK(vt_ipc_decode_stream_sample(&rx, &slot, &got_seq, &pts, &key, &data,
+                                      &dlen));
+    CHECK(slot == 0 && got_seq == seq && pts == seq * 100 && !key &&
+          dlen == 8 && vt_get64(data) == seq);
+    vt_ipc_consume(&rx);
+  }
+
+  /* drop_streams clears queued ordered samples while keeping notice */
+  vt_ipc_tx *tx = vt_ipc_enqueue_stream_ordered(&q, VT_IPC_HEADER + 32);
+  CHECK(tx && vt_ipc_encode_stream_sample(tx, 5, 0, 999, 0, false, "x", 1));
+  vt_ipc_commit_stream_ordered(&q, tx->length);
+  CHECK(vt_ipc_encode_notice(vt_ipc_enqueue_ordered(&q), 5, VT_NOTICE_INFO,
+                             "kept"));
+  vt_ipc_drop_streams(&q);
+  CHECK(vt_ipc_flush(fd[0], &q) == 1);
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_NOTICE) == 1);
+  CHECK(rx.header.kind == VT_IPC_NOTICE);
+  vt_ipc_consume(&rx);
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_NOTICE) == 0);
+
+  vt_ipc_rx_free(&rx);
+  vt_ipc_queue_free(&q);
+  close(fd[0]);
+  close(fd[1]);
+}
+
 int main(int argc, char **argv) {
   if (argc == 1) {
     fake_peer(argv[0]);
@@ -644,6 +715,7 @@ int main(int argc, char **argv) {
   check_framing();
   check_optional_media_manifests();
   check_codec();
+  check_ordered_queue();
   const vt_layout layouts[] = {VT_LAYOUT_DUAL_PAD, VT_LAYOUT_KEYBOARD_POINTER};
   for (size_t index = 0; index < 2; index++) {
     check_replay((vt_config){.width = 256,

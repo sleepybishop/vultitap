@@ -121,6 +121,22 @@ void vt_ipc_drop_streams(vt_ipc_queue *queue) {
   for (unsigned slot = 2; slot < VT_IPC_MEDIA_SLOTS; slot++) {
     vt_ipc_drop(queue, slot);
   }
+  if (queue->stream_ordered) {
+    for (size_t i = 0; i < queue->stream_ordered_count; i++) {
+      size_t idx =
+          (queue->stream_ordered_head + i) % VT_IPC_STREAM_ORDERED_SLOTS;
+      queue->stream_ordered[idx].length = 0;
+      queue->stream_ordered[idx].sent = 0;
+    }
+    queue->stream_ordered_head = 0;
+    queue->stream_ordered_count = 0;
+    queue->stream_ordered_bytes = 0;
+  }
+  if (queue->active_stream_ordered && queue->active.length &&
+      queue->active.sent == 0) {
+    queue->active.length = 0;
+    queue->active_stream_ordered = false;
+  }
 }
 
 vt_ipc_tx *vt_ipc_latest(vt_ipc_queue *queue, unsigned slot) {
@@ -142,8 +158,48 @@ vt_ipc_tx *vt_ipc_enqueue_ordered(vt_ipc_queue *queue) {
   return &queue->ordered[idx];
 }
 
+vt_ipc_tx *vt_ipc_enqueue_stream_ordered(vt_ipc_queue *queue,
+                                         size_t record_bytes) {
+  if (queue->stream_ordered_count >= VT_IPC_STREAM_ORDERED_SLOTS) {
+    return NULL;
+  }
+  if (queue->stream_ordered_count &&
+      queue->stream_ordered_bytes + record_bytes >
+          VT_IPC_STREAM_ORDERED_MAX_BYTES) {
+    return NULL;
+  }
+  if (!queue->stream_ordered) {
+    queue->stream_ordered =
+        calloc(VT_IPC_STREAM_ORDERED_SLOTS, sizeof(*queue->stream_ordered));
+    if (!queue->stream_ordered) {
+      return NULL;
+    }
+  }
+  size_t idx = (queue->stream_ordered_head + queue->stream_ordered_count++) %
+               VT_IPC_STREAM_ORDERED_SLOTS;
+  queue->stream_ordered[idx].length = 0;
+  queue->stream_ordered[idx].sent = 0;
+  return &queue->stream_ordered[idx];
+}
+
+void vt_ipc_commit_stream_ordered(vt_ipc_queue *queue, size_t record_bytes) {
+  queue->stream_ordered_bytes += record_bytes;
+}
+
+void vt_ipc_abort_stream_ordered(vt_ipc_queue *queue) {
+  if (!queue->stream_ordered || !queue->stream_ordered_count) {
+    return;
+  }
+  queue->stream_ordered_count--;
+  size_t idx = (queue->stream_ordered_head + queue->stream_ordered_count) %
+               VT_IPC_STREAM_ORDERED_SLOTS;
+  queue->stream_ordered[idx].length = 0;
+  queue->stream_ordered[idx].sent = 0;
+}
+
 bool vt_ipc_pending(const vt_ipc_queue *queue) {
-  if (queue->active.length || queue->ordered_count) {
+  if (queue->active.length || queue->ordered_count ||
+      queue->stream_ordered_count) {
     return true;
   }
   for (unsigned slot = 0; slot < VT_IPC_MEDIA_SLOTS; slot++) {
@@ -167,6 +223,24 @@ int vt_ipc_flush(int fd, vt_ipc_queue *queue) {
         queue->ordered_head = (idx + 1) % VT_IPC_ORDERED_SLOTS;
         queue->ordered_count--;
         queue->active_ordered = true;
+        queue->active_stream_ordered = false;
+      } else if (queue->stream_ordered_count) {
+        size_t idx = queue->stream_ordered_head;
+        size_t len = queue->stream_ordered[idx].length;
+        vt_ipc_tx unused = queue->active;
+        queue->active = queue->stream_ordered[idx];
+        queue->stream_ordered[idx] = unused;
+        queue->stream_ordered[idx].length = 0;
+        queue->stream_ordered[idx].sent = 0;
+        queue->stream_ordered_head = (idx + 1) % VT_IPC_STREAM_ORDERED_SLOTS;
+        queue->stream_ordered_count--;
+        if (queue->stream_ordered_bytes >= len) {
+          queue->stream_ordered_bytes -= len;
+        } else {
+          queue->stream_ordered_bytes = 0;
+        }
+        queue->active_ordered = true;
+        queue->active_stream_ordered = true;
       } else {
         unsigned found = VT_IPC_MEDIA_SLOTS;
         for (unsigned offset = 0; offset < VT_IPC_MEDIA_SLOTS; offset++) {
@@ -184,6 +258,7 @@ int vt_ipc_flush(int fd, vt_ipc_queue *queue) {
         queue->latest[found] = unused;
         queue->active_slot = found;
         queue->active_ordered = false;
+        queue->active_stream_ordered = false;
         queue->next = (found + 1) % VT_IPC_MEDIA_SLOTS;
       }
     }
@@ -191,6 +266,8 @@ int vt_ipc_flush(int fd, vt_ipc_queue *queue) {
     if (result != 1) {
       return result;
     }
+    queue->active_ordered = false;
+    queue->active_stream_ordered = false;
   }
   return 1;
 }
@@ -199,6 +276,13 @@ void vt_ipc_queue_free(vt_ipc_queue *queue) {
   free(queue->active.bytes);
   for (size_t i = 0; i < VT_IPC_ORDERED_SLOTS; i++) {
     free(queue->ordered[i].bytes);
+  }
+  if (queue->stream_ordered) {
+    for (size_t i = 0; i < VT_IPC_STREAM_ORDERED_SLOTS; i++) {
+      free(queue->stream_ordered[i].bytes);
+    }
+    free(queue->stream_ordered);
+    queue->stream_ordered = NULL;
   }
   for (unsigned i = 0; i < VT_IPC_MEDIA_SLOTS; i++) {
     free(queue->latest[i].bytes);

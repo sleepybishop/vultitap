@@ -16,6 +16,8 @@ struct vt_client_streams {
   size_t count;
   vt_stream_intent intents[VT_MAX_INTENTS];
   vt_stream_selection selections[VT_MAX_INTENTS];
+  size_t data_schema_count;
+  vt_data_schema data_schemas[VT_MAX_DATA_SCHEMAS];
   bool announced, compatible, invalid, reported;
   size_t budget;
   uint64_t max_binding;
@@ -42,9 +44,31 @@ static bool copy_intents(vt_client_streams *s, const vt_stream_intent *intents,
   return true;
 }
 
+static bool copy_data_schemas(vt_client_streams *s,
+                              const vt_data_schema *schemas, size_t count) {
+  if (count > VT_MAX_DATA_SCHEMAS || (count && !schemas)) {
+    return false;
+  }
+  for (size_t i = 0; i < count; i++) {
+    const char *sch_nul =
+        memchr(schemas[i].schema, 0, sizeof(schemas[i].schema));
+    const char *cod_nul = memchr(schemas[i].codec, 0, sizeof(schemas[i].codec));
+    if (!sch_nul || sch_nul == schemas[i].schema || !cod_nul) {
+      return false;
+    }
+  }
+  if (count) {
+    memcpy(s->data_schemas, schemas, count * sizeof(*schemas));
+  }
+  s->data_schema_count = count;
+  return true;
+}
+
 vt_client_streams *vt_streams_create(const vt_client_config *config) {
   vt_client_streams *s = calloc(1, sizeof(*s));
-  if (s && !copy_intents(s, config->intents, config->intent_count)) {
+  if (s && (!copy_intents(s, config->intents, config->intent_count) ||
+            !copy_data_schemas(s, config->data_schemas,
+                               config->data_schema_count))) {
     free(s);
     return NULL;
   }
@@ -95,7 +119,8 @@ static bool legacy(const vt_stream_offer *o) {
 }
 
 /* only fixed v1 media omit the binding header; verify exact mappings */
-static bool supported(const vt_client_runtime *rt, const vt_stream_offer *o) {
+static bool supported(const vt_client_streams *s, const vt_client_runtime *rt,
+                      const vt_stream_offer *o) {
   if (legacy(o)) {
     const vt_manifest *m = &rt->state.manifest;
     if (!strcmp(o->stream, "video/main")) {
@@ -140,7 +165,16 @@ static bool supported(const vt_client_runtime *rt, const vt_stream_offer *o) {
     return !strcmp(o->schema, "audio-v1") &&
            (!strcmp(o->codec, "pcm16") || !strcmp(o->codec, "opus"));
   case QLINQ_CONTENT_DATA:
-    return !strcmp(o->schema, "samples-v1") && !o->codec[0];
+    if (!strcmp(o->schema, "samples-v1") && !o->codec[0]) {
+      return true;
+    }
+    for (size_t i = 0; i < s->data_schema_count; i++) {
+      if (!strcmp(o->schema, s->data_schemas[i].schema) &&
+          !strcmp(o->codec, s->data_schemas[i].codec)) {
+        return true;
+      }
+    }
+    return false;
   default:
     return false;
   }
@@ -179,7 +213,7 @@ static void resolve(vt_client_streams *s, vt_client_runtime *rt) {
   vt_stream_catalog *c = &s->catalog;
   size_t remaining = s->budget;
   for (size_t i = 0; i < c->count; i++) {
-    eligible[i] = vt_client_wants_app(rt) && supported(rt, &c->tracks[i]);
+    eligible[i] = vt_client_wants_app(rt) && supported(s, rt, &c->tracks[i]);
     current[i] = s->subscriptions[i].handle != NULL;
   }
   /* limit the union of subscriptions, not the number of local views */
@@ -470,10 +504,31 @@ bool vt_streams_receive(vt_client_streams *s, vt_client_runtime *rt,
     } else if (!vt_stream_sample_decode(&event->record, s->catalog.generation,
                                         o->binding, &sample))
       return true;
+    if (sample.overrun) {
+      if (o->queue_mode != VT_STREAM_QUEUE_ORDERED) {
+        return true;
+      }
+      release(sub);
+      if (rt->callbacks.on_stream_gap) {
+        rt->callbacks.on_stream_gap(rt->callbacks.opaque, o,
+                                    VT_STREAM_GAP_OVERRUN, sample.sequence, 0);
+      }
+      if (rt->callbacks.on_dirty) {
+        rt->callbacks.on_dirty(rt->callbacks.opaque);
+      }
+      break;
+    }
     if (sample.sequence <= sub->last_sequence)
       return true;
     if (o->type == QLINQ_CONTENT_VIDEO)
       return video(s, rt, i, event, sample, scratch);
+    if (o->queue_mode == VT_STREAM_QUEUE_ORDERED && sub->last_sequence &&
+        sample.sequence > sub->last_sequence + 1 &&
+        rt->callbacks.on_stream_gap) {
+      rt->callbacks.on_stream_gap(rt->callbacks.opaque, o,
+                                  VT_STREAM_GAP_SEQUENCE,
+                                  sub->last_sequence + 1, sample.sequence);
+    }
     sub->last_sequence = sample.sequence;
     if (rt->callbacks.on_stream_record)
       rt->callbacks.on_stream_record(rt->callbacks.opaque, o, sample.sequence,

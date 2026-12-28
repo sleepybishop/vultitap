@@ -5,6 +5,17 @@
 
 typedef struct vt_stream_source vt_stream_source;
 
+enum {
+  VT_STREAM_ORDERED_QUEUE = 64,
+  VT_STREAM_ORDERED_MAX_BYTES = 4 * 1024 * 1024,
+};
+
+typedef enum {
+  VT_STREAM_POST_OK = 0,
+  VT_STREAM_POST_FULL = 1,
+  VT_STREAM_POST_ERROR = 2,
+} vt_stream_post_result;
+
 typedef struct {
   void *context;
   bool (*on_declare)(void *context, uint64_t generation,
@@ -12,6 +23,10 @@ typedef struct {
   bool (*on_post)(void *context, uint64_t generation, size_t slot,
                   uint64_t sequence, uint64_t pts_ns, bool keyframe,
                   const void *data, size_t size);
+  vt_stream_post_result (*on_post_ex)(void *context, uint64_t generation,
+                                      size_t slot, uint64_t sequence,
+                                      uint64_t pts_ns, bool keyframe,
+                                      const void *data, size_t size);
 } vt_stream_sink;
 
 typedef struct {
@@ -20,8 +35,7 @@ typedef struct {
   uint64_t captured_ns;
 } vt_stream_sample_buf;
 
-/* app-side stream handoff; latest sample wins per slot unless sink intercepts
- */
+/* app-side stream handoff; latest-value slots overwrite, ordered slots bound */
 vt_stream_source *vt_stream_source_create(void);
 void vt_stream_source_destroy(vt_stream_source *);
 void vt_stream_source_set_sink(vt_stream_source *, const vt_stream_sink *);
@@ -29,15 +43,25 @@ bool vt_stream_source_declare(vt_stream_source *, uint64_t generation,
                               const vt_stream_offer *, size_t count);
 bool vt_stream_source_declare_vtc1(vt_stream_source *, uint64_t generation,
                                    const uint8_t *bytes, size_t size);
+vt_stream_post_result vt_stream_source_post_ex(vt_stream_source *,
+                                               uint64_t generation, size_t slot,
+                                               uint64_t sequence,
+                                               uint64_t pts_ns, bool keyframe,
+                                               const void *data, size_t size);
 bool vt_stream_source_post(vt_stream_source *, uint64_t generation, size_t slot,
                            uint64_t sequence, uint64_t pts_ns, bool keyframe,
                            const void *data, size_t size);
 
-/* drain pending declaration and samples on the host network thread */
+/* drain pending declaration and latest-value samples on the host thread */
 bool vt_stream_source_take(vt_stream_source *, uint64_t generation,
                            uint64_t last_revision, bool *changed,
                            vt_stream_catalog *declared,
                            vt_stream_sample_buf samples[VT_CATALOG_TRACKS],
                            size_t *count);
+
+/* drain up to max_count queued records from an ordered slot in FIFO order */
+size_t vt_stream_source_take_ordered(vt_stream_source *, uint64_t generation,
+                                     size_t slot, vt_stream_sample_buf *out,
+                                     size_t max_count);
 
 #endif

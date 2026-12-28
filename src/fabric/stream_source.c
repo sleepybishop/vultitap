@@ -5,6 +5,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct {
+  vt_stream_sample_buf items[VT_STREAM_ORDERED_QUEUE];
+  size_t head;
+  size_t count;
+  size_t total_bytes;
+} ordered_ring;
+
 struct vt_stream_source {
   pthread_mutex_t lock;
   vt_stream_sink sink;
@@ -17,6 +24,8 @@ struct vt_stream_source {
   } anchors[VT_CATALOG_TRACKS];
   size_t next_anchor;
   vt_stream_sample_buf samples[VT_CATALOG_TRACKS];
+  ordered_ring *ordered[VT_CATALOG_TRACKS];
+  uint64_t ordered_seq[VT_CATALOG_TRACKS];
 };
 
 vt_stream_source *vt_stream_source_create(void) {
@@ -28,10 +37,28 @@ vt_stream_source *vt_stream_source_create(void) {
   return s;
 }
 
+static void clear_ordered_ring(ordered_ring *ring) {
+  if (!ring) {
+    return;
+  }
+  for (size_t i = 0; i < ring->count; i++) {
+    size_t idx = (ring->head + i) % VT_STREAM_ORDERED_QUEUE;
+    free(ring->items[idx].bytes);
+    ring->items[idx] = (vt_stream_sample_buf){0};
+  }
+  ring->head = 0;
+  ring->count = 0;
+  ring->total_bytes = 0;
+}
+
 static void clear_samples(vt_stream_source *s) {
-  for (size_t i = 0; i < s->declared.count; i++) {
+  for (size_t i = 0; i < VT_CATALOG_TRACKS; i++) {
     free(s->samples[i].bytes);
     s->samples[i] = (vt_stream_sample_buf){0};
+    clear_ordered_ring(s->ordered[i]);
+    free(s->ordered[i]);
+    s->ordered[i] = NULL;
+    s->ordered_seq[i] = 0;
   }
 }
 
@@ -99,6 +126,7 @@ bool vt_stream_source_declare(vt_stream_source *s, uint64_t generation,
   /* low IDs belong to the fixed v1 media publishers */
   uint64_t id = same ? s->last_binding : VT_CATALOG_TRACKS;
   next.revision = same ? old->revision + 1 : 2;
+  uint64_t next_seq[VT_CATALOG_TRACKS] = {0};
   for (size_t i = 0; i < count; i++) {
     vt_stream_offer *o = &next.tracks[i];
     if (legacy_track(o) || !strcmp(o->stream, "video/main") ||
@@ -109,6 +137,7 @@ bool vt_stream_source_declare(vt_stream_source *s, uint64_t generation,
     for (size_t j = 0; same && j < old->count; j++) {
       if (vt_offer_same_binding(o, &old->tracks[j])) {
         o->binding = old->tracks[j].binding;
+        next_seq[i] = s->ordered_seq[j];
         break;
       }
     }
@@ -121,6 +150,7 @@ bool vt_stream_source_declare(vt_stream_source *s, uint64_t generation,
   }
   vt_stream_sink sink = s->sink;
   clear_samples(s);
+  memcpy(s->ordered_seq, next_seq, sizeof(next_seq));
   memset(s->anchors, 0, sizeof(s->anchors));
   s->next_anchor = 0;
   s->declared = next;
@@ -144,17 +174,19 @@ bool vt_stream_source_declare_vtc1(vt_stream_source *s, uint64_t generation,
   return vt_stream_source_declare(s, generation, catalog.tracks, catalog.count);
 }
 
-bool vt_stream_source_post(vt_stream_source *s, uint64_t generation,
-                           size_t slot, uint64_t sequence, uint64_t pts_ns,
-                           bool keyframe, const void *data, size_t size) {
+vt_stream_post_result vt_stream_source_post_ex(vt_stream_source *s,
+                                               uint64_t generation, size_t slot,
+                                               uint64_t sequence,
+                                               uint64_t pts_ns, bool keyframe,
+                                               const void *data, size_t size) {
   if (!s || !sequence || !data || !size ||
       size > QLINQ_MAX_FEC_OBJECT_BYTES - VT_SAMPLE_HEADER) {
-    return false;
+    return VT_STREAM_POST_ERROR;
   }
   pthread_mutex_lock(&s->lock);
   if (generation != s->declared.generation || slot >= s->declared.count) {
     pthread_mutex_unlock(&s->lock);
-    return false;
+    return VT_STREAM_POST_ERROR;
   }
   const vt_stream_offer *offer = &s->declared.tracks[slot];
   bool grouped = offer->type == QLINQ_CONTENT_DATA &&
@@ -162,27 +194,76 @@ bool vt_stream_source_post(vt_stream_source *s, uint64_t generation,
                   offer->delivery == QLINQ_DELIVERY_RATELESS);
   if (grouped && size + VT_SAMPLE_HEADER > QLINQ_MAX_FEC_RECORD_BYTES) {
     pthread_mutex_unlock(&s->lock);
-    return false;
+    return VT_STREAM_POST_ERROR;
+  }
+  bool ordered = offer->queue_mode == VT_STREAM_QUEUE_ORDERED;
+  uint64_t binding = offer->binding;
+  if (ordered && sequence <= s->ordered_seq[slot]) {
+    pthread_mutex_unlock(&s->lock);
+    return VT_STREAM_POST_ERROR;
   }
   vt_stream_sink sink = s->sink;
-  if (sink.on_post) {
+  if (sink.on_post_ex || sink.on_post) {
     pthread_mutex_unlock(&s->lock);
-    return sink.on_post(sink.context, generation, slot, sequence, pts_ns,
-                        keyframe, data, size);
+    vt_stream_post_result res =
+        sink.on_post_ex
+            ? sink.on_post_ex(sink.context, generation, slot, sequence, pts_ns,
+                              keyframe, data, size)
+            : (sink.on_post(sink.context, generation, slot, sequence, pts_ns,
+                            keyframe, data, size)
+                   ? VT_STREAM_POST_OK
+                   : VT_STREAM_POST_ERROR);
+    if (ordered && res == VT_STREAM_POST_OK) {
+      pthread_mutex_lock(&s->lock);
+      if (generation == s->declared.generation && slot < s->declared.count &&
+          s->declared.tracks[slot].binding == binding &&
+          sequence > s->ordered_seq[slot]) {
+        s->ordered_seq[slot] = sequence;
+      }
+      pthread_mutex_unlock(&s->lock);
+    }
+    return res;
   }
-  uint8_t *bytes = malloc(VT_SAMPLE_HEADER + size);
+  size_t total = VT_SAMPLE_HEADER + size;
+  ordered_ring *ring = NULL;
+  if (ordered) {
+    ring = s->ordered[slot];
+    if (!ring) {
+      ring = calloc(1, sizeof(*ring));
+      if (!ring) {
+        pthread_mutex_unlock(&s->lock);
+        return VT_STREAM_POST_ERROR;
+      }
+      s->ordered[slot] = ring;
+    }
+    if (ring->count >= VT_STREAM_ORDERED_QUEUE ||
+        (ring->count &&
+         ring->total_bytes + total > VT_STREAM_ORDERED_MAX_BYTES)) {
+      pthread_mutex_unlock(&s->lock);
+      return VT_STREAM_POST_FULL;
+    }
+  }
+  uint8_t *bytes = malloc(total);
   if (!bytes) {
     pthread_mutex_unlock(&s->lock);
-    return false;
+    return VT_STREAM_POST_ERROR;
   }
   memcpy(bytes, "VTS1", 4);
-  vt_put32(bytes + 4, keyframe ? 1 : 0);
+  vt_put32(bytes + 4, keyframe ? VT_SAMPLE_FLAG_KEYFRAME : 0);
   vt_put64(bytes + 8, generation);
-  vt_put64(bytes + 16, s->declared.tracks[slot].binding);
+  vt_put64(bytes + 16, binding);
   vt_put64(bytes + 24, sequence);
   vt_put64(bytes + 32, pts_ns);
   memcpy(bytes + VT_SAMPLE_HEADER, data, size);
   uint64_t captured_ns = vt_ipc_now();
+  if (ordered) {
+    size_t idx = (ring->head + ring->count++) % VT_STREAM_ORDERED_QUEUE;
+    ring->items[idx] = (vt_stream_sample_buf){bytes, total, captured_ns};
+    ring->total_bytes += total;
+    s->ordered_seq[slot] = sequence;
+    pthread_mutex_unlock(&s->lock);
+    return VT_STREAM_POST_OK;
+  }
   if (offer->type == QLINQ_CONTENT_VIDEO &&
       !strcmp(offer->purpose, "display") && pts_ns) {
     size_t anchor = VT_CATALOG_TRACKS;
@@ -204,10 +285,16 @@ bool vt_stream_source_post(vt_stream_source *s, uint64_t generation,
     }
   }
   free(s->samples[slot].bytes);
-  s->samples[slot] =
-      (vt_stream_sample_buf){bytes, VT_SAMPLE_HEADER + size, captured_ns};
+  s->samples[slot] = (vt_stream_sample_buf){bytes, total, captured_ns};
   pthread_mutex_unlock(&s->lock);
-  return true;
+  return VT_STREAM_POST_OK;
+}
+
+bool vt_stream_source_post(vt_stream_source *s, uint64_t generation,
+                           size_t slot, uint64_t sequence, uint64_t pts_ns,
+                           bool keyframe, const void *data, size_t size) {
+  return vt_stream_source_post_ex(s, generation, slot, sequence, pts_ns,
+                                  keyframe, data, size) == VT_STREAM_POST_OK;
 }
 
 bool vt_stream_source_take(vt_stream_source *s, uint64_t generation,
@@ -234,4 +321,34 @@ bool vt_stream_source_take(vt_stream_source *s, uint64_t generation,
   memset(s->samples, 0, *count * sizeof(*samples));
   pthread_mutex_unlock(&s->lock);
   return true;
+}
+
+size_t vt_stream_source_take_ordered(vt_stream_source *s, uint64_t generation,
+                                     size_t slot, vt_stream_sample_buf *out,
+                                     size_t max_count) {
+  if (!s || !out || !max_count) {
+    return 0;
+  }
+  pthread_mutex_lock(&s->lock);
+  if (s->declared.generation != generation || slot >= s->declared.count ||
+      !s->ordered[slot]) {
+    pthread_mutex_unlock(&s->lock);
+    return 0;
+  }
+  ordered_ring *ring = s->ordered[slot];
+  size_t taken = 0;
+  while (taken < max_count && ring->count) {
+    vt_stream_sample_buf item = ring->items[ring->head];
+    ring->items[ring->head] = (vt_stream_sample_buf){0};
+    ring->head = (ring->head + 1) % VT_STREAM_ORDERED_QUEUE;
+    ring->count--;
+    if (ring->total_bytes >= item.size) {
+      ring->total_bytes -= item.size;
+    } else {
+      ring->total_bytes = 0;
+    }
+    out[taken++] = item;
+  }
+  pthread_mutex_unlock(&s->lock);
+  return taken;
 }

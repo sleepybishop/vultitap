@@ -187,8 +187,13 @@ static int receive_media(uds_app *app, bool allow_eof, unsigned limit) {
         return -1;
       }
       if (app->streams) {
-        (void)vt_stream_source_post(app->streams, app->outputs.generation, slot,
-                                    seq, pts_ns, keyframe, data, size);
+        vt_stream_post_result posted =
+            vt_stream_source_post_ex(app->streams, app->outputs.generation,
+                                     slot, seq, pts_ns, keyframe, data, size);
+        if (posted == VT_STREAM_POST_FULL) {
+          /* leave record unconsumed for retry while keeping control open */
+          return 0;
+        }
       }
     } else if (rx->header.kind == VT_IPC_NOTICE) {
       vt_notice_level level;

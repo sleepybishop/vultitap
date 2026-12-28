@@ -10,11 +10,17 @@ enum {
   VT_MAX_INTENTS = 8
 };
 
+typedef enum {
+  VT_STREAM_QUEUE_LATEST = 0,
+  VT_STREAM_QUEUE_ORDERED = 1,
+} vt_stream_queue_mode;
+
 typedef struct {
   char name[64], stream[64], label[128];
   char purpose[64], facing[32], aggregation[32], schema[64], codec[32];
   qlinq_content_type_t type;
   qlinq_delivery_t delivery;
+  vt_stream_queue_mode queue_mode;
   uint64_t binding;
   uint32_t width, height;
 } vt_stream_offer;
@@ -30,10 +36,15 @@ size_t vt_catalog_encode(const vt_stream_catalog *, uint8_t *, size_t capacity);
 bool vt_catalog_decode(const uint8_t *, size_t, vt_stream_catalog *);
 
 /* VTS1 sample bound to a track in the current catalog */
-enum { VT_SAMPLE_HEADER = 40 };
+enum {
+  VT_SAMPLE_HEADER = 40,
+  VT_SAMPLE_FLAG_KEYFRAME = 1u << 0,
+  VT_SAMPLE_FLAG_OVERRUN = 1u << 1,
+};
 typedef struct {
   uint64_t sequence, pts_ns;
   bool keyframe;
+  bool overrun;
   const uint8_t *data;
   size_t size;
 } vt_stream_sample;

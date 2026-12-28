@@ -454,6 +454,19 @@ static void on_rt_stream_record(void *opaque, const vt_stream_offer *offer,
   viewer->discovery_count++;
 }
 
+static void on_rt_stream_gap(void *opaque, const vt_stream_offer *offer,
+                             vt_stream_gap_reason reason,
+                             uint64_t expected_sequence,
+                             uint64_t received_sequence) {
+  client *viewer = opaque;
+  if (viewer->discovery_failed || !viewer->rt->observe) {
+    return;
+  }
+  viewer->discovery_failed =
+      !vt_cli_stream_gap(viewer->rt->state.generation, offer, reason,
+                         expected_sequence, received_sequence);
+}
+
 static bool on_rt_stream_video(void *opaque, const vt_stream_offer *offer,
                                const vt_video *frame, uint64_t sequence) {
   client *viewer = opaque;
@@ -2106,6 +2119,8 @@ int main(int argc, char **argv) {
   bool list_streams = false;
   vt_stream_intent intents[VT_MAX_INTENTS];
   size_t intent_count = 0;
+  vt_data_schema data_schemas[VT_MAX_DATA_SCHEMAS];
+  size_t data_schema_count = 0;
   uint32_t seat = invite.seat_hint;
   bool mute = false, observe = false, follow = false, pixel_art = false;
   bool local_observer = getenv("VULTITAP_LOCAL_OBSERVER") != NULL;
@@ -2151,6 +2166,18 @@ int main(int argc, char **argv) {
         goto usage;
       }
       intent_count++;
+    } else if (!strcmp(argv[i], "--data-schema") && i + 1 < argc) {
+      if (data_schema_count == VT_MAX_DATA_SCHEMAS) {
+        fprintf(stderr, "Specify at most %d data schemas.\n",
+                VT_MAX_DATA_SCHEMAS);
+        goto usage;
+      }
+      if (!vt_cli_parse_data_schema(argv[++i],
+                                    &data_schemas[data_schema_count])) {
+        fprintf(stderr, "Invalid data schema at argument %d.\n", i);
+        goto usage;
+      }
+      data_schema_count++;
     } else if (!strcmp(argv[i], "--follow")) {
       follow = true;
     } else if (!strcmp(argv[i], "--multicast")) {
@@ -2264,6 +2291,8 @@ int main(int argc, char **argv) {
       .discover = discover,
       .intent_count = intent_count,
       .intents = intent_count ? intents : NULL,
+      .data_schema_count = data_schema_count,
+      .data_schemas = data_schema_count ? data_schemas : NULL,
       .observe = observe,
       .follow = follow,
       .mute = mute,
@@ -2281,6 +2310,7 @@ int main(int argc, char **argv) {
               .on_stream_record = discover && (observe || single_data)
                                       ? on_rt_stream_record
                                       : NULL,
+              .on_stream_gap = discover && observe ? on_rt_stream_gap : NULL,
               .on_stream_video = discover ? on_rt_stream_video : NULL,
               .on_roster = on_rt_roster,
               .on_toast = on_rt_toast,
@@ -2431,6 +2461,7 @@ usage:
           "once.\n"
           "  --intent type=video|audio|data[,select=one|all][,stream=ID]"
           "[,purpose=P][,facing=F][,aggregation=A][,schema=S][,prefer=C1|C2]\n"
+          "  --data-schema SCHEMA[:CODEC] opts into custom DATA schemas.\n"
           "  Repeat --intent for several views. Quote codec lists. "
           "--frames N counts records across views.\n"
           "  Try --intent type=video,purpose=display or "

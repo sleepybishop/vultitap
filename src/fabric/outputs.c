@@ -7,9 +7,46 @@
 #include <stdlib.h>
 #include <string.h>
 
+enum {
+  VT_OUTPUTS_ORDERED_HISTORY = 64,
+  VT_OUTPUTS_ORDERED_MAX_BYTES = 4 * 1024 * 1024,
+  VT_OUTPUTS_ORDERED_BACKOFF_MIN_NS = 1000000,
+  VT_OUTPUTS_ORDERED_BACKOFF_MAX_NS = 32000000,
+};
+
+typedef struct {
+  uint64_t id;
+  uint64_t sequence;
+  uint8_t *bytes;
+  size_t size;
+} ordered_record;
+
+typedef struct {
+  uint32_t peer_id;
+  uint64_t next_id;
+  uint64_t retry_at;
+  uint64_t delay_ns;
+  bool overrun;
+  bool overrun_sent;
+  uint64_t overrun_seq;
+  uint64_t overrun_dropped;
+} ordered_sub;
+
+typedef struct {
+  ordered_record ring[VT_OUTPUTS_ORDERED_HISTORY];
+  size_t head;
+  size_t count;
+  size_t total_bytes;
+  uint64_t next_id;
+  ordered_sub *subs;
+  size_t sub_count;
+  size_t sub_cap;
+} ordered_track;
+
 struct vt_outputs_net {
   qlinq_endpoint_t *endpoint;
   qlinq_stream_t *publishers[VT_CATALOG_TRACKS];
+  ordered_track *ordered[VT_CATALOG_TRACKS];
   vt_stream_sample_buf pending[VT_CATALOG_TRACKS];
   uint64_t retry_at;
   uint64_t blocked_until[VT_CATALOG_TRACKS];
@@ -26,6 +63,239 @@ struct vt_outputs_net {
 
 static bool same_track(const vt_stream_offer *a, const vt_stream_offer *b) {
   return a->type == b->type && !strcmp(a->name, b->name);
+}
+
+static void ordered_track_free(ordered_track *ot) {
+  if (!ot) {
+    return;
+  }
+  for (size_t i = 0; i < ot->count; i++) {
+    size_t idx = (ot->head + i) % VT_OUTPUTS_ORDERED_HISTORY;
+    free(ot->ring[idx].bytes);
+  }
+  free(ot->subs);
+  free(ot);
+}
+
+static ordered_track *ordered_track_ensure(vt_outputs_net *n, size_t index) {
+  if (n->ordered[index]) {
+    return n->ordered[index];
+  }
+  ordered_track *ot = calloc(1, sizeof(*ot));
+  if (ot) {
+    ot->next_id = 1;
+    n->ordered[index] = ot;
+  }
+  return ot;
+}
+
+static void ordered_pop_head(ordered_track *ot) {
+  if (!ot || !ot->count) {
+    return;
+  }
+  ordered_record *rec = &ot->ring[ot->head];
+  if (ot->total_bytes >= rec->size) {
+    ot->total_bytes -= rec->size;
+  } else {
+    ot->total_bytes = 0;
+  }
+  free(rec->bytes);
+  *rec = (ordered_record){0};
+  ot->head = (ot->head + 1) % VT_OUTPUTS_ORDERED_HISTORY;
+  ot->count--;
+}
+
+static void ordered_trim(ordered_track *ot) {
+  if (!ot || !ot->count) {
+    return;
+  }
+  uint64_t min_id = ot->next_id;
+  for (size_t i = 0; i < ot->sub_count; i++) {
+    if (!ot->subs[i].overrun && ot->subs[i].next_id < min_id) {
+      min_id = ot->subs[i].next_id;
+    }
+  }
+  while (ot->count && ot->ring[ot->head].id < min_id) {
+    ordered_pop_head(ot);
+  }
+}
+
+static void ordered_remove_sub(ordered_track *ot, size_t idx) {
+  if (!ot || idx >= ot->sub_count) {
+    return;
+  }
+  ot->sub_count--;
+  if (idx < ot->sub_count) {
+    ot->subs[idx] = ot->subs[ot->sub_count];
+  }
+  ordered_trim(ot);
+}
+
+static void ordered_push(ordered_track *ot, vt_stream_sample_buf sample) {
+  ordered_trim(ot);
+  while (ot->count >= VT_OUTPUTS_ORDERED_HISTORY ||
+         (ot->count &&
+          ot->total_bytes + sample.size > VT_OUTPUTS_ORDERED_MAX_BYTES)) {
+    ordered_record evicted = ot->ring[ot->head];
+    for (size_t i = 0; i < ot->sub_count; i++) {
+      ordered_sub *sub = &ot->subs[i];
+      if (!sub->overrun && sub->next_id <= evicted.id) {
+        sub->overrun = true;
+        sub->overrun_sent = false;
+        sub->overrun_seq = evicted.sequence;
+        sub->overrun_dropped = 1;
+        sub->retry_at = 0;
+        sub->delay_ns = 0;
+      } else if (sub->overrun && !sub->overrun_sent) {
+        sub->overrun_dropped++;
+      }
+    }
+    ordered_pop_head(ot);
+  }
+  size_t idx = (ot->head + ot->count++) % VT_OUTPUTS_ORDERED_HISTORY;
+  ot->ring[idx] = (ordered_record){
+      .id = ot->next_id++,
+      .sequence = vt_get64(sample.bytes + 24),
+      .bytes = sample.bytes,
+      .size = sample.size,
+  };
+  ot->total_bytes += sample.size;
+}
+
+static void note_retry(vt_outputs_net *n, uint64_t wake) {
+  if (wake && (!n->retry_at || wake < n->retry_at)) {
+    n->retry_at = wake;
+  }
+}
+
+static void schedule_sub_backoff(vt_outputs_net *n, ordered_sub *sub,
+                                 uint64_t now) {
+  if (!sub->delay_ns) {
+    sub->delay_ns = VT_OUTPUTS_ORDERED_BACKOFF_MIN_NS;
+  } else if (sub->delay_ns < VT_OUTPUTS_ORDERED_BACKOFF_MAX_NS) {
+    sub->delay_ns *= 2;
+    if (sub->delay_ns > VT_OUTPUTS_ORDERED_BACKOFF_MAX_NS) {
+      sub->delay_ns = VT_OUTPUTS_ORDERED_BACKOFF_MAX_NS;
+    }
+  }
+  sub->retry_at = now + sub->delay_ns;
+  note_retry(n, sub->retry_at);
+}
+
+static void flush_ordered_track(vt_outputs_net *n, size_t index,
+                                uint64_t generation, uint64_t now) {
+  ordered_track *ot = n->ordered[index];
+  qlinq_stream_t *publisher = n->publishers[index];
+  const vt_stream_offer *offer = &n->catalog.tracks[index];
+  if (!ot || !publisher) {
+    return;
+  }
+  size_t s = 0;
+  while (s < ot->sub_count) {
+    ordered_sub *sub = &ot->subs[s];
+    if (sub->overrun) {
+      if (sub->overrun_sent) {
+        s++;
+        continue;
+      }
+      if (sub->retry_at > now) {
+        note_retry(n, sub->retry_at);
+        s++;
+        continue;
+      }
+      uint8_t sentinel[VT_SAMPLE_HEADER];
+      memcpy(sentinel, "VTS1", 4);
+      vt_put32(sentinel + 4, VT_SAMPLE_FLAG_OVERRUN);
+      vt_put64(sentinel + 8, generation);
+      vt_put64(sentinel + 16, offer->binding);
+      vt_put64(sentinel + 24, sub->overrun_seq ? sub->overrun_seq : 1);
+      vt_put64(sentinel + 32, sub->overrun_dropped);
+      qlinq_record_t rec = {
+          .data = sentinel,
+          .size = sizeof(sentinel),
+          .group_id = generation,
+          .sequence = sub->overrun_seq ? sub->overrun_seq : 1,
+          .priority = 1,
+      };
+      qlinq_send_result_t res =
+          qlinq_stream_send_peer(publisher, sub->peer_id, &rec);
+      if (res == QLINQ_SEND_SENT || res == QLINQ_SEND_BUFFERED) {
+        n->tx_bytes += rec.size;
+        sub->overrun_sent = true;
+        sub->retry_at = 0;
+        sub->delay_ns = 0;
+        s++;
+      } else if (res == QLINQ_SEND_WOULD_BLOCK) {
+        schedule_sub_backoff(n, sub, now);
+        s++;
+      } else if (res == QLINQ_SEND_NO_SUBSCRIBERS) {
+        ordered_remove_sub(ot, s);
+      } else {
+        sub->overrun_sent = true;
+        s++;
+      }
+      continue;
+    }
+    if (sub->retry_at > now) {
+      note_retry(n, sub->retry_at);
+      s++;
+      continue;
+    }
+    bool removed = false;
+    while (ot->count && sub->next_id < ot->next_id) {
+      uint64_t head_id = ot->ring[ot->head].id;
+      if (sub->next_id < head_id) {
+        sub->overrun = true;
+        sub->overrun_sent = false;
+        sub->overrun_seq = ot->ring[ot->head].sequence;
+        sub->overrun_dropped = head_id - sub->next_id;
+        sub->retry_at = 0;
+        sub->delay_ns = 0;
+        break;
+      }
+      size_t offset = (size_t)(sub->next_id - head_id);
+      if (offset >= ot->count) {
+        break;
+      }
+      ordered_record *entry =
+          &ot->ring[(ot->head + offset) % VT_OUTPUTS_ORDERED_HISTORY];
+      qlinq_record_t rec = {
+          .data = entry->bytes,
+          .size = entry->size,
+          .group_id = generation,
+          .sequence = entry->sequence,
+          .keyframe = vt_get32(entry->bytes + 4) != 0,
+          .priority = 1,
+      };
+      qlinq_send_result_t res =
+          qlinq_stream_send_peer(publisher, sub->peer_id, &rec);
+      if (res == QLINQ_SEND_SENT || res == QLINQ_SEND_BUFFERED) {
+        n->tx_bytes += rec.size;
+        sub->next_id++;
+        sub->retry_at = 0;
+        sub->delay_ns = 0;
+      } else if (res == QLINQ_SEND_WOULD_BLOCK) {
+        schedule_sub_backoff(n, sub, now);
+        break;
+      } else if (res == QLINQ_SEND_NO_SUBSCRIBERS) {
+        ordered_remove_sub(ot, s);
+        removed = true;
+        break;
+      } else {
+        sub->overrun = true;
+        sub->overrun_sent = false;
+        sub->overrun_seq = entry->sequence;
+        sub->overrun_dropped = 1;
+        sub->retry_at = 0;
+        sub->delay_ns = 0;
+        break;
+      }
+    }
+    if (!removed) {
+      s++;
+    }
+  }
+  ordered_trim(ot);
 }
 
 vt_outputs_net *vt_outputs_net_open(qlinq_endpoint_t *ep) {
@@ -61,6 +331,10 @@ static void close_publishers(vt_outputs_net *n) {
     if (n->publishers[i]) {
       qlinq_stream_close(n->publishers[i]);
       n->publishers[i] = NULL;
+    }
+    if (n->ordered[i]) {
+      ordered_track_free(n->ordered[i]);
+      n->ordered[i] = NULL;
     }
   }
 }
@@ -103,6 +377,90 @@ const uint8_t *vt_outputs_net_bytes(const vt_outputs_net *n, size_t *length) {
   return n->encoded;
 }
 
+void vt_outputs_net_subscriber(vt_outputs_net *n, const qlinq_stream_t *stream,
+                               uint32_t peer_id, bool joined) {
+  if (!n || !stream || !peer_id) {
+    return;
+  }
+  for (size_t i = n->base_count; i < n->catalog.count; i++) {
+    if (n->publishers[i] != stream) {
+      continue;
+    }
+    if (n->catalog.tracks[i].queue_mode != VT_STREAM_QUEUE_ORDERED) {
+      return;
+    }
+    ordered_track *ot = ordered_track_ensure(n, i);
+    if (!ot) {
+      return;
+    }
+    for (size_t s = 0; s < ot->sub_count; s++) {
+      if (ot->subs[s].peer_id == peer_id) {
+        if (joined) {
+          ot->subs[s] = (ordered_sub){
+              .peer_id = peer_id,
+              .next_id = ot->next_id,
+          };
+          ordered_trim(ot);
+        } else {
+          ordered_remove_sub(ot, s);
+        }
+        return;
+      }
+    }
+    if (!joined) {
+      return;
+    }
+    if (ot->sub_count == ot->sub_cap) {
+      size_t cap = ot->sub_cap ? ot->sub_cap * 2 : 4;
+      ordered_sub *grown = realloc(ot->subs, cap * sizeof(*grown));
+      if (!grown) {
+        return;
+      }
+      ot->subs = grown;
+      ot->sub_cap = cap;
+    }
+    ot->subs[ot->sub_count++] = (ordered_sub){
+        .peer_id = peer_id,
+        .next_id = ot->next_id,
+    };
+    return;
+  }
+}
+
+void vt_outputs_net_peer_left(vt_outputs_net *n, uint32_t peer_id) {
+  if (!n || !peer_id) {
+    return;
+  }
+  for (size_t i = n->base_count; i < n->catalog.count; i++) {
+    ordered_track *ot = n->ordered[i];
+    if (!ot) {
+      continue;
+    }
+    for (size_t s = 0; s < ot->sub_count; s++) {
+      if (ot->subs[s].peer_id == peer_id) {
+        ordered_remove_sub(ot, s);
+        break;
+      }
+    }
+  }
+}
+
+void vt_outputs_net_writable(vt_outputs_net *n, const qlinq_stream_t *stream) {
+  if (!n || !stream) {
+    return;
+  }
+  for (size_t i = n->base_count; i < n->catalog.count; i++) {
+    if (n->publishers[i] != stream || !n->ordered[i]) {
+      continue;
+    }
+    ordered_track *ot = n->ordered[i];
+    for (size_t s = 0; s < ot->sub_count; s++) {
+      ot->subs[s].retry_at = 0;
+    }
+    return;
+  }
+}
+
 static bool replace_publishers(vt_outputs_net *n,
                                const vt_stream_catalog *extra) {
   if (extra->count > VT_CATALOG_TRACKS - n->base_count) {
@@ -119,19 +477,26 @@ static bool replace_publishers(vt_outputs_net *n,
   }
   /* preserve publisher handles across label changes and slot reordering */
   qlinq_stream_t *keep[VT_CATALOG_TRACKS] = {0};
+  ordered_track *keep_ordered[VT_CATALOG_TRACKS] = {0};
   for (size_t i = n->base_count; i < next.count; i++) {
     const vt_stream_offer *o = &next.tracks[i];
     for (size_t j = n->base_count; j < n->catalog.count; j++) {
-      if (same_track(o, &n->catalog.tracks[j]) &&
-          o->delivery == n->catalog.tracks[j].delivery) {
+      const vt_stream_offer *old = &n->catalog.tracks[j];
+      bool same_ordered = o->queue_mode == old->queue_mode &&
+                          (o->queue_mode != VT_STREAM_QUEUE_ORDERED ||
+                           o->binding == old->binding);
+      if (same_track(o, old) && o->delivery == old->delivery && same_ordered) {
         keep[i] = n->publishers[j];
+        keep_ordered[i] = n->ordered[j];
         n->publishers[j] = NULL;
+        n->ordered[j] = NULL;
         break;
       }
     }
   }
   close_publishers(n);
   memcpy(n->publishers, keep, sizeof(keep));
+  memcpy(n->ordered, keep_ordered, sizeof(keep_ordered));
   n->catalog = next;
   n->size = length;
   for (size_t i = n->base_count; i < next.count; i++) {
@@ -165,9 +530,7 @@ static bool retain_sample(vt_outputs_net *n, size_t slot,
     }
   }
   n->pending[slot] = sample;
-  if (!n->retry_at || wake < n->retry_at) {
-    n->retry_at = wake;
-  }
+  note_retry(n, wake);
   return true;
 }
 
@@ -202,6 +565,30 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
   }
   n->retry_at = 0;
   for (size_t i = 0; i < count; i++) {
+    size_t index = n->base_count + i;
+    if (!n->suspended && index < n->catalog.count &&
+        n->catalog.tracks[index].queue_mode == VT_STREAM_QUEUE_ORDERED) {
+      vt_stream_sample_buf batch[VT_OUTPUTS_ORDERED_HISTORY];
+      size_t got = vt_stream_source_take_ordered(s, generation, i, batch,
+                                                 VT_OUTPUTS_ORDERED_HISTORY);
+      ordered_track *ot = n->ordered[index];
+      if (got) {
+        if (ot && ot->sub_count) {
+          for (size_t k = 0; k < got; k++) {
+            ordered_push(ot, batch[k]);
+          }
+        } else {
+          for (size_t k = 0; k < got; k++) {
+            free(batch[k].bytes);
+          }
+        }
+      }
+      if (ot) {
+        flush_ordered_track(n, index, generation, vt_ipc_now());
+      }
+      free(samples[i].bytes);
+      continue;
+    }
     if (n->pending[i].bytes) {
       if (samples[i].bytes) {
         free(n->pending[i].bytes);
@@ -215,7 +602,6 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
       continue;
     }
     if (!n->suspended) {
-      size_t index = n->base_count + i;
       const vt_stream_offer *offer = &n->catalog.tracks[index];
       qlinq_stream_t *publisher = n->publishers[index];
       bool reliable = offer->delivery == QLINQ_DELIVERY_RELIABLE;

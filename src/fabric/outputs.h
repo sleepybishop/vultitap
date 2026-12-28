@@ -18,6 +18,10 @@ void vt_outputs_net_clear(vt_outputs_net *);
 bool vt_outputs_net_reset(vt_outputs_net *, const vt_stream_catalog *base);
 bool vt_outputs_net_update(vt_outputs_net *, vt_stream_source *,
                            uint64_t generation);
+void vt_outputs_net_subscriber(vt_outputs_net *, const qlinq_stream_t *stream,
+                               uint32_t peer_id, bool joined);
+void vt_outputs_net_peer_left(vt_outputs_net *, uint32_t peer_id);
+void vt_outputs_net_writable(vt_outputs_net *, const qlinq_stream_t *stream);
 const vt_stream_catalog *vt_outputs_net_catalog(const vt_outputs_net *);
 const uint8_t *vt_outputs_net_bytes(const vt_outputs_net *, size_t *length);
 

@@ -92,6 +92,31 @@ bool vt_cli_parse_intent(const char *spec, vt_stream_intent *out) {
   return true;
 }
 
+bool vt_cli_parse_data_schema(const char *spec, vt_data_schema *out) {
+  if (!spec || !*spec || !out) {
+    return false;
+  }
+  vt_data_schema parsed = {0};
+  const char *colon = strchr(spec, ':');
+  if (!colon) {
+    if (!vt_str_copy(parsed.schema, sizeof(parsed.schema), spec)) {
+      return false;
+    }
+  } else {
+    size_t slen = (size_t)(colon - spec);
+    const char *codec = colon + 1;
+    if (!slen || slen >= sizeof(parsed.schema) || !*codec ||
+        strchr(codec, ':') ||
+        !vt_str_copy(parsed.codec, sizeof(parsed.codec), codec)) {
+      return false;
+    }
+    memcpy(parsed.schema, spec, slen);
+    parsed.schema[slen] = '\0';
+  }
+  *out = parsed;
+  return true;
+}
+
 static const char *status_name(vt_discovery_status status) {
   switch (status) {
   case VT_DISCOVERY_PENDING:
@@ -152,6 +177,8 @@ static bool write_offer_json(const vt_stream_offer *o) {
       write_json_kv("label", o->label) &&
       write_json_kv("purpose", o->purpose) &&
       write_json_kv("schema", o->schema) &&
+      (o->queue_mode != VT_STREAM_QUEUE_ORDERED ||
+       write_json_kv("queue", "ordered")) &&
       (!o->facing[0] || write_json_kv("facing", o->facing)) &&
       (!o->aggregation[0] || write_json_kv("aggregation", o->aggregation)) &&
       (!o->codec[0] || write_json_kv("codec", o->codec));
@@ -411,7 +438,22 @@ bool vt_cli_record(uint64_t generation, const vt_stream_offer *offer,
       ok = fputs("null", stdout) != EOF;
     }
   }
-  return ok && write_json_kv("stream", offer->stream) &&
+  return ok && write_json_kv("schema", offer->schema) &&
+         write_json_kv("stream", offer->stream) &&
+         write_json_kv("track", offer->name) && puts("}") != EOF;
+}
+
+bool vt_cli_stream_gap(uint64_t generation, const vt_stream_offer *offer,
+                       vt_stream_gap_reason reason, uint64_t expected_sequence,
+                       uint64_t received_sequence) {
+  const char *name = reason == VT_STREAM_GAP_OVERRUN ? "overrun" : "sequence";
+  bool ok = printf("{\"v\":1,\"generation\":%" PRIu64 ",\"binding\":%" PRIu64
+                   ",\"event\":\"stream_gap\",\"reason\":\"%s\","
+                   "\"expected\":%" PRIu64 ",\"received\":%" PRIu64,
+                   generation, offer->binding, name, expected_sequence,
+                   received_sequence) >= 0;
+  return ok && write_json_kv("schema", offer->schema) &&
+         write_json_kv("stream", offer->stream) &&
          write_json_kv("track", offer->name) && puts("}") != EOF;
 }
 

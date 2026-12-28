@@ -317,10 +317,112 @@ static void test_native_bounds(void) {
   CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
 }
 
+static void test_data_contracts(void) {
+  uint8_t bytes[VT_CATALOG_BYTES];
+  vt_stream_catalog c = {
+      .generation = 7,
+      .revision = 2,
+      .count = 2,
+      .tracks =
+          {
+              {.name = "events/log",
+               .stream = "events/main",
+               .label = "Ordered events",
+               .purpose = "events",
+               .schema = "events-v1",
+               .type = QLINQ_CONTENT_DATA,
+               .delivery = QLINQ_DELIVERY_RELIABLE,
+               .queue_mode = VT_STREAM_QUEUE_ORDERED,
+               .binding = 10},
+              {.name = "events/cbor",
+               .stream = "events/alt",
+               .label = "CBOR telemetry",
+               .purpose = "telemetry",
+               .schema = "hal-v1",
+               .codec = "cbor",
+               .type = QLINQ_CONTENT_DATA,
+               .delivery = QLINQ_DELIVERY_DATAGRAM,
+               .queue_mode = VT_STREAM_QUEUE_LATEST,
+               .binding = 11},
+          },
+  };
+  size_t ordered_len = vt_catalog_encode(&c, bytes, sizeof(bytes));
+  CHECK(ordered_len > 0);
+  vt_stream_catalog decoded = {0};
+  CHECK(vt_catalog_decode(bytes, ordered_len, &decoded));
+  CHECK(decoded.count == 2);
+  CHECK(decoded.tracks[0].queue_mode == VT_STREAM_QUEUE_ORDERED);
+  CHECK(decoded.tracks[1].queue_mode == VT_STREAM_QUEUE_LATEST);
+  CHECK(!strcmp(decoded.tracks[1].codec, "cbor"));
+
+  /* canonical latest-value encoding omits queue_mode tag (4 bytes smaller) */
+  vt_stream_offer alt = c.tracks[0];
+  alt.queue_mode = VT_STREAM_QUEUE_LATEST;
+  CHECK(!vt_offer_same_binding(&c.tracks[0], &alt));
+  c.tracks[0].queue_mode = VT_STREAM_QUEUE_LATEST;
+  size_t latest_len = vt_catalog_encode(&c, bytes, sizeof(bytes));
+  CHECK(latest_len + 4 == ordered_len);
+
+  /* ordered mode requires DATA + RELIABLE */
+  c.tracks[0].queue_mode = VT_STREAM_QUEUE_ORDERED;
+  c.tracks[0].delivery = QLINQ_DELIVERY_DATAGRAM;
+  CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
+  c.tracks[0].delivery = QLINQ_DELIVERY_FIXEDRATE;
+  CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
+  c.tracks[0].delivery = QLINQ_DELIVERY_RELIABLE;
+  c.tracks[0].type = QLINQ_CONTENT_AUDIO;
+  strcpy(c.tracks[0].codec, "pcm16");
+  CHECK(!vt_catalog_encode(&c, bytes, sizeof(bytes)));
+
+  /* invalid queue_mode tag values in raw VTC1 are rejected */
+  c.tracks[0].type = QLINQ_CONTENT_DATA;
+  c.tracks[0].codec[0] = '\0';
+  ordered_len = vt_catalog_encode(&c, bytes, sizeof(bytes));
+  CHECK(ordered_len > 4);
+  /* locate TAG_QUEUE_MODE (16, len=1, val=1) in track 0 */
+  size_t tag_pos = 0;
+  for (size_t i = 28; i + 4 <= ordered_len; i++) {
+    if (bytes[i] == 16 && bytes[i + 1] == 0 && bytes[i + 2] == 1 &&
+        bytes[i + 3] == 1) {
+      tag_pos = i;
+      break;
+    }
+  }
+  CHECK(tag_pos > 0);
+  bytes[tag_pos + 3] = 0;
+  CHECK(!vt_catalog_decode(bytes, ordered_len, &decoded));
+  bytes[tag_pos + 3] = 2;
+  CHECK(!vt_catalog_decode(bytes, ordered_len, &decoded));
+
+  /* VTS1 overrun sentinel decode and validation */
+  uint8_t rec_bytes[VT_SAMPLE_HEADER + 4] = {0};
+  memcpy(rec_bytes, "VTS1", 4);
+  rec_bytes[7] = VT_SAMPLE_FLAG_OVERRUN;
+  rec_bytes[15] = 7;  /* generation = 7 */
+  rec_bytes[23] = 10; /* binding = 10 */
+  rec_bytes[31] = 42; /* expected sequence = 42 */
+  rec_bytes[39] = 5;  /* dropped = 5 */
+  qlinq_record_t rec = {.data = rec_bytes, .size = VT_SAMPLE_HEADER};
+  vt_stream_sample sample = {0};
+  CHECK(vt_stream_sample_decode(&rec, 7, 10, &sample));
+  CHECK(sample.overrun && !sample.keyframe && sample.sequence == 42 &&
+        sample.pts_ns == 5 && sample.size == 0);
+
+  /* overrun with payload or combined flags is rejected */
+  rec.size = VT_SAMPLE_HEADER + 1;
+  CHECK(!vt_stream_sample_decode(&rec, 7, 10, &sample));
+  rec.size = VT_SAMPLE_HEADER;
+  rec_bytes[7] = VT_SAMPLE_FLAG_OVERRUN | VT_SAMPLE_FLAG_KEYFRAME;
+  CHECK(!vt_stream_sample_decode(&rec, 7, 10, &sample));
+  rec_bytes[7] = 0;
+  CHECK(!vt_stream_sample_decode(&rec, 7, 10, &sample));
+}
+
 int main(void) {
   test_selection();
   test_tlv();
   test_native_bounds();
+  test_data_contracts();
   puts("Stream discovery and intent selection passed");
   return 0;
 }

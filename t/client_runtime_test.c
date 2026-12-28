@@ -6,7 +6,9 @@
 #include "fabric/invite.h"
 #include "fabric/qlinq_session.h"
 #include "host/session.h"
+#include "ipc/adapter.h"
 #include "ipc/codec.h"
+#include "ipc/helper.h"
 #include "media/compact.h"
 #include "platform/platform.h"
 #include "stream_fixture.h"
@@ -1442,17 +1444,446 @@ static void test_dual_screen_touch_mic(const char *cert, const char *key) {
          compact ? " and zstd" : "");
 }
 
+typedef struct {
+  vt_stream_source *streams;
+  uint64_t generation;
+  uint64_t summary_seq;
+  uint64_t event_seq;
+  uint64_t next_ns;
+  uint16_t pad_buttons;
+  bool emitting;
+  uint8_t event_buf[49152];
+} contracts_app;
+
+static int contracts_open(const vt_config *config, const vt_outputs *outputs,
+                          vt_app **result) {
+  *result = NULL;
+  if (!config || !config->streams || !outputs) {
+    return -1;
+  }
+  contracts_app *app = calloc(1, sizeof(*app));
+  if (!app) {
+    return -1;
+  }
+  app->streams = config->streams;
+  app->generation = outputs->generation;
+  app->emitting = true;
+  vt_stream_offer offers[3] = {
+      {
+          .name = "sensors/summary",
+          .stream = "telemetry/samples",
+          .label = "Telemetry",
+          .purpose = "telemetry",
+          .schema = "samples-v1",
+          .type = QLINQ_CONTENT_DATA,
+          .delivery = QLINQ_DELIVERY_DATAGRAM,
+      },
+      {
+          .name = "events/log",
+          .stream = "events/main",
+          .label = "Ordered events",
+          .purpose = "events",
+          .schema = "events-v1",
+          .type = QLINQ_CONTENT_DATA,
+          .delivery = QLINQ_DELIVERY_RELIABLE,
+          .queue_mode = VT_STREAM_QUEUE_ORDERED,
+      },
+      {
+          .name = "events/cbor",
+          .stream = "events/alt",
+          .label = "CBOR events",
+          .purpose = "events",
+          .schema = "events-v1",
+          .codec = "cbor",
+          .type = QLINQ_CONTENT_DATA,
+          .delivery = QLINQ_DELIVERY_DATAGRAM,
+      },
+  };
+  if (!vt_stream_source_declare(app->streams, app->generation, offers, 3)) {
+    free(app);
+    return -1;
+  }
+  *result = (vt_app *)app;
+  return 0;
+}
+
+static int contracts_describe(vt_app *opaque, vt_manifest *manifest) {
+  (void)opaque;
+  *manifest = (vt_manifest){
+      .ticks_per_second = 100,
+      .endpoint_count = 1,
+      .endpoints = {{.seat = 1, .endpoint = 1, .device = VT_DEVICE_GAMEPAD}},
+  };
+  return 0;
+}
+
+static bool contracts_input(vt_app *opaque, const vt_input *input) {
+  contracts_app *app = (contracts_app *)opaque;
+  if (!app || !input || input->seat != 1 ||
+      input->device != VT_DEVICE_GAMEPAD) {
+    return false;
+  }
+  app->pad_buttons = input->state.pad_buttons;
+  return true;
+}
+
+static int contracts_reset_seat(vt_app *opaque, uint32_t seat) {
+  contracts_app *app = (contracts_app *)opaque;
+  if (app && seat == 1) {
+    app->pad_buttons = 0;
+  }
+  return 0;
+}
+
+static int contracts_step(vt_app *opaque, uint64_t now_ns,
+                          uint64_t *next_wake_ns) {
+  contracts_app *app = (contracts_app *)opaque;
+  if (now_ns >= app->next_ns) {
+    app->summary_seq++;
+    char json[64];
+    int n = snprintf(json, sizeof(json), "{\"pad\":%u,\"seq\":%" PRIu64 "}",
+                     (unsigned)app->pad_buttons, app->summary_seq);
+    assert(n > 0 && (size_t)n < sizeof(json));
+    (void)vt_stream_source_post(app->streams, app->generation, 0,
+                                app->summary_seq, now_ns, false, json,
+                                (size_t)n);
+    const uint8_t cbor[] = {0xa1, 0x61, 0x76, 0x01};
+    (void)vt_stream_source_post(app->streams, app->generation, 2,
+                                app->summary_seq, now_ns, false, cbor,
+                                sizeof(cbor));
+    /* emit up to 4 ordered 16 KiB events per step, honoring backpressure */
+    for (int burst = 0; burst < 4 && app->emitting; burst++) {
+      uint64_t next_seq = app->event_seq + 1;
+      memcpy(app->event_buf, "EV01", 4);
+      vt_put64(app->event_buf + 4, next_seq);
+      vt_stream_post_result r = vt_stream_source_post_ex(
+          app->streams, app->generation, 1, next_seq, now_ns, false,
+          app->event_buf, sizeof(app->event_buf));
+      if (r == VT_STREAM_POST_FULL) {
+        break;
+      }
+      assert(r == VT_STREAM_POST_OK);
+      app->event_seq = next_seq;
+    }
+    app->next_ns = now_ns + UINT64_C(5000000);
+  }
+  *next_wake_ns = app->next_ns;
+  return 0;
+}
+
+static void contracts_close(vt_app *opaque) { free(opaque); }
+
+static const vt_app_ops_v1 contracts_ops = {
+    .version = VT_APP_VERSION,
+    .open = contracts_open,
+    .describe = contracts_describe,
+    .input = contracts_input,
+    .reset_seat = contracts_reset_seat,
+    .step = contracts_step,
+    .close = contracts_close,
+};
+
+typedef struct {
+  test_client client;
+  vt_discovery_status status;
+  vt_discovery_status sel_status[4];
+  size_t sel_count[4];
+  uint64_t summary_count;
+  unsigned last_pad;
+  uint64_t cbor_count;
+  uint64_t event_count;
+  uint64_t first_event_seq;
+  uint64_t last_event_seq;
+  bool event_order_error;
+  uint64_t gap_count;
+  vt_stream_gap_reason last_gap_reason;
+  uint64_t last_gap_expected;
+  uint64_t last_event_gen;
+} contracts_probe;
+
+static void on_contracts_discovery(void *opaque, vt_discovery_status status,
+                                   const vt_stream_catalog *catalog,
+                                   const vt_stream_selection *selections,
+                                   size_t count) {
+  (void)catalog;
+  contracts_probe *p = opaque;
+  p->status = status;
+  for (size_t i = 0; i < count && i < 4; i++) {
+    p->sel_status[i] = selections[i].status;
+    p->sel_count[i] = selections[i].count;
+  }
+}
+
+static void on_contracts_record(void *opaque, const vt_stream_offer *offer,
+                                uint64_t sequence, uint64_t pts_ns,
+                                const uint8_t *data, size_t size) {
+  (void)pts_ns;
+  contracts_probe *p = opaque;
+  if (!strcmp(offer->schema, "samples-v1")) {
+    p->summary_count++;
+    unsigned pad = 0;
+    char tmp[64];
+    size_t copy = size < sizeof(tmp) - 1 ? size : sizeof(tmp) - 1;
+    memcpy(tmp, data, copy);
+    tmp[copy] = '\0';
+    if (sscanf(tmp, "{\"pad\":%u", &pad) == 1) {
+      p->last_pad = pad;
+    }
+  } else if (!strcmp(offer->schema, "events-v1") &&
+             !strcmp(offer->codec, "cbor")) {
+    if (size == 4 && data[0] == 0xa1) {
+      p->cbor_count++;
+    }
+  } else if (!strcmp(offer->schema, "events-v1") && !offer->codec[0]) {
+    if (size != 49152 || memcmp(data, "EV01", 4) != 0 ||
+        vt_get64(data + 4) != sequence) {
+      p->event_order_error = true;
+      return;
+    }
+    if (!p->first_event_seq) {
+      p->first_event_seq = sequence;
+    } else if (sequence != p->last_event_seq + 1) {
+      p->event_order_error = true;
+    }
+    p->last_event_seq = sequence;
+    p->event_count++;
+    p->last_event_gen = p->client.rt->state.generation;
+  }
+}
+
+static void on_contracts_gap(void *opaque, const vt_stream_offer *offer,
+                             vt_stream_gap_reason reason,
+                             uint64_t expected_sequence,
+                             uint64_t received_sequence) {
+  (void)offer;
+  (void)received_sequence;
+  contracts_probe *p = opaque;
+  p->gap_count++;
+  p->last_gap_reason = reason;
+  p->last_gap_expected = expected_sequence;
+}
+
+static void run_data_contracts_case(const char *cert, const char *key,
+                                    bool use_uds, const char *self_exe) {
+  vt_stream_source *source = vt_stream_source_create();
+  assert(source);
+  vt_catalog_entry apps[2] = {
+      {
+          .id = "contracts",
+          .ops = use_uds ? &vt_uds_ops : &contracts_ops,
+          .config = {.streams = source,
+                     .helper_path = use_uds ? self_exe : NULL},
+      },
+      vt_builtin_catalog[0],
+  };
+  vt_session *session = vt_session_create(apps, 2);
+  assert(session && vt_session_select(session, "contracts") == VT_SELECT_OK);
+
+  uint16_t port = pick_udp_port();
+  vt_invites invites;
+  assert(vt_invites_init(&invites, "127.0.0.1", port, "127.0.0.1", cert));
+  qlinq_context_t *hctx = qlinq_context_create(NULL);
+  assert(hctx);
+  qlinq_endpoint_config_t host_cfg = {
+      .bind_addresses = {"127.0.0.1"},
+      .bind_address_count = 1,
+      .port = port,
+      .initial_rtt_ms = 1,
+      .security = {.certificate_file = cert,
+                   .private_key_file = key,
+                   .allow_insecure_peer = true}};
+  vt_net_host *host =
+      vt_net_host_open_invites(hctx, &host_cfg, session, &invites);
+  assert(host);
+
+  /* 1. unrelated client with no custom DATA schema opt-in */
+  contracts_probe plain = {0};
+  vt_stream_intent plain_want_custom[] = {
+      {.type = QLINQ_CONTENT_DATA, .schema = "events-v1"},
+  };
+  vt_client_config plain_cfg = {
+      .observe = true,
+      .discover = true,
+      .follow = true,
+      .mute = true,
+      .intents = plain_want_custom,
+      .intent_count = 1,
+      .callbacks = {.opaque = &plain,
+                    .on_discovery = on_contracts_discovery,
+                    .on_stream_record = on_contracts_record},
+  };
+  char token[VT_INVITE_TEXT_SIZE], err[160];
+  vt_invite invite = {0};
+  assert(vt_invites_create(&invites, "contracts", false, 0, "Plain",
+                           UINT64_C(60000000000), vt_ipc_now(), token, NULL));
+  assert(vt_invite_decode(token, &invite));
+  plain.client.rt = vt_client_create(&plain_cfg);
+  assert(plain.client.rt &&
+         vt_client_connect_invite(plain.client.rt, &invite, err, sizeof(err)));
+
+  /* 2. healthy paired opt-in recorder + seat 1 controller */
+  contracts_probe healthy = {0};
+  vt_data_schema optin_all[] = {
+      {.schema = "events-v1"},
+      {.schema = "events-v1", .codec = "cbor"},
+  };
+  vt_stream_intent healthy_intents[] = {
+      {.type = QLINQ_CONTENT_DATA, .stream = "events/main"},
+      {.type = QLINQ_CONTENT_DATA, .stream = "events/alt"},
+      {.type = QLINQ_CONTENT_DATA, .stream = "telemetry/samples"},
+  };
+  vt_client_config healthy_cfg = {
+      .discover = true,
+      .allow_play = true,
+      .follow = true,
+      .mute = true,
+      .seat = 1,
+      .intents = healthy_intents,
+      .intent_count = 3,
+      .data_schemas = optin_all,
+      .data_schema_count = 2,
+      .callbacks = {.opaque = &healthy,
+                    .on_discovery = on_contracts_discovery,
+                    .on_stream_record = on_contracts_record,
+                    .on_stream_gap = on_contracts_gap},
+  };
+  assert(vt_invites_create(&invites, "contracts", true, 1, "Healthy",
+                           UINT64_C(60000000000), vt_ipc_now(), token, NULL));
+  assert(vt_invite_decode(token, &invite));
+  healthy.client.rt = vt_client_create(&healthy_cfg);
+  assert(
+      healthy.client.rt &&
+      vt_client_connect_invite(healthy.client.rt, &invite, err, sizeof(err)));
+  vt_client_set_focused(healthy.client.rt, true);
+
+  /* 3. stalled opt-in recorder on events/main */
+  contracts_probe stalled = {0};
+  vt_data_schema optin_events[] = {{.schema = "events-v1"}};
+  vt_stream_intent stalled_intents[] = {
+      {.type = QLINQ_CONTENT_DATA, .stream = "events/main"},
+  };
+  vt_client_config stalled_cfg = {
+      .observe = true,
+      .discover = true,
+      .follow = true,
+      .mute = true,
+      .intents = stalled_intents,
+      .intent_count = 1,
+      .data_schemas = optin_events,
+      .data_schema_count = 1,
+      .callbacks = {.opaque = &stalled,
+                    .on_discovery = on_contracts_discovery,
+                    .on_stream_record = on_contracts_record,
+                    .on_stream_gap = on_contracts_gap},
+  };
+  assert(vt_invites_create(&invites, "contracts", false, 0, "Stalled",
+                           UINT64_C(60000000000), vt_ipc_now(), token, NULL));
+  assert(vt_invite_decode(token, &invite));
+  stalled.client.rt = vt_client_create(&stalled_cfg);
+  assert(
+      stalled.client.rt &&
+      vt_client_connect_invite(stalled.client.rt, &invite, err, sizeof(err)));
+
+  test_client *all_clients[3] = {&plain.client, &healthy.client,
+                                 &stalled.client};
+  test_client *active_clients[2] = {&plain.client, &healthy.client};
+
+#define WAIT_CONTRACT(cond, list, nlist)                                       \
+  do {                                                                         \
+    uint64_t end = vt_ipc_now() + UINT64_C(8000000000);                        \
+    while (!(cond)) {                                                          \
+      assert(vt_ipc_now() < end);                                              \
+      pump_all(hctx, host, session, list, nlist);                              \
+    }                                                                          \
+  } while (0)
+
+  /* plain client rejects custom events-v1 without opt-in */
+  WAIT_CONTRACT(plain.status == VT_DISCOVERY_READY &&
+                    plain.sel_status[0] == VT_DISCOVERY_UNAVAILABLE &&
+                    healthy.event_count >= 4 && healthy.cbor_count >= 2 &&
+                    healthy.summary_count >= 2 &&
+                    healthy.client.rt->grant.seat == 1 &&
+                    stalled.event_count >= 2,
+                all_clients, 3);
+  assert(!healthy.event_order_error && healthy.gap_count == 0);
+  assert(!stalled.event_order_error && stalled.gap_count == 0);
+  assert(plain.event_count == 0 && plain.cbor_count == 0);
+
+  /* switching plain client to data/all skips unsupported schemas and gets
+   * samples-v1 only */
+  vt_stream_intent plain_all[] = {
+      {.type = QLINQ_CONTENT_DATA, .all = true},
+  };
+  assert(vt_client_set_intents(plain.client.rt, plain_all, 1));
+  WAIT_CONTRACT(plain.sel_status[0] == VT_DISCOVERY_READY &&
+                    plain.sel_count[0] == 1 && plain.summary_count >= 2,
+                all_clients, 3);
+  assert(plain.event_count == 0 && plain.cbor_count == 0);
+
+  /* freeze stalled recorder while healthy recorder + controls keep running */
+  uint64_t healthy_before = healthy.event_count;
+  vt_client_set_pad_held(healthy.client.rt, 0x0005);
+  WAIT_CONTRACT(healthy.event_count >= healthy_before + 160 &&
+                    healthy.last_pad == 0x0005,
+                active_clients, 2);
+  assert(!healthy.event_order_error && healthy.gap_count == 0);
+
+  /* resume stalled recorder and verify explicit overrun failure */
+  WAIT_CONTRACT(stalled.gap_count >= 1, all_clients, 3);
+  assert(stalled.last_gap_reason == VT_STREAM_GAP_OVERRUN);
+  assert(!stalled.event_order_error);
+  assert(stalled.last_gap_expected > stalled.last_event_seq);
+  assert(!healthy.event_order_error && healthy.gap_count == 0);
+
+  /* app switch cuts off ordered stream; zero old records cross the switch */
+  assert(vt_session_select(session, "dual-pad") == VT_SELECT_OK);
+  WAIT_CONTRACT(!strcmp(healthy.client.rt->state.app_id, "dual-pad") &&
+                    healthy.client.rt->state.generation == 2,
+                all_clients, 3);
+  uint64_t events_after_switch = healthy.event_count;
+  uint64_t settle = vt_ipc_now() + UINT64_C(150000000);
+  while (vt_ipc_now() < settle) {
+    pump_all(hctx, host, session, all_clients, 3);
+  }
+  assert(healthy.event_count == events_after_switch);
+  assert(healthy.last_event_gen == 1);
+
+#undef WAIT_CONTRACT
+  vt_client_destroy(stalled.client.rt);
+  vt_client_destroy(healthy.client.rt);
+  vt_client_destroy(plain.client.rt);
+  vt_net_host_close(host);
+  qlinq_context_destroy(hctx);
+  vt_invites_clear(&invites);
+  vt_session_destroy(session);
+  vt_stream_source_destroy(source);
+}
+
+static void test_data_contracts(const char *cert, const char *key,
+                                const char *self_exe) {
+  run_data_contracts_case(cert, key, false, self_exe);
+  run_data_contracts_case(cert, key, true, self_exe);
+  puts("DATA contracts (schema opt-in, ordered delivery, overrun isolation "
+       "and UDS parity) passed.");
+}
+
 int main(int argc, char **argv) {
+  if (argc == 1) {
+    return vt_helper_run(&contracts_ops, 2);
+  }
   if (argc != 3) {
     fprintf(stderr, "usage: %s <cert> <key>\n", argv[0]);
     return EXIT_FAILURE;
   }
+  char self_exe[1024];
+  assert(vt_executable_path(self_exe, sizeof(self_exe)));
   assert(vt_net_is_loopback_address("127.0.0.2"));
   assert(vt_net_is_loopback_address("0:0:0:0:0:0:0:1"));
   assert(vt_net_is_loopback_address("::ffff:127.0.0.1"));
   assert(!vt_net_is_loopback_address("0.0.0.0"));
   assert(!vt_net_is_loopback_address("::"));
   assert(!vt_net_is_loopback_address("192.0.2.1"));
+  test_data_contracts(argv[1], argv[2], self_exe);
   test_catalog_recovery(argv[1], argv[2]);
   test_stream_discovery(argv[1], argv[2]);
   test_dual_screen_touch_mic(argv[1], argv[2]);

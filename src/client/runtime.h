@@ -18,7 +18,18 @@ enum {
   VT_CLIENT_PROTECTED_AUDIO_QUEUE = 16,
   VT_CLIENT_PROTECTED_AUDIO_WAIT_MS = 30,
   VT_CLIENT_PREDICTIVE_QUEUE = 8,
+  VT_MAX_DATA_SCHEMAS = 16,
 };
+
+typedef struct {
+  char schema[64];
+  char codec[32]; /* empty matches unencoded DATA tracks */
+} vt_data_schema;
+
+typedef enum {
+  VT_STREAM_GAP_SEQUENCE = 1,
+  VT_STREAM_GAP_OVERRUN = 2,
+} vt_stream_gap_reason;
 
 #define VT_CLIENT_REPORT_INTERVAL_NS UINT64_C(1000000000)
 
@@ -67,6 +78,9 @@ typedef struct {
   void (*on_stream_record)(void *opaque, const vt_stream_offer *offer,
                            uint64_t sequence, uint64_t pts_ns,
                            const uint8_t *data, size_t size);
+  void (*on_stream_gap)(void *opaque, const vt_stream_offer *offer,
+                        vt_stream_gap_reason reason, uint64_t expected_sequence,
+                        uint64_t received_sequence);
   bool (*on_stream_video)(void *opaque, const vt_stream_offer *offer,
                           const vt_video *frame, uint64_t sequence);
 } vt_client_callbacks;
@@ -78,6 +92,8 @@ typedef struct {
   bool queued_records;
   size_t intent_count;
   const vt_stream_intent *intents;
+  size_t data_schema_count;
+  const vt_data_schema *data_schemas;
   bool observe;
   bool follow;
   bool mute;

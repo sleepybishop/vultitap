@@ -1736,6 +1736,9 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event) {
     if (host->mic_owner == event->peer_id) {
       release_mic_grant(host);
     }
+    if (host->outputs) {
+      vt_outputs_net_peer_left(host->outputs, event->peer_id);
+    }
     participant *peer = find_peer(host, event->peer_id);
     if (peer) {
       vt_session_disconnect(host->session, event->peer_id);
@@ -1775,6 +1778,15 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event) {
   } else if (host->predictive && event->type == QLINQ_EVENT_SUBSCRIBER_JOINED &&
              event->stream == host->predictive) {
     atomic_store(&host->force_key, true);
+  } else if (host->outputs && (event->type == QLINQ_EVENT_SUBSCRIBER_JOINED ||
+                               event->type == QLINQ_EVENT_SUBSCRIBER_LEFT)) {
+    bool joined = event->type == QLINQ_EVENT_SUBSCRIBER_JOINED;
+    if (!joined || find_peer(host, event->peer_id)) {
+      vt_outputs_net_subscriber(host->outputs, event->stream, event->peer_id,
+                                joined);
+    }
+  } else if (host->outputs && event->type == QLINQ_EVENT_STREAM_WRITABLE) {
+    vt_outputs_net_writable(host->outputs, event->stream);
   } else if (event->type == QLINQ_EVENT_RECORD) {
     if (host->admin_request && event->stream == host->admin_request) {
       handle_admin_request(host, event);
