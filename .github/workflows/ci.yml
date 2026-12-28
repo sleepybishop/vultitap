@@ -11,13 +11,10 @@ jobs:
     container:
       image: fedora:latest
     steps:
-      - name: Install build and test dependencies
+      - name: Install core build and test dependencies
         run: |
           dnf install -y --setopt=install_weak_deps=False \
             gcc gcc-c++ make git pkgconf-pkg-config curl python3 openssl openssl-devel \
-            libzstd-devel SDL3-devel opus-devel \
-            libavcodec-free-devel libavutil-free-devel \
-            libswscale-free-devel libswresample-free-devel \
             libasan libubsan clang-tools-extra
 
       - name: Checkout repository
@@ -34,6 +31,18 @@ jobs:
       - name: Build qlinq
         run: make -C deps/qlinq WITH_FLEXICAST=1 CODEC_TARGET=portable libqlinq.a
 
+      - name: Build host and SDKs without graphical or codec dependencies
+        run: |
+          make CODECS=0 portable sdk check-sdk-headers
+          if nm -u build/libvultitap-*.a | grep -E ' (SDL|ZSTD)_'; then exit 1; fi
+
+      - name: Install SDL and optional codec dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            libzstd-devel SDL3-devel opus-devel \
+            libavcodec-free-devel libavutil-free-devel \
+            libswscale-free-devel libswresample-free-devel
+
       - name: Build all targets and SDK
         run: |
           make all qlinq client sdk check-sdk-headers
@@ -49,6 +58,13 @@ jobs:
           make check-multicast
           make check-multicast-client
           make check-network
+
+      - name: Test compact video and mixed client and host builds
+        run: |
+          make BUILD_DIR=build-zstd ZSTD=1 sdk check-qlinq check-invite check-multicast check-network
+          python3 t/client_smoke.py build-zstd/vultitap-host-qlinq build/vultitap-client
+          python3 t/client_smoke.py build/vultitap-host-qlinq build-zstd/vultitap-client
+          rm -rf build-zstd
 
       - name: Run sanitizer test suites
         run: |
@@ -77,13 +93,13 @@ jobs:
       - name: Build qlinq
         run: |
           export PATH="$(brew --prefix make)/libexec/gnubin:$(brew --prefix openssl@3)/bin:$PATH"
-          export PKG_CONFIG_PATH="/tmp/sdl3-install/lib/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig:$(brew --prefix zstd)/lib/pkgconfig"
+          export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig"
           make -C deps/qlinq WITH_FLEXICAST=1 CODEC_TARGET=portable libqlinq.a
 
       - name: Build and test macOS targets
         run: |
           export PATH="$(brew --prefix make)/libexec/gnubin:$(brew --prefix openssl@3)/bin:$PATH"
-          export PKG_CONFIG_PATH="/tmp/sdl3-install/lib/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig:$(brew --prefix zstd)/lib/pkgconfig"
+          export PKG_CONFIG_PATH="/tmp/sdl3-install/lib/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig"
           make all qlinq client sdk check-sdk-headers LDFLAGS="-Wl,-rpath,/tmp/sdl3-install/lib"
           make check
           make check-qlinq
