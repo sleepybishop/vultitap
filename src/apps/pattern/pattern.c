@@ -53,7 +53,8 @@ struct vt_app {
 static int pattern_open(const vt_config *config, const vt_outputs *outputs,
                         vt_app **result) {
   *result = NULL;
-  bool supported_size = (config->width == 256 && config->height == 224) ||
+  bool supported_size = (config->width == 64 && config->height == 56) ||
+                        (config->width == 256 && config->height == 224) ||
                         (config->width == 640 && config->height == 360);
   bool supported_layout = config->layout == VT_LAYOUT_DUAL_PAD ||
                           config->layout == VT_LAYOUT_KEYBOARD_POINTER ||
@@ -454,9 +455,12 @@ static void emit_video(vt_app *app, uint64_t pts_ns, bool flash) {
   uint32_t width = app->manifest.width;
   uint32_t height = app->manifest.height;
 
-  uint32_t scale = width / 256;
+  /* small network test card keeps input and tick indicators without overlay */
+  bool overlay = width >= 256;
+  uint32_t scale = overlay ? width / 256 : 1;
   bool quad = app->manifest.endpoint_count > 2;
-  uint32_t panel_top = height - (quad ? 133u : 93u) * scale - 12;
+  uint32_t panel_top =
+      overlay ? height - (quad ? 133u : 93u) * scale - 12 : height;
 
   paint_test_card(app, panel_top, scale);
   if (flash) {
@@ -487,7 +491,9 @@ static void emit_video(vt_app *app, uint64_t pts_ns, bool flash) {
                  color);
     }
   }
-  paint_overlay(app, pts_ns, panel_top, scale);
+  if (overlay) {
+    paint_overlay(app, pts_ns, panel_top, scale);
+  }
   if (app->pointer.visible) {
     uint16_t color = app->pointer.buttons ? 0xf800 : 0xffe0;
     paint_rect(app, app->pointer.x, app->pointer.y, 5, 5, color);
@@ -495,7 +501,8 @@ static void emit_video(vt_app *app, uint64_t pts_ns, bool flash) {
   /* show the low 32 bits of the tick as a row of binary indicators */
   for (uint32_t bit = 0; bit < 32; bit++) {
     uint16_t color = (app->tick & (UINT64_C(1) << bit)) ? 0xffff : 0;
-    paint_rect(app, bit * 4, height - 4, 4, 4, color);
+    uint32_t cell = overlay ? 4 : 2;
+    paint_rect(app, bit * cell, height - 4, cell, 4, color);
   }
 
   if (app->camera_ready) {
