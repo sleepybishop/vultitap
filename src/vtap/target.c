@@ -1,0 +1,186 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "vtap/target.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#if defined(__linux__) && defined(__GLIBC__)
+#include <gnu/libc-version.h>
+#endif
+
+static bool fail(char *err, size_t cap, const char *msg) {
+  if (err && cap) {
+    snprintf(err, cap, "%s", msg ? msg : "invalid target");
+  }
+  return false;
+}
+
+static bool parse_version(const char *s, unsigned *maj, unsigned *min,
+                          unsigned *patch) {
+  if (!s || !*s) {
+    return false;
+  }
+  unsigned parts[3] = {0, 0, 0};
+  size_t count = 0;
+  const char *p = s;
+  while (true) {
+    if (count >= 3 || *p < '0' || *p > '9') {
+      return false;
+    }
+    if (*p == '0' && p[1] >= '0' && p[1] <= '9') {
+      return false;
+    }
+    unsigned val = 0;
+    size_t digits = 0;
+    while (*p >= '0' && *p <= '9') {
+      if (digits >= 4) {
+        return false;
+      }
+      val = val * 10u + (unsigned)(*p - '0');
+      p++;
+      digits++;
+    }
+    parts[count++] = val;
+    if (*p == '\0') {
+      break;
+    }
+    if (*p != '.') {
+      return false;
+    }
+    p++;
+  }
+  if (count < 2) {
+    return false;
+  }
+  *maj = parts[0];
+  *min = parts[1];
+  *patch = parts[2];
+  return true;
+}
+
+static uint16_t read_le16(const uint8_t *b) {
+  return (uint16_t)b[0] | (uint16_t)((uint16_t)b[1] << 8);
+}
+
+static uint32_t read_le32(const uint8_t *b) {
+  return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) |
+         ((uint32_t)b[3] << 24);
+}
+
+static uint64_t read_le64(const uint8_t *b) {
+  return (uint64_t)read_le32(b) | ((uint64_t)read_le32(b + 4) << 32);
+}
+
+bool vt_vtap_target_validate(vt_vtap_target *target, char *err,
+                             size_t err_cap) {
+  if (!target) {
+    return fail(err, err_cap, "missing target");
+  }
+  if (strcmp(target->os, "linux") != 0) {
+    return fail(err, err_cap, "unsupported target os");
+  }
+  if (strcmp(target->arch, "x86_64") != 0 &&
+      strcmp(target->arch, "aarch64") != 0) {
+    return fail(err, err_cap, "unsupported target arch");
+  }
+  if (strcmp(target->abi, "glibc") != 0) {
+    return fail(err, err_cap, "unsupported target abi");
+  }
+  if (!parse_version(target->abi_min, &target->abi_major, &target->abi_minor,
+                     &target->abi_patch)) {
+    return fail(err, err_cap, "invalid target abi_min");
+  }
+  return true;
+}
+
+bool vt_vtap_target_check_executable(const vt_vtap_target *target,
+                                     const uint8_t *header, size_t header_len,
+                                     uint64_t file_size, char *err,
+                                     size_t err_cap) {
+  if (!target || !header) {
+    return fail(err, err_cap, "missing executable header");
+  }
+  if (strcmp(target->os, "linux") != 0) {
+    return fail(err, err_cap, "unsupported target os");
+  }
+  if (header_len < 64 || file_size < 64) {
+    return fail(err, err_cap, "bin/app is too small to be a 64-bit ELF");
+  }
+  if (header[0] != 0x7f || header[1] != 'E' || header[2] != 'L' ||
+      header[3] != 'F') {
+    return fail(err, err_cap, "bin/app is not an ELF executable");
+  }
+  /* require 64-bit little-endian ELF version 1 */
+  if (header[4] != 2 || header[5] != 1 || header[6] != 1) {
+    return fail(err, err_cap, "bin/app must be a 64-bit little-endian ELF");
+  }
+  uint16_t e_type = read_le16(header + 16);
+  uint16_t e_machine = read_le16(header + 18);
+  uint32_t e_version = read_le32(header + 20);
+  uint64_t e_phoff = read_le64(header + 32);
+  uint16_t e_ehsize = read_le16(header + 52);
+  uint16_t e_phentsize = read_le16(header + 54);
+  uint16_t e_phnum = read_le16(header + 56);
+
+  /* accept ET_EXEC (2) and ET_DYN (3, PIE) */
+  if (e_type != 2 && e_type != 3) {
+    return fail(err, err_cap, "bin/app is not an executable ELF image");
+  }
+  uint16_t expected_machine = strcmp(target->arch, "x86_64") == 0 ? 62 : 183;
+  if (e_machine != expected_machine) {
+    return fail(err, err_cap, "bin/app architecture does not match target");
+  }
+  if (e_version != 1 || e_ehsize < 64 || !e_phoff || e_phentsize < 56 ||
+      !e_phnum) {
+    return fail(err, err_cap, "bin/app has an invalid ELF header");
+  }
+  uint64_t ph_bytes = (uint64_t)e_phentsize * (uint64_t)e_phnum;
+  if (e_phoff > file_size || ph_bytes > file_size - e_phoff) {
+    return fail(err, err_cap, "bin/app program headers exceed file size");
+  }
+  return true;
+}
+
+bool vt_vtap_target_host_supports(const vt_vtap_target *target, char *err,
+                                  size_t err_cap) {
+  if (!target) {
+    return fail(err, err_cap, "missing target");
+  }
+#if !defined(__linux__)
+  return fail(err, err_cap, "host OS does not support linux bundles");
+#else
+  if (strcmp(target->os, "linux") != 0) {
+    return fail(err, err_cap, "bundle target os does not match host");
+  }
+#if defined(__x86_64__)
+  const char *host_arch = "x86_64";
+#elif defined(__aarch64__)
+  const char *host_arch = "aarch64";
+#else
+  const char *host_arch = "";
+#endif
+  if (!*host_arch || strcmp(target->arch, host_arch) != 0) {
+    return fail(err, err_cap, "bundle architecture does not match host");
+  }
+#if !defined(__GLIBC__)
+  return fail(err, err_cap, "host libc does not match glibc target");
+#else
+  if (strcmp(target->abi, "glibc") != 0) {
+    return fail(err, err_cap, "bundle ABI does not match host");
+  }
+  unsigned hm = 0, hn = 0, hp = 0;
+  const char *ver = gnu_get_libc_version();
+  if (!parse_version(ver, &hm, &hn, &hp)) {
+    return fail(err, err_cap, "could not parse host glibc version");
+  }
+  if (hm < target->abi_major ||
+      (hm == target->abi_major && hn < target->abi_minor) ||
+      (hm == target->abi_major && hn == target->abi_minor &&
+       hp < target->abi_patch)) {
+    return fail(err, err_cap, "host glibc version is older than abi_min");
+  }
+  return true;
+#endif
+#endif
+}

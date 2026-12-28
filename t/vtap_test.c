@@ -1,0 +1,568 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "platform/file.h"
+#include "vtap/vtap.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <zstd.h>
+
+#define CHECK(cond)                                                            \
+  do {                                                                         \
+    if (!(cond)) {                                                             \
+      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #cond);               \
+      exit(EXIT_FAILURE);                                                      \
+    }                                                                          \
+  } while (0)
+
+static void write_le16(uint8_t *b, uint16_t v) {
+  b[0] = (uint8_t)(v & 0xffu);
+  b[1] = (uint8_t)((v >> 8) & 0xffu);
+}
+
+static void write_le32(uint8_t *b, uint32_t v) {
+  b[0] = (uint8_t)(v & 0xffu);
+  b[1] = (uint8_t)((v >> 8) & 0xffu);
+  b[2] = (uint8_t)((v >> 16) & 0xffu);
+  b[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void write_le64(uint8_t *b, uint64_t v) {
+  write_le32(b, (uint32_t)(v & 0xffffffffu));
+  write_le32(b + 4, (uint32_t)(v >> 32));
+}
+
+static void make_elf64(uint8_t buf[256], uint16_t machine) {
+  memset(buf, 0, 256);
+  buf[0] = 0x7f;
+  buf[1] = 'E';
+  buf[2] = 'L';
+  buf[3] = 'F';
+  buf[4] = 2;                    /* ELFCLASS64 */
+  buf[5] = 1;                    /* ELFDATA2LSB */
+  buf[6] = 1;                    /* EV_CURRENT */
+  write_le16(buf + 16, 3);       /* ET_DYN */
+  write_le16(buf + 18, machine); /* EM_X86_64=62, EM_AARCH64=183 */
+  write_le32(buf + 20, 1);       /* EV_CURRENT */
+  write_le64(buf + 32, 64);      /* e_phoff */
+  write_le16(buf + 52, 64);      /* e_ehsize */
+  write_le16(buf + 54, 56);      /* e_phentsize */
+  write_le16(buf + 56, 1);       /* e_phnum */
+  for (size_t i = 128; i < 256; i++) {
+    buf[i] = (uint8_t)(i ^ 0x5au);
+  }
+}
+
+static void write_text(const char *path, const char *text) {
+  CHECK(vt_file_ensure_parent_dirs(path));
+  CHECK(vt_file_write(path, text, strlen(text)));
+}
+
+static void write_bytes(const char *path, const void *data, size_t len) {
+  CHECK(vt_file_ensure_parent_dirs(path));
+  CHECK(vt_file_write(path, data, len));
+}
+
+typedef struct {
+  size_t files;
+  uint64_t bytes;
+} sink_stats;
+
+static bool sink_begin(void *ctx, const char *path, uint64_t size,
+                       unsigned mode, char *err, size_t err_cap) {
+  (void)path;
+  (void)size;
+  (void)mode;
+  (void)err;
+  (void)err_cap;
+  sink_stats *s = ctx;
+  s->files++;
+  return true;
+}
+
+static bool sink_write(void *ctx, const uint8_t *data, size_t len, char *err,
+                       size_t err_cap) {
+  (void)data;
+  (void)err;
+  (void)err_cap;
+  sink_stats *s = ctx;
+  s->bytes += len;
+  return true;
+}
+
+static bool sink_end(void *ctx, const char *path, const char sha256[65],
+                     char *err, size_t err_cap) {
+  (void)ctx;
+  (void)path;
+  (void)err;
+  (void)err_cap;
+  CHECK(strlen(sha256) == 64);
+  return true;
+}
+
+typedef struct {
+  uint8_t *data;
+  size_t len;
+  size_t cap;
+} byte_buf;
+
+static void buf_append(byte_buf *b, const void *src, size_t n) {
+  if (b->len + n > b->cap) {
+    size_t next = b->cap ? b->cap * 2 : 4096;
+    while (next < b->len + n) {
+      next *= 2;
+    }
+    uint8_t *grown = realloc(b->data, next);
+    CHECK(grown != NULL);
+    b->data = grown;
+    b->cap = next;
+  }
+  memcpy(b->data + b->len, src, n);
+  b->len += n;
+}
+
+static void append_ustar_entry(byte_buf *b, const char *name, unsigned mode,
+                               char typeflag, const void *data, size_t size) {
+  uint8_t hdr[512];
+  memset(hdr, 0, sizeof(hdr));
+  snprintf((char *)hdr, 100, "%s", name);
+  snprintf((char *)hdr + 100, 8, "%07o", mode);
+  snprintf((char *)hdr + 108, 8, "%07o", 0u);
+  snprintf((char *)hdr + 116, 8, "%07o", 0u);
+  snprintf((char *)hdr + 124, 12, "%011llo", (unsigned long long)size);
+  snprintf((char *)hdr + 136, 12, "%011o", 0u);
+  memset(hdr + 148, ' ', 8);
+  hdr[156] = (uint8_t)typeflag;
+  memcpy(hdr + 257, "ustar\0", 6);
+  memcpy(hdr + 263, "00", 2);
+  unsigned sum = 0;
+  for (size_t i = 0; i < 512; i++) {
+    sum += hdr[i];
+  }
+  snprintf((char *)hdr + 148, 7, "%06o", sum);
+  hdr[154] = '\0';
+  hdr[155] = ' ';
+  buf_append(b, hdr, 512);
+  if (size) {
+    buf_append(b, data, size);
+    size_t rem = size % 512;
+    if (rem) {
+      uint8_t pad[512] = {0};
+      buf_append(b, pad, 512 - rem);
+    }
+  }
+}
+
+static void append_zero_blocks(byte_buf *b, size_t count) {
+  uint8_t zeros[512] = {0};
+  for (size_t i = 0; i < count; i++) {
+    buf_append(b, zeros, 512);
+  }
+}
+
+static void compress_to_file(const char *path, const uint8_t *raw, size_t len,
+                             const uint8_t *extra, size_t extra_len) {
+  size_t bound = ZSTD_compressBound(len);
+  uint8_t *out = malloc(bound + extra_len);
+  CHECK(out != NULL);
+  size_t csz = ZSTD_compress(out, bound, raw, len, 3);
+  CHECK(!ZSTD_isError(csz));
+  if (extra && extra_len) {
+    memcpy(out + csz, extra, extra_len);
+    csz += extra_len;
+  }
+  CHECK(vt_file_write(path, out, csz));
+  free(out);
+}
+
+static const char valid_manifest_x86[] = "[bundle]\n"
+                                         "format = 1\n"
+                                         "id = survey\n"
+                                         "version = 1.2.0\n"
+                                         "ipc = 2\n"
+                                         "\n"
+                                         "[target]\n"
+                                         "os = linux\n"
+                                         "arch = x86_64\n"
+                                         "abi = glibc\n"
+                                         "abi_min = 2.34\n";
+
+static const char valid_manifest_arm[] = "[bundle]\n"
+                                         "format = 1\n"
+                                         "id = survey\n"
+                                         "ipc = 2\n"
+                                         "\n"
+                                         "[target]\n"
+                                         "os = linux\n"
+                                         "arch = aarch64\n"
+                                         "abi = glibc\n"
+                                         "abi_min = 2.34\n";
+
+static void test_pack_reproducible_and_inspect(const char *tmp) {
+  char src[512], p[600], out1[600], out2[600];
+  snprintf(src, sizeof(src), "%s/survey", tmp);
+  uint8_t elf[256];
+  make_elf64(elf, 62);
+
+  snprintf(p, sizeof(p), "%s/manifest.ini", src);
+  write_text(p, valid_manifest_x86);
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_bytes(p, elf, sizeof(elf));
+  snprintf(p, sizeof(p), "%s/lib/libsurvey.so.1", src);
+  write_text(p, "fake shared library bytes");
+  snprintf(p, sizeof(p), "%s/assets/data/calibration.bin", src);
+  write_text(p, "calibration-v1");
+  snprintf(p, sizeof(p), "%s/licenses/survey.txt", src);
+  write_text(p, "MIT");
+
+  snprintf(out1, sizeof(out1), "%s/survey-1.vtap", tmp);
+  snprintf(out2, sizeof(out2), "%s/survey-2.vtap", tmp);
+  vt_vtap_inventory inv1 = {0}, inv2 = {0};
+  char err[256] = {0};
+  CHECK(vt_vtap_pack_dir(src, out1, &inv1, err, sizeof(err)));
+  CHECK(vt_vtap_pack_dir(src, out2, &inv2, err, sizeof(err)));
+
+  /* reproducible byte-for-byte archive */
+  CHECK(inv1.archive_bytes == inv2.archive_bytes);
+  CHECK(strcmp(inv1.archive_sha256, inv2.archive_sha256) == 0);
+  size_t len1 = 0, len2 = 0;
+  void *raw1 = vt_file_read(out1, 1024 * 1024, &len1);
+  void *raw2 = vt_file_read(out2, 1024 * 1024, &len2);
+  CHECK(raw1 && raw2 && len1 == len2 && memcmp(raw1, raw2, len1) == 0);
+  free(raw1);
+  free(raw2);
+
+  /* verify manifest, inventory order, modes and sink streaming */
+  CHECK(inv1.count == 5);
+  CHECK(strcmp(inv1.manifest.id, "survey") == 0);
+  CHECK(strcmp(inv1.manifest.version, "1.2.0") == 0);
+  CHECK(inv1.manifest.format == 1 && inv1.manifest.ipc == 2);
+  CHECK(strcmp(inv1.manifest.target.arch, "x86_64") == 0);
+  CHECK(inv1.manifest.target.abi_major == 2 &&
+        inv1.manifest.target.abi_minor == 34);
+  CHECK(strcmp(inv1.entries[0].path, "manifest.ini") == 0 &&
+        inv1.entries[0].mode == 0444);
+  CHECK(strcmp(inv1.entries[1].path, "bin/app") == 0 &&
+        inv1.entries[1].mode == 0555);
+  CHECK(strcmp(inv1.entries[2].path, "assets/data/calibration.bin") == 0 &&
+        inv1.entries[2].mode == 0444);
+  CHECK(strcmp(inv1.entries[3].path, "lib/libsurvey.so.1") == 0);
+  CHECK(strcmp(inv1.entries[4].path, "licenses/survey.txt") == 0);
+
+  sink_stats stats = {0};
+  vt_vtap_sink sink = {
+      .begin_file = sink_begin,
+      .write_data = sink_write,
+      .end_file = sink_end,
+      .ctx = &stats,
+  };
+  vt_vtap_inventory reread = {0};
+  CHECK(vt_vtap_read_file(out1, &sink, &reread, NULL, err, sizeof(err)));
+  CHECK(stats.files == 5);
+  uint64_t expected_bytes = 0;
+  for (size_t i = 0; i < reread.count; i++) {
+    expected_bytes += reread.entries[i].size;
+  }
+  CHECK(stats.bytes == expected_bytes);
+  vt_vtap_inventory_free(&reread);
+
+  /* cancellation aborts cleanly */
+  atomic_bool cancelled = true;
+  vt_vtap_inventory cancelled_inv = {0};
+  CHECK(!vt_vtap_read_file(out1, NULL, &cancelled_inv, &cancelled, err,
+                           sizeof(err)));
+  CHECK(cancelled_inv.entries == NULL);
+
+  /* independent tar reader check when system tar supports zstd */
+  char cmd[768];
+  snprintf(cmd, sizeof(cmd), "tar --zstd -tf '%s' >/dev/null 2>&1", out1);
+  if (system("command -v tar >/dev/null 2>&1") == 0 &&
+      system("command -v zstd >/dev/null 2>&1") == 0) {
+    CHECK(system(cmd) == 0);
+  }
+
+  /* cross-target aarch64 bundle without optional version */
+  char arm_src[512], arm_out[600];
+  snprintf(arm_src, sizeof(arm_src), "%s/arm", tmp);
+  make_elf64(elf, 183);
+  snprintf(p, sizeof(p), "%s/manifest.ini", arm_src);
+  write_text(p, valid_manifest_arm);
+  snprintf(p, sizeof(p), "%s/bin/app", arm_src);
+  write_bytes(p, elf, sizeof(elf));
+  snprintf(arm_out, sizeof(arm_out), "%s/arm.vtap", tmp);
+  vt_vtap_inventory arm_inv = {0};
+  CHECK(vt_vtap_pack_dir(arm_src, arm_out, &arm_inv, err, sizeof(err)));
+  CHECK(arm_inv.manifest.version[0] == '\0');
+  CHECK(strcmp(arm_inv.manifest.target.arch, "aarch64") == 0);
+  vt_vtap_inventory_free(&arm_inv);
+
+  /* host target support checks */
+  vt_vtap_target bad_t = inv1.manifest.target;
+  bad_t.abi_major = 99;
+  CHECK(!vt_vtap_target_host_supports(&bad_t, err, sizeof(err)));
+#if defined(__linux__) && defined(__x86_64__) && defined(__GLIBC__)
+  vt_vtap_target ok_t = inv1.manifest.target;
+  ok_t.abi_major = 2;
+  ok_t.abi_minor = 17;
+  CHECK(vt_vtap_target_host_supports(&ok_t, err, sizeof(err)));
+  vt_vtap_target wrong_arch = ok_t;
+  snprintf(wrong_arch.arch, sizeof(wrong_arch.arch), "aarch64");
+  CHECK(!vt_vtap_target_host_supports(&wrong_arch, err, sizeof(err)));
+#endif
+
+  vt_vtap_inventory_free(&inv1);
+  vt_vtap_inventory_free(&inv2);
+}
+
+static void test_pack_rejections(const char *tmp) {
+  char src[512], p[600], out[600], err[256];
+  uint8_t elf[256];
+  make_elf64(elf, 62);
+
+  /* wrong ELF arch */
+  snprintf(src, sizeof(src), "%s/bad-arch", tmp);
+  snprintf(p, sizeof(p), "%s/manifest.ini", src);
+  write_text(p, valid_manifest_arm);
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_bytes(p, elf, sizeof(elf));
+  snprintf(out, sizeof(out), "%s/bad.vtap", tmp);
+  CHECK(!vt_vtap_pack_dir(src, out, NULL, err, sizeof(err)));
+
+  /* script instead of ELF */
+  snprintf(src, sizeof(src), "%s/bad-script", tmp);
+  snprintf(p, sizeof(p), "%s/manifest.ini", src);
+  write_text(p, valid_manifest_x86);
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_text(p, "#!/bin/sh\necho hi                                         "
+                "                              \n");
+  CHECK(!vt_vtap_pack_dir(src, out, NULL, err, sizeof(err)));
+
+  /* symlink in source tree */
+  snprintf(src, sizeof(src), "%s/bad-link", tmp);
+  snprintf(p, sizeof(p), "%s/manifest.ini", src);
+  write_text(p, valid_manifest_x86);
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_bytes(p, elf, sizeof(elf));
+  snprintf(p, sizeof(p), "%s/lib/real.so", src);
+  write_text(p, "so");
+  char linkp[600];
+  snprintf(linkp, sizeof(linkp), "%s/lib/link.so", src);
+  CHECK(symlink("real.so", linkp) == 0);
+  CHECK(!vt_vtap_pack_dir(src, out, NULL, err, sizeof(err)));
+  unlink(linkp);
+
+  /* disallowed top-level directory */
+  snprintf(p, sizeof(p), "%s/extra/nope.txt", src);
+  write_text(p, "no");
+  CHECK(!vt_vtap_pack_dir(src, out, NULL, err, sizeof(err)));
+  unlink(p);
+  snprintf(p, sizeof(p), "%s/extra", src);
+  rmdir(p);
+
+  /* case collision on parent dir */
+  snprintf(p, sizeof(p), "%s/assets/Dir/a.bin", src);
+  write_text(p, "a");
+  snprintf(p, sizeof(p), "%s/assets/dir/b.bin", src);
+  write_text(p, "b");
+  CHECK(!vt_vtap_pack_dir(src, out, NULL, err, sizeof(err)));
+}
+
+static void expect_malformed(const char *path, const byte_buf *raw,
+                             const uint8_t *extra, size_t extra_len) {
+  compress_to_file(path, raw->data, raw->len, extra, extra_len);
+  vt_vtap_inventory inv = {0};
+  char err[256] = {0};
+  CHECK(!vt_vtap_read_file(path, NULL, &inv, NULL, err, sizeof(err)));
+  CHECK(inv.entries == NULL);
+}
+
+static void test_reader_malformed(const char *tmp) {
+  char path[512];
+  snprintf(path, sizeof(path), "%s/malformed.vtap", tmp);
+  uint8_t elf[256];
+  make_elf64(elf, 62);
+
+  /* 1. valid baseline raw tar */
+  byte_buf base = {0};
+  append_ustar_entry(&base, "manifest.ini", 0444, '0', valid_manifest_x86,
+                     strlen(valid_manifest_x86));
+  append_ustar_entry(&base, "bin/app", 0555, '0', elf, sizeof(elf));
+  append_zero_blocks(&base, 2);
+  compress_to_file(path, base.data, base.len, NULL, 0);
+  vt_vtap_inventory ok_inv = {0};
+  char err[256] = {0};
+  CHECK(vt_vtap_read_file(path, NULL, &ok_inv, NULL, err, sizeof(err)));
+  vt_vtap_inventory_free(&ok_inv);
+
+  /* 2. trailing garbage after zstd frame */
+  const uint8_t junk[4] = {1, 2, 3, 4};
+  expect_malformed(path, &base, junk, sizeof(junk));
+
+  /* 3. concatenated second zstd frame */
+  size_t c2_cap = ZSTD_compressBound(base.len);
+  uint8_t *c2 = malloc(c2_cap);
+  CHECK(c2 != NULL);
+  size_t c2_len = ZSTD_compress(c2, c2_cap, base.data, base.len, 3);
+  CHECK(!ZSTD_isError(c2_len));
+  expect_malformed(path, &base, c2, c2_len);
+  free(c2);
+
+  /* 4. bad ustar checksum */
+  byte_buf b = {0};
+  buf_append(&b, base.data, base.len);
+  b.data[153] = (b.data[153] == '0') ? '1' : '0';
+  expect_malformed(path, &b, NULL, 0);
+  free(b.data);
+
+  /* 5. non-zero padding byte */
+  b = (byte_buf){0};
+  buf_append(&b, base.data, base.len);
+  b.data[512 + strlen(valid_manifest_x86) + 5] = 0x01;
+  expect_malformed(path, &b, NULL, 0);
+  free(b.data);
+
+  /* 6. only 1 terminal zero block */
+  b = (byte_buf){0};
+  buf_append(&b, base.data, base.len - 512);
+  expect_malformed(path, &b, NULL, 0);
+  free(b.data);
+
+  /* 7. 3 terminal zero blocks */
+  b = (byte_buf){0};
+  buf_append(&b, base.data, base.len);
+  append_zero_blocks(&b, 1);
+  expect_malformed(path, &b, NULL, 0);
+  free(b.data);
+
+  /* 8. bin/app before manifest.ini */
+  b = (byte_buf){0};
+  append_ustar_entry(&b, "bin/app", 0555, '0', elf, sizeof(elf));
+  append_ustar_entry(&b, "manifest.ini", 0444, '0', valid_manifest_x86,
+                     strlen(valid_manifest_x86));
+  append_zero_blocks(&b, 2);
+  expect_malformed(path, &b, NULL, 0);
+  free(b.data);
+
+  /* 9. unsorted entries after bin/app */
+  b = (byte_buf){0};
+  append_ustar_entry(&b, "manifest.ini", 0444, '0', valid_manifest_x86,
+                     strlen(valid_manifest_x86));
+  append_ustar_entry(&b, "bin/app", 0555, '0', elf, sizeof(elf));
+  append_ustar_entry(&b, "lib/z.so", 0444, '0', "z", 1);
+  append_ustar_entry(&b, "assets/a.bin", 0444, '0', "a", 1);
+  append_zero_blocks(&b, 2);
+  expect_malformed(path, &b, NULL, 0);
+  free(b.data);
+
+  /* 10. file/directory conflict */
+  b = (byte_buf){0};
+  append_ustar_entry(&b, "manifest.ini", 0444, '0', valid_manifest_x86,
+                     strlen(valid_manifest_x86));
+  append_ustar_entry(&b, "bin/app", 0555, '0', elf, sizeof(elf));
+  append_ustar_entry(&b, "assets/item", 0444, '0', "x", 1);
+  append_ustar_entry(&b, "assets/item/sub", 0444, '0', "y", 1);
+  append_zero_blocks(&b, 2);
+  expect_malformed(path, &b, NULL, 0);
+  free(b.data);
+
+  /* 11. symlink typeflag */
+  b = (byte_buf){0};
+  append_ustar_entry(&b, "manifest.ini", 0444, '0', valid_manifest_x86,
+                     strlen(valid_manifest_x86));
+  append_ustar_entry(&b, "bin/app", 0555, '0', elf, sizeof(elf));
+  append_ustar_entry(&b, "lib/l.so", 0444, '2', NULL, 0);
+  append_zero_blocks(&b, 2);
+  expect_malformed(path, &b, NULL, 0);
+  free(b.data);
+
+  /* 12. unsupported [requires] section in manifest */
+  const char *bad_man = "[bundle]\nformat = 1\nid = survey\nipc = 2\n"
+                        "[target]\nos = linux\narch = x86_64\nabi = glibc\n"
+                        "abi_min = 2.34\n[requires]\nsandbox = headless-v1\n";
+  b = (byte_buf){0};
+  append_ustar_entry(&b, "manifest.ini", 0444, '0', bad_man, strlen(bad_man));
+  append_ustar_entry(&b, "bin/app", 0555, '0', elf, sizeof(elf));
+  append_zero_blocks(&b, 2);
+  expect_malformed(path, &b, NULL, 0);
+  free(b.data);
+
+  /* 13. traversal path */
+  b = (byte_buf){0};
+  append_ustar_entry(&b, "manifest.ini", 0444, '0', valid_manifest_x86,
+                     strlen(valid_manifest_x86));
+  append_ustar_entry(&b, "bin/app", 0555, '0', elf, sizeof(elf));
+  append_ustar_entry(&b, "assets/../escape", 0444, '0', "x", 1);
+  append_zero_blocks(&b, 2);
+  expect_malformed(path, &b, NULL, 0);
+  free(b.data);
+
+  free(base.data);
+}
+
+static void test_manifest_and_paths(void) {
+  char err[128];
+  vt_vtap_manifest m;
+
+  CHECK(vt_vtap_valid_path("manifest.ini", err, sizeof(err)));
+  CHECK(vt_vtap_valid_path("bin/app", err, sizeof(err)));
+  CHECK(vt_vtap_valid_path("lib/libfoo.so.1", err, sizeof(err)));
+  CHECK(vt_vtap_valid_path("assets/a/b/c/d/e/f/g", err, sizeof(err)));
+  CHECK(!vt_vtap_valid_path("assets/a/b/c/d/e/f/g/h", err, sizeof(err)));
+  CHECK(!vt_vtap_valid_path("/bin/app", err, sizeof(err)));
+  CHECK(!vt_vtap_valid_path("bin/other", err, sizeof(err)));
+  CHECK(!vt_vtap_valid_path("assets//x", err, sizeof(err)));
+  CHECK(!vt_vtap_valid_path("assets/./x", err, sizeof(err)));
+  CHECK(!vt_vtap_valid_path("assets/../x", err, sizeof(err)));
+  CHECK(!vt_vtap_valid_path("assets/bad space", err, sizeof(err)));
+
+  char long_path[110];
+  memset(long_path, 'a', sizeof(long_path) - 1);
+  memcpy(long_path, "assets/", 7);
+  long_path[99] = '\0';
+  CHECK(vt_vtap_valid_path(long_path, err, sizeof(err)));
+  long_path[99] = 'a';
+  long_path[100] = '\0';
+  CHECK(!vt_vtap_valid_path(long_path, err, sizeof(err)));
+
+  CHECK(vt_vtap_parse_manifest(valid_manifest_x86, strlen(valid_manifest_x86),
+                               &m, err, sizeof(err)));
+  const char *dup_key = "[bundle]\nformat = 1\nid = a\nid = b\nipc = 2\n"
+                        "[target]\nos = linux\narch = x86_64\nabi = glibc\n"
+                        "abi_min = 2.34\n";
+  CHECK(
+      !vt_vtap_parse_manifest(dup_key, strlen(dup_key), &m, err, sizeof(err)));
+  const char *bad_ipc = "[bundle]\nformat = 1\nid = a\nipc = 3\n"
+                        "[target]\nos = linux\narch = x86_64\nabi = glibc\n"
+                        "abi_min = 2.34\n";
+  CHECK(
+      !vt_vtap_parse_manifest(bad_ipc, strlen(bad_ipc), &m, err, sizeof(err)));
+  const char *bad_abi = "[bundle]\nformat = 1\nid = a\nipc = 2\n"
+                        "[target]\nos = linux\narch = x86_64\nabi = glibc\n"
+                        "abi_min = 2\n";
+  CHECK(
+      !vt_vtap_parse_manifest(bad_abi, strlen(bad_abi), &m, err, sizeof(err)));
+}
+
+int main(void) {
+  test_manifest_and_paths();
+
+  char tpl[] = "/tmp/vt-vtap-XXXXXX";
+  char *tmp = mkdtemp(tpl);
+  CHECK(tmp != NULL);
+
+  test_pack_reproducible_and_inspect(tmp);
+  test_pack_rejections(tmp);
+  test_reader_malformed(tmp);
+
+  char rm_cmd[256];
+  snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf -- '%s'", tmp);
+  CHECK(system(rm_cmd) == 0);
+  puts("vtap reader, writer, target validation and malformed-archive tests "
+       "passed.");
+  return EXIT_SUCCESS;
+}

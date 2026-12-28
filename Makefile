@@ -36,13 +36,16 @@ endif
 
 # Only the opt-in adapter needs Zstandard headers or libraries.
 ZSTD ?= 0
-ifeq ($(ZSTD),1)
-COMPACT_SOURCE = src/optional/zstd.c
+VTAP ?= 0
 ifeq ($(UNAME_S),Darwin)
 ZSTD_PREFIX ?= $(shell brew --prefix zstd 2>/dev/null || echo /opt/homebrew/opt/zstd)
 endif
-ZSTD_CFLAGS ?= $(shell pkg-config --cflags libzstd 2>/dev/null || echo $(if $(ZSTD_PREFIX),-I$(ZSTD_PREFIX)/include))
-ZSTD_LDLIBS ?= $(shell pkg-config --libs libzstd 2>/dev/null || echo $(if $(ZSTD_PREFIX),-L$(ZSTD_PREFIX)/lib) -lzstd)
+ZSTD_CFLAGS_AUTO = $(shell pkg-config --cflags libzstd 2>/dev/null || echo $(if $(ZSTD_PREFIX),-I$(ZSTD_PREFIX)/include))
+ZSTD_LDLIBS_AUTO = $(shell pkg-config --libs libzstd 2>/dev/null || echo $(if $(ZSTD_PREFIX),-L$(ZSTD_PREFIX)/lib) -lzstd)
+ifeq ($(ZSTD),1)
+COMPACT_SOURCE = src/optional/zstd.c
+ZSTD_CFLAGS ?= $(ZSTD_CFLAGS_AUTO)
+ZSTD_LDLIBS ?= $(ZSTD_LDLIBS_AUTO)
 COMPACT_CFLAGS := $(ZSTD_CFLAGS)
 COMPACT_LIBS := $(ZSTD_LDLIBS)
 else ifeq ($(ZSTD),0)
@@ -52,6 +55,11 @@ COMPACT_LIBS :=
 else
 $(error ZSTD must be 0 or 1)
 endif
+ifneq ($(filter $(VTAP),0 1),$(VTAP))
+$(error VTAP must be 0 or 1)
+endif
+VTAP_ZSTD_CFLAGS = $(if $(ZSTD_CFLAGS),$(ZSTD_CFLAGS),$(ZSTD_CFLAGS_AUTO))
+VTAP_ZSTD_LDLIBS = $(if $(ZSTD_LDLIBS),$(ZSTD_LDLIBS),$(ZSTD_LDLIBS_AUTO))
 
 # Always let QLINQ compare its configuration stamp. A cached native archive
 # can otherwise silently introduce build-machine instructions on another CPU.
@@ -142,6 +150,8 @@ DEP_DIRS = $(addprefix $(BUILD_DIR)/,obj codec sdl)
 -include $(foreach d,$(DEP_DIRS),$(wildcard $(d)/t/*.d $(d)/src/*/*.d $(d)/src/*/*/*.d $(d)/src/*/*/*/*.d))
 
 $(BUILD_DIR)/obj/src/optional/zstd.o: private override CPPFLAGS += $(COMPACT_CFLAGS)
+$(BUILD_DIR)/obj/src/vtap/%.o: private override CPPFLAGS += $(VTAP_ZSTD_CFLAGS)
+$(BUILD_DIR)/obj/t/vtap_test.o: private override CPPFLAGS += $(VTAP_ZSTD_CFLAGS)
 $(BUILD_DIR)/obj/%.o: %.c Makefile $(CONFIG_STAMP) $(QLINQ_HEADERS) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
@@ -337,6 +347,23 @@ $(INVITE_PROBE): $(call to_objs,t/invite_probe.c $(QLINQ_HOST_SOURCES) $(SESSION
 
 $(MULTICAST_TEST): $(call to_objs,t/multicast_test.c $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(LDLIBS)
+
+VTAP_SOURCES = src/vtap/target.c src/vtap/reader.c src/vtap/writer.c
+VTAP_PACK = $(BUILD_DIR)/vultitap-pack
+VTAP_TEST = $(BUILD_DIR)/vtap-test
+
+.PHONY: pack check-vtap
+pack: $(VTAP_PACK)
+
+$(VTAP_PACK): $(call to_objs,src/vtap/pack_main.c $(VTAP_SOURCES) src/platform/file.c) | $(BUILD_DIR)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(VTAP_ZSTD_LDLIBS) $(CRYPTO_LDLIBS) $(LDLIBS)
+
+$(VTAP_TEST): $(call to_objs,t/vtap_test.c $(VTAP_SOURCES) src/platform/file.c) | $(BUILD_DIR)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(VTAP_ZSTD_LDLIBS) $(CRYPTO_LDLIBS) $(LDLIBS)
+
+check-vtap: $(VTAP_PACK) $(VTAP_TEST)
+	$(VTAP_TEST)
+	$(VTAP_PACK) --help >/dev/null
 
 .PHONY: check-build-config
 check-build-config:
