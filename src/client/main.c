@@ -10,9 +10,12 @@
 #include "ipc/codec.h"
 #include "media/codecs.h"
 #include "platform/base.h"
+#include "platform/file.h"
+#include "platform/json.h"
 
 #include <SDL3/SDL.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <signal.h>
 #include <stdio.h>
@@ -121,47 +124,32 @@ static bool apply_logical_presentation(client *viewer, int w, int h) {
 }
 
 static void json_string(const char *value) {
-  putchar('"');
-  for (const unsigned char *c = (const unsigned char *)value; *c; c++) {
-    if (*c == '"' || *c == '\\') {
-      putchar('\\');
-    }
-    if (*c < 32 || *c > 126) {
-      printf("\\u%04x", *c);
-    } else {
-      putchar(*c);
-    }
-  }
-  putchar('"');
+  (void)vt_json_fputs(stdout, value);
 }
 
 static bool save_sample(const char *path, const vt_video *frame) {
-  size_t size = strlen(path) + sizeof(".XXXXXX");
-  char *temp = malloc(size);
-  if (!temp) {
+  char header[64];
+  int hlen = snprintf(header, sizeof(header), "P6\n%u %u\n255\n", frame->width,
+                      frame->height);
+  if (hlen <= 0 || (size_t)hlen >= sizeof(header)) {
     return false;
   }
-  snprintf(temp, size, "%s.XXXXXX", path);
-  int fd = mkstemp(temp);
-  FILE *file = fd >= 0 ? fdopen(fd, "wb") : NULL;
-  bool ok = false;
-  if (file) {
-    fprintf(file, "P6\n%u %u\n255\n", frame->width, frame->height);
-    for (size_t i = 0; i < (size_t)frame->width * frame->height; i++) {
-      uint16_t pixel = frame->pixels[i];
-      fputc((pixel >> 11) * 255 / 31, file);
-      fputc(((pixel >> 5) & 63) * 255 / 63, file);
-      fputc((pixel & 31) * 255 / 31, file);
-    }
-    bool write_ok = !ferror(file);
-    ok = fclose(file) == 0 && write_ok && rename(temp, path) == 0;
-  } else if (fd >= 0) {
-    close(fd);
+  size_t pixels = (size_t)frame->width * frame->height;
+  size_t total = (size_t)hlen + pixels * 3;
+  uint8_t *buf = malloc(total);
+  if (!buf) {
+    return false;
   }
-  if (!ok && fd >= 0) {
-    unlink(temp);
+  memcpy(buf, header, (size_t)hlen);
+  uint8_t *out = buf + hlen;
+  for (size_t i = 0; i < pixels; i++) {
+    uint16_t pixel = frame->pixels[i];
+    *out++ = (uint8_t)((pixel >> 11) * 255 / 31);
+    *out++ = (uint8_t)(((pixel >> 5) & 63) * 255 / 63);
+    *out++ = (uint8_t)((pixel & 31) * 255 / 31);
   }
-  free(temp);
+  bool ok = vt_file_write_atomic(path, buf, total, ".XXXXXX", false, NULL);
+  free(buf);
   return ok;
 }
 
@@ -1837,20 +1825,20 @@ static bool present(client *viewer) {
   }
   char title[320];
   if (viewer->in_launch) {
-    strcpy(title, "Vultitap");
+    vt_str_copy(title, sizeof(title), "Vultitap");
   } else {
     const char *app = vt_client_wants_app(rt) ? rt->state.app_id
                       : rt->target_app[0]     ? rt->target_app
                                               : "Connecting";
     char mode[128] = "Spectator";
     if (rt->reconnecting) {
-      strcpy(mode, "Reconnecting");
+      vt_str_copy(mode, sizeof(mode), "Reconnecting");
     } else if (!rt->ready) {
-      strcpy(mode, "Connecting");
+      vt_str_copy(mode, sizeof(mode), "Connecting");
     } else if (!vt_client_wants_app(rt)) {
-      strcpy(mode, "Waiting for app (Esc or ;: menu)");
+      vt_str_copy(mode, sizeof(mode), "Waiting for app (Esc or ;: menu)");
     } else if (!viewer->discover && !vt_client_can_present(rt)) {
-      strcpy(mode, "Needs specialized client");
+      vt_str_copy(mode, sizeof(mode), "Needs specialized client");
     } else if (viewer->discover) {
       snprintf(mode, sizeof(mode), "%s",
                viewer->selected.binding
@@ -1862,7 +1850,7 @@ static bool present(client *viewer) {
                : vt_client_seat_lease(&rt->state, rt->seat) ? " (occupied)"
                                                             : " (available)");
     } else if (rt->want_any_seat && rt->can_play) {
-      strcpy(mode, "Waiting for open seat");
+      vt_str_copy(mode, sizeof(mode), "Waiting for open seat");
     }
     const char *scaling = viewer->pixel_art ? " | PixelArt" : "";
     if (rt->have_latency) {
@@ -2392,8 +2380,12 @@ int main(int argc, char **argv) {
   vt_secure_zero(&invite, sizeof(invite));
   const char *trace = getenv("VULTITAP_TRACE_FILE");
   if (ok && trace && *trace) {
-    viewer->trace = fopen(trace, "w");
+    int trace_fd = open(trace, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    viewer->trace = trace_fd >= 0 ? fdopen(trace_fd, "w") : NULL;
     if (!viewer->trace) {
+      if (trace_fd >= 0) {
+        close(trace_fd);
+      }
       perror(trace);
       ok = false;
     } else {

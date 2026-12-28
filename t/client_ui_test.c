@@ -2,10 +2,13 @@
 
 #include "client/prefs.h"
 #include "client/ui_state.h"
+#include "platform/base.h"
+#include "platform/json.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define CHECK(condition)                                                       \
@@ -46,6 +49,28 @@ static void test_prefs(void) {
   CHECK(loaded.pad_keys[0] == 44 && loaded.pad_buttons[0] == 3);
   CHECK(vt_pad_button_label(0)[0] != '\0');
   CHECK(vt_pad_button_label(VT_PAD_BUTTON_COUNT)[0] == '\0');
+
+  /* reject directories and fifos without blocking */
+  CHECK(!vt_client_prefs_load(&loaded, dir));
+  char fifo[256];
+  snprintf(fifo, sizeof(fifo), "%s/prefs.fifo", dir);
+  CHECK(mkfifo(fifo, 0600) == 0);
+  CHECK(!vt_client_prefs_load(&loaded, fifo));
+  unlink(fifo);
+
+  char buf[5];
+  CHECK(vt_str_copy(buf, sizeof(buf), "abcd") && !strcmp(buf, "abcd"));
+  CHECK(!vt_str_copy(buf, sizeof(buf), "abcde") && !strcmp(buf, "abcd"));
+  CHECK(vt_str_copy(buf, sizeof(buf), buf + 2) && !strcmp(buf, "cd"));
+  CHECK(!vt_str_copy(buf, sizeof(buf), NULL) && buf[0] == '\0');
+  CHECK(!vt_str_copy(buf, 0, "a"));
+
+  char esc[7];
+  CHECK(vt_json_escape_byte('"', esc) == 2 && !memcmp(esc, "\\\"", 2));
+  CHECK(vt_json_escape_byte('\n', esc) == 2 && !memcmp(esc, "\\n", 2));
+  CHECK(vt_json_escape_byte(0x01, esc) == 6 && !memcmp(esc, "\\u0001", 6));
+  CHECK(vt_json_escape_byte(0x7f, esc) == 6 && !memcmp(esc, "\\u007f", 6));
+  CHECK(vt_json_escape_byte('A', esc) == 1 && esc[0] == 'A');
 
   unlink(path);
   char nested[256];

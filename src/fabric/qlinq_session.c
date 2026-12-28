@@ -4,6 +4,7 @@
 #include "ipc/codec.h"
 #include "media/codecs.h"
 #include "media/compact.h"
+#include "platform/base.h"
 
 #include <inttypes.h>
 #include <stdatomic.h>
@@ -833,7 +834,7 @@ bool vt_net_host_set_nickname(vt_net_host *host, uint32_t member_id,
       if (member->id == member_id && member->peer_id) {
         participant *peer = find_peer(host, member->peer_id);
         if (peer) {
-          strcpy(peer->nickname, member->nickname);
+          vt_str_copy(peer->nickname, sizeof(peer->nickname), member->nickname);
           peer->client_nick_set = false;
         }
         break;
@@ -910,14 +911,15 @@ static void build_roster(const vt_net_host *host, vt_net_roster *roster,
       entry->seat = peer_seat(host, member->peer_id);
       entry->rtt_ms = -1;
       entry->input_latency_ms = UINT16_MAX;
-      strcpy(entry->nickname, member->nickname);
+      vt_str_copy(entry->nickname, sizeof(entry->nickname), member->nickname);
       if (member->peer_id) {
         online++;
         const participant *peer = find_peer_const(host, member->peer_id);
         if (peer) {
           entry->observer = peer->observer;
           if (!entry->nickname[0] && peer->nickname[0]) {
-            strcpy(entry->nickname, peer->nickname);
+            vt_str_copy(entry->nickname, sizeof(entry->nickname),
+                        peer->nickname);
           }
           copy_peer_quality(entry, peer, now_ns);
         }
@@ -939,7 +941,7 @@ static void build_roster(const vt_net_host *host, vt_net_roster *roster,
       entry->seat = peer_seat(host, peer->peer_id);
       entry->rtt_ms = -1;
       entry->input_latency_ms = UINT16_MAX;
-      strcpy(entry->nickname, peer->nickname);
+      vt_str_copy(entry->nickname, sizeof(entry->nickname), peer->nickname);
       copy_peer_quality(entry, peer, now_ns);
     }
   }
@@ -1465,7 +1467,7 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
     peer->welcome_pending = true;
     peer->observer = peer->local_observer ? true : new_obs;
     if (nick_update && !peer->local_observer) {
-      strcpy(peer->nickname, clean);
+      vt_str_copy(peer->nickname, sizeof(peer->nickname), clean);
       peer->client_nick_set = clean[0] != '\0';
       if (host->invites) {
         const vt_membership *member =
@@ -1965,12 +1967,16 @@ static void add_media_offer(vt_stream_catalog *catalog,
   offer->binding = catalog->count;
   offer->type = config->content_type;
   offer->delivery = config->delivery;
-  strcpy(offer->name, config->name);
-  strcpy(offer->codec, codec);
-  strcpy(offer->stream, video ? "video/main" : "audio/main");
-  strcpy(offer->label, video ? "Main display" : "Main audio");
-  strcpy(offer->purpose, video ? "display" : "sound");
-  strcpy(offer->schema, video ? "video-v1" : "audio-v1");
+  vt_str_copy(offer->name, sizeof(offer->name), config->name);
+  vt_str_copy(offer->codec, sizeof(offer->codec), codec);
+  vt_str_copy(offer->stream, sizeof(offer->stream),
+              video ? "video/main" : "audio/main");
+  vt_str_copy(offer->label, sizeof(offer->label),
+              video ? "Main display" : "Main audio");
+  vt_str_copy(offer->purpose, sizeof(offer->purpose),
+              video ? "display" : "sound");
+  vt_str_copy(offer->schema, sizeof(offer->schema),
+              video ? "video-v1" : "audio-v1");
   if (video) {
     offer->width = manifest->width;
     offer->height = manifest->height;

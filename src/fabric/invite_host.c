@@ -2,6 +2,7 @@
 
 #include "fabric/invite.h"
 #include "fabric/invite_internal.h"
+#include "platform/base.h"
 
 #include <fcntl.h>
 #include <openssl/pem.h>
@@ -19,12 +20,10 @@ bool vt_invites_init(vt_invites *invites, const char *address, uint16_t port,
   }
   *invites = (vt_invites){0};
   vt_invite *profile = &invites->profile;
-  if (strlen(address) >= sizeof(profile->address) ||
-      strlen(tls_name) >= sizeof(profile->tls_name)) {
+  if (!vt_str_copy(profile->address, sizeof(profile->address), address) ||
+      !vt_str_copy(profile->tls_name, sizeof(profile->tls_name), tls_name)) {
     return false;
   }
-  strcpy(profile->address, address);
-  strcpy(profile->tls_name, tls_name);
   profile->port = port;
 
   /* only the public certificate goes into an invite, even if the source
@@ -148,12 +147,12 @@ bool vt_invites_create(vt_invites *invites, const char *app_id, bool player,
   }
   if (target) {
     vt_invite invite = invites->profile;
-    strcpy(invite.app_id, app_id);
+    vt_str_copy(invite.app_id, sizeof(invite.app_id), app_id);
     if (*app_id && invites->app_profile) {
       const char *profile =
           invites->app_profile(invites->profile_context, app_id);
       if (profile && strlen(profile) < sizeof(invite.app_profile))
-        strcpy(invite.app_profile, profile);
+        vt_str_copy(invite.app_profile, sizeof(invite.app_profile), profile);
     }
     invite.seat_hint = seat_hint;
     if (RAND_bytes(invite.credential, VT_INVITE_KEY_SIZE) != 1 ||
@@ -166,8 +165,8 @@ bool vt_invites_create(vt_invites *invites, const char *app_id, bool player,
     target->expires_ns = now_ns + ttl;
     target->player = player;
     target->seat_hint = seat_hint;
-    strcpy(target->app_id, app_id);
-    strcpy(target->nickname, clean_nick);
+    vt_str_copy(target->app_id, sizeof(target->app_id), app_id);
+    vt_str_copy(target->nickname, sizeof(target->nickname), clean_nick);
     memcpy(target->credential, invite.credential, VT_INVITE_KEY_SIZE);
     if (invite_id) {
       *invite_id = target->id;
@@ -260,7 +259,7 @@ bool vt_invites_admit(vt_invites *invites, uint32_t peer_id,
       .player = entry->player,
       .can_reconnect = resume != NULL,
   };
-  strcpy(slot->nickname, entry->nickname);
+  vt_str_copy(slot->nickname, sizeof(slot->nickname), entry->nickname);
   if (resume) {
     memcpy(slot->credential, resume, VT_INVITE_KEY_SIZE);
   }
@@ -313,7 +312,8 @@ bool vt_invites_set_nickname(vt_invites *invites, uint32_t member_id,
   }
   for (size_t i = 0; i < VT_MEMBERSHIP_CAPACITY; i++) {
     if (invites->members[i].id == member_id) {
-      strcpy(invites->members[i].nickname, clean);
+      vt_str_copy(invites->members[i].nickname,
+                  sizeof(invites->members[i].nickname), clean);
       return true;
     }
   }
@@ -406,7 +406,7 @@ bool vt_invites_create_local_observer(vt_invites *invites, uint64_t generation,
     const char *profile =
         invites->app_profile(invites->profile_context, app_id);
     if (profile && strlen(profile) < sizeof(invite.app_profile)) {
-      strcpy(invite.app_profile, profile);
+      vt_str_copy(invite.app_profile, sizeof(invite.app_profile), profile);
     }
   }
   invite.seat_hint = 0;

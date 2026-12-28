@@ -1,6 +1,7 @@
 #include "client/sdl_common.h"
 
 #include "ipc/record.h"
+#include "platform/base.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -261,9 +262,9 @@ void vt_sdl_ui_paint_participants(SDL_Renderer *r,
       if (p->seat) {
         snprintf(role, sizeof(role), "P%u", (unsigned)p->seat);
       } else if (p->observer) {
-        strcpy(role, "Obs");
+        vt_str_copy(role, sizeof(role), "Obs");
       } else {
-        strcpy(role, "Watch");
+        vt_str_copy(role, sizeof(role), "Watch");
       }
       char name[20];
       if (p->nickname[0]) {

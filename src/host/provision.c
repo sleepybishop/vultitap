@@ -1,8 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "host/provision.h"
-#include "apps/checkpoint.h"
 #include "ipc/wire.h"
+#include "platform/base.h"
+#include "platform/file.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -71,27 +72,8 @@ static void set_err(char *err, size_t cap, const char *msg) {
   }
 }
 
-static bool mkdir_p(const char *dir) {
-  char tmp[512];
-  size_t len = strlen(dir);
-  if (!len || len >= sizeof(tmp)) {
-    return false;
-  }
-  memcpy(tmp, dir, len + 1);
-  for (char *p = tmp + 1; *p; p++) {
-    if (*p == '/') {
-      *p = '\0';
-      if (mkdir(tmp, 0700) != 0 && errno != EEXIST) {
-        return false;
-      }
-      *p = '/';
-    }
-  }
-  return mkdir(tmp, 0700) == 0 || errno == EEXIST;
-}
-
 int vt_provision_lock_dir(const char *state_dir, char *err, size_t err_cap) {
-  if (!state_dir || !mkdir_p(state_dir)) {
+  if (!state_dir || !vt_file_mkdir_p(state_dir)) {
     set_err(err, err_cap, "could not create state directory");
     return -1;
   }
@@ -198,40 +180,75 @@ static bool generate_self_signed_cert(const char *cert_path,
   } else {
     snprintf(san, sizeof(san), "subjectAltName=IP:%.64s,IP:127.0.0.1", ip);
   }
-  char *argv[] = {"openssl",  "req",
-                  "-x509",    "-newkey",
-                  "rsa:2048", "-nodes",
-                  "-days",    "365",
-                  "-subj",    "/CN=vultitap-device",
-                  "-addext",  san,
-                  "-keyout",  (char *)key_path,
-                  "-out",     (char *)cert_path,
-                  NULL};
+  /* stage generated files inside a 0700 directory instead of changing umask */
+  char tmp_dir[512];
+  const char *slash = strrchr(key_path, '/');
+  int dn;
+  if (!slash) {
+    dn = snprintf(tmp_dir, sizeof(tmp_dir), ".vt-cert-XXXXXX");
+  } else if (slash == key_path) {
+    dn = snprintf(tmp_dir, sizeof(tmp_dir), "/.vt-cert-XXXXXX");
+  } else {
+    dn = snprintf(tmp_dir, sizeof(tmp_dir), "%.*s/.vt-cert-XXXXXX",
+                  (int)(slash - key_path), key_path);
+  }
+  if (dn < 0 || (size_t)dn >= sizeof(tmp_dir) || !mkdtemp(tmp_dir)) {
+    return false;
+  }
+  char tmp_key[544], tmp_cert[544];
+  int kn = snprintf(tmp_key, sizeof(tmp_key), "%s/device.key", tmp_dir);
+  int cn = snprintf(tmp_cert, sizeof(tmp_cert), "%s/device.crt", tmp_dir);
+  if (kn < 0 || (size_t)kn >= sizeof(tmp_key) || cn < 0 ||
+      (size_t)cn >= sizeof(tmp_cert)) {
+    rmdir(tmp_dir);
+    return false;
+  }
+  char *argv[] = {
+      "openssl", "req",   "-x509",   "-newkey", "rsa:2048",
+      "-nodes",  "-days", "365",     "-subj",   "/CN=vultitap-device",
+      "-addext", san,     "-keyout", tmp_key,   "-out",
+      tmp_cert,  NULL};
   posix_spawn_file_actions_t actions;
   if (posix_spawn_file_actions_init(&actions) != 0) {
+    rmdir(tmp_dir);
     return false;
   }
-  posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDWR,
-                                   0);
-  posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDOUT_FILENO);
-  posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDERR_FILENO);
-  pid_t pid = -1;
-  mode_t old_umask = umask(0177);
-  int rc = posix_spawnp(&pid, "openssl", &actions, NULL, argv, environ);
-  umask(old_umask);
+  bool ok = false;
+  if (posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null",
+                                       O_RDWR, 0) == 0 &&
+      posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDOUT_FILENO) ==
+          0 &&
+      posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDERR_FILENO) ==
+          0) {
+    pid_t pid = -1;
+    int rc = posix_spawnp(&pid, "openssl", &actions, NULL, argv, environ);
+    if (rc == 0) {
+      int status = 0;
+      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+      }
+      if (WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+          chmod(tmp_key, 0600) == 0 && chmod(tmp_cert, 0644) == 0 &&
+          rename(tmp_key, key_path) == 0) {
+        if (rename(tmp_cert, cert_path) == 0) {
+          ok = true;
+        } else if (errno == EXDEV) {
+          size_t clen = 0;
+          void *cdata = vt_file_read(tmp_cert, 65536, &clen);
+          ok = cdata && vt_file_write(cert_path, cdata, clen) &&
+               chmod(cert_path, 0644) == 0;
+          free(cdata);
+        }
+        if (!ok) {
+          unlink(key_path);
+        }
+      }
+    }
+  }
   posix_spawn_file_actions_destroy(&actions);
-  if (rc != 0) {
-    return false;
-  }
-  int status = 0;
-  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-  }
-  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-    return false;
-  }
-  (void)chmod(key_path, 0600);
-  (void)chmod(cert_path, 0644);
-  return true;
+  unlink(tmp_key);
+  unlink(tmp_cert);
+  rmdir(tmp_dir);
+  return ok;
 }
 
 static char *trim_ws(char *s) {
@@ -252,7 +269,7 @@ bool vt_provision_load_profile(const char *path, vt_host_profile *profile,
     return false;
   }
   size_t len = 0;
-  void *raw = vt_state_read(path, 65536, &len);
+  void *raw = vt_file_read(path, 65536, &len);
   if (!raw) {
     set_err(err, err_cap, "could not read host profile");
     return false;
@@ -396,7 +413,7 @@ bool vt_provision_save_profile(const char *path, const vt_host_profile *p,
                    store, p->default_app, p->display_enabled ? 1 : 0,
                    p->waiting_bin, p->display_driver);
   if (n < 0 || (size_t)n >= sizeof(buf) ||
-      !vt_state_write(path, buf, (size_t)n)) {
+      !vt_file_write(path, buf, (size_t)n)) {
     set_err(err, err_cap, "could not write host profile");
     return false;
   }
@@ -422,7 +439,7 @@ bool vt_provision_init_dir(const char *state_dir, vt_host_profile *profile,
     set_err(err, err_cap, "invalid TLS server name");
     return false;
   }
-  if (!mkdir_p(state_dir)) {
+  if (!vt_file_mkdir_p(state_dir)) {
     set_err(err, err_cap, "could not create state directory");
     return false;
   }
@@ -445,7 +462,7 @@ bool vt_provision_init_dir(const char *state_dir, vt_host_profile *profile,
     snprintf(profile->storage_root, sizeof(profile->storage_root), "%s/saves",
              state_dir);
   }
-  (void)mkdir_p(profile->storage_root);
+  (void)vt_file_mkdir_p(profile->storage_root);
   if (!profile->catalog_path[0]) {
     snprintf(profile->catalog_path, sizeof(profile->catalog_path),
              "%s/catalog.ini", state_dir);
@@ -478,10 +495,12 @@ bool vt_provision_init_dir(const char *state_dir, vt_host_profile *profile,
       return false;
     }
   }
-  FILE *cert_file = fopen(profile->cert_path, "r");
-  X509 *cert = cert_file ? PEM_read_X509(cert_file, NULL, NULL, NULL) : NULL;
-  if (cert_file)
-    fclose(cert_file);
+  size_t cert_len = 0;
+  void *cert_raw = vt_file_read(profile->cert_path, 65536, &cert_len);
+  BIO *cert_bio = cert_raw ? BIO_new_mem_buf(cert_raw, (int)cert_len) : NULL;
+  X509 *cert = cert_bio ? PEM_read_bio_X509(cert_bio, NULL, NULL, NULL) : NULL;
+  BIO_free(cert_bio);
+  free(cert_raw);
   unsigned char address[16];
   bool ip_name = inet_pton(AF_INET, name, address) == 1 ||
                  inet_pton(AF_INET6, name, address) == 1;
@@ -522,7 +541,7 @@ static bool save_operators(const vt_operators *ops) {
     }
     pos += (size_t)n;
   }
-  bool ok = vt_state_write(ops->store_path, buf, pos);
+  bool ok = vt_file_write(ops->store_path, buf, pos);
   if (ok) {
     (void)chmod(ops->store_path, 0600);
   }
@@ -535,7 +554,7 @@ static void load_operators(vt_operators *ops) {
     return;
   }
   size_t len = 0;
-  void *raw = vt_state_read(ops->store_path, 65536, &len);
+  void *raw = vt_file_read(ops->store_path, 65536, &len);
   if (!raw) {
     return;
   }
@@ -657,7 +676,7 @@ static bool read_prefixed_token(const char *path, const char prefix[5],
     return false;
   }
   size_t len = 0;
-  void *raw = vt_state_read(path, VT_INVITE_TEXT_SIZE + 2, &len);
+  void *raw = vt_file_read(path, VT_INVITE_TEXT_SIZE + 2, &len);
   if (!raw) {
     return false;
   }
@@ -798,7 +817,7 @@ bool vt_operators_admit(vt_operators *ops, uint32_t peer_id,
         .peer_count = 1,
         .active = true,
     };
-    strcpy(slot->name, match->name);
+    vt_str_copy(slot->name, sizeof(slot->name), match->name);
     memcpy(slot->key, key, VT_OPERATOR_KEY_SIZE);
     if (!save_operators(ops)) {
       OPENSSL_cleanse(slot, sizeof(*slot));
@@ -920,7 +939,7 @@ bool vt_admin_profile_save(const char *path, const vt_admin_profile *p) {
   }
   size_t len = strlen(token);
   token[len++] = '\n';
-  ok = vt_state_write(path, token, len);
+  ok = vt_file_write(path, token, len);
   OPENSSL_cleanse(token, sizeof(token));
   if (ok) {
     (void)chmod(path, 0600);

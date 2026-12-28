@@ -2,13 +2,12 @@
 
 #include "client/prefs.h"
 #include "platform/base.h"
+#include "platform/file.h"
 
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 /* SDL3 scancode and gamepad button numeric values matching pad_bindings */
 static const uint16_t default_pad_keys[VT_PAD_BUTTON_COUNT] = {
@@ -112,7 +111,7 @@ bool vt_client_prefs_load(vt_client_prefs *prefs, const char *path_override) {
     }
     path = path_buf;
   }
-  FILE *file = fopen(path, "r");
+  FILE *file = vt_file_open_read(path, 65536, true, NULL);
   if (!file) {
     return false;
   }
@@ -172,30 +171,6 @@ bool vt_client_prefs_load(vt_client_prefs *prefs, const char *path_override) {
   return true;
 }
 
-static bool ensure_parent_dirs(const char *path) {
-  if (!path || !*path) {
-    return false;
-  }
-  size_t len = strlen(path);
-  char *copy = malloc(len + 1);
-  if (!copy) {
-    return false;
-  }
-  memcpy(copy, path, len + 1);
-  bool ok = true;
-  for (char *slash = strchr(copy + 1, '/'); slash;
-       slash = strchr(slash + 1, '/')) {
-    *slash = '\0';
-    if (mkdir(copy, 0700) != 0 && errno != EEXIST) {
-      ok = false;
-      break;
-    }
-    *slash = '/';
-  }
-  free(copy);
-  return ok;
-}
-
 bool vt_client_prefs_save(const vt_client_prefs *prefs,
                           const char *path_override) {
   if (!prefs) {
@@ -211,47 +186,36 @@ bool vt_client_prefs_save(const vt_client_prefs *prefs,
   } else if (!*path) {
     return false;
   }
-  if (!ensure_parent_dirs(path)) {
+  if (!vt_file_ensure_parent_dirs(path)) {
     return false;
   }
-  static const char suffix[] = ".tmp.XXXXXX";
-  size_t len = strlen(path);
-  char *temp = malloc(len + sizeof(suffix));
-  if (!temp) {
+  char nick[VT_INVITE_NICK_SIZE];
+  clean_nickname(nick, prefs->nickname);
+  char buf[2048];
+  int n = snprintf(buf, sizeof(buf),
+                   "# vultitap client preferences\n"
+                   "nickname=%s\n"
+                   "volume=%d\n"
+                   "mute=%d\n"
+                   "fullscreen=%d\n"
+                   "integer_scale=%d\n"
+                   "pixel_art=%d\n"
+                   "perf_hud=%d\n",
+                   nick, prefs->volume, prefs->mute ? 1 : 0,
+                   prefs->fullscreen ? 1 : 0, prefs->integer_scale ? 1 : 0,
+                   prefs->pixel_art ? 1 : 0, prefs->perf_hud ? 1 : 0);
+  if (n < 0 || (size_t)n >= sizeof(buf)) {
     return false;
   }
-  memcpy(temp, path, len);
-  memcpy(temp + len, suffix, sizeof(suffix));
-  int fd = mkstemp(temp);
-  if (fd < 0) {
-    free(temp);
-    return false;
-  }
-  FILE *file = fdopen(fd, "w");
-  bool saved = false;
-  if (file) {
-    char nick[VT_INVITE_NICK_SIZE];
-    clean_nickname(nick, prefs->nickname);
-    fprintf(file, "# vultitap client preferences\n");
-    fprintf(file, "nickname=%s\n", nick);
-    fprintf(file, "volume=%d\n", prefs->volume);
-    fprintf(file, "mute=%d\n", prefs->mute ? 1 : 0);
-    fprintf(file, "fullscreen=%d\n", prefs->fullscreen ? 1 : 0);
-    fprintf(file, "integer_scale=%d\n", prefs->integer_scale ? 1 : 0);
-    fprintf(file, "pixel_art=%d\n", prefs->pixel_art ? 1 : 0);
-    fprintf(file, "perf_hud=%d\n", prefs->perf_hud ? 1 : 0);
-    for (size_t i = 0; i < VT_PAD_BUTTON_COUNT; i++) {
-      fprintf(file, "pad_key_%zu=%u\n", i, (unsigned)prefs->pad_keys[i]);
-      fprintf(file, "pad_btn_%zu=%d\n", i, (int)prefs->pad_buttons[i]);
+  size_t pos = (size_t)n;
+  for (size_t i = 0; i < VT_PAD_BUTTON_COUNT; i++) {
+    n = snprintf(buf + pos, sizeof(buf) - pos,
+                 "pad_key_%zu=%u\npad_btn_%zu=%d\n", i,
+                 (unsigned)prefs->pad_keys[i], i, (int)prefs->pad_buttons[i]);
+    if (n < 0 || pos + (size_t)n >= sizeof(buf)) {
+      return false;
     }
-    bool write_ok = !ferror(file) && fflush(file) == 0 && fsync(fd) == 0;
-    saved = fclose(file) == 0 && write_ok && rename(temp, path) == 0;
-  } else {
-    close(fd);
+    pos += (size_t)n;
   }
-  if (!saved) {
-    unlink(temp);
-  }
-  free(temp);
-  return saved;
+  return vt_file_write(path, buf, pos);
 }

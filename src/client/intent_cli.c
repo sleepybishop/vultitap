@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "client/intent_cli.h"
+#include "platform/base.h"
+#include "platform/json.h"
 
 #include <ctype.h>
 #include <inttypes.h>
@@ -19,17 +21,19 @@ static bool parse_codecs(char *list, vt_stream_intent *intent) {
         return false;
       }
     }
-    strcpy(intent->codecs[n++], codec);
+    if (!vt_str_copy(intent->codecs[n], sizeof(intent->codecs[n]), codec)) {
+      return false;
+    }
+    n++;
   }
   return true;
 }
 
 bool vt_cli_parse_intent(const char *spec, vt_stream_intent *out) {
   char text[1024];
-  if (!spec || !out || strlen(spec) >= sizeof(text)) {
+  if (!spec || !out || !vt_str_copy(text, sizeof(text), spec)) {
     return false;
   }
-  strcpy(text, spec);
   vt_stream_intent intent = {0};
   struct {
     const char *key;
@@ -76,10 +80,9 @@ bool vt_cli_parse_intent(const char *spec, vt_stream_intent *out) {
         i++;
       }
       if (i == count || fields[i].value[0] ||
-          strlen(value) >= fields[i].capacity) {
+          !vt_str_copy(fields[i].value, fields[i].capacity, value)) {
         return false;
       }
-      strcpy(fields[i].value, value);
     }
   }
   if (!have_type) {
@@ -133,60 +136,7 @@ static const char *delivery_name(qlinq_delivery_t delivery) {
 }
 
 /* escape all peer-provided text to printable ASCII JSON */
-static bool write_json_str(const char *s) {
-  if (putchar('"') == EOF) {
-    return false;
-  }
-  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-    switch (*p) {
-    case '"':
-      if (fputs("\\\"", stdout) == EOF) {
-        return false;
-      }
-      break;
-    case '\\':
-      if (fputs("\\\\", stdout) == EOF) {
-        return false;
-      }
-      break;
-    case '\b':
-      if (fputs("\\b", stdout) == EOF) {
-        return false;
-      }
-      break;
-    case '\f':
-      if (fputs("\\f", stdout) == EOF) {
-        return false;
-      }
-      break;
-    case '\n':
-      if (fputs("\\n", stdout) == EOF) {
-        return false;
-      }
-      break;
-    case '\r':
-      if (fputs("\\r", stdout) == EOF) {
-        return false;
-      }
-      break;
-    case '\t':
-      if (fputs("\\t", stdout) == EOF) {
-        return false;
-      }
-      break;
-    default:
-      if (*p < 0x20 || *p >= 0x7f) {
-        if (printf("\\u%04x", (unsigned)*p) < 0) {
-          return false;
-        }
-      } else if (putchar((int)*p) == EOF) {
-        return false;
-      }
-      break;
-    }
-  }
-  return putchar('"') != EOF;
-}
+static bool write_json_str(const char *s) { return vt_json_fputs(stdout, s); }
 
 static bool write_json_kv(const char *key, const char *value) {
   return printf(",\"%s\":", key) >= 0 && write_json_str(value);

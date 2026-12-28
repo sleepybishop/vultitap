@@ -1,10 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "host/catalog_store.h"
-#include "apps/checkpoint.h"
 #include "fabric/stream_source.h"
 #include "host/artifact.h"
 #include "ipc/adapter.h"
+#include "platform/file.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -636,7 +636,7 @@ bool vt_catalog_store_stage_file(vt_catalog_store *store, const char *path,
     return false;
   }
   size_t len = 0;
-  void *raw = vt_state_read(path, 256 * 1024, &len);
+  void *raw = vt_file_read(path, 256 * 1024, &len);
   if (!raw) {
     if (err && err_cap) {
       snprintf(err, err_cap, "could not read catalog file: %s", path);
@@ -1052,7 +1052,7 @@ static bool write_revision(const vt_catalog_rev *rev, const char *path,
   /* an empty catalog must also be a readable, nonempty state file */
   if (!rev->app_count && !rev->observer_count) {
     static const char empty[] = "# Empty Vultitap catalog\n";
-    if (vt_state_write(path, empty, sizeof(empty) - 1))
+    if (vt_file_write(path, empty, sizeof(empty) - 1))
       return true;
     set_err(err, err_cap, "could not write empty catalog");
     return false;
@@ -1164,7 +1164,7 @@ static bool write_revision(const vt_catalog_rev *rev, const char *path,
     buf[pos++] = '\n';
     buf[pos] = '\0';
   }
-  bool ok = vt_state_write(path, buf, pos);
+  bool ok = vt_file_write(path, buf, pos);
   free(buf);
   if (!ok) {
     set_err(err, err_cap, "could not write catalog file");

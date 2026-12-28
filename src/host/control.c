@@ -2,6 +2,7 @@
 
 #include "host/control.h"
 #include "ipc/wire.h"
+#include "platform/json.h"
 #include "platform/platform.h"
 
 #include <ctype.h>
@@ -30,11 +31,10 @@ typedef struct {
   bool overflow;
 } json_buf;
 
-static void jb_append(json_buf *jb, const char *s) {
-  if (!s) {
+static void jb_append_n(json_buf *jb, const char *s, size_t n) {
+  if (!s || !n) {
     return;
   }
-  size_t n = strlen(s);
   if (jb->len >= jb->cap - 1 || n > jb->cap - 1 - jb->len) {
     jb->overflow = true;
     return;
@@ -42,6 +42,12 @@ static void jb_append(json_buf *jb, const char *s) {
   memcpy(jb->buf + jb->len, s, n);
   jb->len += n;
   jb->buf[jb->len] = '\0';
+}
+
+static void jb_append(json_buf *jb, const char *s) {
+  if (s) {
+    jb_append_n(jb, s, strlen(s));
+  }
 }
 
 static void jb_printf(json_buf *jb, const char *fmt, ...) {
@@ -62,23 +68,13 @@ static void jb_printf(json_buf *jb, const char *fmt, ...) {
 }
 
 static void jb_string(json_buf *jb, const char *s) {
-  jb_append(jb, "\"");
+  jb_append_n(jb, "\"", 1);
   for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
-    if (*p == '"' || *p == '\\') {
-      jb_printf(jb, "\\%c", *p);
-    } else if (*p == '\n') {
-      jb_append(jb, "\\n");
-    } else if (*p == '\r') {
-      jb_append(jb, "\\r");
-    } else if (*p == '\t') {
-      jb_append(jb, "\\t");
-    } else if (*p < 32 || *p > 126) {
-      jb_printf(jb, "\\u%04x", *p);
-    } else {
-      jb_printf(jb, "%c", *p);
-    }
+    char esc[7];
+    size_t n = vt_json_escape_byte(*p, esc);
+    jb_append_n(jb, esc, n);
   }
-  jb_append(jb, "\"");
+  jb_append_n(jb, "\"", 1);
 }
 
 static void reply_error(char *reply, size_t cap, const char *msg) {
@@ -1163,6 +1159,12 @@ struct vt_control_server {
   ctl_client clients[CTL_MAX_CLIENTS];
 };
 
+static bool dir_is_owner_only(const char *dir) {
+  struct stat st;
+  return stat(dir, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() &&
+         (st.st_mode & 0077) == 0;
+}
+
 vt_control_server *vt_control_server_open(const char *socket_path) {
   if (!socket_path || !*socket_path || strlen(socket_path) >= 104) {
     return NULL;
@@ -1173,15 +1175,59 @@ vt_control_server *vt_control_server_open(const char *socket_path) {
   }
   (void)fcntl(fd, F_SETFL, O_NONBLOCK);
   (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+  const char *slash = strrchr(socket_path, '/');
+  char parent[104];
+  char stage_dir[104];
+  int dn;
+  if (!slash) {
+    vt_str_copy(parent, sizeof(parent), ".");
+    dn = snprintf(stage_dir, sizeof(stage_dir), ".vXXXXXX");
+  } else if (slash == socket_path) {
+    vt_str_copy(parent, sizeof(parent), "/");
+    dn = snprintf(stage_dir, sizeof(stage_dir), "/.vXXXXXX");
+  } else {
+    size_t plen = (size_t)(slash - socket_path);
+    if (plen >= sizeof(parent)) {
+      close(fd);
+      return NULL;
+    }
+    memcpy(parent, socket_path, plen);
+    parent[plen] = '\0';
+    dn = snprintf(stage_dir, sizeof(stage_dir), "%s/.vXXXXXX", parent);
+  }
+
   struct sockaddr_un addr = {.sun_family = AF_UNIX};
-  snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", socket_path);
-  unlink(socket_path);
-  mode_t old_umask = umask(0177);
-  int bound = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
-  umask(old_umask);
-  if (bound != 0 || chmod(socket_path, 0600) != 0 || listen(fd, 8) != 0) {
-    close(fd);
+  /* bind inside a 0700 staging dir so we never mutate process-wide umask */
+  if (dn > 0 && (size_t)dn < sizeof(stage_dir) &&
+      (size_t)dn + 2 < sizeof(addr.sun_path)) {
+    if (!mkdtemp(stage_dir)) {
+      close(fd);
+      return NULL;
+    }
+    int sn = snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/s", stage_dir);
+    bool ok = sn > 0 && (size_t)sn < sizeof(addr.sun_path) &&
+              bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
+              chmod(addr.sun_path, 0600) == 0 && listen(fd, 8) == 0 &&
+              rename(addr.sun_path, socket_path) == 0;
+    if (!ok) {
+      unlink(addr.sun_path);
+      rmdir(stage_dir);
+      close(fd);
+      return NULL;
+    }
+    rmdir(stage_dir);
+  } else if (dir_is_owner_only(parent)) {
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", socket_path);
     unlink(socket_path);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+        chmod(socket_path, 0600) != 0 || listen(fd, 8) != 0) {
+      close(fd);
+      unlink(socket_path);
+      return NULL;
+    }
+  } else {
+    close(fd);
     return NULL;
   }
   vt_control_server *srv = calloc(1, sizeof(*srv));

@@ -542,7 +542,8 @@ static void selection_begin(vt_session *session, const char *id) {
   session->selection = (vt_selection_status){0};
   if (id && !strpbrk(id, "/\\") &&
       strlen(id) < sizeof(session->selection.app_id))
-    strcpy(session->selection.app_id, id);
+    vt_str_copy(session->selection.app_id, sizeof(session->selection.app_id),
+                id);
 }
 
 void vt_session_selection_rejected(vt_session *session, const char *id,

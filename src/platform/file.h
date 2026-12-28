@@ -1,0 +1,30 @@
+#ifndef VULTITAP_PLATFORM_FILE_H
+#define VULTITAP_PLATFORM_FILE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+
+/* open an existing regular file with O_NONBLOCK and O_CLOEXEC */
+FILE *vt_file_open_read(const char *path, size_t max_size, bool allow_empty,
+                        size_t *out_size);
+
+/* read a non-empty regular file into a caller-owned buffer */
+void *vt_file_read(const char *path, size_t max_size, size_t *length);
+
+/* fsync the parent directory of path */
+void vt_file_sync_parent(const char *path);
+
+/* write data to a sibling temp file and atomically rename into place;
+ * when recovery is non-NULL and rename fails, return the caller-owned path
+ * to the written copy */
+bool vt_file_write_atomic(const char *path, const void *data, size_t size,
+                          const char *suffix, bool durable, char **recovery);
+
+bool vt_file_write(const char *path, const void *data, size_t size);
+
+/* create directory (or parent directories of path) with mode 0700 */
+bool vt_file_mkdir_p(const char *dir);
+bool vt_file_ensure_parent_dirs(const char *path);
+
+#endif

@@ -1,21 +1,13 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "fabric/invite.h"
-#include "fabric/qlinq_provisioned.h"
-#include "host/app_upload.h"
-#include "host/catalog_store.h"
-#include "host/control.h"
-#include "host/display.h"
-#include "host/provision.h"
-#include "host/session.h"
-#include "host/tui.h"
+#include "host/cli.h"
+#include "host/console.h"
+#include "host/runtime.h"
 #include "ipc/wire.h"
-#include "platform/platform.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
-#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -41,8 +33,8 @@ static bool install_signals(void) {
          sigaction(SIGPIPE, &ignore, NULL) == 0;
 }
 
-static bool report_select(vt_session *session, const char *id,
-                          vt_select_result result) {
+bool vt_host_report_select(vt_session *session, const char *id,
+                           vt_select_result result) {
   switch (result) {
   case VT_SELECT_PENDING:
     return true;
@@ -70,68 +62,13 @@ static bool report_select(vt_session *session, const char *id,
   return false;
 }
 
-typedef struct {
-  vt_session *session;
-  vt_catalog_store *catalog;
-  char checkpoint_path[256];
-  char fatal_error[160];
-  bool checkpoint_load;
-  bool service_mode;
-  bool pending_observer_set;
-  vt_observer_def pending_observer;
-  vt_host_profile profile;
-  qlinq_context_t *context;
-  vt_net_host *network;
-  vt_invites invites;
-  vt_operators operators;
-  vt_display_supervisor *display;
-  vt_control_server *control_server;
-  vt_control_env control_env;
-  vt_catalog_store *approved;
-  vt_artifact_store artifacts;
-  vt_artifact_checker *artifact_checker;
-  vt_app_upload upload;
-  char approved_path[VT_CATALOG_PATH_MAX + 32];
-  vt_host_tui *tui;
-  vt_wake app_wake;
-  FILE *trace;
-} runtime;
-
-static void print_json_string(const char *text) {
-  putchar('"');
-  for (const unsigned char *p = (const unsigned char *)(text ? text : ""); *p;
-       p++) {
-    if (*p == '"' || *p == '\\') {
-      putchar('\\');
-    }
-    if (*p < 32 || *p > 126) {
-      printf("\\u%04x", *p);
-    } else {
-      putchar(*p);
-    }
-  }
-  putchar('"');
-}
-
-static bool parse_port_arg(const char *text, uint16_t *out) {
-  if (!text || text[0] < '0' || text[0] > '9') {
-    return false;
-  }
-  char *end;
-  unsigned long parsed = strtoul(text, &end, 10);
-  if (*end || !parsed || parsed > UINT16_MAX) {
-    return false;
-  }
-  *out = (uint16_t)parsed;
-  return true;
-}
-
 /* keep the observer from the same revision as the app, including when
  * no observer was selected; an admin may reload the catalog during open */
-static void remember_observer(runtime *host, const char *app_id,
+static void remember_observer(vt_host_runtime *host, const char *app_id,
                               const char *observer_override) {
-  if (!host->display)
+  if (!host->display) {
     return;
+  }
   const vt_app_def *def = vt_catalog_store_find_app(host->catalog, app_id);
   const char *id = observer_override ? observer_override
                                      : (def ? def->default_observer : "");
@@ -143,11 +80,13 @@ static void remember_observer(runtime *host, const char *app_id,
   host->pending_observer_set = true;
 }
 
-static void apply_app_observer(runtime *host, const char *app_id) {
-  if (!host->display)
+static void apply_app_observer(vt_host_runtime *host, const char *app_id) {
+  if (!host->display) {
     return;
-  if (!host->pending_observer_set)
+  }
+  if (!host->pending_observer_set) {
     remember_observer(host, app_id, NULL);
+  }
   const vt_observer_def *obs =
       host->pending_observer.id[0] ? &host->pending_observer : NULL;
   host->pending_observer_set = false;
@@ -156,16 +95,18 @@ static void apply_app_observer(runtime *host, const char *app_id) {
                            &host->invites, host->network);
 }
 
-static void on_control_select(void *context, const char *app_id,
-                              const char *observer_override) {
-  runtime *host = context;
-  if (!host->display)
+void vt_host_on_select_started(void *context, const char *app_id,
+                               const char *observer_override) {
+  vt_host_runtime *host = context;
+  if (!host->display) {
     return;
+  }
   remember_observer(host, app_id, observer_override);
-  if (vt_session_status(host->session).switching)
+  if (vt_session_status(host->session).switching) {
     vt_display_stop_observer(host->display, host->network);
-  else
+  } else {
     apply_app_observer(host, app_id);
+  }
 }
 
 static void on_control_shutdown(void *context) {
@@ -178,11 +119,11 @@ static void on_admin_request(void *context, uint32_t operator_id,
                              char *reply, size_t reply_cap) {
   (void)operator_id;
   (void)operator_name;
-  runtime *host = context;
+  vt_host_runtime *host = context;
   vt_control_execute_operator(&host->control_env, command, reply, reply_cap);
 }
 
-static bool configure_app_thread(runtime *host) {
+static bool configure_app_thread(vt_host_runtime *host) {
   const char *setting = getenv("VULTITAP_APP_THREAD");
   if (setting && *setting) {
     if (strcmp(setting, "0") == 0) {
@@ -203,7 +144,7 @@ static bool configure_app_thread(runtime *host) {
   return true;
 }
 
-static bool set_video_fps(vt_net_host *network, const char *value) {
+bool vt_host_set_video_fps(vt_net_host *network, const char *value) {
   char *end;
   unsigned long fps = value ? strtoul(value, &end, 10) : 0;
   if (!value || value[0] < '0' || value[0] > '9' || *end || fps > 120) {
@@ -218,48 +159,18 @@ static bool set_video_fps(vt_net_host *network, const char *value) {
 }
 
 static const char *invite_profile(void *context, const char *app_id) {
-  runtime *host = context;
+  vt_host_runtime *host = context;
   vt_session_view view = vt_session_status(host->session);
   if (view.app_id && !strcmp(view.app_id, app_id) && view.manifest &&
-      view.manifest->profile[0])
+      view.manifest->profile[0]) {
     return view.manifest->profile;
+  }
   const vt_app_def *def = vt_catalog_store_find_app(host->catalog, app_id);
   return def ? def->profile : NULL;
 }
 
-static void issue_invite(runtime *host, const char *role, const char *space) {
-  const char *app = strtok(NULL, space);
-  const char *path = strtok(NULL, space);
-  const char *hint = strtok(NULL, space);
-  bool player = role && !strcmp(role, "player");
-  uint8_t seat = 0;
-  if (hint && hint[0] >= '1' && hint[0] <= '0' + VT_MAX_ENDPOINTS &&
-      hint[1] == '\0') {
-    seat = (uint8_t)(hint[0] - '0');
-  }
-  if (!role || (!player && strcmp(role, "watch")) || !app || !path ||
-      (hint && (!player || !seat || strtok(NULL, space)))) {
-    fputs("usage: invite watch|player <app-or-> <new-file.vti> [player-seat]\n",
-          stderr);
-    return;
-  }
-  bool known = !strcmp(app, "-");
-  size_t count;
-  const vt_catalog_entry *entries = vt_session_catalog(host->session, &count);
-  for (size_t i = 0; i < count && !known; i++) {
-    known = entries[i].id && !strcmp(entries[i].id, app);
-  }
-  if (!known || !vt_invites_issue(&host->invites, !strcmp(app, "-") ? "" : app,
-                                  player, seat, path, vt_ipc_now())) {
-    fputs("could not issue invite for the requested app or write a new file\n",
-          stderr);
-    return;
-  }
-  printf("wrote %s invite to %s\n", role, path);
-}
-
-static void report_checkpoint(runtime *host, const char *path, bool load,
-                              vt_checkpoint_result result) {
+static void report_checkpoint(vt_host_runtime *host, const char *path,
+                              bool load, vt_checkpoint_result result) {
   char msg[256];
   if (result == VT_CHECKPOINT_UNAVAILABLE) {
     snprintf(msg, sizeof(msg),
@@ -293,7 +204,8 @@ static void report_checkpoint(runtime *host, const char *path, bool load,
   }
 }
 
-static bool begin_checkpoint(runtime *host, const char *path, bool load) {
+bool vt_host_begin_checkpoint(vt_host_runtime *host, const char *path,
+                              bool load) {
   vt_checkpoint_result result =
       vt_session_checkpoint(host->session, path, load);
   if (result == VT_CHECKPOINT_PENDING) {
@@ -310,245 +222,10 @@ static bool begin_checkpoint(runtime *host, const char *path, bool load) {
 }
 
 static bool tui_start_checkpoint(void *context, const char *path, bool load) {
-  return begin_checkpoint(context, path, load);
+  return vt_host_begin_checkpoint(context, path, load);
 }
 
-static void checkpoint_app(runtime *host, char *path, bool load) {
-  if (path) {
-    path += strspn(path, " \t");
-    size_t length = strlen(path);
-    while (length && (path[length - 1] == ' ' || path[length - 1] == '\t')) {
-      path[--length] = '\0';
-    }
-  }
-  if (!path || !*path) {
-    fprintf(stderr, "usage: %s-state <path>\n", load ? "load" : "save");
-    return;
-  }
-  begin_checkpoint(host, path, load);
-}
-
-static bool run_command(runtime *host, char *line) {
-  vt_session *session = host->session;
-  const char *space = " \t\r\n";
-  const char *command = strtok(line, space);
-  if (!command) {
-    return true;
-  }
-  bool load = strcmp(command, "load-state") == 0;
-  if (load || strcmp(command, "save-state") == 0) {
-    checkpoint_app(host, strtok(NULL, "\r\n"), load);
-    return true;
-  }
-  const char *argument = strtok(NULL, space);
-  if (strcmp(command, "list") == 0 && !argument) {
-    vt_session_view view = vt_session_status(session);
-    size_t count;
-    const vt_catalog_entry *catalog = vt_session_catalog(session, &count);
-    for (size_t index = 0; index < count; index++) {
-      const char *id = catalog[index].id;
-      printf("%s%s\n", id,
-             vt_catalog_store_app_active(host->catalog, &view, id) ? " (active)"
-                                                                   : "");
-    }
-  } else if (strcmp(command, "select") == 0 && argument &&
-             !strtok(NULL, space)) {
-    vt_select_result res = vt_session_select_begin(session, argument);
-    if (res == VT_SELECT_OK || res == VT_SELECT_PENDING)
-      on_control_select(host, argument, NULL);
-    report_select(session, argument, res);
-  } else if ((strcmp(command, "stop-app") == 0 ||
-              strcmp(command, "unload") == 0) &&
-             !argument) {
-    if (vt_session_unload(session)) {
-      if (host->display)
-        vt_display_stop_observer(host->display, host->network);
-      puts("idle");
-    } else {
-      fputs("cannot unload while a checkpoint or switch is in progress\n",
-            stderr);
-    }
-  } else if (strcmp(command, "reconfigure") == 0 && argument) {
-    char cfg[512] = {0};
-    size_t pos = 0;
-    const char *tok = argument;
-    while (tok) {
-      int n =
-          snprintf(cfg + pos, sizeof(cfg) - pos, "%s%s", pos ? "\n" : "", tok);
-      if (n < 0 || pos + (size_t)n >= sizeof(cfg)) {
-        fputs("reconfigure arguments too long\n", stderr);
-        return true;
-      }
-      pos += (size_t)n;
-      tok = strtok(NULL, space);
-    }
-    if (vt_session_reconfigure(session, cfg)) {
-      printf("reconfigured %s\n", argument);
-    } else {
-      fputs("active app rejected or does not support reconfigure\n", stderr);
-    }
-  } else if (host->network && strcmp(command, "stats") == 0 && !argument) {
-    vt_net_host_info info;
-    vt_net_host_get_info(host->network, &info);
-    const vt_net_delivery_stats *stats = &info.delivery;
-    printf("{\"multicast\":%s,\"group\":",
-           stats->multicast_enabled ? "true" : "false");
-    print_json_string(stats->group_address);
-    printf(",\"port\":%u,\"interface\":", (unsigned)stats->group_port);
-    print_json_string(stats->interface_address);
-    printf(
-        ",\"group_packets_sent\":%" PRIu64
-        ",\"group_native_packets_sent\":%" PRIu64
-        ",\"group_fallbacks\":%" PRIu64 ",\"group_rekeys\":%" PRIu64
-        ",\"active_group_flows\":%zu,\"active_group_members\":%zu"
-        ",\"active_connections\":%zu,\"udp_packets_sent\":%" PRIu64
-        ",\"udp_bytes_sent\":%" PRIu64
-        ",\"proactive_source_bytes_sent\":%" PRIu64
-        ",\"proactive_parity_bytes_sent\":%" PRIu64
-        ",\"reactive_repair_bytes_sent\":%" PRIu64
-        ",\"publish_blocked_path_budget\":%" PRIu64
-        ",\"publish_blocked_quic_datagram_queue\":%" PRIu64
-        ",\"publish_blocked_cwnd\":%" PRIu64
-        ",\"publish_blocked_sent_cache\":%" PRIu64
-        ",\"publish_expired_before_wire\":%" PRIu64
-        ",\"obsolete_repairs_dropped\":%" PRIu64
-        ",\"adapt_enabled\":%s,\"adapt_level\":%u"
-        ",\"adapt_step_downs\":%" PRIu64 ",\"adapt_recoveries\":%" PRIu64
-        ",\"video_fps_cap\":%u}\n",
-        stats->group_packets_sent, stats->group_native_packets_sent,
-        stats->group_fallbacks, stats->group_rekeys, stats->active_group_flows,
-        stats->active_group_members, stats->active_connections,
-        stats->udp_packets_sent, stats->udp_bytes_sent,
-        stats->proactive_source_bytes_sent, stats->proactive_parity_bytes_sent,
-        stats->reactive_repair_bytes_sent, stats->publish_blocked_path_budget,
-        stats->publish_blocked_quic_datagram_queue, stats->publish_blocked_cwnd,
-        stats->publish_blocked_sent_cache, stats->publish_expired_before_wire,
-        stats->obsolete_repairs_dropped, info.adapt_enabled ? "true" : "false",
-        info.adapt_level, info.adapt_step_downs, info.adapt_recoveries,
-        info.video_fps_cap);
-  } else if (host->network && strcmp(command, "participants") == 0 &&
-             !argument) {
-    vt_net_host_info info;
-    vt_net_host_get_info(host->network, &info);
-    for (size_t i = 0; i < info.roster.count; i++) {
-      const vt_net_participant *p = &info.roster.entries[i];
-      printf("{\"member_id\":%" PRIu32 ",\"online\":%s,\"seat\":%u,\"name\":",
-             p->member_id, p->online ? "true" : "false", (unsigned)p->seat);
-      print_json_string(p->nickname);
-      printf(",\"rtt_ms\":%" PRId32 ",\"has_quality\":%s,\"fps\":%.1f"
-             ",\"max_freeze_ms\":%u,\"freezes\":%u,\"audio_gaps\":%u"
-             ",\"video_dropped\":%u,\"quality\":\"%s\"}\n",
-             p->rtt_ms, p->has_quality ? "true" : "false",
-             (double)p->fps_tenths / 10.0, (unsigned)p->max_freeze_ms,
-             (unsigned)p->freeze_count, (unsigned)p->audio_gaps,
-             (unsigned)p->video_dropped, vt_net_quality_label(p));
-    }
-    puts("end participants");
-  } else if (host->network && strcmp(command, "video-fps") == 0 && argument &&
-             !strtok(NULL, space)) {
-    set_video_fps(host->network, argument);
-  } else if (host->network && strcmp(command, "release-seat") == 0 &&
-             argument && !strtok(NULL, space)) {
-    char *end;
-    unsigned long seat = strtoul(argument, &end, 10);
-    if (argument[0] < '0' || argument[0] > '9' || *end || !seat ||
-        seat > VT_MAX_ENDPOINTS ||
-        !vt_net_host_release_seat(host->network, (uint32_t)seat)) {
-      fputs("seat is not currently occupied\n", stderr);
-    } else {
-      printf("released seat %lu\n", seat);
-    }
-  } else if (host->network && strcmp(command, "nickname") == 0 && argument) {
-    char *end;
-    unsigned long id = strtoul(argument, &end, 10);
-    char *name = strtok(NULL, "\r\n");
-    if (argument[0] < '0' || argument[0] > '9' || *end || !id ||
-        id > UINT32_MAX ||
-        !vt_net_host_set_nickname(host->network, (uint32_t)id,
-                                  name ? name : "")) {
-      fputs("could not update nickname\n", stderr);
-    } else {
-      printf("updated nickname for member %lu\n", id);
-    }
-  } else if (host->invites.profile.port && strcmp(command, "invites") == 0 &&
-             !argument) {
-    uint64_t now_ns = vt_ipc_now();
-    for (size_t i = 0; i < VT_INVITE_CAPACITY; i++) {
-      const vt_invite_entry *entry = &host->invites.entries[i];
-      if (entry->expires_ns > now_ns) {
-        uint64_t rem = (entry->expires_ns - now_ns) / UINT64_C(1000000000);
-        printf("invite #%" PRIu32 " %s %" PRIu64 "s\n", entry->id,
-               entry->player ? "player" : "watch", rem);
-      }
-    }
-    puts("end invites");
-  } else if (host->invites.profile.port &&
-             strcmp(command, "revoke-invite-id") == 0 && argument &&
-             !strtok(NULL, space)) {
-    char *end;
-    unsigned long id = strtoul(argument, &end, 10);
-    if (argument[0] < '0' || argument[0] > '9' || *end || !id ||
-        id > UINT32_MAX ||
-        !vt_invites_revoke_id(&host->invites, (uint32_t)id, vt_ipc_now())) {
-      fputs("invite is unavailable or no longer active\n", stderr);
-    } else {
-      puts("invite revoked");
-    }
-  } else if (host->invites.profile.port && strcmp(command, "invite") == 0) {
-    issue_invite(host, argument, space);
-  } else if (host->invites.profile.port &&
-             strcmp(command, "revoke-invite") == 0 && argument &&
-             !strtok(NULL, space)) {
-    if (vt_invites_revoke(&host->invites, argument, vt_ipc_now())) {
-      puts("invite revoked");
-    } else {
-      fputs("invite is unavailable or no longer active\n", stderr);
-    }
-  } else if (host->invites.profile.port && !strcmp(command, "members") &&
-             !argument) {
-    for (size_t i = 0; i < VT_MEMBERSHIP_CAPACITY; i++) {
-      const vt_membership *member = &host->invites.members[i];
-      if (member->id) {
-        printf("member %" PRIu32 " %s %s\n", member->id,
-               member->player ? "player" : "watch",
-               member->peer_id ? "online" : "offline");
-      }
-    }
-    puts("end members");
-  } else if (host->invites.profile.port && !strcmp(command, "remove-member") &&
-             argument && !strtok(NULL, space)) {
-    char *end;
-    unsigned long id = strtoul(argument, &end, 10);
-    if (argument[0] < '0' || argument[0] > '9' || *end || !id ||
-        id > UINT32_MAX ||
-        !vt_net_host_remove_member(host->network, (uint32_t)id)) {
-      fputs("member not found\n", stderr);
-    } else {
-      printf("removed member %lu\n", id);
-    }
-  } else if ((strcmp(command, "stop") == 0 ||
-              strcmp(command, "shutdown") == 0) &&
-             !argument) {
-    return false;
-  } else {
-    if (host->network) {
-      fputs("commands: list, select <id>, stop-app, reconfigure <kv>, "
-            "save-state <path>, load-state <path>, video-fps <0-120>, stats, "
-            "participants, release-seat <seat>, nickname <id> <name>, invites, "
-            "invite watch|player <app-or-> <file> [seat], revoke-invite "
-            "<file>, revoke-invite-id <id>, members, remove-member <id>, "
-            "stop\n",
-            stderr);
-      return true;
-    }
-    fputs("commands: list, select <id>, stop-app, save-state <path>, "
-          "load-state <path>, stop\n",
-          stderr);
-  }
-  return true;
-}
-
-static int run(runtime *host) {
+static int run(vt_host_runtime *host) {
   vt_session *session = host->session;
   char line[512];
   size_t length = 0;
@@ -577,8 +254,9 @@ static int run(runtime *host) {
                                           : "Could not start %s",
                  id);
         vt_host_tui_toast(host->tui, selected != VT_SELECT_OK, message);
-      } else
-        report_select(session, id, selected);
+      } else {
+        vt_host_report_select(session, id, selected);
+      }
     }
     vt_checkpoint_result result;
     if (vt_session_checkpoint_take(session, &result)) {
@@ -594,16 +272,17 @@ static int run(runtime *host) {
                sizeof(host->control_env.last_notice), "%s", notice);
       if (host->tui) {
         vt_host_tui_toast(host->tui, nlevel >= VT_NOTICE_WARN, notice);
-      } else
+      } else {
         fprintf(nlevel >= VT_NOTICE_WARN ? stderr : stdout, "notice: %s\n",
                 notice);
+      }
     }
     while (index < count && !host->checkpoint_path[0] &&
            !vt_session_status(session).switching) {
       char byte = bytes[index++];
       if (byte == '\n') {
         line[length] = '\0';
-        if (!bad_line && !run_command(host, line)) {
+        if (!bad_line && !vt_host_console_run(host, line)) {
           return EXIT_SUCCESS;
         }
         length = 0;
@@ -639,8 +318,9 @@ static int run(runtime *host) {
       if (host->tui) {
         vt_host_tui_toast(host->tui, true,
                           "App stopped after an internal error.");
-      } else
+      } else {
         fputs("idle: app step failed\n", stderr);
+      }
     }
     if (input_wake < wake_ns) {
       wake_ns = input_wake;
@@ -725,20 +405,21 @@ static int run(runtime *host) {
       ready = in_idx >= 0 && fds[in_idx].revents != 0 ? 1 : 0;
     } else {
       struct pollfd fds[16];
-      size_t count = 0;
-      if (!host->service_mode && !console_closed)
-        fds[count++] = input;
-      size_t ctl_start = count;
-      size_t ctl_count =
-          host->control_server
-              ? vt_control_server_fill_poll(host->control_server, fds + count,
-                                            16 - count)
-              : 0;
-      count += ctl_count;
-      int polled = poll(fds, count, vt_ipc_poll_ms(wake_ns));
-      if (polled > 0 && ctl_count)
+      size_t nfds = 0;
+      if (!host->service_mode && !console_closed) {
+        fds[nfds++] = input;
+      }
+      size_t ctl_start = nfds;
+      size_t ctl_count = host->control_server
+                             ? vt_control_server_fill_poll(
+                                   host->control_server, fds + nfds, 16 - nfds)
+                             : 0;
+      nfds += ctl_count;
+      int polled = poll(fds, nfds, vt_ipc_poll_ms(wake_ns));
+      if (polled > 0 && ctl_count) {
         vt_control_server_service(host->control_server, &host->control_env,
                                   fds + ctl_start, ctl_count);
+      }
       ready = polled < 0 ? polled : (ctl_start && fds[0].revents ? 1 : 0);
     }
     if (stop_requested) {
@@ -771,7 +452,7 @@ static int run(runtime *host) {
     if (count == 0) {
       if (!bad_line && length != 0) {
         line[length] = '\0';
-        run_command(host, line);
+        vt_host_console_run(host, line);
         length = 0;
       }
       console_closed = true;
@@ -780,289 +461,112 @@ static int run(runtime *host) {
   return EXIT_SUCCESS;
 }
 
-int main(int argc, char *argv[]) {
-  int argument = 1;
-  runtime host = {0};
-  host.app_wake = (vt_wake){-1, -1};
-  qlinq_endpoint_config_t config = {0};
-  const char *trust_arg = NULL;
-  const char *bind_address = getenv("VULTITAP_BIND_ADDRESS");
-  const char *advertise = getenv("VULTITAP_INVITE_ADDRESS");
-  const char *tls_name = getenv("VULTITAP_TLS_SERVER_NAME");
-  const char *state_dir = getenv("VULTITAP_STATE_DIR");
-  const char *catalog_path = NULL;
-  const char *control_socket = NULL;
-  const char *waiting_bin = NULL;
-  const char *display_driver = NULL;
-  uint16_t service_port = 0;
-  bool empty_catalog = false;
-  bool local_display = false;
-  bool local_display_set = false;
-  if (argc >= 6 && strcmp(argv[argument], "--listen-invites") == 0) {
-    uint16_t port = 0;
-    if (!parse_port_arg(argv[2], &port)) {
-      fputs("use a port from 1 to 65535 for --listen-invites\n", stderr);
-      return EXIT_FAILURE;
+static bool open_network(vt_host_runtime *host,
+                         const qlinq_endpoint_config_t *config) {
+  if (!configure_app_thread(host)) {
+    return false;
+  }
+  host->context = qlinq_context_create(NULL);
+  if (host->context) {
+    if (host->artifacts.root[0]) {
+      host->upload = (vt_app_upload){.store = &host->artifacts,
+                                     .approved_path = host->approved_path,
+                                     .fd = -1};
+      host->network = vt_net_host_open_provisioned(
+          host->context, config, host->session, &host->invites,
+          vt_app_upload_handle, &host->upload);
+    } else {
+      host->network = vt_net_host_open_invites(host->context, config,
+                                               host->session, &host->invites);
     }
-    /* guests verify the server; private admission authenticates guests */
-    config = (qlinq_endpoint_config_t){
-        .bind_address_count = 1,
-        .port = port,
-        .idle_timeout_ms = 5000,
-        .security = {.certificate_file = argv[3],
-                     .private_key_file = argv[4],
-                     .allow_insecure_peer = true},
-    };
-    trust_arg = argv[5];
-    argument = 6;
   }
-  bool no_tui = false;
-  const char *display_address = NULL;
-  const char *multicast_group = getenv("VULTITAP_MULTICAST_GROUP");
-  const char *multicast_port_env = getenv("VULTITAP_MULTICAST_PORT");
-  const char *multicast_iface = getenv("VULTITAP_MULTICAST_INTERFACE");
-  if (multicast_group && !*multicast_group) {
-    multicast_group = NULL;
+  if (!host->network) {
+    fputs("could not open QLINQ listener\n", stderr);
+    return false;
   }
-  if (multicast_port_env && !*multicast_port_env) {
-    multicast_port_env = NULL;
-  }
-  if (multicast_iface && !*multicast_iface) {
-    multicast_iface = NULL;
-  }
-  const char *multicast_port_str = multicast_port_env;
-  if (argument < argc && strcmp(argv[argument], "--no-tui") == 0) {
-    no_tui = true;
-    argument++;
-  }
-  bool help = argc - argument == 1 && strcmp(argv[argument], "--help") == 0;
-  const char *startup_app = NULL;
-  if (!help) {
-    while (argument < argc) {
-      if (strcmp(argv[argument], "--select") == 0 && argument + 1 < argc &&
-          !startup_app) {
-        startup_app = argv[argument + 1];
-        argument += 2;
-      } else if (strcmp(argv[argument], "--catalog") == 0 &&
-                 argument + 1 < argc) {
-        catalog_path = argv[argument + 1];
-        argument += 2;
-      } else if (strcmp(argv[argument], "--empty-catalog") == 0) {
-        empty_catalog = true;
-        argument++;
-      } else if (strcmp(argv[argument], "--service") == 0) {
-        host.service_mode = true;
-        argument++;
-      } else if (strcmp(argv[argument], "--no-tui") == 0 && !no_tui) {
-        no_tui = true;
-        argument++;
-      } else if (strcmp(argv[argument], "--state-dir") == 0 &&
-                 argument + 1 < argc) {
-        state_dir = argv[argument + 1];
-        argument += 2;
-      } else if (strcmp(argv[argument], "--port") == 0 && argument + 1 < argc) {
-        if (!parse_port_arg(argv[argument + 1], &service_port)) {
-          fputs("invalid --port value\n", stderr);
-          return EXIT_FAILURE;
-        }
-        argument += 2;
-      } else if (strcmp(argv[argument], "--control-socket") == 0 &&
-                 argument + 1 < argc) {
-        control_socket = argv[argument + 1];
-        argument += 2;
-      } else if (strcmp(argv[argument], "--local-display") == 0) {
-        local_display = true;
-        local_display_set = true;
-        argument++;
-      } else if (strcmp(argv[argument], "--no-local-display") == 0) {
-        local_display = false;
-        local_display_set = true;
-        argument++;
-      } else if (strcmp(argv[argument], "--waiting-bin") == 0 &&
-                 argument + 1 < argc) {
-        waiting_bin = argv[argument + 1];
-        argument += 2;
-      } else if (strcmp(argv[argument], "--display-driver") == 0 &&
-                 argument + 1 < argc) {
-        display_driver = argv[argument + 1];
-        argument += 2;
-      } else if (strcmp(argv[argument], "--bind") == 0 && argument + 1 < argc) {
-        bind_address = argv[argument + 1];
-        argument += 2;
-      } else if (strcmp(argv[argument], "--advertise") == 0 &&
-                 argument + 1 < argc) {
-        advertise = argv[argument + 1];
-        argument += 2;
-      } else if (strcmp(argv[argument], "--tls-name") == 0 &&
-                 argument + 1 < argc) {
-        tls_name = argv[argument + 1];
-        argument += 2;
-      } else if (strcmp(argv[argument], "--multicast-group") == 0 &&
-                 argument + 1 < argc) {
-        multicast_group = argv[argument + 1];
-        argument += 2;
-      } else if (strcmp(argv[argument], "--multicast-port") == 0 &&
-                 argument + 1 < argc) {
-        multicast_port_str = argv[argument + 1];
-        argument += 2;
-      } else if (strcmp(argv[argument], "--multicast-interface") == 0 &&
-                 argument + 1 < argc) {
-        multicast_iface = argv[argument + 1];
-        argument += 2;
-      } else {
-        break;
+  host->invites.app_profile = invite_profile;
+  host->invites.profile_context = host;
+  vt_net_host_set_operators(host->network, &host->operators, on_admin_request,
+                            host);
+  const char *trace = getenv("VULTITAP_TRACE_FILE");
+  if (trace && *trace) {
+    int trace_fd = open(trace, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    host->trace = trace_fd >= 0 ? fdopen(trace_fd, "w") : NULL;
+    if (!host->trace) {
+      if (trace_fd >= 0) {
+        close(trace_fd);
       }
+      perror(trace);
+      return false;
     }
+    vt_net_host_set_trace(host->network, host->trace);
   }
-  if (help || argument != argc) {
-    fputs("usage: vultitap-host-qlinq [--listen-invites <port> <cert> <key> "
-          "<trust>] [--state-dir <dir>] [--catalog <file>] [--empty-catalog] "
-          "[--service] [--port <port>] [--control-socket <path>] "
-          "[--local-display|--no-local-display] [--waiting-bin <path>] "
-          "[--display-driver <name>] [--bind <ip>] [--advertise <ip>] "
-          "[--tls-name <name>] [--multicast-group <ip>] "
-          "[--multicast-port <port>] [--multicast-interface <ip>] [--no-tui] "
-          "[--select <id>]\n",
-          help ? stdout : stderr);
-    return help ? EXIT_SUCCESS : EXIT_FAILURE;
+  const char *video_fps = getenv("VULTITAP_VIDEO_FPS");
+  if (video_fps && *video_fps &&
+      !vt_host_set_video_fps(host->network, video_fps)) {
+    return false;
+  }
+  return true;
+}
+
+int main(int argc, char *argv[]) {
+  vt_host_cli_options opts;
+  int exit_code = EXIT_FAILURE;
+  if (!vt_host_cli_parse(argc, argv, &opts, &exit_code)) {
+    return exit_code;
   }
 
-  /* explicit certificate listeners and provisioned devices have separate
-   * identities; accepting both would save a profile that cannot restart */
-  if (config.port && ((state_dir && *state_dir) || service_port)) {
-    fputs("--listen-invites cannot be combined with --state-dir or --port\n",
-          stderr);
-    return EXIT_FAILURE;
-  }
-  if (service_port && (!state_dir || !*state_dir)) {
-    fputs("--port requires --state-dir\n", stderr);
-    return EXIT_FAILURE;
-  }
-  if (host.service_mode) {
-    no_tui = true;
-  }
+  vt_host_runtime host = {.service_mode = opts.service_mode,
+                          .app_wake = {-1, -1},
+                          .upload = {.fd = -1}};
   char err[256] = {0};
   int state_lock = -1;
-  if (state_dir && *state_dir) {
-    state_lock = vt_provision_lock_dir(state_dir, err, sizeof(err));
+  if (opts.state_dir && *opts.state_dir) {
+    state_lock = vt_provision_lock_dir(opts.state_dir, err, sizeof(err));
     if (state_lock < 0) {
       fprintf(stderr, "%s\n", err);
       return EXIT_FAILURE;
     }
     char saved[600];
-    snprintf(saved, sizeof(saved), "%s/host.conf", state_dir);
+    snprintf(saved, sizeof(saved), "%s/host.conf", opts.state_dir);
     if (access(saved, R_OK) == 0 &&
         !vt_provision_load_profile(saved, &host.profile, err, sizeof(err))) {
       fprintf(stderr, "%s\n", err);
+      close(state_lock);
       return EXIT_FAILURE;
     }
   }
-#define PROFILE_OVERRIDE(field, value)                                         \
-  do {                                                                         \
-    if ((value) && strlen(value) >= sizeof(host.profile.field)) {              \
-      fputs(#field " is too long\n", stderr);                                  \
-      return EXIT_FAILURE;                                                     \
-    }                                                                          \
-    if ((value) && *(value))                                                   \
-      snprintf(host.profile.field, sizeof(host.profile.field), "%s", (value)); \
-  } while (0)
-  PROFILE_OVERRIDE(bind_address, bind_address);
-  PROFILE_OVERRIDE(advertise_address, advertise);
-  PROFILE_OVERRIDE(tls_name, tls_name);
-  PROFILE_OVERRIDE(catalog_path, catalog_path);
-  PROFILE_OVERRIDE(control_socket, control_socket);
-  PROFILE_OVERRIDE(waiting_bin, waiting_bin);
-  PROFILE_OVERRIDE(display_driver, display_driver);
-  PROFILE_OVERRIDE(default_app, startup_app);
-#undef PROFILE_OVERRIDE
-  if (service_port || config.port)
-    host.profile.port = service_port ? service_port : config.port;
-  if (local_display_set)
-    host.profile.display_enabled = local_display;
 
-  /* check the effective listener before creating the device certificate or
-   * saving the profile; VT1 has narrower address rules than the transport */
-  bind_address =
-      host.profile.bind_address[0] ? host.profile.bind_address : "127.0.0.1";
-  advertise = host.profile.advertise_address;
-  const char *adv = *advertise ? advertise : bind_address;
-  const char *name = host.profile.tls_name[0] ? host.profile.tls_name : adv;
-  if (host.profile.port || (state_dir && *state_dir)) {
-    if (!vt_net_valid_ip_address(bind_address)) {
-      fprintf(stderr, "invalid bind address: %s\n", bind_address);
-      return EXIT_FAILURE;
-    }
-    if (!vt_invite_valid_endpoint(adv, name)) {
-      fputs("listener requires a unicast IPv4 address and valid TLS name; "
-            "use --advertise with a wildcard bind\n",
-            stderr);
-      return EXIT_FAILURE;
-    }
-  }
   qlinq_group_delivery_config_t group_delivery = {0};
-  if (multicast_group) {
-    if (!host.profile.port) {
-      fputs("--multicast-group requires --listen-invites or --port\n", stderr);
-      return EXIT_FAILURE;
+  const char *bind_address = NULL;
+  const char *adv = NULL;
+  const char *tls_name = NULL;
+  if (!vt_host_cli_apply_profile(&opts, &host.profile, &group_delivery,
+                                 &bind_address, &adv, &tls_name)) {
+    if (state_lock >= 0) {
+      close(state_lock);
     }
-    if (!*multicast_group || !vt_net_valid_multicast_address(multicast_group)) {
-      fprintf(stderr, "invalid SSM multicast group address: %s\n",
-              multicast_group);
-      return EXIT_FAILURE;
-    }
-    uint16_t mport = 0;
-    if (multicast_port_str) {
-      if (!parse_port_arg(multicast_port_str, &mport)) {
-        fprintf(stderr, "invalid multicast port: %s\n", multicast_port_str);
-        return EXIT_FAILURE;
-      }
-    } else if (host.profile.port < UINT16_MAX) {
-      mport = (uint16_t)(host.profile.port + 1);
-    } else {
-      fputs("specify --multicast-port when listener port is 65535\n", stderr);
-      return EXIT_FAILURE;
-    }
-    if (mport == host.profile.port) {
-      fputs("multicast port must differ from the listener port\n", stderr);
-      return EXIT_FAILURE;
-    }
-    const char *miface = multicast_iface ? multicast_iface : bind_address;
-    if (!*miface || !vt_net_valid_interface_address(miface)) {
-      fprintf(stderr, "invalid multicast interface address: %s\n", miface);
-      return EXIT_FAILURE;
-    }
-    if (!vt_net_same_address_family(multicast_group, miface) ||
-        !vt_net_same_address_family(multicast_group, bind_address)) {
-      fputs("multicast group, interface, and bind address must use the same "
-            "IP version\n",
-            stderr);
-      return EXIT_FAILURE;
-    }
-    group_delivery = (qlinq_group_delivery_config_t){
-        .enabled = true,
-        .group_address = multicast_group,
-        .port = mport,
-        .interface_address = miface,
-    };
-  } else if (multicast_port_str || multicast_iface) {
-    fputs("--multicast-port and --multicast-interface require "
-          "--multicast-group\n",
-          stderr);
     return EXIT_FAILURE;
   }
-
-  if (state_dir && *state_dir &&
-      !vt_provision_init_dir(state_dir, &host.profile, err, sizeof(err))) {
+  if (opts.state_dir && *opts.state_dir &&
+      !vt_provision_init_dir(opts.state_dir, &host.profile, err, sizeof(err))) {
     fprintf(stderr, "%s\n", err);
+    if (state_lock >= 0) {
+      close(state_lock);
+    }
     return EXIT_FAILURE;
   }
-  catalog_path = host.profile.catalog_path;
-  control_socket = host.profile.control_socket;
-  local_display = host.profile.display_enabled;
-  waiting_bin = host.profile.waiting_bin;
-  display_driver = host.profile.display_driver;
-  startup_app = host.profile.default_app[0] ? host.profile.default_app : NULL;
 
+  const char *catalog_path = host.profile.catalog_path;
+  const char *control_socket = host.profile.control_socket;
+  bool local_display = host.profile.display_enabled;
+  const char *waiting_bin = host.profile.waiting_bin;
+  const char *display_driver = host.profile.display_driver;
+  const char *startup_app =
+      host.profile.default_app[0] ? host.profile.default_app : NULL;
+
+  qlinq_endpoint_config_t config = opts.listen_config;
+  const char *trust_arg = opts.trust_arg;
   /* auto-enable invite listener from provisioned identity when port is set */
   if (!config.port && host.profile.port && host.profile.cert_path[0] &&
       host.profile.key_path[0]) {
@@ -1078,13 +582,18 @@ int main(int argc, char *argv[]) {
                                            : host.profile.cert_path;
   }
 
+  const char *display_address = NULL;
   if (config.port) {
     config.bind_addresses[0] = bind_address;
     config.group_delivery = group_delivery;
-    if (!vt_invites_init(&host.invites, adv, config.port, name, trust_arg)) {
+    if (!vt_invites_init(&host.invites, adv, config.port, tls_name,
+                         trust_arg)) {
       fputs("could not configure the invite address or public trust "
             "certificate\n",
             stderr);
+      if (state_lock >= 0) {
+        close(state_lock);
+      }
       return EXIT_FAILURE;
     }
     char op_store[600] = {0};
@@ -1093,12 +602,16 @@ int main(int argc, char *argv[]) {
                host.profile.state_dir);
     }
     if (!vt_operators_init(&host.operators, op_store[0] ? op_store : NULL, adv,
-                           config.port, name, trust_arg)) {
+                           config.port, tls_name, trust_arg)) {
       fputs("could not initialize operator trust store\n", stderr);
+      vt_invites_clear(&host.invites);
+      if (state_lock >= 0) {
+        close(state_lock);
+      }
       return EXIT_FAILURE;
     }
     display_address = host.invites.profile.address;
-    if (no_tui && !host.service_mode &&
+    if (opts.no_tui && !host.service_mode &&
         vt_net_is_loopback_address(bind_address)) {
       fprintf(stderr,
               "note: invite listener bound to %s; pass --bind <lan-ip> "
@@ -1108,6 +621,11 @@ int main(int argc, char *argv[]) {
   }
   if (!install_signals()) {
     perror("sigaction");
+    vt_operators_clear(&host.operators);
+    vt_invites_clear(&host.invites);
+    if (state_lock >= 0) {
+      close(state_lock);
+    }
     return EXIT_FAILURE;
   }
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1115,21 +633,30 @@ int main(int argc, char *argv[]) {
   vt_catalog_entry builtins[16];
   size_t builtin_count = vt_builtin_catalog_count;
   if (builtin_count >= 16) {
+    vt_operators_clear(&host.operators);
+    vt_invites_clear(&host.invites);
+    if (state_lock >= 0) {
+      close(state_lock);
+    }
     return EXIT_FAILURE;
   }
   memcpy(builtins, vt_builtin_catalog, builtin_count * sizeof(*builtins));
-  bool initial_catalog = state_dir && *state_dir && catalog_path &&
+  bool initial_catalog = opts.state_dir && *opts.state_dir && catalog_path &&
                          *catalog_path && access(catalog_path, F_OK) != 0 &&
                          errno == ENOENT;
-  bool seed =
-      !empty_catalog && (initial_catalog || !catalog_path || !*catalog_path);
+  bool seed = !opts.empty_catalog &&
+              (initial_catalog || !catalog_path || !*catalog_path);
   host.catalog = vt_catalog_store_create(builtins, builtin_count, seed);
   if (!host.catalog) {
     fputs("could not initialize catalog store\n", stderr);
+    vt_operators_clear(&host.operators);
+    vt_invites_clear(&host.invites);
+    if (state_lock >= 0) {
+      close(state_lock);
+    }
     return EXIT_FAILURE;
   }
   vt_catalog_store_set_storage_root(host.catalog, host.profile.storage_root);
-  host.upload.fd = -1;
   if (host.profile.state_dir[0]) {
     snprintf(host.approved_path, sizeof(host.approved_path), "%s/approved.ini",
              host.profile.state_dir);
@@ -1154,15 +681,26 @@ int main(int argc, char *argv[]) {
       fprintf(stderr, "catalog error: %s\n", cerr);
       if (!host.service_mode) {
         vt_catalog_store_destroy(host.catalog);
+        vt_operators_clear(&host.operators);
+        vt_invites_clear(&host.invites);
+        if (state_lock >= 0) {
+          close(state_lock);
+        }
         return EXIT_FAILURE;
       }
     }
   }
   vt_catalog_store_allow_missing_observers(host.catalog, false);
   vt_catalog_store_set_path(host.catalog, catalog_path);
+
   vt_session *session = vt_session_create(NULL, 0);
   if (!session) {
     vt_catalog_store_destroy(host.catalog);
+    vt_operators_clear(&host.operators);
+    vt_invites_clear(&host.invites);
+    if (state_lock >= 0) {
+      close(state_lock);
+    }
     fputs("could not allocate session\n", stderr);
     return EXIT_FAILURE;
   }
@@ -1177,50 +715,8 @@ int main(int argc, char *argv[]) {
     vt_catalog_store_set_checker(host.catalog, host.artifact_checker);
   }
   vt_catalog_store_bind_session(host.catalog, session);
-  if (config.port) {
-    if (!configure_app_thread(&host)) {
-      goto done;
-    }
-    host.context = qlinq_context_create(NULL);
-    if (host.context) {
-      if (host.artifacts.root[0]) {
-        host.upload = (vt_app_upload){.store = &host.artifacts,
-                                      .approved_path = host.approved_path,
-                                      .fd = -1};
-        host.network = vt_net_host_open_provisioned(
-            host.context, &config, session, &host.invites, vt_app_upload_handle,
-            &host.upload);
-      } else {
-        host.network = vt_net_host_open_invites(host.context, &config, session,
-                                                &host.invites);
-      }
-    }
-    if (!host.network) {
-      fputs("could not open QLINQ listener\n", stderr);
-      goto done;
-    }
-    host.invites.app_profile = invite_profile;
-    host.invites.profile_context = &host;
-    vt_net_host_set_operators(host.network, &host.operators, on_admin_request,
-                              &host);
-    const char *trace = getenv("VULTITAP_TRACE_FILE");
-    if (trace && *trace) {
-      int trace_fd =
-          open(trace, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
-      host.trace = trace_fd >= 0 ? fdopen(trace_fd, "w") : NULL;
-      if (!host.trace) {
-        if (trace_fd >= 0) {
-          close(trace_fd);
-        }
-        perror(trace);
-        goto done;
-      }
-      vt_net_host_set_trace(host.network, host.trace);
-    }
-    const char *video_fps = getenv("VULTITAP_VIDEO_FPS");
-    if (video_fps && *video_fps && !set_video_fps(host.network, video_fps)) {
-      goto done;
-    }
+  if (config.port && !open_network(&host, &config)) {
+    goto done;
   }
   if (local_display) {
     vt_display_config dcfg = {.enabled = true};
@@ -1259,7 +755,7 @@ int main(int argc, char *argv[]) {
       .operators = config.port ? &host.operators : NULL,
       .display = host.display,
       .start_checkpoint = tui_start_checkpoint,
-      .on_select_started = on_control_select,
+      .on_select_started = vt_host_on_select_started,
       .on_shutdown = on_control_shutdown,
       .context = &host,
   };
@@ -1273,7 +769,7 @@ int main(int argc, char *argv[]) {
   bool startup_ok = true;
   if (startup_app) {
     vt_select_result sel = vt_session_select(session, startup_app);
-    startup_ok = report_select(session, startup_app, sel);
+    startup_ok = vt_host_report_select(session, startup_app, sel);
     if (startup_ok && sel == VT_SELECT_OK) {
       apply_app_observer(&host, startup_app);
     }
@@ -1283,7 +779,7 @@ int main(int argc, char *argv[]) {
     }
   }
   if (startup_ok) {
-    if (host.network && !no_tui) {
+    if (host.network && !opts.no_tui) {
       vt_host_tui_config tui_cfg = {
           .session = session,
           .catalog = host.catalog,
@@ -1293,7 +789,7 @@ int main(int argc, char *argv[]) {
           .bind_address = config.bind_addresses[0],
           .port = config.port,
           .start_checkpoint = tui_start_checkpoint,
-          .on_select_started = on_control_select,
+          .on_select_started = vt_host_on_select_started,
           .context = &host,
       };
       host.tui = vt_host_tui_open(&tui_cfg);
@@ -1326,7 +822,8 @@ done:
   vt_session_destroy(session);
   vt_catalog_store_destroy(host.catalog);
   vt_wake_close(&host.app_wake);
-  if (state_lock >= 0)
+  if (state_lock >= 0) {
     close(state_lock);
+  }
   return status;
 }

@@ -284,7 +284,8 @@ vt_host_tui *vt_host_tui_open(const vt_host_tui_config *config) {
   tui->config = *config;
   tui->inv_player = true;
   tui->inv_ttl_index = 1; /* 15 minutes */
-  strcpy(tui->last_state_path, "vultitap.state");
+  vt_str_copy(tui->last_state_path, sizeof(tui->last_state_path),
+              "vultitap.state");
   if (tcgetattr(STDIN_FILENO, &tui->saved_termios) != 0) {
     free(tui);
     return NULL;
@@ -961,7 +962,7 @@ static void draw_main(const vt_host_tui *tui, screen_buf *sb, uint64_t now_ns) {
       if (p->rtt_ms >= 0) {
         snprintf(rtt, sizeof(rtt), "%" PRId32 "ms", p->rtt_ms);
       } else {
-        strcpy(rtt, "-");
+        vt_str_copy(rtt, sizeof(rtt), "-");
       }
       if (width >= 70 && p->online && p->has_quality) {
         snprintf(fps, sizeof(fps), "%3.0f", (double)p->fps_tenths / 10.0);
@@ -1044,7 +1045,7 @@ static void draw_invite(const vt_host_tui *tui, screen_buf *sb,
     snprintf(app_label, sizeof(app_label), "Current app (%s)",
              view.app_id ? view.app_id : "none");
   } else if (tui->inv_app_index == 1) {
-    strcpy(app_label, "Any app");
+    vt_str_copy(app_label, sizeof(app_label), "Any app");
   } else {
     size_t idx = (size_t)(tui->inv_app_index - 2);
     snprintf(app_label, sizeof(app_label), "%s",
