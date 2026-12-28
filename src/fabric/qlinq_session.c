@@ -1,42 +1,16 @@
 #include "fabric/frame_worker.h"
+#include "fabric/qlinq_protocol_internal.h"
 #include "fabric/qlinq_provisioned.h"
 #include "ipc/codec.h"
 #include "media/codecs.h"
 
-#include <arpa/inet.h>
 #include <inttypes.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <zstd.h>
 
-enum {
-  VERSION = 1,
-  STATE = 1,
-  DECISION = 2,
-  INPUT = 4,
-  REFRESH = 5,
-  COMPACT_VIDEO = 6,
-  CODEC_MEDIA = 7,
-  KEYFRAME_REQUEST = 8,
-  CODEC_MEDIA_444 = 9,
-  CODEC_MEDIA_ZMBV = 10,
-  DESKTOP_STATE = 11,
-  HELLO = 12,
-  ROSTER = 13,
-  WELCOME = 14,
-  PROTECTED_AUDIO = 15,
-  REPORT = 16,
-  STREAM_CATALOG = 17,
-  MICROPHONE = 18,
-  DESKTOP_SIZE = 32 + VT_NET_KEY_BYTES + 2,
-  VIDEO_ZSTD_KIND = 0x8001,
-  STATE_PREFIX = 21 + 8 * VT_MAX_ENDPOINTS,
-  REFRESH_SIZE = 32,
-  VIDEO_PARITY_PERCENT = 2,
-  LOSS_TOLERANT_MIN_PARITY = 2,
-  PEER_MAP_SIZE = 2048,
-};
+enum { PEER_MAP_SIZE = 2048 };
 /* coalesce requests from all viewers at the encoder; 50 ms still allows a
  * second recovery attempt inside the 100 ms deadline without IDR storms */
 static const uint64_t keyframe_interval_ns = UINT64_C(50000000);
@@ -47,83 +21,6 @@ static const uint64_t audio_encode_margin_ns = UINT64_C(6000000);
 static const uint64_t audio_runway_max_ns = UINT64_C(40000000);
 static const uint64_t video_hold_ns = UINT64_C(350000000);
 static const uint64_t video_preview_interval_ns = UINT64_C(500000000);
-
-const qlinq_stream_config_t vt_net_state_stream = {
-    .name = "session/state",
-    .content_type = QLINQ_CONTENT_DATA,
-    .delivery = QLINQ_DELIVERY_RELIABLE,
-};
-const qlinq_stream_config_t vt_net_catalog_stream = {
-    .name = "vultitap/catalog",
-    .content_type = QLINQ_CONTENT_DATA,
-    .delivery = QLINQ_DELIVERY_RELIABLE,
-};
-const qlinq_stream_config_t vt_net_request_stream = {
-    .name = "session/request",
-    .content_type = QLINQ_CONTENT_DATA,
-    .delivery = QLINQ_DELIVERY_RELIABLE,
-};
-const qlinq_stream_config_t vt_net_pad_stream = {
-    .name = "input/state",
-    .content_type = QLINQ_CONTENT_DATA,
-    .delivery = QLINQ_DELIVERY_DATAGRAM,
-};
-const qlinq_stream_config_t vt_net_events_stream = {
-    .name = "input/events",
-    .content_type = QLINQ_CONTENT_DATA,
-    .delivery = QLINQ_DELIVERY_RELIABLE,
-};
-const qlinq_stream_config_t vt_net_mic_stream = {
-    .name = "media/microphone",
-    .content_type = QLINQ_CONTENT_AUDIO,
-    .delivery = QLINQ_DELIVERY_DATAGRAM,
-};
-const qlinq_stream_config_t vt_net_video_stream = {
-    .name = "video/main",
-    .content_type = QLINQ_CONTENT_VIDEO,
-    .delivery = QLINQ_DELIVERY_FIXEDRATE,
-    .repair_policy = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA,
-                      .max_initial_extra_percent = VIDEO_PARITY_PERCENT},
-};
-const qlinq_stream_config_t vt_net_compact_video_stream = {
-    .name = "video/compact",
-    .content_type = QLINQ_CONTENT_VIDEO,
-    .delivery = QLINQ_DELIVERY_FIXEDRATE,
-    .repair_policy = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA,
-                      .max_initial_extra_percent = VIDEO_PARITY_PERCENT},
-};
-const qlinq_stream_config_t vt_net_audio_stream = {
-    .name = "audio/main",
-    .content_type = QLINQ_CONTENT_AUDIO,
-    .delivery = QLINQ_DELIVERY_RELIABLE,
-};
-
-const qlinq_stream_config_t vt_net_h264_stream = {
-    .name = "video/h264",
-    .content_type = QLINQ_CONTENT_VIDEO,
-    .delivery = QLINQ_DELIVERY_FIXEDRATE,
-    .repair_policy = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA,
-                      .max_initial_extra_percent = VIDEO_PARITY_PERCENT},
-};
-const qlinq_stream_config_t vt_net_zmbv_stream = {
-    .name = "video/zmbv",
-    .content_type = QLINQ_CONTENT_VIDEO,
-    .delivery = QLINQ_DELIVERY_FIXEDRATE,
-    .repair_policy = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA,
-                      .max_initial_extra_percent = VIDEO_PARITY_PERCENT},
-};
-const qlinq_stream_config_t vt_net_opus_stream = {
-    .name = "audio/opus",
-    .content_type = QLINQ_CONTENT_AUDIO,
-    .delivery = QLINQ_DELIVERY_DATAGRAM,
-};
-const qlinq_stream_config_t vt_net_protected_audio_stream = {
-    .name = "audio/opus-fec",
-    .content_type = QLINQ_CONTENT_AUDIO,
-    .delivery = QLINQ_DELIVERY_FIXEDRATE,
-    .repair_policy = {.present = QLINQ_REPAIR_MIN_INITIAL,
-                      .min_initial_parity_symbols = LOSS_TOLERANT_MIN_PARITY},
-};
 
 /* subscribed peer always wants the newest snapshot on this track */
 typedef struct {
@@ -610,30 +507,6 @@ vt_outputs_net *vt_net_host_outputs(vt_net_host *host) {
   return host ? host->outputs : NULL;
 }
 
-static void put_grant(uint8_t *bytes, const vt_grant *grant) {
-  vt_put64(bytes, grant->generation);
-  vt_put32(bytes + 8, grant->seat);
-  vt_put64(bytes + 12, grant->lease);
-}
-
-static vt_grant get_grant(const uint8_t *bytes) {
-  return (vt_grant){
-      .generation = vt_get64(bytes),
-      .seat = vt_get32(bytes + 8),
-      .lease = vt_get64(bytes + 12),
-  };
-}
-
-void vt_net_encode_request(uint8_t bytes[VT_NET_REQUEST_SIZE],
-                           const vt_net_request *request) {
-  memset(bytes, 0, VT_NET_REQUEST_SIZE);
-  vt_put16(bytes, VERSION);
-  vt_put16(bytes + 2, (uint16_t)request->operation);
-  vt_put64(bytes + 4, request->participant);
-  vt_put64(bytes + 12, request->id);
-  put_grant(bytes + 20, &request->grant);
-}
-
 static bool decode_request(const qlinq_record_t *record,
                            vt_net_request *request) {
   const uint8_t *bytes = record->data;
@@ -645,7 +518,7 @@ static bool decode_request(const qlinq_record_t *record,
       .operation = (vt_net_operation)vt_get16(bytes + 2),
       .participant = vt_get64(bytes + 4),
       .id = vt_get64(bytes + 12),
-      .grant = get_grant(bytes + 20),
+      .grant = vt_net_get_grant(bytes + 20),
   };
   if (!request->id || !request->participant) {
     return false;
@@ -657,482 +530,6 @@ static bool decode_request(const qlinq_record_t *record,
     return true;
   }
   return false;
-}
-
-qlinq_send_result_t vt_net_send_input(qlinq_stream_t *stream,
-                                      const vt_grant *grant,
-                                      const vt_input *input) {
-  uint8_t bytes[VT_NET_INPUT_SIZE];
-  vt_put16(bytes, VERSION);
-  vt_put16(bytes + 2, INPUT);
-  put_grant(bytes + 4, grant);
-  vt_ipc_encode_input(bytes + 24, input);
-  qlinq_record_t record = {
-      .sequence = input->sequence,
-      .group_id = grant->generation,
-      .data = bytes,
-      .size = sizeof(bytes),
-      .priority = VT_NET_PRIO_HIGH,
-  };
-  return qlinq_stream_send(stream, &record);
-}
-
-qlinq_send_result_t
-vt_net_send_microphone(qlinq_stream_t *stream, const vt_grant *grant,
-                       uint32_t sample_rate, uint64_t first_sample,
-                       const int16_t *mono, size_t frame_count) {
-  if (!stream || !grant || !mono || !frame_count || frame_count > 512) {
-    return QLINQ_SEND_INVALID;
-  }
-  uint8_t bytes[VT_NET_MIC_HEADER + 512 * 2];
-  vt_put16(bytes, VERSION);
-  vt_put16(bytes + 2, MICROPHONE);
-  put_grant(bytes + 4, grant);
-  vt_put32(bytes + 24, sample_rate);
-  vt_put64(bytes + 28, first_sample);
-  vt_put16(bytes + 36, 1);
-  vt_put16(bytes + 38, (uint16_t)frame_count);
-  for (size_t i = 0; i < frame_count; i++) {
-    vt_put16(bytes + VT_NET_MIC_HEADER + i * 2, (uint16_t)mono[i]);
-  }
-  qlinq_record_t record = {
-      .sequence = first_sample + 1,
-      .group_id = grant->generation,
-      .data = bytes,
-      .size = VT_NET_MIC_HEADER + frame_count * 2,
-      .priority = VT_NET_PRIO_HIGH,
-  };
-  return qlinq_stream_send(stream, &record);
-}
-
-qlinq_send_result_t vt_net_send_refresh(qlinq_stream_t *stream,
-                                        const vt_grant *grant,
-                                        uint64_t sequence) {
-  uint8_t bytes[REFRESH_SIZE];
-  vt_put16(bytes, VERSION);
-  vt_put16(bytes + 2, REFRESH);
-  put_grant(bytes + 4, grant);
-  vt_put64(bytes + 24, sequence);
-  qlinq_record_t record = {
-      .sequence = sequence,
-      .group_id = grant->generation,
-      .data = bytes,
-      .size = sizeof(bytes),
-      .priority = VT_NET_PRIO_HIGH,
-  };
-  return qlinq_stream_send(stream, &record);
-}
-
-qlinq_send_result_t vt_net_send_desktop_state(
-    qlinq_stream_t *stream, const vt_grant *grant, uint64_t sequence,
-    const uint8_t keys[VT_NET_KEY_BYTES], uint16_t buttons) {
-  uint8_t bytes[DESKTOP_SIZE];
-  vt_put16(bytes, VERSION);
-  vt_put16(bytes + 2, DESKTOP_STATE);
-  put_grant(bytes + 4, grant);
-  vt_put64(bytes + 24, sequence);
-  memcpy(bytes + REFRESH_SIZE, keys, VT_NET_KEY_BYTES);
-  vt_put16(bytes + REFRESH_SIZE + VT_NET_KEY_BYTES, buttons);
-  qlinq_record_t record = {
-      .sequence = sequence,
-      .group_id = grant->generation,
-      .data = bytes,
-      .size = sizeof(bytes),
-      .priority = VT_NET_PRIO_HIGH,
-  };
-  return qlinq_stream_send(stream, &record);
-}
-
-static size_t sanitize_nickname(const char *src,
-                                char out[VT_INVITE_NICK_SIZE]) {
-  out[0] = '\0';
-  if (!src) {
-    return 0;
-  }
-  while (*src == ' ' || *src == '\t') {
-    src++;
-  }
-  size_t len = strlen(src);
-  while (len && (src[len - 1] == ' ' || src[len - 1] == '\t' ||
-                 src[len - 1] == '\r' || src[len - 1] == '\n')) {
-    len--;
-  }
-  if (len > VT_NET_NICK_MAX) {
-    len = VT_NET_NICK_MAX;
-  }
-  size_t out_len = 0;
-  for (size_t i = 0; i < len; i++) {
-    unsigned char c = (unsigned char)src[i];
-    if (c >= 32 && c <= 126) {
-      out[out_len++] = (char)c;
-    }
-  }
-  while (out_len && out[out_len - 1] == ' ') {
-    out_len--;
-  }
-  out[out_len] = '\0';
-  return out_len;
-}
-
-qlinq_send_result_t vt_net_send_hello(qlinq_stream_t *stream, uint64_t sequence,
-                                      uint64_t participant_id, bool observer,
-                                      const char *nickname) {
-  char clean[VT_INVITE_NICK_SIZE];
-  size_t name_len = sanitize_nickname(nickname, clean);
-  uint8_t bytes[14 + VT_NET_NICK_MAX];
-  vt_put16(bytes, VERSION);
-  vt_put16(bytes + 2, HELLO);
-  vt_put64(bytes + 4, participant_id);
-  bytes[12] = observer ? 1 : 0;
-  bytes[13] = (uint8_t)name_len;
-  if (name_len) {
-    memcpy(bytes + 14, clean, name_len);
-  }
-  qlinq_record_t record = {
-      .sequence = sequence,
-      .data = bytes,
-      .size = 14 + name_len,
-      .priority = VT_NET_PRIO_HIGH,
-  };
-  return qlinq_stream_send(stream, &record);
-}
-
-qlinq_send_result_t vt_net_send_report(qlinq_stream_t *stream,
-                                       uint64_t sequence,
-                                       const vt_net_quality_report *report) {
-  if (!stream || !report || !report->participant) {
-    return QLINQ_SEND_INVALID;
-  }
-  uint8_t bytes[VT_NET_REPORT_SIZE] = {0};
-  vt_put16(bytes, VERSION);
-  vt_put16(bytes + 2, REPORT);
-  vt_put64(bytes + 4, report->participant);
-  vt_put16(bytes + 12, report->fps_tenths);
-  vt_put16(bytes + 14, report->max_freeze_ms);
-  vt_put16(bytes + 16, report->freeze_count);
-  vt_put16(bytes + 18, report->audio_gaps);
-  vt_put16(bytes + 20, report->input_latency_ms);
-  vt_put16(bytes + 22, report->rtt_ms);
-  vt_put16(bytes + 24, report->video_dropped);
-  vt_put16(bytes + 26, report->decode_backlog);
-  bytes[28] = report->delivery_mode <= VT_NET_DELIVERY_FALLBACK
-                  ? report->delivery_mode
-                  : VT_NET_DELIVERY_UNICAST;
-  qlinq_record_t record = {
-      .sequence = sequence,
-      .data = bytes,
-      .size = sizeof(bytes),
-      .priority = VT_NET_PRIO_HIGH,
-  };
-  return qlinq_stream_send(stream, &record);
-}
-
-const char *vt_net_quality_label(const vt_net_participant *p) {
-  if (!p || !p->online || !p->has_quality) {
-    return "-";
-  }
-  /* compare rates and freeze floors against the declared display cadence */
-  double ratio = p->target_fps ? p->fps_tenths / (10.0 * p->target_fps) : 1.0;
-  uint32_t frame_ms =
-      p->target_fps ? (1000u + p->target_fps - 1u) / p->target_fps : 0;
-  uint32_t good_freeze = frame_ms * 2 > 35 ? frame_ms * 2 : 35;
-  uint32_t fair_freeze = frame_ms * 4 > 75 ? frame_ms * 4 : 75;
-  uint32_t poor_freeze = frame_ms * 5 > 150 ? frame_ms * 5 : 150;
-  if (ratio < 0.6 || p->max_freeze_ms >= poor_freeze || p->audio_gaps >= 3 ||
-      (p->rtt_ms >= 0 && p->rtt_ms >= 150)) {
-    return "Poor";
-  }
-  if (ratio < 0.8 || p->max_freeze_ms >= fair_freeze || p->audio_gaps > 0 ||
-      (p->rtt_ms >= 0 && p->rtt_ms >= 80)) {
-    return "Fair";
-  }
-  if (ratio < 0.9 || p->max_freeze_ms >= good_freeze ||
-      (p->rtt_ms >= 0 && p->rtt_ms >= 35) || p->video_dropped > 0) {
-    return "Good";
-  }
-  return "Excellent";
-}
-
-bool vt_net_decode_roster(const qlinq_record_t *record, vt_net_roster *roster) {
-  const uint8_t *bytes = record->data;
-  if (!bytes || record->size < 5 || vt_get16(bytes) != VERSION ||
-      vt_get16(bytes + 2) != ROSTER || bytes[4] > VT_NET_ROSTER_MAX) {
-    return false;
-  }
-  vt_net_roster decoded = {.count = bytes[4]};
-  size_t offset = 5;
-  for (size_t i = 0; i < decoded.count; i++) {
-    if (record->size - offset < 9) {
-      return false;
-    }
-    vt_net_participant *entry = &decoded.entries[i];
-    entry->member_id = vt_get32(bytes + offset);
-    uint8_t flags = bytes[offset + 4];
-    entry->online = (flags & 1u) != 0;
-    entry->player = (flags & 2u) != 0;
-    entry->observer = (flags & 4u) != 0;
-    entry->seat = bytes[offset + 5];
-    uint16_t raw_rtt = vt_get16(bytes + offset + 6);
-    entry->rtt_ms = raw_rtt == UINT16_MAX ? -1 : (int32_t)raw_rtt;
-    size_t name_len = bytes[offset + 8];
-    offset += 9;
-    if (name_len > VT_NET_NICK_MAX || name_len > record->size - offset ||
-        memchr(bytes + offset, 0, name_len)) {
-      return false;
-    }
-    for (size_t j = 0; j < name_len; j++) {
-      unsigned char c = bytes[offset + j];
-      if (c < 32 || c > 126) {
-        return false;
-      }
-    }
-    memcpy(entry->nickname, bytes + offset, name_len);
-    entry->nickname[name_len] = '\0';
-    offset += name_len;
-  }
-  if (offset != record->size) {
-    return false;
-  }
-  *roster = decoded;
-  return true;
-}
-
-bool vt_net_decode_decision(const qlinq_record_t *record,
-                            vt_net_decision *decision) {
-  const uint8_t *bytes = record->data;
-  if (!bytes || record->size != VT_NET_DECISION_SIZE ||
-      vt_get16(bytes) != VERSION || vt_get16(bytes + 2) != DECISION ||
-      vt_get32(bytes + 40) > 1) {
-    return false;
-  }
-  *decision = (vt_net_decision){
-      .participant = vt_get64(bytes + 4),
-      .id = vt_get64(bytes + 12),
-      .grant = get_grant(bytes + 20),
-      .accepted = vt_get32(bytes + 40) == 1,
-  };
-  return true;
-}
-
-bool vt_net_decode_welcome(const qlinq_record_t *record,
-                           vt_net_welcome *welcome) {
-  const uint8_t *bytes = record->data;
-  if (!bytes || record->size != VT_NET_WELCOME_SIZE ||
-      vt_get16(bytes) != VERSION || vt_get16(bytes + 2) != WELCOME ||
-      bytes[16] > 3) {
-    return false;
-  }
-  uint64_t participant_id = vt_get64(bytes + 4);
-  if (!participant_id) {
-    return false;
-  }
-  *welcome = (vt_net_welcome){
-      .participant = participant_id,
-      .member_id = vt_get32(bytes + 12),
-      .can_play = (bytes[16] & 1u) != 0,
-      .invited = (bytes[16] & 2u) != 0,
-  };
-  return true;
-}
-
-bool vt_net_advertises_catalog(const qlinq_record_t *record) {
-  const uint8_t *bytes = record ? record->data : NULL;
-  return bytes && record->size == 4 && vt_get16(bytes) == VERSION &&
-         vt_get16(bytes + 2) == STREAM_CATALOG;
-}
-
-bool vt_net_advertises_compact_video(const qlinq_record_t *record) {
-  const uint8_t *bytes = record->data;
-  return bytes && record->size == 4 && vt_get16(bytes) == VERSION &&
-         vt_get16(bytes + 2) == COMPACT_VIDEO;
-}
-
-bool vt_net_advertises_protected_audio(const qlinq_record_t *record) {
-  const uint8_t *bytes = record->data;
-  return bytes && record->size == 4 && vt_get16(bytes) == VERSION &&
-         vt_get16(bytes + 2) == PROTECTED_AUDIO;
-}
-
-vt_video_codec vt_net_advertised_codec(const qlinq_record_t *record) {
-  const uint8_t *bytes = record->data;
-  if (!bytes || record->size != 4 || vt_get16(bytes) != VERSION) {
-    return VT_VIDEO_RAW;
-  }
-  switch (vt_get16(bytes + 2)) {
-  case CODEC_MEDIA:
-    return VT_VIDEO_H264;
-  case CODEC_MEDIA_444:
-    return VT_VIDEO_H264_444;
-  case CODEC_MEDIA_ZMBV:
-    return VT_VIDEO_ZMBV;
-  default:
-    return VT_VIDEO_RAW;
-  }
-}
-
-qlinq_send_result_t vt_net_request_keyframe(qlinq_stream_t *stream,
-                                            uint64_t sequence,
-                                            uint64_t generation) {
-  uint8_t bytes[12];
-  vt_put16(bytes, VERSION);
-  vt_put16(bytes + 2, KEYFRAME_REQUEST);
-  vt_put64(bytes + 4, generation);
-  qlinq_record_t record = {.sequence = sequence,
-                           .data = bytes,
-                           .size = sizeof(bytes),
-                           .priority = VT_NET_PRIO_HIGH};
-  return qlinq_stream_send(stream, &record);
-}
-
-bool vt_net_record_version_mismatch(const qlinq_record_t *record,
-                                    uint16_t *found, uint16_t *expected) {
-  if (!record || !record->data || record->size < 4) {
-    return false;
-  }
-  uint16_t version = vt_get16(record->data);
-  if (version == VERSION) {
-    return false;
-  }
-  if (found) {
-    *found = version;
-  }
-  if (expected) {
-    *expected = VERSION;
-  }
-  return true;
-}
-
-bool vt_net_decode_state(const qlinq_record_t *record, vt_net_state *state) {
-  const uint8_t *bytes = record ? record->data : NULL;
-  if (!state || !bytes || record->size < STATE_PREFIX ||
-      vt_get16(bytes) != VERSION || vt_get16(bytes + 2) != STATE) {
-    return false;
-  }
-  size_t length = bytes[20];
-  if (length > VT_NET_APP_ID_MAX || length > record->size - STATE_PREFIX ||
-      memchr(bytes + STATE_PREFIX, '\0', length)) {
-    return false;
-  }
-  for (size_t i = 0; i < length; i++) {
-    unsigned char c = bytes[STATE_PREFIX + i];
-    if (c < 32 || c > 126) {
-      return false;
-    }
-  }
-  vt_net_state decoded = {
-      .generation = vt_get64(bytes + 4),
-      .revision = vt_get64(bytes + 12),
-  };
-  memcpy(decoded.app_id, bytes + STATE_PREFIX, length);
-  size_t offset = STATE_PREFIX + length;
-  if (length ? !vt_decode_session_manifest(
-                   bytes + offset, record->size - offset, &decoded.manifest)
-             : record->size != offset) {
-    return false;
-  }
-  for (size_t i = 0; i < decoded.manifest.endpoint_count; i++) {
-    decoded.leases[i] = vt_get64(bytes + 21 + i * 8);
-    if (decoded.leases[i]) {
-      decoded.occupied_endpoints |= UINT32_C(1) << i;
-    }
-  }
-  *state = decoded;
-  return true;
-}
-
-bool vt_net_media_current(const vt_net_state *state,
-                          const qlinq_event_t *event) {
-  const uint8_t *bytes = event->record.data;
-  if (event->type != QLINQ_EVENT_RECORD || !state->app_id[0] || !bytes ||
-      event->record.size < VT_IPC_HEADER || vt_get16(bytes + 4) != VERSION ||
-      vt_get64(bytes + 8) != state->generation || vt_get64(bytes + 16) != 0 ||
-      vt_get32(bytes) != event->record.size - VT_IPC_HEADER) {
-    return false;
-  }
-  uint16_t kind = vt_get16(bytes + 6);
-  return (event->content_type == QLINQ_CONTENT_VIDEO &&
-          (kind == VT_IPC_VIDEO || kind == VIDEO_ZSTD_KIND ||
-           kind == VT_NET_H264_KIND || kind == VT_NET_ZMBV_KIND)) ||
-         (event->content_type == QLINQ_CONTENT_AUDIO &&
-          (kind == VT_IPC_AUDIO || kind == VT_NET_OPUS_KIND));
-}
-
-bool vt_net_decode_video(const vt_net_state *state, const qlinq_event_t *event,
-                         uint8_t scratch[VT_NET_VIDEO_PAYLOAD_MAX],
-                         uint16_t *pixels, vt_video *frame) {
-  const vt_manifest *manifest = &state->manifest;
-  if (event->content_type != QLINQ_CONTENT_VIDEO ||
-      !vt_net_media_current(state, event) || !manifest->width ||
-      !manifest->height ||
-      manifest->width > VT_VIDEO_PIXELS / manifest->height ||
-      manifest->endpoint_count > VT_MAX_ENDPOINTS) {
-    return false;
-  }
-  const uint8_t *bytes = event->record.data;
-  uint16_t kind = vt_get16(bytes + 6);
-  if (kind != VT_IPC_VIDEO && kind != VIDEO_ZSTD_KIND) {
-    return false;
-  }
-  vt_ipc_rx rx = {.header.kind = VT_IPC_VIDEO,
-                  .header.length = vt_get32(bytes),
-                  .payload = (uint8_t *)bytes + VT_IPC_HEADER};
-  size_t expected = 28 + 12 * manifest->endpoint_count +
-                    2 * (size_t)manifest->width * manifest->height;
-  if (kind == VIDEO_ZSTD_KIND) {
-    if (rx.header.length >= expected ||
-        ZSTD_decompress(scratch, expected, rx.payload, rx.header.length) !=
-            expected) {
-      return false;
-    }
-    rx.payload = scratch;
-    rx.header.length = (uint32_t)expected;
-  }
-  return rx.header.length == expected &&
-         vt_ipc_decode_video(&rx, manifest, pixels, frame);
-}
-
-bool vt_net_predictive_payload(const vt_net_state *state, const uint8_t *bytes,
-                               size_t size, vt_video *video,
-                               const uint8_t **payload, size_t *length,
-                               bool *key) {
-  if (!state || !bytes || !video || !payload || !length || !key) {
-    return false;
-  }
-  const vt_manifest *manifest = &state->manifest;
-  if (!manifest->width || !manifest->height ||
-      manifest->width > VT_VIDEO_PIXELS / manifest->height ||
-      manifest->endpoint_count > VT_MAX_ENDPOINTS) {
-    return false;
-  }
-  size_t metadata = VT_IPC_HEADER + 28 + 12 * manifest->endpoint_count;
-  if (size <= metadata + 1 || bytes[metadata] > 1) {
-    return false;
-  }
-  const uint8_t *fields = bytes + VT_IPC_HEADER;
-  if (vt_get32(fields) != manifest->width ||
-      vt_get32(fields + 4) != manifest->height ||
-      vt_get32(fields + 24) != manifest->endpoint_count) {
-    return false;
-  }
-  *video = (vt_video){
-      .width = manifest->width,
-      .height = manifest->height,
-      .pitch_bytes = 2 * manifest->width,
-      .index = vt_get64(fields + 8),
-      .pts_ns = vt_get64(fields + 16),
-      .echo_count = manifest->endpoint_count,
-  };
-  for (size_t i = 0; i < video->echo_count; ++i) {
-    video->echoes[i] = (vt_input_echo){vt_get32(fields + 28 + 12 * i),
-                                       vt_get64(fields + 32 + 12 * i)};
-    if (video->echoes[i].endpoint != manifest->endpoints[i].endpoint) {
-      return false;
-    }
-  }
-  *key = bytes[metadata] != 0;
-  *payload = bytes + metadata + 1;
-  *length = size - metadata - 1;
-  return true;
 }
 
 static size_t peer_map_hash(uint32_t id) {
@@ -1443,7 +840,7 @@ bool vt_net_host_set_nickname(vt_net_host *host, uint32_t member_id,
   if (!peer) {
     return false;
   }
-  sanitize_nickname(nickname, peer->nickname);
+  vt_net_sanitize_nickname(nickname, peer->nickname);
   host->roster_pending = true;
   return true;
 }
@@ -1608,129 +1005,6 @@ uint16_t vt_net_host_local_port(const vt_net_host *host) {
                                                            : 0;
 }
 
-static int address_family_of(const char *address, struct in_addr *v4,
-                             struct in6_addr *v6) {
-  if (!address || !*address) {
-    return 0;
-  }
-  if (inet_pton(AF_INET, address, v4) == 1) {
-    return AF_INET;
-  }
-  if (inet_pton(AF_INET6, address, v6) == 1) {
-    return AF_INET6;
-  }
-  return 0;
-}
-
-bool vt_net_valid_ip_address(const char *address) {
-  struct in_addr v4;
-  struct in6_addr v6;
-  return address_family_of(address, &v4, &v6) != 0;
-}
-
-bool vt_net_is_loopback_address(const char *address) {
-  struct in_addr v4;
-  struct in6_addr v6;
-  int family = address_family_of(address, &v4, &v6);
-  if (family == AF_INET) {
-    return (ntohl(v4.s_addr) >> 24) == 127;
-  }
-  return family == AF_INET6 &&
-         (IN6_IS_ADDR_LOOPBACK(&v6) ||
-          (IN6_IS_ADDR_V4MAPPED(&v6) && v6.s6_addr[12] == 127));
-}
-
-bool vt_net_valid_interface_address(const char *address) {
-  struct in_addr v4;
-  struct in6_addr v6;
-  int family = address_family_of(address, &v4, &v6);
-  if (family == AF_INET) {
-    uint32_t h = ntohl(v4.s_addr);
-    return h != 0 && (h & 0xF0000000U) != 0xE0000000U;
-  }
-  if (family == AF_INET6) {
-    if (IN6_IS_ADDR_UNSPECIFIED(&v6) || IN6_IS_ADDR_MULTICAST(&v6) ||
-        IN6_IS_ADDR_V4MAPPED(&v6)) {
-      return false;
-    }
-    return true;
-  }
-  return false;
-}
-
-bool vt_net_valid_multicast_address(const char *address) {
-  struct in_addr v4;
-  struct in6_addr v6;
-  int family = address_family_of(address, &v4, &v6);
-  if (family == AF_INET) {
-    /* QLINQ Flexicast requires IPv4 SSM (232.0.0.0/8) */
-    uint32_t host_order = ntohl(v4.s_addr);
-    return (host_order & 0xFF000000U) == 0xE8000000U;
-  }
-  if (family == AF_INET6) {
-    /* QLINQ Flexicast requires IPv6 RFC 4607 SSM (ff3x::/96) */
-    uint8_t scope = v6.s6_addr[1] & 0x0FU;
-    bool valid_scope = (scope >= 1 && scope <= 5) || scope == 8 || scope == 14;
-    if (v6.s6_addr[0] != 0xFFU || (v6.s6_addr[1] & 0xF0U) != 0x30U ||
-        !valid_scope) {
-      return false;
-    }
-    for (size_t i = 2; i < 12; i++) {
-      if (v6.s6_addr[i] != 0) {
-        return false;
-      }
-    }
-    return true;
-  }
-  return false;
-}
-
-bool vt_net_same_address_family(const char *a, const char *b) {
-  struct in_addr v4a, v4b;
-  struct in6_addr v6a, v6b;
-  int fa = address_family_of(a, &v4a, &v6a);
-  int fb = address_family_of(b, &v4b, &v6b);
-  return fa != 0 && fa == fb;
-}
-
-bool vt_net_delivery_stats_snapshot(qlinq_endpoint_t *endpoint,
-                                    vt_net_delivery_stats *out) {
-  if (!out) {
-    return false;
-  }
-  *out = (vt_net_delivery_stats){0};
-  qlinq_endpoint_stats_t stats = {0};
-  if (!endpoint || !qlinq_endpoint_get_stats(endpoint, &stats)) {
-    return false;
-  }
-  out->group_packets_sent = stats.group_packets_sent;
-  out->group_native_packets_sent = stats.group_native_packets_sent;
-  out->group_packets_received = stats.group_packets_received;
-  out->group_fallbacks = stats.group_fallbacks;
-  out->group_rekeys = stats.group_rekeys;
-  out->active_group_flows = stats.active_group_flows;
-  out->active_group_members = stats.active_group_members;
-  out->active_connections = stats.active_connections;
-  out->udp_packets_sent = stats.udp_packets_sent;
-  out->udp_bytes_sent = stats.udp_bytes_sent;
-  out->proactive_source_bytes_sent = stats.proactive_source_bytes_sent;
-  out->proactive_parity_bytes_sent = stats.proactive_parity_bytes_sent;
-  out->reactive_repair_bytes_sent = stats.reactive_repair_bytes_sent;
-  out->publish_blocked_path_budget = stats.publish_blocked_path_budget;
-  out->publish_blocked_quic_datagram_queue =
-      stats.publish_blocked_quic_datagram_queue;
-  out->publish_blocked_cwnd = stats.publish_blocked_cwnd;
-  out->publish_blocked_sent_cache = stats.publish_blocked_sent_cache;
-  out->publish_expired_before_wire = stats.publish_expired_before_wire;
-  out->records_expired_at_playout = stats.records_expired_at_playout;
-  out->obsolete_repairs_dropped = stats.obsolete_repairs_dropped;
-  out->fec_objects_recovered = stats.fec_objects_recovered;
-  out->fec_objects_decoded = stats.fec_objects_decoded;
-  out->fec_objects_lost = stats.fec_objects_lost;
-  out->fec_assembly_ms_max = stats.fec_assembly_ms_max;
-  return true;
-}
-
 bool vt_net_host_get_delivery_stats(const vt_net_host *host,
                                     vt_net_delivery_stats *out) {
   if (!out) {
@@ -1876,7 +1150,7 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
       vt_get16(bytes) != VERSION) {
     return;
   }
-  vt_grant grant = get_grant(bytes + 4);
+  vt_grant grant = vt_net_get_grant(bytes + 4);
   vt_session_view view = vt_session_status(host->session);
   size_t index = seat_index(view, grant.seat);
   if (index == VT_MAX_ENDPOINTS || grant.generation != view.generation ||
@@ -1952,7 +1226,7 @@ static void handle_microphone(vt_net_host *host, const qlinq_event_t *event,
       vt_get16(bytes) != VERSION || vt_get16(bytes + 2) != MICROPHONE) {
     return;
   }
-  vt_grant grant = get_grant(bytes + 4);
+  vt_grant grant = vt_net_get_grant(bytes + 4);
   vt_session_view view = vt_session_status(host->session);
   size_t index = seat_index(view, grant.seat);
   if (!view.manifest || !view.manifest->microphone ||
@@ -2167,7 +1441,7 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
     char clean[VT_INVITE_NICK_SIZE];
     memcpy(raw, bytes + 14, name_len);
     raw[name_len] = '\0';
-    sanitize_nickname(raw, clean);
+    vt_net_sanitize_nickname(raw, clean);
     bool first_hello = peer->participant == 0;
     bool new_obs = peer->observer;
     if (!peer_seat(host, event->peer_id)) {
@@ -2671,7 +1945,7 @@ static bool send_decision(participant *peer, uint64_t generation) {
   vt_put16(bytes + 2, DECISION);
   vt_put64(bytes + 4, decision->participant);
   vt_put64(bytes + 12, decision->id);
-  put_grant(bytes + 20, &decision->grant);
+  vt_net_put_grant(bytes + 20, &decision->grant);
   vt_put32(bytes + 40, (uint32_t)decision->accepted);
   return send_to_peer(peer, &peer->state, generation, bytes, sizeof(bytes));
 }
@@ -3158,6 +2432,9 @@ static void trace_video(const vt_net_host *host, const encoded_video *frame,
   vt_app_thread_stats app = vt_session_app_stats(host->session);
   qlinq_endpoint_stats_t transport = {0};
   qlinq_endpoint_get_stats(host->listener, &transport);
+  size_t compact_bytes = compact == QLINQ_SEND_NO_SUBSCRIBERS ? 0
+                         : frame->compressed_size ? frame->compressed_size
+                                                  : frame->raw_size;
   fprintf(host->trace,
           "{\"event\":\"video_tx\",\"generation\":%" PRIu64
           ",\"frame\":%" PRIu64 ",\"sequence\":%" PRIu64
@@ -3186,9 +2463,8 @@ static void trace_video(const vt_net_host *host, const encoded_video *frame,
           ",\"qlinq_udp_bytes_sent\":%" PRIu64 "}\n",
           frame->generation, frame->frame, sequence, frame->captured_ns,
           frame->queued_ns, frame->encode_start_ns, frame->encode_end_ns,
-          vt_ipc_now(), frame->raw_size,
-          frame->compressed_size ? frame->compressed_size : frame->raw_size,
-          raw, compact, frame->predictive_size ? frame->predictive_sequence : 0,
+          vt_ipc_now(), frame->raw_size, compact_bytes, raw, compact,
+          frame->predictive_size ? frame->predictive_sequence : 0,
           frame->predictive_size, predictive,
           frame->predictive_size && frame->keyframe ? "true" : "false",
           host->capped_frames, host->audio_video_skips,

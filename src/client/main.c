@@ -5,11 +5,11 @@
 #include "client/runtime.h"
 #include "client/sdl_common.h"
 #include "client/ui_state.h"
-#include "fabric/invite.h"
-#include "fabric/qlinq_session.h"
+#include "fabric/invite_token.h"
+#include "fabric/qlinq_protocol.h"
 #include "ipc/codec.h"
 #include "media/codecs.h"
-#include "platform/platform.h"
+#include "platform/base.h"
 
 #include <SDL3/SDL.h>
 #include <errno.h>

@@ -4,8 +4,8 @@
 #include "client/pad_latch.h"
 #include "client/ui_state.h"
 #include "fabric/frame_worker.h"
-#include "fabric/invite.h"
-#include "fabric/qlinq_session.h"
+#include "fabric/invite_token.h"
+#include "fabric/qlinq_protocol.h"
 #include "media/codecs.h"
 
 #include <stdbool.h>

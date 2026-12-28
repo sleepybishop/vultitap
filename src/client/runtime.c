@@ -4,7 +4,7 @@
 #include "client/streams.h"
 
 #include "ipc/codec.h"
-#include "platform/platform.h"
+#include "platform/base.h"
 
 #include <errno.h>
 #include <inttypes.h>

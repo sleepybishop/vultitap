@@ -1,0 +1,37 @@
+#ifndef VULTITAP_QLINQ_PROTOCOL_INTERNAL_H
+#define VULTITAP_QLINQ_PROTOCOL_INTERNAL_H
+
+#include "fabric/qlinq_protocol.h"
+
+enum {
+  VERSION = 1,
+  STATE = 1,
+  DECISION = 2,
+  INPUT = 4,
+  REFRESH = 5,
+  COMPACT_VIDEO = 6,
+  CODEC_MEDIA = 7,
+  KEYFRAME_REQUEST = 8,
+  CODEC_MEDIA_444 = 9,
+  CODEC_MEDIA_ZMBV = 10,
+  DESKTOP_STATE = 11,
+  HELLO = 12,
+  ROSTER = 13,
+  WELCOME = 14,
+  PROTECTED_AUDIO = 15,
+  REPORT = 16,
+  STREAM_CATALOG = 17,
+  MICROPHONE = 18,
+  DESKTOP_SIZE = 32 + VT_NET_KEY_BYTES + 2,
+  VIDEO_ZSTD_KIND = 0x8001,
+  STATE_PREFIX = 21 + 8 * VT_MAX_ENDPOINTS,
+  REFRESH_SIZE = 32,
+  VIDEO_PARITY_PERCENT = 2,
+  LOSS_TOLERANT_MIN_PARITY = 2,
+};
+
+void vt_net_put_grant(uint8_t *bytes, const vt_grant *grant);
+vt_grant vt_net_get_grant(const uint8_t *bytes);
+size_t vt_net_sanitize_nickname(const char *src, char out[VT_INVITE_NICK_SIZE]);
+
+#endif

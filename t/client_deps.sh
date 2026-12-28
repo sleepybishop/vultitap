@@ -1,0 +1,23 @@
+#!/bin/sh
+# Check the linked frontend and every SDK member, including unused objects.
+set -eu
+nm=$1
+shift
+for file do
+    symbols=$("$nm" -g "$file")
+    # Accept Mach-O's leading underscore and ELF symbol versions.
+    printf '%s\n' "$symbols" | awk -v file="$file" '
+        {
+            name = $NF
+            sub(/^_/, "", name)
+            sub(/@.*/, "", name)
+            if (name ~ /^vt_(net_host_|session_|router_|invites_|invite_write_file$|operators_|transfer_|app_runner_|outputs_net_|stream_source_|wake_|spawn_|ipc_(read|write|send|flush|drop|latest|enqueue|pending|queue_free))/ ||
+                name ~ /^(posix_spawn.*|waitpid|socketpair|eventfd.*|pipe2)$/) {
+                print file ": unexpected host dependency " name
+                failed = 1
+            }
+        }
+        END { exit failed }
+    '
+done
+echo 'Client and SDK are free of host session and helper-process symbols.'

@@ -1,6 +1,7 @@
 .DEFAULT_GOAL := all
 
 BUILD_DIR ?= build
+NM ?= nm
 UNAME_S := $(shell uname -s)
 CFLAGS ?= -O2 -g
 ifeq ($(SANITIZE),1)
@@ -15,7 +16,6 @@ QLINQ_LIB ?= $(QLINQ_DIR)/libqlinq.a
 CODEC_TARGET ?= portable
 QLINQ_INC = -isystem $(QLINQ_DIR)/src/common
 
-PLATFORM_HEADERS = src/platform/base.h src/platform/platform.h
 ifeq ($(UNAME_S),Darwin)
 PLATFORM_DIR = src/platform/unix/apple
 VULTITAP_CFLAGS += -D_DARWIN_C_SOURCE
@@ -66,18 +66,14 @@ SDL_LIBS ?= $(shell pkg-config --libs sdl3 2>/dev/null)
 
 PATTERN_SMOKE = $(BUILD_DIR)/pattern-smoke
 PATTERN_SOURCE = src/apps/pattern/pattern.c
-PATTERN_HEADERS = src/apps/app.h src/apps/pattern/pattern.h
 PATTERN_HELPER = $(BUILD_DIR)/vultitap-pattern
 RECORD_SOURCES = src/ipc/record.c src/ipc/codec.c src/fabric/discovery.c
 IPC_SOURCES = $(RECORD_SOURCES) src/ipc/wire.c src/fabric/stream_source.c $(PLATFORM_SOURCES)
-IPC_HEADERS = src/ipc/record.h src/ipc/wire.h src/ipc/codec.h src/fabric/discovery.h src/fabric/stream_source.h $(PLATFORM_HEADERS)
 HELPER_SDK_SOURCES = src/ipc/helper.c src/apps/checkpoint.c $(IPC_SOURCES)
-HELPER_SDK_HEADERS = src/ipc/helper.h src/apps/checkpoint.h $(IPC_HEADERS) $(PATTERN_HEADERS)
 SESSION_TEST = $(BUILD_DIR)/session-switch
 APP_RUNNER_TEST = $(BUILD_DIR)/app-runner-test
 IPC_TEST = $(BUILD_DIR)/ipc-test
 SESSION_SOURCES = $(PATTERN_SOURCE) src/apps/checkpoint.c src/host/session.c src/host/app_runner.c src/host/catalog.c src/host/catalog_store.c src/host/artifact_check.c src/host/artifact.c src/fabric/router.c src/ipc/adapter.c $(IPC_SOURCES)
-SESSION_HEADERS = $(PATTERN_HEADERS) src/apps/checkpoint.h src/host/session.h src/host/app_runner.h src/host/catalog_store.h src/host/artifact_check.h src/host/artifact.h src/fabric/grant.h src/fabric/router.h src/ipc/adapter.h $(IPC_HEADERS)
 
 DISCOVERY_TEST = $(BUILD_DIR)/discovery-test
 QLINQ_LOOPBACK = $(BUILD_DIR)/qlinq-loopback
@@ -85,22 +81,19 @@ CLIENT_UI_TEST = $(BUILD_DIR)/client-ui-test
 CLIENT_RUNTIME_TEST = $(BUILD_DIR)/client-runtime-test
 NETWORK_BENCH = $(BUILD_DIR)/network-bench
 CLIENT_UI_SOURCES = src/client/prefs.c src/client/ui_state.c
-CLIENT_UI_HEADERS = src/client/pad_latch.h src/client/prefs.h src/client/ui_state.h
 CLIENT_RUNTIME_SOURCES = src/client/runtime.c src/client/streams.c src/client/ui_state.c
-CLIENT_RUNTIME_HEADERS = src/client/runtime.h src/client/streams.h src/client/pad_latch.h src/client/ui_state.h
-CLIENT_SOURCES = src/client/runtime.c src/client/streams.c src/client/intent_cli.c src/client/sdl_common.c $(CLIENT_UI_SOURCES)
-CLIENT_HEADERS = src/client/runtime.h src/client/streams.h src/client/intent_cli.h src/client/sdl_common.h $(CLIENT_UI_HEADERS)
+CLIENT_SOURCES = src/client/main.c src/client/intent_cli.c src/client/sdl_common.c
 QLINQ_HOST = $(BUILD_DIR)/vultitap-host-qlinq
 QLINQ_CLIENT = $(BUILD_DIR)/vultitap-client
 ADMIN_CLI = $(BUILD_DIR)/vultitap-admin
 TRANSFER_SOURCES = src/fabric/transfer.c
-TRANSFER_HEADERS = src/fabric/transfer.h
-QLINQ_SOURCES = $(TRANSFER_SOURCES) src/fabric/outputs.c src/fabric/qlinq_session.c src/fabric/invite.c src/fabric/invite_host.c src/fabric/frame_worker.c src/media/codecs.c src/host/provision.c
-QLINQ_HEADERS = src/fabric/qlinq_provisioned.h $(TRANSFER_HEADERS) src/fabric/outputs.h src/fabric/qlinq_session.h src/fabric/invite_token.h src/fabric/invite_internal.h src/fabric/invite.h src/fabric/frame_worker.h src/media/codecs.h src/host/provision.h $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/repair_policy.h $(QLINQ_DIR)/src/common/qlinq_scheduler.h
+# Both endpoints share the network protocol and codecs. Only hosts run apps,
+# manage membership and accept transfers.
+QLINQ_COMMON_SOURCES = src/fabric/qlinq_protocol.c src/fabric/invite.c src/fabric/frame_worker.c src/media/codecs.c
+QLINQ_HOST_SOURCES = $(QLINQ_COMMON_SOURCES) $(TRANSFER_SOURCES) src/fabric/outputs.c src/fabric/qlinq_session.c src/fabric/invite_host.c src/host/provision.c
+QLINQ_HEADERS = $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/repair_policy.h $(QLINQ_DIR)/src/common/qlinq_scheduler.h
 HOST_PROVISION_SOURCES = src/host/display.c src/host/control.c src/host/app_upload.c
-HOST_PROVISION_HEADERS = src/host/display.h src/host/control.h src/host/app_upload.h
 
-COMMON_HEADERS = $(SESSION_HEADERS) $(QLINQ_HEADERS) $(HOST_PROVISION_HEADERS) $(CLIENT_RUNTIME_HEADERS) src/client/intent_cli.h src/client/prefs.h src/host/tui.h src/admin/push_app.h src/ipc/helper.h
 CODEC_SENSITIVE = src/fabric/qlinq_session.c src/media/codecs.c src/client/runtime.c
 SDL_SENSITIVE = src/client/sdl_common.c src/client/main.c
 to_objs = $(foreach s,$(1),$(if $(filter $(s),$(SDL_SENSITIVE)),$(BUILD_DIR)/sdl/$(s:.c=.o),$(if $(filter $(s),$(CODEC_SENSITIVE)),$(BUILD_DIR)/codec/$(s:.c=.o),$(BUILD_DIR)/obj/$(s:.c=.o))))
@@ -113,7 +106,7 @@ FORCE:
 
 # Quote values as shell data, including user-supplied quotes and dollar signs.
 quote = '$(subst ','"'"',$(1))'
-CONFIG_VARS = CC AR CPPFLAGS CFLAGS VULTITAP_CFLAGS LDFLAGS LDLIBS QLINQ_LIB QLINQ_INC QLINQ_CPPFLAGS QLINQ_LDLIBS CRYPTO_CPPFLAGS CRYPTO_LDLIBS ZSTD_LDLIBS CODECS CODEC_TARGET CODEC_CPPFLAGS CODEC_CFLAGS CODEC_LDLIBS SDL_CFLAGS SDL_LIBS
+CONFIG_VARS = CC AR CPPFLAGS CFLAGS VULTITAP_CFLAGS LDFLAGS LDLIBS QLINQ_LIB QLINQ_INC QLINQ_CPPFLAGS QLINQ_LDLIBS CRYPTO_CPPFLAGS CRYPTO_LDLIBS ZSTD_LDLIBS CODECS CODEC_TARGET CODEC_CPPFLAGS CODEC_CFLAGS CODEC_LDLIBS
 $(CONFIG_STAMP): FORCE | $(BUILD_DIR)
 	@printf '%s\n' $(foreach v,$(CONFIG_VARS),$(call quote,$(v)=$($(v)))) > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@
@@ -121,17 +114,28 @@ $(CONFIG_STAMP): FORCE | $(BUILD_DIR)
 $(BUILD_DIR):
 	mkdir -p -- $@
 
-$(BUILD_DIR)/obj/%.o: %.c $(CONFIG_STAMP) $(COMMON_HEADERS) | $(BUILD_DIR)
-	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -c $< -o $@
+# Keep SDL discovery and flag changes local to graphical targets.
+SDL_STAMP = $(BUILD_DIR)/.sdl-config
+$(SDL_STAMP): FORCE | $(BUILD_DIR)
+	@printf '%s\n' $(call quote,SDL_CFLAGS=$(SDL_CFLAGS)) $(call quote,SDL_LIBS=$(SDL_LIBS)) > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@
 
-$(BUILD_DIR)/codec/%.o: %.c $(CONFIG_STAMP) $(COMMON_HEADERS) | $(BUILD_DIR)
-	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -c $< -o $@
+# Let each object track its own headers so client builds are independent of
+# host and helper headers. QLINQ uses -isystem and is tracked explicitly.
+DEP_DIRS = $(addprefix $(BUILD_DIR)/,obj codec sdl)
+-include $(foreach d,$(DEP_DIRS),$(wildcard $(d)/t/*.d $(d)/src/*/*.d $(d)/src/*/*/*.d $(d)/src/*/*/*/*.d))
 
-$(BUILD_DIR)/sdl/%.o: %.c $(CONFIG_STAMP) $(COMMON_HEADERS) $(CLIENT_HEADERS) | $(BUILD_DIR)
+$(BUILD_DIR)/obj/%.o: %.c Makefile $(CONFIG_STAMP) $(QLINQ_HEADERS) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(SDL_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -c $< -o $@
+	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
+
+$(BUILD_DIR)/codec/%.o: %.c Makefile $(CONFIG_STAMP) $(QLINQ_HEADERS) | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
+
+$(BUILD_DIR)/sdl/%.o: %.c Makefile $(CONFIG_STAMP) $(SDL_STAMP) $(QLINQ_HEADERS) | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(SDL_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
 
 .PHONY: all check clean indent sdk
 all: $(PATTERN_HELPER) $(PATTERN_SMOKE) $(SESSION_TEST) $(IPC_TEST)
@@ -168,7 +172,7 @@ $(IPC_TEST): $(call to_objs,t/ipc.c $(SESSION_SOURCES)) | $(BUILD_DIR) $(PATTERN
 APP_SDK_LIB = $(BUILD_DIR)/libvultitap-app.a
 CLIENT_SDK_LIB = $(BUILD_DIR)/libvultitap-client.a
 APP_SDK_OBJS = $(call to_objs,$(HELPER_SDK_SOURCES))
-CLIENT_SDK_SRCS = $(CLIENT_RUNTIME_SOURCES) src/client/prefs.c src/client/sdl_common.c $(QLINQ_SOURCES) $(SESSION_SOURCES)
+CLIENT_SDK_SRCS = $(CLIENT_RUNTIME_SOURCES) src/client/prefs.c $(QLINQ_COMMON_SOURCES) $(RECORD_SOURCES) $(PLATFORM_BASE)
 CLIENT_SDK_OBJS = $(call to_objs,$(CLIENT_SDK_SRCS))
 
 sdk: $(APP_SDK_LIB) $(CLIENT_SDK_LIB)
@@ -181,14 +185,19 @@ check-sdk-headers:
 	done
 
 $(APP_SDK_LIB): $(APP_SDK_OBJS)
-	$(AR) rcs $@ $^
+	@rm -f $@.tmp
+	$(AR) rcs $@.tmp $^
+	@mv -f $@.tmp $@
 
 CLIENT_SDK_LIBS = $(BUILD_DIR)/vultitap-client.libs
 $(CLIENT_SDK_LIBS): $(CONFIG_STAMP)
 	@printf '%s\n' $(call quote,$(CODEC_LDLIBS)) > $@
 
 $(CLIENT_SDK_LIB): $(CLIENT_SDK_OBJS) $(CLIENT_SDK_LIBS)
-	$(AR) rcs $@ $(filter %.o,$^)
+	@# Recreate the archive so removed or switched adapters cannot linger.
+	@rm -f $@.tmp
+	$(AR) rcs $@.tmp $(filter %.o,$^)
+	@mv -f $@.tmp $@
 
 .PHONY: qlinq check-qlinq check-network check-network-codecs check-provision
 qlinq: $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_LOOPBACK) $(PATTERN_HELPER)
@@ -207,7 +216,7 @@ $(BUILD_DIR)/obj/t/dual_screen_fixture.o $(BUILD_DIR)/obj/t/client_runtime_test.
 
 OUTPUT_PACING_WIRE = $(BUILD_DIR)/output-pacing-wire.o
 $(OUTPUT_PACING_WIRE): src/ipc/record.c src/ipc/record.h src/apps/app.h $(CONFIG_STAMP) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) -Dvt_ipc_now=vt_wire_ipc_now -Isrc $(QLINQ_INC) $(CFLAGS) $(VULTITAP_CFLAGS) -c $< -o $@
+	$(CC) $(CPPFLAGS) -Dvt_ipc_now=vt_wire_ipc_now -Isrc $(QLINQ_INC) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
 
 OUTPUT_PACING_TEST = $(BUILD_DIR)/output-pacing-test
 $(OUTPUT_PACING_TEST): $(call to_objs,t/output_pacing.c src/fabric/outputs.c src/fabric/stream_source.c src/fabric/discovery.c $(PLATFORM_SOURCES)) $(OUTPUT_PACING_WIRE) | $(BUILD_DIR)
@@ -236,29 +245,32 @@ check-network-codecs: $(NETWORK_BENCH)
 $(CLIENT_UI_TEST): $(call to_objs,t/client_ui_test.c $(CLIENT_UI_SOURCES) $(PLATFORM_BASE)) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-$(CLIENT_RUNTIME_TEST): $(call to_objs,t/stream_fixture.c src/ipc/helper.c t/dual_screen_fixture.c t/client_runtime_test.c $(CLIENT_RUNTIME_SOURCES) $(QLINQ_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
+$(CLIENT_RUNTIME_TEST): $(call to_objs,t/stream_fixture.c src/ipc/helper.c t/dual_screen_fixture.c t/client_runtime_test.c $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
-$(NETWORK_BENCH): $(call to_objs,t/network_bench.c $(CLIENT_RUNTIME_SOURCES) $(QLINQ_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
+$(NETWORK_BENCH): $(call to_objs,t/network_bench.c $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
-$(QLINQ_HOST): $(call to_objs,src/host/main.c src/host/tui.c $(HOST_PROVISION_SOURCES) $(QLINQ_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)
+$(QLINQ_HOST): $(call to_objs,src/host/main.c src/host/tui.c $(HOST_PROVISION_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(ADMIN_CLI): $(call to_objs,src/admin/main.c src/admin/push_app.c $(TRANSFER_SOURCES) src/host/provision.c src/fabric/invite.c src/fabric/invite_host.c src/apps/checkpoint.c src/ipc/record.c $(PLATFORM_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(LDLIBS)
 
-$(QLINQ_LOOPBACK): $(call to_objs,t/qlinq_loopback.c $(QLINQ_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR) $(IPC_TEST) $(PATTERN_HELPER)
+$(QLINQ_LOOPBACK): $(call to_objs,t/qlinq_loopback.c $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR) $(IPC_TEST) $(PATTERN_HELPER)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 .PHONY: client
 client: $(QLINQ_CLIENT)
 
-$(QLINQ_CLIENT): $(call to_objs,src/client/main.c $(CLIENT_SOURCES) $(QLINQ_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
+$(QLINQ_CLIENT): $(call to_objs,$(CLIENT_SOURCES)) $(CLIENT_SDK_LIB) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(SDL_LIBS) $(LDLIBS)
 
-.PHONY: check-client check-client-codecs
-check-client: $(QLINQ_CLIENT) $(QLINQ_HOST) $(PATTERN_HELPER)
+.PHONY: check-client check-client-deps check-client-codecs
+check-client-deps: $(QLINQ_CLIENT) $(CLIENT_SDK_LIB)
+	sh t/client_deps.sh "$(NM)" $(QLINQ_CLIENT) $(CLIENT_SDK_LIB)
+
+check-client: check-client-deps $(QLINQ_HOST) $(PATTERN_HELPER)
 	python3 t/client_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT)
 
 check-client-codecs: $(QLINQ_CLIENT) $(QLINQ_HOST) $(PATTERN_HELPER)
@@ -303,10 +315,10 @@ check-multicast: $(MULTICAST_TEST) $(QLINQ_HOST) $(PATTERN_HELPER)
 check-multicast-client: $(QLINQ_HOST) $(QLINQ_CLIENT) $(PATTERN_HELPER)
 	python3 t/multicast_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT)
 
-$(INVITE_PROBE): $(call to_objs,t/invite_probe.c $(QLINQ_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
+$(INVITE_PROBE): $(call to_objs,t/invite_probe.c $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
-$(MULTICAST_TEST): $(call to_objs,t/multicast_test.c $(QLINQ_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
+$(MULTICAST_TEST): $(call to_objs,t/multicast_test.c $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(ZSTD_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 .PHONY: check-build-config

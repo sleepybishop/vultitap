@@ -1,6 +1,5 @@
 #include "client/streams.h"
 #include "ipc/codec.h"
-#include "ipc/wire.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

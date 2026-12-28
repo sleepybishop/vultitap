@@ -1,7 +1,7 @@
 #ifndef VULTITAP_CLIENT_UI_STATE_H
 #define VULTITAP_CLIENT_UI_STATE_H
 
-#include "fabric/qlinq_session.h"
+#include "fabric/qlinq_protocol.h"
 
 #include <stdbool.h>
 #include <stddef.h>

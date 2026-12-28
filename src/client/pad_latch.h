@@ -1,7 +1,7 @@
 #ifndef VULTITAP_PAD_LATCH_H
 #define VULTITAP_PAD_LATCH_H
 
-#include "fabric/qlinq_session.h"
+#include "fabric/qlinq_protocol.h"
 
 typedef struct {
   uint16_t pressed, repeat;
