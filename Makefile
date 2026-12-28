@@ -58,8 +58,17 @@ endif
 ifneq ($(filter $(VTAP),0 1),$(VTAP))
 $(error VTAP must be 0 or 1)
 endif
+VTAP_READER_SOURCES = src/vtap/target.c src/vtap/reader.c
+VTAP_SOURCES = $(VTAP_READER_SOURCES) src/vtap/writer.c
 VTAP_ZSTD_CFLAGS = $(if $(ZSTD_CFLAGS),$(ZSTD_CFLAGS),$(ZSTD_CFLAGS_AUTO))
 VTAP_ZSTD_LDLIBS = $(if $(ZSTD_LDLIBS),$(ZSTD_LDLIBS),$(ZSTD_LDLIBS_AUTO))
+ifeq ($(VTAP),1)
+VTAP_HOST_SOURCES = src/host/vtap_store.c $(VTAP_READER_SOURCES)
+VTAP_HOST_LDLIBS := $(VTAP_ZSTD_LDLIBS)
+else
+VTAP_HOST_SOURCES = src/host/vtap_store_none.c
+VTAP_HOST_LDLIBS :=
+endif
 
 # Always let QLINQ compare its configuration stamp. A cached native archive
 # can otherwise silently introduce build-machine instructions on another CPU.
@@ -97,7 +106,7 @@ HELPER_SDK_SOURCES = src/ipc/helper.c src/apps/checkpoint.c $(IPC_SOURCES)
 SESSION_TEST = $(BUILD_DIR)/session-switch
 APP_RUNNER_TEST = $(BUILD_DIR)/app-runner-test
 IPC_TEST = $(BUILD_DIR)/ipc-test
-SESSION_SOURCES = $(PATTERN_SOURCE) src/apps/checkpoint.c src/host/session.c src/host/app_runner.c src/host/catalog.c src/host/catalog_store.c src/host/artifact_check.c src/host/artifact.c src/fabric/router.c src/ipc/adapter.c $(IPC_SOURCES)
+SESSION_SOURCES = $(PATTERN_SOURCE) src/apps/checkpoint.c src/host/session.c src/host/app_runner.c src/host/catalog.c src/host/catalog_store.c src/host/artifact_check.c src/host/artifact.c $(VTAP_HOST_SOURCES) src/fabric/router.c src/ipc/adapter.c $(IPC_SOURCES)
 
 DISCOVERY_TEST = $(BUILD_DIR)/discovery-test
 QLINQ_LOOPBACK = $(BUILD_DIR)/qlinq-loopback
@@ -130,7 +139,7 @@ FORCE:
 
 # Quote values as shell data, including user-supplied quotes and dollar signs.
 quote = '$(subst ','"'"',$(1))'
-CONFIG_VARS = CC AR CPPFLAGS CFLAGS VULTITAP_CFLAGS LDFLAGS LDLIBS QLINQ_LIB QLINQ_INC QLINQ_CPPFLAGS QLINQ_LDLIBS CRYPTO_CPPFLAGS CRYPTO_LDLIBS ZSTD COMPACT_CFLAGS COMPACT_LIBS CODECS CODEC_TARGET CODEC_CPPFLAGS CODEC_CFLAGS CODEC_LDLIBS
+CONFIG_VARS = CC AR CPPFLAGS CFLAGS VULTITAP_CFLAGS LDFLAGS LDLIBS QLINQ_LIB QLINQ_INC QLINQ_CPPFLAGS QLINQ_LDLIBS CRYPTO_CPPFLAGS CRYPTO_LDLIBS ZSTD COMPACT_CFLAGS COMPACT_LIBS VTAP VTAP_HOST_LDLIBS CODECS CODEC_TARGET CODEC_CPPFLAGS CODEC_CFLAGS CODEC_LDLIBS
 $(CONFIG_STAMP): FORCE | $(BUILD_DIR)
 	@printf '%s\n' $(foreach v,$(CONFIG_VARS),$(call quote,$(v)=$($(v)))) > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@
@@ -151,6 +160,7 @@ DEP_DIRS = $(addprefix $(BUILD_DIR)/,obj codec sdl)
 
 $(BUILD_DIR)/obj/src/optional/zstd.o: private override CPPFLAGS += $(COMPACT_CFLAGS)
 $(BUILD_DIR)/obj/src/vtap/%.o: private override CPPFLAGS += $(VTAP_ZSTD_CFLAGS)
+$(BUILD_DIR)/obj/src/host/vtap_store.o: private override CPPFLAGS += $(VTAP_ZSTD_CFLAGS)
 $(BUILD_DIR)/obj/t/vtap_test.o: private override CPPFLAGS += $(VTAP_ZSTD_CFLAGS)
 $(BUILD_DIR)/obj/%.o: %.c Makefile $(CONFIG_STAMP) $(QLINQ_HEADERS) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
@@ -191,10 +201,10 @@ $(APP_RUNNER_TEST): $(call to_objs,t/app_runner_test.c src/host/app_runner.c src
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 $(SESSION_TEST): $(call to_objs,t/session_switch.c $(SESSION_SOURCES)) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(CRYPTO_LDLIBS) $(LDLIBS)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(VTAP_HOST_LDLIBS) $(CRYPTO_LDLIBS) $(LDLIBS)
 
 $(IPC_TEST): $(call to_objs,t/ipc.c $(SESSION_SOURCES)) | $(BUILD_DIR) $(PATTERN_HELPER)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(CRYPTO_LDLIBS) $(LDLIBS)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(VTAP_HOST_LDLIBS) $(CRYPTO_LDLIBS) $(LDLIBS)
 
 APP_SDK_LIB = $(BUILD_DIR)/libvultitap-app.a
 CLIENT_SDK_LIB = $(BUILD_DIR)/libvultitap-client.a
@@ -273,19 +283,19 @@ $(CLIENT_UI_TEST): $(call to_objs,t/client_ui_test.c $(CLIENT_UI_SOURCES) $(PLAT
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 $(CLIENT_RUNTIME_TEST): $(call to_objs,t/stream_fixture.c src/ipc/helper.c t/dual_screen_fixture.c t/client_runtime_test.c $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(LDLIBS)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(NETWORK_BENCH): $(call to_objs,t/network_bench.c $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(LDLIBS)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(QLINQ_HOST): $(call to_objs,src/host/main.c src/host/cli.c src/host/console.c src/host/tui.c $(HOST_PROVISION_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(LDLIBS)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(ADMIN_CLI): $(call to_objs,src/admin/main.c src/admin/push_app.c $(TRANSFER_SOURCES) src/host/provision.c src/fabric/invite.c src/fabric/invite_host.c src/ipc/record.c $(PLATFORM_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(LDLIBS)
 
 $(QLINQ_LOOPBACK): $(call to_objs,t/qlinq_loopback.c $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR) $(IPC_TEST) $(PATTERN_HELPER)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(LDLIBS)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 .PHONY: client
 client: $(QLINQ_CLIENT)
@@ -312,8 +322,8 @@ $(SENDER_TEST): $(call to_objs,t/transfer_sender.c src/admin/push_app.c $(TRANSF
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(CRYPTO_LDLIBS) $(LDLIBS)
 
 ARTIFACT_TEST = $(BUILD_DIR)/artifact-store-test
-$(ARTIFACT_TEST): t/artifact_store.c src/host/artifact.c src/host/artifact.h $(CONFIG_STAMP) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -DVT_ARTIFACT_TEST_HOOKS -Isrc $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(CRYPTO_LDLIBS) $(LDLIBS)
+$(ARTIFACT_TEST): t/artifact_store.c src/host/artifact.c src/host/artifact.h src/host/vtap_store.h $(VTAP_HOST_SOURCES) $(CONFIG_STAMP) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) $(if $(filter 1,$(VTAP)),$(VTAP_ZSTD_CFLAGS)) -DVT_ARTIFACT_TEST_HOOKS -Isrc $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(VTAP_HOST_LDLIBS) $(CRYPTO_LDLIBS) $(LDLIBS)
 
 .PHONY: check-transfer-protocol check-transfer check-artifact-store
 check-artifact-store: $(ARTIFACT_TEST)
@@ -343,12 +353,11 @@ check-multicast-client: $(QLINQ_HOST) $(QLINQ_CLIENT) $(PATTERN_HELPER)
 	python3 t/multicast_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT)
 
 $(INVITE_PROBE): $(call to_objs,t/invite_probe.c $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(LDLIBS)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(MULTICAST_TEST): $(call to_objs,t/multicast_test.c $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(LDLIBS)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
-VTAP_SOURCES = src/vtap/target.c src/vtap/reader.c src/vtap/writer.c
 VTAP_PACK = $(BUILD_DIR)/vultitap-pack
 VTAP_TEST = $(BUILD_DIR)/vtap-test
 
@@ -364,6 +373,11 @@ $(VTAP_TEST): $(call to_objs,t/vtap_test.c $(VTAP_SOURCES) src/platform/file.c) 
 check-vtap: $(VTAP_PACK) $(VTAP_TEST)
 	$(VTAP_TEST)
 	$(VTAP_PACK) --help >/dev/null
+
+.PHONY: check-vtap-smoke
+check-vtap-smoke: $(VTAP_PACK) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(APP_SDK_LIB)
+	$(MAKE) BUILD_DIR=$(BUILD_DIR)/vtap-lean VTAP=0 $(BUILD_DIR)/vtap-lean/vultitap-host-qlinq
+	python3 -B t/vtap_smoke.py $(QLINQ_HOST) $(BUILD_DIR)/vtap-lean/vultitap-host-qlinq $(ADMIN_CLI) $(QLINQ_CLIENT) $(VTAP_PACK) $(APP_SDK_LIB)
 
 .PHONY: check-build-config
 check-build-config:

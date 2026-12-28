@@ -245,14 +245,19 @@ static void handle_list(vt_control_env *env, const vt_catalog_store *catalog,
                            : vt_catalog_store_app_available(catalog, a->id);
       jb_printf(&jb, ",\"available\":%s", available ? "true" : "false");
       if (a->artifact_sha256[0]) {
+        if (a->artifact_format[0]) {
+          jb_append(&jb, ",\"artifact_format\":");
+          jb_string(&jb, a->artifact_format);
+        }
         jb_printf(&jb,
                   ",\"artifact_state\":\"%s\",\"artifact_bytes\":%" PRIu64
                   ",\"artifact_sha256\":",
-                  status == VT_ARTIFACT_INSTALLED  ? "installed"
-                  : status == VT_ARTIFACT_STAGED   ? "staged"
-                  : status == VT_ARTIFACT_CHECKING ? "checking"
-                  : status == VT_ARTIFACT_INVALID  ? "invalid"
-                                                   : "missing",
+                  status == VT_ARTIFACT_INSTALLED     ? "installed"
+                  : status == VT_ARTIFACT_STAGED      ? "staged"
+                  : status == VT_ARTIFACT_CHECKING    ? "checking"
+                  : status == VT_ARTIFACT_INVALID     ? "invalid"
+                  : status == VT_ARTIFACT_UNSUPPORTED ? "unsupported"
+                                                      : "missing",
                   a->artifact_bytes);
         jb_string(&jb, a->artifact_sha256);
       }
@@ -335,9 +340,22 @@ static void handle_select(vt_control_env *env, const char *app_id,
       return;
     }
     if (state != VT_ARTIFACT_INSTALLED) {
-      const char *error = state == VT_ARTIFACT_INVALID
-                              ? "app artifact failed verification"
-                              : "app executable unavailable";
+      char detail[160] = {0};
+      int fmt = vt_artifact_format_code(def->artifact_format);
+      const char *error = "app executable unavailable";
+      if (state == VT_ARTIFACT_UNSUPPORTED) {
+        error = "bundle format vtap-v1 is not supported by this host";
+      } else if (state == VT_ARTIFACT_INVALID) {
+        if (env->artifacts &&
+            vt_artifact_last_error(env->artifacts, def->id, fmt,
+                                   def->artifact_sha256, def->artifact_bytes,
+                                   detail, sizeof(detail)) &&
+            detail[0]) {
+          error = detail;
+        } else {
+          error = "app artifact failed verification";
+        }
+      }
       vt_session_selection_rejected(env->session, app_id, VT_SELECT_INVALID,
                                     error);
       reply_error(reply, cap, error);
@@ -510,24 +528,64 @@ static void execute(vt_control_env *env, const char *command, char *reply,
         const vt_app_def *def =
             vt_catalog_store_find_app(env->approved, argv[1]);
         if (def && def->artifact_sha256[0]) {
+          int fmt = vt_artifact_format_code(def->artifact_format);
           int state = vt_catalog_store_artifact_state(env->approved, def);
+          if (state == VT_ARTIFACT_UNSUPPORTED) {
+            reply_error(reply, reply_cap,
+                        "bundle format vtap-v1 is not supported by this host");
+            return;
+          }
           if (state == VT_ARTIFACT_CHECKING) {
             reply_checking(reply, reply_cap);
             return;
           }
           if (state == VT_ARTIFACT_INVALID) {
-            reply_error(reply, reply_cap,
-                        "invalid artifact, owner repair required");
+            char detail[160] = {0};
+            if (env->artifacts &&
+                vt_artifact_last_error(
+                    env->artifacts, def->id, fmt, def->artifact_sha256,
+                    def->artifact_bytes, detail, sizeof(detail)) &&
+                detail[0]) {
+              reply_error(reply, reply_cap, detail);
+            } else {
+              reply_error(reply, reply_cap,
+                          "invalid artifact, owner repair required");
+            }
             return;
           }
-          char installed[VT_CATALOG_PATH_MAX];
-          if (!env->artifacts ||
-              !vt_artifact_install(env->artifacts, def->artifact_sha256,
-                                   def->artifact_bytes, installed,
-                                   sizeof installed, err, sizeof err)) {
-            reply_error(reply, reply_cap,
-                        err[0] ? err : "artifact store unavailable");
-            return;
+          if (fmt == VT_ARTIFACT_FMT_VTAP_V1) {
+            if (state != VT_ARTIFACT_INSTALLED) {
+              int next =
+                  vt_catalog_store_artifact_install_async(env->approved, def);
+              if (next == VT_ARTIFACT_CHECKING) {
+                reply_checking(reply, reply_cap);
+                return;
+              }
+              if (next != VT_ARTIFACT_INSTALLED) {
+                char detail[160] = {0};
+                if (env->artifacts &&
+                    vt_artifact_last_error(
+                        env->artifacts, def->id, fmt, def->artifact_sha256,
+                        def->artifact_bytes, detail, sizeof(detail)) &&
+                    detail[0]) {
+                  reply_error(reply, reply_cap, detail);
+                } else {
+                  reply_error(reply, reply_cap,
+                              "bundle installation failed or not uploaded");
+                }
+                return;
+              }
+            }
+          } else {
+            char installed[VT_CATALOG_PATH_MAX];
+            if (!env->artifacts ||
+                !vt_artifact_install(env->artifacts, def->artifact_sha256,
+                                     def->artifact_bytes, installed,
+                                     sizeof installed, err, sizeof err)) {
+              reply_error(reply, reply_cap,
+                          err[0] ? err : "artifact store unavailable");
+              return;
+            }
           }
         }
         if (def && !vt_catalog_store_app_available(env->approved, argv[1])) {

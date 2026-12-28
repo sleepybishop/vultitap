@@ -17,6 +17,7 @@
 
 struct vt_catalog_rev {
   atomic_size_t refs;
+  vt_artifact_store artifacts;
   vt_artifact_checker *checker;
   uint64_t revision;
   size_t app_count;
@@ -59,6 +60,7 @@ bool vt_app_def_equal(const vt_app_def *a, const vt_app_def *b) {
          a->height == b->height && a->layout == b->layout &&
          !strcmp(a->id, b->id) && !strcmp(a->builtin, b->builtin) &&
          !strcmp(a->executable, b->executable) &&
+         !strcmp(a->artifact_format, b->artifact_format) &&
          !strcmp(a->artifact_sha256, b->artifact_sha256) &&
          !strcmp(a->save_dir, b->save_dir) && !strcmp(a->profile, b->profile) &&
          !strcmp(a->default_observer, b->default_observer) &&
@@ -228,18 +230,20 @@ static bool build_rev_entries(const vt_catalog_store *store,
       def->default_observer[0] = '\0';
     }
 
-    bool managed = def->artifact_sha256[0] || def->artifact_bytes;
-    if (managed &&
-        (!def->is_helper || def->executable[0] ||
-         !vt_artifact_identity(def->artifact_sha256, def->artifact_bytes))) {
+    int fmt = vt_artifact_format_code(def->artifact_format);
+    bool managed = def->artifact_sha256[0] || def->artifact_bytes ||
+                   def->artifact_format[0];
+    if (fmt < 0 || (managed && (!def->is_helper || def->executable[0] ||
+                                !vt_artifact_identity(def->artifact_sha256,
+                                                      def->artifact_bytes)))) {
       set_err(err, err_cap, "conflicting or incomplete artifact definition");
       return false;
     }
     if (def->is_helper) {
       char *helper = rev->helper_paths[i];
       if (managed) {
-        if (!vt_artifact_path(&store->artifacts, def->artifact_sha256, true,
-                              helper, VT_CATALOG_PATH_MAX)) {
+        if (!vt_artifact_exec_path(&store->artifacts, def->artifact_sha256, fmt,
+                                   helper, VT_CATALOG_PATH_MAX)) {
           /* approval catalogs may be parsed without configured storage */
           helper[0] = 0;
         }
@@ -523,6 +527,14 @@ static bool parse_catalog_ini(const char *text, vt_catalog_rev *rev, char *err,
       } else if (!strcmp(key, "executable")) {
         if (!catalog_field(cur_app->executable, sizeof(cur_app->executable),
                            val))
+          goto too_long;
+      } else if (!strcmp(key, "artifact_format")) {
+        if (!val[0] || strcmp(val, "vtap-v1") != 0) {
+          set_err(err, err_cap, "unsupported artifact format");
+          return false;
+        }
+        if (!catalog_field(cur_app->artifact_format,
+                           sizeof(cur_app->artifact_format), val))
           goto too_long;
       } else if (!strcmp(key, "artifact_sha256")) {
         if (!val[0]) {
@@ -833,17 +845,20 @@ static vt_select_result resolve_app(void *opaque, const char *id, bool async,
     *definition = a;
     if (!a->artifact_sha256[0])
       return VT_SELECT_OK;
+    int fmt = vt_artifact_format_code(a->artifact_format);
+    if (fmt < 0 || !vt_artifact_format_supported(fmt))
+      return VT_SELECT_INVALID;
     /* startup can verify before the event loop starts; interactive requests
      * leave the live generation intact until verification completes */
     if (async && rev->checker) {
-      int state = vt_artifact_check(rev->checker, a->artifact_sha256,
-                                    a->artifact_bytes);
+      int state = vt_artifact_check_fmt(rev->checker, a->id, fmt,
+                                        a->artifact_sha256, a->artifact_bytes);
       if (state == VT_ARTIFACT_CHECKING)
         return VT_SELECT_VERIFYING;
       return state == VT_ARTIFACT_INSTALLED ? VT_SELECT_OK : VT_SELECT_INVALID;
     }
-    return vt_artifact_verify(rev->helper_paths[i], a->artifact_sha256,
-                              a->artifact_bytes, true, NULL)
+    return vt_artifact_verify_fmt(&rev->artifacts, a->id, fmt,
+                                  a->artifact_sha256, a->artifact_bytes, NULL)
                ? VT_SELECT_OK
                : VT_SELECT_INVALID;
   }
@@ -855,6 +870,7 @@ void vt_catalog_store_bind_session(vt_catalog_store *store,
   if (!store || !session || !store->active) {
     return;
   }
+  store->active->artifacts = store->artifacts;
   store->active->checker = store->checker;
   vt_session_set_catalog(session, store->active->entries,
                          store->active->app_count, store->active, rev_retain,
@@ -888,11 +904,30 @@ int vt_catalog_store_artifact_state(const vt_catalog_store *store,
                                     const vt_app_def *def) {
   if (!store || !def || !def->artifact_sha256[0])
     return VT_ARTIFACT_MISSING;
+  int fmt = vt_artifact_format_code(def->artifact_format);
+  if (fmt < 0)
+    return VT_ARTIFACT_UNSUPPORTED;
   if (store->checker)
-    return vt_artifact_check(store->checker, def->artifact_sha256,
-                             def->artifact_bytes);
-  return vt_artifact_status(&store->artifacts, def->artifact_sha256,
-                            def->artifact_bytes, NULL);
+    return vt_artifact_check_fmt(store->checker, def->id, fmt,
+                                 def->artifact_sha256, def->artifact_bytes);
+  return vt_artifact_status_fmt(&store->artifacts, def->id, fmt,
+                                def->artifact_sha256, def->artifact_bytes,
+                                NULL);
+}
+
+int vt_catalog_store_artifact_install_async(const vt_catalog_store *store,
+                                            const vt_app_def *def) {
+  if (!store || !def || !def->artifact_sha256[0])
+    return VT_ARTIFACT_MISSING;
+  int fmt = vt_artifact_format_code(def->artifact_format);
+  if (fmt < 0)
+    return VT_ARTIFACT_UNSUPPORTED;
+  if (store->checker)
+    return vt_artifact_check_install(store->checker, def->id, fmt,
+                                     def->artifact_sha256, def->artifact_bytes);
+  return vt_artifact_status_fmt(&store->artifacts, def->id, fmt,
+                                def->artifact_sha256, def->artifact_bytes,
+                                NULL);
 }
 
 void vt_catalog_store_set_path(vt_catalog_store *store, const char *path) {
@@ -1101,11 +1136,19 @@ static bool write_revision(const vt_catalog_rev *rev, const char *path,
     }
     pos += (size_t)n;
     if (a->is_helper) {
-      if (a->artifact_sha256[0])
-        n = snprintf(buf + pos, cap - pos,
-                     "artifact_sha256 = %s\nartifact_bytes = %llu\n",
-                     a->artifact_sha256, (unsigned long long)a->artifact_bytes);
-      else
+      if (a->artifact_sha256[0]) {
+        if (a->artifact_format[0])
+          n = snprintf(buf + pos, cap - pos,
+                       "artifact_format = %s\nartifact_sha256 = "
+                       "%s\nartifact_bytes = %llu\n",
+                       a->artifact_format, a->artifact_sha256,
+                       (unsigned long long)a->artifact_bytes);
+        else
+          n = snprintf(buf + pos, cap - pos,
+                       "artifact_sha256 = %s\nartifact_bytes = %llu\n",
+                       a->artifact_sha256,
+                       (unsigned long long)a->artifact_bytes);
+      } else
         n = snprintf(buf + pos, cap - pos, "executable = %s\n", a->executable);
     } else {
       n = snprintf(buf + pos, cap - pos, "builtin = %s\n",

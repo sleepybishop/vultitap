@@ -12,7 +12,9 @@
 /* the control thread may be listing or deploying a different app; read the
  * same owner file on a private catalog without mutating its live revisions */
 static bool approved(const vt_app_upload *u, const char *app, const char *sha,
-                     uint64_t bytes) {
+                     uint64_t bytes, int *out_fmt) {
+  if (out_fmt)
+    *out_fmt = VT_ARTIFACT_FMT_RAW;
   if (!vt_artifact_identity(sha, bytes))
     return false;
   vt_catalog_store *defs = vt_catalog_store_create(
@@ -26,8 +28,12 @@ static bool approved(const vt_app_upload *u, const char *app, const char *sha,
       vt_control_load_approvals(defs, u->approved_path, error, sizeof(error))
           ? vt_catalog_store_find_app(defs, app)
           : NULL;
+  int fmt = def ? vt_artifact_format_code(def->artifact_format) : -1;
   bool ok = def && def->is_helper && def->artifact_bytes == bytes &&
-            !strcmp(def->artifact_sha256, sha);
+            !strcmp(def->artifact_sha256, sha) &&
+            vt_artifact_format_supported(fmt);
+  if (ok && out_fmt)
+    *out_fmt = fmt;
   vt_catalog_store_destroy(defs);
   return ok;
 }
@@ -67,12 +73,16 @@ int vt_app_upload_handle(void *context, unsigned op, const char *app,
   }
   if (op == VT_XFER_OFFER) {
     vt_app_upload_reset(u);
-    if (!approved(u, app, sha, size))
+    int fmt = VT_ARTIFACT_FMT_RAW;
+    if (!approved(u, app, sha, size, &fmt))
       return -VT_XFER_REJECTED;
-    int state = vt_artifact_status(u->store, sha, size, cancelled);
+    int state =
+        vt_artifact_status_fmt(u->store, app, fmt, sha, size, cancelled);
     if (atomic_load(cancelled))
       return 0;
-    if (!approved(u, app, sha, size))
+    if (!approved(u, app, sha, size, &fmt))
+      return -VT_XFER_REJECTED;
+    if (state == VT_ARTIFACT_UNSUPPORTED)
       return -VT_XFER_REJECTED;
     if (state == VT_ARTIFACT_INSTALLED)
       return VT_XFER_INSTALLED;
@@ -101,7 +111,7 @@ int vt_app_upload_handle(void *context, unsigned op, const char *app,
       result = -VT_XFER_STORAGE;
     else if (!vt_artifact_verify(u->partial, sha, size, false, cancelled))
       result = atomic_load(cancelled) ? 0 : -VT_XFER_VERIFY;
-    else if (!approved(u, app, sha, size))
+    else if (!approved(u, app, sha, size, NULL))
       result = -VT_XFER_REJECTED;
     else
       result = vt_artifact_commit(u->store, u->partial, sha, size, NULL, 0,

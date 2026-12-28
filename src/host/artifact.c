@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "host/artifact.h"
+#include "host/vtap_store.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -38,6 +39,35 @@ bool vt_artifact_identity(const char *s, uint64_t b) {
   return true;
 }
 
+int vt_artifact_format_code(const char *fmt) {
+  if (!fmt || !*fmt)
+    return VT_ARTIFACT_FMT_RAW;
+  if (!strcmp(fmt, "vtap-v1"))
+    return VT_ARTIFACT_FMT_VTAP_V1;
+  return -1;
+}
+
+bool vt_artifact_format_supported(int format) {
+  if (format == VT_ARTIFACT_FMT_RAW)
+    return true;
+  if (format == VT_ARTIFACT_FMT_VTAP_V1)
+    return vt_vtap_store_supported();
+  return false;
+}
+
+bool vt_artifact_exec_path(const vt_artifact_store *s, const char *sha,
+                           int format, char *p, size_t n) {
+  if (format == VT_ARTIFACT_FMT_RAW)
+    return vt_artifact_path(s, sha, true, p, n);
+  if (format == VT_ARTIFACT_FMT_VTAP_V1) {
+    if (!s || !s->root[0] || !vt_artifact_identity(sha, 1))
+      return false;
+    int k = snprintf(p, n, "%s/bundles/%s/bin/app", s->root, sha);
+    return k >= 0 && (size_t)k < n;
+  }
+  return false;
+}
+
 bool vt_artifact_path(const vt_artifact_store *s, const char *sha,
                       bool installed, char *p, size_t n) {
   if (!s || !s->root[0] || !vt_artifact_identity(sha, 1))
@@ -74,13 +104,53 @@ static bool sync_parent(const char *p) {
   return sync_dir(b);
 }
 
+static bool remove_bundle_tree(int parent_fd, const char *name,
+                               uint64_t *reclaimed) {
+  int fd =
+      openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0)
+    return errno == ENOENT;
+  (void)fchmod(fd, 0700);
+  DIR *dir = fdopendir(fd);
+  if (!dir) {
+    close(fd);
+    return false;
+  }
+  bool ok = true;
+  struct dirent *de;
+  while ((de = readdir(dir))) {
+    if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+      continue;
+    struct stat st;
+    if (fstatat(dirfd(dir), de->d_name, &st, AT_SYMLINK_NOFOLLOW)) {
+      if (errno != ENOENT)
+        ok = false;
+      continue;
+    }
+    if (S_ISDIR(st.st_mode)) {
+      if (!remove_bundle_tree(dirfd(dir), de->d_name, reclaimed))
+        ok = false;
+    } else if (unlinkat(dirfd(dir), de->d_name, 0) == 0) {
+      if (reclaimed && S_ISREG(st.st_mode) && st.st_nlink <= 1)
+        *reclaimed += (uint64_t)st.st_size;
+    } else if (errno != ENOENT) {
+      ok = false;
+    }
+  }
+  closedir(dir);
+  if (unlinkat(parent_fd, name, AT_REMOVEDIR) != 0 && errno != ENOENT)
+    ok = false;
+  return ok;
+}
+
 bool vt_artifact_init(vt_artifact_store *s, const char *d, char *e, size_t n) {
   int k = snprintf(s->root, sizeof s->root, "%s/artifacts", d);
   if (k < 0 || (size_t)k >= sizeof s->root || !directory(s->root))
     return fail(e, n, "cannot create artifact store");
-  const char *names[] = {"staged", "installed", "partial"};
+  const char *names[] = {"staged", "installed", "partial", "archives",
+                         "bundles"};
   char p[1024];
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < 5; i++) {
     snprintf(p, sizeof p, "%s/%s", s->root, names[i]);
     if (!directory(p))
       return fail(e, n, "unsafe artifact directory");
@@ -88,6 +158,7 @@ bool vt_artifact_init(vt_artifact_store *s, const char *d, char *e, size_t n) {
   /* make the directory hierarchy durable before accepting an upload */
   if (!sync_parent(p) || !sync_parent(s->root))
     return fail(e, n, "cannot sync artifact store");
+  snprintf(p, sizeof p, "%s/partial", s->root);
   DIR *dir = opendir(p);
   if (dir) {
     struct dirent *de;
@@ -98,6 +169,20 @@ bool vt_artifact_init(vt_artifact_store *s, const char *d, char *e, size_t n) {
         unlink(f);
       }
     closedir(dir);
+  }
+  snprintf(p, sizeof p, "%s/bundles", s->root);
+  int bfd = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (bfd >= 0) {
+    DIR *bdir = fdopendir(bfd);
+    if (bdir) {
+      struct dirent *de;
+      while ((de = readdir(bdir)))
+        if (strncmp(de->d_name, ".stage-", 7) == 0)
+          (void)remove_bundle_tree(dirfd(bdir), de->d_name, NULL);
+      closedir(bdir);
+    } else {
+      close(bfd);
+    }
   }
   return true;
 }
@@ -116,38 +201,65 @@ static unsigned verified_next;
 
 /* store structs are copied into catalogs; coordinate by root and digest,
  * without holding a mutex across any filesystem or digest operation */
-typedef struct operation {
-  const char *root, *sha;
-  struct operation *next;
-} operation;
-static operation *operations;
+static vt_artifact_op *operations;
 static pthread_mutex_t state_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static bool busy(const vt_artifact_store *s, const char *sha) {
-  for (operation *op = operations; op; op = op->next)
+  for (vt_artifact_op *op = operations; op; op = op->next)
     if (!strcmp(op->sha, sha) && !strcmp(op->root, s->root))
       return true;
   return false;
 }
 
-static bool claim(operation *op, const vt_artifact_store *s, const char *sha) {
+static bool claim(vt_artifact_op *op, const vt_artifact_store *s,
+                  const char *sha) {
   pthread_mutex_lock(&state_mutex);
   bool acquired = !busy(s, sha);
   if (acquired) {
-    *op = (operation){s->root, sha, operations};
+    *op = (vt_artifact_op){s->root, sha, operations};
     operations = op;
   }
   pthread_mutex_unlock(&state_mutex);
   return acquired;
 }
 
-static void release(operation *op) {
+static void release(vt_artifact_op *op) {
   pthread_mutex_lock(&state_mutex);
-  operation **slot = &operations;
+  vt_artifact_op **slot = &operations;
   while (*slot != op)
     slot = &(*slot)->next;
   *slot = op->next;
   pthread_mutex_unlock(&state_mutex);
+}
+
+bool vt_artifact_op_busy(const vt_artifact_store *s, const char *sha) {
+  pthread_mutex_lock(&state_mutex);
+  bool res = busy(s, sha);
+  pthread_mutex_unlock(&state_mutex);
+  return res;
+}
+
+bool vt_artifact_op_claim(vt_artifact_op *op, const vt_artifact_store *s,
+                          const char *sha) {
+  return claim(op, s, sha);
+}
+
+void vt_artifact_op_release(vt_artifact_op *op) { release(op); }
+
+bool vt_artifact_sync_dir_path(const char *dir) { return sync_dir(dir); }
+
+bool vt_artifact_sync_parent_path(const char *p) { return sync_parent(p); }
+
+int vt_artifact_fsync_fd(int fd) { return artifact_fsync(fd); }
+
+bool vt_artifact_has_space(const vt_artifact_store *s, uint64_t bytes) {
+  struct statvfs v;
+  uint64_t reserve = UINT64_C(16) * 1024 * 1024;
+  if (bytes > UINT64_MAX - reserve)
+    return false;
+  uint64_t need = bytes + reserve;
+  return !artifact_statvfs(s->root, &v) && v.f_frsize &&
+         (uint64_t)v.f_bavail >= (need + v.f_frsize - 1) / v.f_frsize;
 }
 
 #ifdef __APPLE__
@@ -343,6 +455,14 @@ static int inspect(const vt_artifact_store *s, const char *sha, uint64_t bytes,
   return VT_ARTIFACT_MISSING;
 }
 
+int vt_artifact_inspect_raw(const vt_artifact_store *s, const char *sha,
+                            uint64_t bytes) {
+  if (!s || !vt_artifact_identity(sha, bytes))
+    return VT_ARTIFACT_MISSING;
+  object obj;
+  return inspect(s, sha, bytes, &obj);
+}
+
 int vt_artifact_probe(const vt_artifact_store *s, const char *sha,
                       uint64_t bytes) {
   if (!s || !vt_artifact_identity(sha, bytes))
@@ -361,7 +481,7 @@ int vt_artifact_status(const vt_artifact_store *s, const char *sha,
   int state = vt_artifact_probe(s, sha, bytes);
   if (state != VT_ARTIFACT_CHECKING)
     return state;
-  operation op;
+  vt_artifact_op op;
   while (!claim(&op, s, sha)) {
     if (!cancelled || atomic_load(cancelled))
       return VT_ARTIFACT_CHECKING;
@@ -392,10 +512,7 @@ int vt_artifact_begin(const vt_artifact_store *s, const char *sha, uint64_t b,
     fail(e, ec, "invalid artifact identity");
     return -1;
   }
-  struct statvfs v;
-  uint64_t need = b + UINT64_C(16) * 1024 * 1024;
-  if (artifact_statvfs(s->root, &v) || !v.f_frsize ||
-      (uint64_t)v.f_bavail < (need + v.f_frsize - 1) / v.f_frsize) {
+  if (!vt_artifact_has_space(s, b)) {
     fail(e, ec, "insufficient artifact storage");
     return -1;
   }
@@ -426,7 +543,7 @@ bool vt_artifact_commit(const vt_artifact_store *s, const char *tmp,
   int sealed = verified_open(tmp, sha, b, false, &before, cancelled);
   if (sealed < 0)
     return fail(e, ec, "artifact verification failed");
-  operation op;
+  vt_artifact_op op;
   if (!claim(&op, s, sha)) {
     close(sealed);
     return fail(e, ec, "artifact operation in progress");
@@ -465,7 +582,7 @@ bool vt_artifact_install(const vt_artifact_store *s, const char *sha,
       !vt_artifact_path(s, sha, true, out, cap) ||
       !vt_artifact_path(s, sha, false, src, sizeof src))
     return fail(e, ec, "invalid artifact identity");
-  operation op;
+  vt_artifact_op op;
   if (!claim(&op, s, sha))
     return fail(e, ec, "artifact operation in progress");
   bool ok = false;
@@ -510,6 +627,59 @@ done:
                         : "artifact installation failed or conflicts");
 }
 
+int vt_artifact_probe_fmt(const vt_artifact_store *s, const char *app_id,
+                          int format, const char *sha, uint64_t bytes) {
+  if (format == VT_ARTIFACT_FMT_RAW)
+    return vt_artifact_probe(s, sha, bytes);
+  if (format == VT_ARTIFACT_FMT_VTAP_V1)
+    return vt_vtap_store_probe(s, app_id, sha, bytes);
+  return VT_ARTIFACT_UNSUPPORTED;
+}
+
+int vt_artifact_status_fmt(const vt_artifact_store *s, const char *app_id,
+                           int format, const char *sha, uint64_t bytes,
+                           const atomic_bool *cancelled) {
+  if (format == VT_ARTIFACT_FMT_RAW)
+    return vt_artifact_status(s, sha, bytes, cancelled);
+  if (format == VT_ARTIFACT_FMT_VTAP_V1)
+    return vt_vtap_store_status(s, app_id, sha, bytes, cancelled);
+  return VT_ARTIFACT_UNSUPPORTED;
+}
+
+bool vt_artifact_verify_fmt(const vt_artifact_store *s, const char *app_id,
+                            int format, const char *sha, uint64_t bytes,
+                            const atomic_bool *cancelled) {
+  if (format == VT_ARTIFACT_FMT_RAW) {
+    char p[1024];
+    return vt_artifact_path(s, sha, true, p, sizeof p) &&
+           vt_artifact_verify(p, sha, bytes, true, cancelled);
+  }
+  if (format == VT_ARTIFACT_FMT_VTAP_V1)
+    return vt_vtap_store_status(s, app_id, sha, bytes, cancelled) ==
+           VT_ARTIFACT_INSTALLED;
+  return false;
+}
+
+bool vt_artifact_install_fmt(const vt_artifact_store *s, const char *app_id,
+                             int format, const char *sha, uint64_t bytes,
+                             char *out, size_t cap, char *err, size_t err_cap,
+                             const atomic_bool *cancelled) {
+  if (format == VT_ARTIFACT_FMT_RAW)
+    return vt_artifact_install(s, sha, bytes, out, cap, err, err_cap);
+  if (format == VT_ARTIFACT_FMT_VTAP_V1)
+    return vt_vtap_store_install(s, app_id, sha, bytes, out, cap, err, err_cap,
+                                 cancelled);
+  return fail(err, err_cap, "unsupported artifact format");
+}
+
+bool vt_artifact_last_error(const vt_artifact_store *s, const char *app_id,
+                            int format, const char *sha, uint64_t bytes,
+                            char *err, size_t err_cap) {
+  if (format == VT_ARTIFACT_FMT_VTAP_V1)
+    return vt_vtap_store_last_error(s, app_id, sha, bytes, err, err_cap);
+  return false;
+}
+
 static bool keep_contains(const char *const *keep_shas, size_t keep_count,
                           const char *sha) {
   for (size_t i = 0; i < keep_count; i++)
@@ -526,22 +696,26 @@ bool vt_artifact_gc(const vt_artifact_store *s, const char *const *keep_shas,
     *out = stats;
   if (!s || !s->root[0])
     return fail(e, ec, "artifact store unavailable");
-  for (int installed = 0; installed <= 1; installed++) {
+  static const char *const file_dirs[3] = {"staged", "installed", "archives"};
+  for (int d = 0; d < 3; d++) {
     char dir_path[1024];
-    int n = snprintf(dir_path, sizeof dir_path, "%s/%s", s->root,
-                     installed ? "installed" : "staged");
+    int n = snprintf(dir_path, sizeof dir_path, "%s/%s", s->root, file_dirs[d]);
     if (n < 0 || (size_t)n >= sizeof dir_path)
       return fail(e, ec, "artifact path too long");
     DIR *dir = opendir(dir_path);
-    if (!dir)
+    if (!dir) {
+      if (d == 2 && errno == ENOENT)
+        continue;
       return fail(e, ec, "cannot scan artifact store");
+    }
     bool dirty = false;
     struct dirent *de;
     while ((de = readdir(dir))) {
       if (!vt_artifact_identity(de->d_name, 1))
         continue;
       char path[1024];
-      if (!vt_artifact_path(s, de->d_name, installed, path, sizeof path)) {
+      int pn = snprintf(path, sizeof path, "%s/%s", dir_path, de->d_name);
+      if (pn < 0 || (size_t)pn >= sizeof path) {
         stats.skipped++;
         continue;
       }
@@ -559,7 +733,7 @@ bool vt_artifact_gc(const vt_artifact_store *s, const char *const *keep_shas,
         stats.kept++;
         continue;
       }
-      operation op;
+      vt_artifact_op op;
       if (!claim(&op, s, de->d_name)) {
         stats.skipped++;
         continue;
@@ -571,6 +745,8 @@ bool vt_artifact_gc(const vt_artifact_store *s, const char *const *keep_shas,
         stats.skipped++;
       } else if (unlink(path) == 0) {
         forget(&st, de->d_name);
+        if (d == 2)
+          vt_vtap_store_forget(s, de->d_name);
         stats.removed++;
         /* only count reclaimed bytes when removing the final link */
         if (st.st_nlink <= 1)
@@ -587,6 +763,62 @@ bool vt_artifact_gc(const vt_artifact_store *s, const char *const *keep_shas,
         *out = stats;
       return fail(e, ec, "cannot sync artifact store");
     }
+  }
+  /* prune unreferenced extracted bundle directories */
+  char bundles_dir[1024];
+  int bn = snprintf(bundles_dir, sizeof bundles_dir, "%s/bundles", s->root);
+  if (bn < 0 || (size_t)bn >= sizeof bundles_dir)
+    return fail(e, ec, "artifact path too long");
+  int bfd = open(bundles_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (bfd >= 0) {
+    DIR *bdir = fdopendir(bfd);
+    if (!bdir) {
+      close(bfd);
+      return fail(e, ec, "cannot scan bundle store");
+    }
+    bool dirty = false;
+    struct dirent *de;
+    while ((de = readdir(bdir))) {
+      if (!vt_artifact_identity(de->d_name, 1))
+        continue;
+      struct stat st;
+      if (fstatat(dirfd(bdir), de->d_name, &st, AT_SYMLINK_NOFOLLOW)) {
+        if (errno != ENOENT)
+          stats.skipped++;
+        continue;
+      }
+      if (!S_ISDIR(st.st_mode)) {
+        stats.skipped++;
+        continue;
+      }
+      if (keep_contains(keep_shas, keep_count, de->d_name)) {
+        stats.kept++;
+        continue;
+      }
+      vt_artifact_op op;
+      if (!claim(&op, s, de->d_name)) {
+        stats.skipped++;
+        continue;
+      }
+      uint64_t freed = 0;
+      if (remove_bundle_tree(dirfd(bdir), de->d_name, &freed)) {
+        vt_vtap_store_forget(s, de->d_name);
+        stats.removed++;
+        stats.reclaimed_bytes += freed;
+        dirty = true;
+      } else {
+        stats.skipped++;
+      }
+      release(&op);
+    }
+    closedir(bdir);
+    if (dirty && !sync_dir(bundles_dir)) {
+      if (out)
+        *out = stats;
+      return fail(e, ec, "cannot sync bundle store");
+    }
+  } else if (errno != ENOENT) {
+    return fail(e, ec, "cannot scan bundle store");
   }
   if (out)
     *out = stats;

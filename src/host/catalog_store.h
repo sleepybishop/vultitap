@@ -25,6 +25,7 @@ typedef struct vt_app_def {
   bool is_helper;
   char builtin[VT_CATALOG_ID_MAX];
   char executable[VT_CATALOG_PATH_MAX];
+  char artifact_format[32];
   char artifact_sha256[65];
   uint64_t artifact_bytes;
   char save_dir[VT_CATALOG_PATH_MAX];
@@ -69,6 +70,8 @@ void vt_catalog_store_set_artifacts(vt_catalog_store *,
 void vt_catalog_store_set_checker(vt_catalog_store *, vt_artifact_checker *);
 int vt_catalog_store_artifact_state(const vt_catalog_store *,
                                     const vt_app_def *);
+int vt_catalog_store_artifact_install_async(const vt_catalog_store *,
+                                            const vt_app_def *);
 void vt_catalog_store_set_path(vt_catalog_store *, const char *path);
 
 /* activate staged revision (preserving active as previous for rollback) */

@@ -223,8 +223,9 @@ int main(void) {
   test_cold_cache();
   test_promotion();
   test_gc();
-  const char *dirs[] = {"partial", "staged", "installed"};
-  for (size_t i = 0; i < 3; ++i) {
+  const char *dirs[] = {"partial", "staged", "installed", "archives",
+                        "bundles"};
+  for (size_t i = 0; i < 5; ++i) {
     snprintf(tmp, sizeof tmp, "%s/%s", store.root, dirs[i]);
     assert(!rmdir(tmp));
   }
