@@ -262,6 +262,20 @@ static void test_runtime_and_reports(const char *cert, const char *key) {
   assert(p1.rt->reports_sent >= 1 && p2.rt->reports_sent >= 1 &&
          obs.rt->reports_sent >= 1);
 
+  /* repair is directional: the subscription must opt in as well as the
+   * publisher, including when six-symbol IDRs have no initial parity */
+  if (h264) {
+    for (size_t i = 0; i < 3; i++) {
+      qlinq_repair_policy_t configured;
+      qlinq_effective_repair_policy_t effective;
+      assert(qlinq_stream_get_repair_policy(all[i]->rt->video_stream,
+                                            &configured, &effective));
+      assert(configured.present & QLINQ_REPAIR_REACTIVE);
+      assert(configured.reactive_repair);
+      assert(effective.reactive_repair);
+    }
+  }
+
   /* verify zero-copy record_callback receive path across all clients */
   for (size_t i = 0; i < 3; i++) {
     qlinq_endpoint_stats_t estats = {0};

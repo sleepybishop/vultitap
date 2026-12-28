@@ -59,14 +59,18 @@ const qlinq_stream_config_t vt_net_h264_stream = {
     .name = "video/h264",
     .content_type = QLINQ_CONTENT_VIDEO,
     .delivery = QLINQ_DELIVERY_FIXEDRATE,
-    .repair_policy = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA,
+    .repair_policy = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA |
+                                 QLINQ_REPAIR_REACTIVE,
+                      .reactive_repair = true,
                       .max_initial_extra_percent = VIDEO_PARITY_PERCENT},
 };
 const qlinq_stream_config_t vt_net_zmbv_stream = {
     .name = "video/zmbv",
     .content_type = QLINQ_CONTENT_VIDEO,
     .delivery = QLINQ_DELIVERY_FIXEDRATE,
-    .repair_policy = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA,
+    .repair_policy = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA |
+                                 QLINQ_REPAIR_REACTIVE,
+                      .reactive_repair = true,
                       .max_initial_extra_percent = VIDEO_PARITY_PERCENT},
 };
 const qlinq_stream_config_t vt_net_opus_stream = {

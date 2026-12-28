@@ -420,6 +420,11 @@ static vt_net_host *open_host(qlinq_context_t *context,
       if (vpolicy.present) {
         pred.repair_policy = vpolicy;
       }
+      /* predictive frames depend on earlier records, and recovery keys must
+       * survive a missing source symbol even when the initial parity cap
+       * rounds to zero; bound repair by each record's existing deadline */
+      pred.repair_policy.present |= QLINQ_REPAIR_REACTIVE;
+      pred.repair_policy.reactive_repair = true;
       host->predictive = qlinq_publish(host->listener, &pred);
     }
     if (codecs || host->audio_fec) {

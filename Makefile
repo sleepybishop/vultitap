@@ -127,7 +127,7 @@ QLINQ_HOST_SOURCES = $(QLINQ_COMMON_SOURCES) $(TRANSFER_SOURCES) src/fabric/outp
 QLINQ_HEADERS = $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/repair_policy.h $(QLINQ_DIR)/src/common/qlinq_scheduler.h
 HOST_PROVISION_SOURCES = src/host/display.c src/host/control.c src/host/app_upload.c
 
-CODEC_SENSITIVE = src/fabric/qlinq_session.c src/media/codecs.c src/client/runtime.c
+CODEC_SENSITIVE = src/fabric/qlinq_session.c src/media/codecs.c src/client/runtime.c t/client_recovery.c
 SDL_SENSITIVE = src/client/sdl_common.c src/client/main.c
 to_objs = $(foreach s,$(1),$(if $(filter $(s),$(SDL_SENSITIVE)),$(BUILD_DIR)/sdl/$(s:.c=.o),$(if $(filter $(s),$(CODEC_SENSITIVE)),$(BUILD_DIR)/codec/$(s:.c=.o),$(BUILD_DIR)/obj/$(s:.c=.o))))
 
@@ -299,11 +299,12 @@ check-output-pacing: $(OUTPUT_PACING_TEST)
 $(DISCOVERY_TEST): $(call to_objs,t/discovery.c src/fabric/discovery.c) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-check-qlinq: qlinq $(DISCOVERY_TEST) $(IPC_TEST) $(CLIENT_UI_TEST) $(CLIENT_RUNTIME_TEST) $(PATTERN_HELPER)
+check-qlinq: qlinq $(BUILD_DIR)/client-recovery-test $(DISCOVERY_TEST) $(IPC_TEST) $(CLIENT_UI_TEST) $(CLIENT_RUNTIME_TEST) $(PATTERN_HELPER)
 	sh t/host_cli.sh $(QLINQ_HOST)
 	$(DISCOVERY_TEST)
 	$(CLIENT_UI_TEST)
 	sh t/client_runtime_test.sh $(CLIENT_RUNTIME_TEST)
+	$(BUILD_DIR)/client-recovery-test
 	sh t/qlinq_loopback.sh $(QLINQ_LOOPBACK) $(IPC_TEST)
 
 check-network: $(NETWORK_BENCH)
@@ -317,6 +318,9 @@ $(CLIENT_UI_TEST): $(call to_objs,t/client_ui_test.c $(CLIENT_UI_SOURCES) $(PLAT
 
 $(CLIENT_RUNTIME_TEST): $(call to_objs,t/stream_fixture.c src/ipc/helper.c t/dual_screen_fixture.c t/client_runtime_test.c $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+
+$(BUILD_DIR)/client-recovery-test: $(call to_objs,t/client_recovery.c) $(CLIENT_SDK_LIB) $(QLINQ_LIB) | $(BUILD_DIR)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(NETWORK_BENCH): $(call to_objs,t/network_bench.c $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
@@ -416,3 +420,13 @@ check-vtap-smoke: $(VTAP_PACK) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(APP_
 .PHONY: check-build-config
 check-build-config:
 	sh t/build_config.sh
+
+CLI_EMIT_TEST = $(BUILD_DIR)/intent-cli-emit-test
+$(CLI_EMIT_TEST): $(call to_objs,t/intent_cli_emit.c src/client/intent_cli.c $(PLATFORM_BASE)) | $(BUILD_DIR)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+.PHONY: check-intent-cli
+check-intent-cli: $(CLI_EMIT_TEST)
+	python3 t/intent_cli_json.py $(CLI_EMIT_TEST)
+
+check-qlinq: check-intent-cli

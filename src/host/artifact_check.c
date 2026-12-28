@@ -152,8 +152,9 @@ bool vt_artifact_checker_error(vt_artifact_checker *c, const char *app_id,
   for (unsigned i = 0; i < QUEUE_SIZE; ++i) {
     check_job *j = &c->failed[i];
     if (c->errors[i][0] && j->bytes == bytes && j->format == format &&
-        !strcmp(j->sha, sha) && !strcmp(j->app_id, app_id)) {
-      if (still_failed) {
+        !strcmp(j->sha, sha) && !strcmp(j->app_id, app_id ? app_id : "")) {
+      /* extraction can fail while its verified archive remains staged */
+      if (still_failed || (j->install && probe == VT_ARTIFACT_STAGED)) {
         vt_str_copy(err, cap, c->errors[i]);
         found = true;
       }

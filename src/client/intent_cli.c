@@ -2,6 +2,7 @@
 #include "client/intent_cli.h"
 #include "platform/base.h"
 #include "platform/json.h"
+#include "platform/text.h"
 
 #include <ctype.h>
 #include <inttypes.h>
@@ -238,7 +239,7 @@ bool vt_cli_discovery(vt_discovery_status status,
   return true;
 }
 
-/* minimal strict ASCII JSON validator for embedding samples-v1 payloads */
+/* minimal strict UTF-8 JSON validator for embedding samples-v1 payloads */
 typedef struct {
   const uint8_t *s;
   size_t pos, len, depth;
@@ -260,7 +261,7 @@ static bool parse_json_string(json_cursor *c) {
     if (ch == '"') {
       return true;
     }
-    if (ch < 0x20 || ch >= 0x7f) {
+    if (ch < 0x20) {
       return false;
     }
     if (ch == '\\') {
@@ -277,7 +278,7 @@ static bool parse_json_string(json_cursor *c) {
             return false;
           }
         }
-      } else if (!strchr("\"\\/bfnrt", esc)) {
+      } else if (!esc || !strchr("\"\\/bfnrt", esc)) {
         return false;
       }
     }
@@ -411,11 +412,12 @@ static bool parse_json_value(json_cursor *c) {
 }
 
 static bool valid_json_embed(const uint8_t *data, size_t size) {
-  if (!data || !size) {
+  if (!data || !size || !vt_utf8_text_valid(data, size)) {
     return false;
   }
   json_cursor c = {.s = data, .len = size};
-  if (!parse_json_value(&c)) {
+  skip_ws(&c);
+  if (c.pos == c.len || c.s[c.pos] != '{' || !parse_json_value(&c)) {
     return false;
   }
   skip_ws(&c);
@@ -433,7 +435,15 @@ bool vt_cli_record(uint64_t generation, const vt_stream_offer *offer,
   if (ok && !strcmp(offer->schema, "samples-v1")) {
     ok = fputs(",\"samples\":", stdout) != EOF;
     if (ok && valid_json_embed(data, size)) {
-      ok = fwrite(data, 1, size, stdout) == size;
+      /* validated literal line breaks occur only in JSON whitespace */
+      size_t start = 0;
+      for (size_t i = 0; ok && i < size; ++i) {
+        if (data[i] == '\r' || data[i] == '\n') {
+          ok = fwrite(data + start, 1, i - start, stdout) == i - start;
+          start = i + 1;
+        }
+      }
+      ok = ok && fwrite(data + start, 1, size - start, stdout) == size - start;
     } else if (ok) {
       ok = fputs("null", stdout) != EOF;
     }

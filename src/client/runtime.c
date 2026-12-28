@@ -478,6 +478,11 @@ static bool decode_predictive(vt_client_runtime *rt, const video_record *record,
                                  &decoded->frame, &payload, &length, &key)) {
     return false;
   }
+  /* a late repair must not rewind a decoder that already made progress */
+  if (p->predictive_epoch == record->epoch && p->predictive_last_decoded &&
+      record->sequence <= p->predictive_last_decoded) {
+    return false;
+  }
   if (p->predictive_epoch != record->epoch ||
       (p->predictive_last_decoded &&
        record->sequence != p->predictive_last_decoded + 1)) {
@@ -1885,17 +1890,6 @@ static bool receive_media(vt_client_runtime *rt, const qlinq_event_t *event) {
       return false;
     }
     uint64_t sequence = event->record.sequence;
-    if (sequence <= p->last_received_sequence) {
-      return true;
-    }
-    bool seq_gap =
-        p->last_received_sequence && sequence > p->last_received_sequence + 1;
-    if (seq_gap) {
-      rt->video_missing += sequence - p->last_received_sequence - 1;
-    }
-    p->last_received_sequence = sequence;
-    rt->video_received++;
-    uint64_t arrival = vt_ipc_now();
     const uint8_t *bytes = event->record.data;
     uint16_t kind = vt_get16(bytes + 6);
     vt_video_codec codec_mode =
@@ -1904,15 +1898,32 @@ static bool receive_media(vt_client_runtime *rt, const qlinq_event_t *event) {
             ? (rt->codec_mode == VT_VIDEO_H264_444 ? VT_VIDEO_H264_444
                                                    : VT_VIDEO_H264)
             : VT_VIDEO_RAW;
+    vt_video probe;
+    const uint8_t *payload;
+    size_t payload_length;
+    bool key = false;
+    bool is_key =
+        codec_mode != VT_VIDEO_RAW &&
+        vt_net_predictive_payload(&rt->state, bytes, event->record.size, &probe,
+                                  &payload, &payload_length, &key) &&
+        key;
+    if (sequence <= p->last_received_sequence &&
+        (!is_key || sequence <= p->last_keyframe_sequence ||
+         (rt->have_video && probe.index <= rt->video_index))) {
+      return true;
+    }
+    /* repair can deliver a recovery key after newer unusable deltas;
+     * preserve the receive watermark when accepting that recovery point */
+    bool seq_gap =
+        p->last_received_sequence && sequence > p->last_received_sequence + 1;
+    if (seq_gap) {
+      rt->video_missing += sequence - p->last_received_sequence - 1;
+    }
+    if (sequence > p->last_received_sequence)
+      p->last_received_sequence = sequence;
+    rt->video_received++;
+    uint64_t arrival = vt_ipc_now();
     if (codec_mode != VT_VIDEO_RAW) {
-      vt_video probe;
-      const uint8_t *payload;
-      size_t payload_length;
-      bool key = false;
-      bool is_key =
-          vt_net_predictive_payload(&rt->state, bytes, event->record.size,
-                                    &probe, &payload, &payload_length, &key) &&
-          key;
       if (is_key) {
         p->last_keyframe_sequence = sequence;
         p->keyframe_gap_sequence = 0;

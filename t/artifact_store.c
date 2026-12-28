@@ -381,6 +381,29 @@ static void test_extraction_retry(void) {
                                   &cancelled));
   assert(atomic_load(&cancelled) && !cancel_raw_copy_sync);
   assert(lstat(retained, &missing) < 0 && errno == ENOENT);
+  vt_artifact_checker *low_disk = vt_artifact_checker_open(&store);
+  assert(low_disk);
+  available = 0;
+  assert(vt_artifact_check_install(low_disk, "retry", VT_ARTIFACT_FMT_VTAP_V1,
+                                   inv.archive_sha256,
+                                   inv.archive_bytes) == VT_ARTIFACT_CHECKING);
+  wait_checker(low_disk);
+  assert(vt_artifact_checker_error(low_disk, "retry", VT_ARTIFACT_FMT_VTAP_V1,
+                                   inv.archive_sha256, inv.archive_bytes, msg,
+                                   sizeof msg));
+  assert(strstr(msg, "insufficient"));
+  assert(!vt_artifact_checker_error(low_disk, "retry", VT_ARTIFACT_FMT_VTAP_V1,
+                                    inv.archive_sha256, inv.archive_bytes, msg,
+                                    sizeof msg));
+  available = 64 * 1024 * 1024;
+  assert(vt_artifact_check_install(low_disk, "retry", VT_ARTIFACT_FMT_VTAP_V1,
+                                   inv.archive_sha256,
+                                   inv.archive_bytes) == VT_ARTIFACT_CHECKING);
+  wait_checker(low_disk);
+  assert(vt_artifact_probe_fmt(&store, "retry", VT_ARTIFACT_FMT_VTAP_V1,
+                               inv.archive_sha256,
+                               inv.archive_bytes) == VT_ARTIFACT_INSTALLED);
+  vt_artifact_checker_close(low_disk);
   assert(vt_artifact_install_fmt(
       &store, "retry", VT_ARTIFACT_FMT_VTAP_V1, inv.archive_sha256,
       inv.archive_bytes, installed, sizeof installed, msg, sizeof msg, NULL));
