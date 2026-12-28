@@ -28,6 +28,10 @@ struct vt_artifact_checker {
   atomic_bool stop;
   unsigned head, count;
   check_job queue[QUEUE_SIZE];
+  check_job failed[QUEUE_SIZE];
+  char errors[QUEUE_SIZE][160];
+  bool failed_reported[QUEUE_SIZE];
+  unsigned failed_next;
 };
 
 static void *check_files(void *arg) {
@@ -40,17 +44,36 @@ static void *check_files(void *arg) {
       break;
     check_job job = c->queue[c->head];
     pthread_mutex_unlock(&c->lock);
+    char err[160] = {0};
+    bool ok = true;
     if (job.install) {
       char out[VT_CATALOG_PATH_MAX];
-      char err[160] = {0};
-      (void)vt_artifact_install_fmt(&c->store, job.app_id, job.format, job.sha,
-                                    job.bytes, out, sizeof(out), err,
-                                    sizeof(err), &c->stop);
+      ok = vt_artifact_install_fmt(&c->store, job.app_id, job.format, job.sha,
+                                   job.bytes, out, sizeof(out), err,
+                                   sizeof(err), &c->stop);
     } else {
-      vt_artifact_status_fmt(&c->store, job.app_id, job.format, job.sha,
-                             job.bytes, &c->stop);
+      int state = vt_artifact_status_fmt(&c->store, job.app_id, job.format,
+                                         job.sha, job.bytes, &c->stop);
+      ok = state != VT_ARTIFACT_CHECKING && state != VT_ARTIFACT_INVALID;
+      if (!ok && !vt_artifact_last_error(&c->store, job.app_id, job.format,
+                                         job.sha, job.bytes, err, sizeof(err)))
+        vt_str_copy(err, sizeof(err), "artifact check failed, retry");
     }
     pthread_mutex_lock(&c->lock);
+    /* a completed retry supersedes every previous outcome for this identity */
+    for (unsigned i = 0; i < QUEUE_SIZE; ++i) {
+      check_job *old = &c->failed[i];
+      if (old->bytes == job.bytes && old->format == job.format &&
+          !strcmp(old->sha, job.sha) && !strcmp(old->app_id, job.app_id))
+        c->errors[i][0] = 0;
+    }
+    if (!ok && !atomic_load(&c->stop)) {
+      unsigned i = c->failed_next++ % QUEUE_SIZE;
+      c->failed[i] = job;
+      c->failed_reported[i] = false;
+      vt_str_copy(c->errors[i], sizeof(c->errors[i]),
+                  err[0] ? err : "artifact operation failed; retry");
+    }
     c->head = (c->head + 1) % QUEUE_SIZE;
     --c->count;
   }
@@ -118,11 +141,52 @@ static bool enqueue_job(vt_artifact_checker *c, const char *app_id, int format,
   return queued;
 }
 
+bool vt_artifact_checker_error(vt_artifact_checker *c, const char *app_id,
+                               int format, const char *sha, uint64_t bytes,
+                               char *err, size_t cap) {
+  int probe = vt_artifact_probe_fmt(&c->store, app_id, format, sha, bytes);
+  bool still_failed =
+      probe == VT_ARTIFACT_CHECKING || probe == VT_ARTIFACT_INVALID;
+  bool found = false;
+  pthread_mutex_lock(&c->lock);
+  for (unsigned i = 0; i < QUEUE_SIZE; ++i) {
+    check_job *j = &c->failed[i];
+    if (c->errors[i][0] && j->bytes == bytes && j->format == format &&
+        !strcmp(j->sha, sha) && !strcmp(j->app_id, app_id)) {
+      if (still_failed) {
+        vt_str_copy(err, cap, c->errors[i]);
+        found = true;
+      }
+      c->errors[i][0] = 0;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&c->lock);
+  return found;
+}
+
 int vt_artifact_check_fmt(vt_artifact_checker *c, const char *app_id,
                           int format, const char *sha, uint64_t bytes) {
   int state = vt_artifact_probe_fmt(&c->store, app_id, format, sha, bytes);
   if (state != VT_ARTIFACT_CHECKING)
     return state;
+  /* surface a completed failure once, while keeping its detail available
+   * for select/deploy; later probes can retry, including after an upload */
+  pthread_mutex_lock(&c->lock);
+  bool failed = false;
+  for (unsigned i = 0; i < QUEUE_SIZE; ++i) {
+    check_job *j = &c->failed[i];
+    if (c->errors[i][0] && !c->failed_reported[i] && j->bytes == bytes &&
+        j->format == format && !strcmp(j->sha, sha) &&
+        !strcmp(j->app_id, app_id ? app_id : "")) {
+      c->failed_reported[i] = true;
+      failed = true;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&c->lock);
+  if (failed)
+    return VT_ARTIFACT_INVALID;
   (void)enqueue_job(c, app_id, format, sha, bytes, false);
   return state;
 }
@@ -140,3 +204,12 @@ int vt_artifact_check_install(vt_artifact_checker *c, const char *app_id,
   }
   return state;
 }
+
+#ifdef VT_ARTIFACT_TEST_HOOKS
+bool vt_test_artifact_checker_idle(vt_artifact_checker *c) {
+  pthread_mutex_lock(&c->lock);
+  bool idle = c->count == 0;
+  pthread_mutex_unlock(&c->lock);
+  return idle;
+}
+#endif

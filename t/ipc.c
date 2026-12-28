@@ -1,9 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "apps/pattern/pattern.h"
+#include "fabric/stream_source.h"
 #include "host/session.h"
 #include "ipc/adapter.h"
 #include "ipc/codec.h"
+#include "ipc/helper.h"
 #include "ipc/wire.h"
 #include "platform/platform.h"
 
@@ -63,6 +65,9 @@ static void check_framing(void) {
 
   /* verify started large record finishes while queued replacement drops */
   CHECK(vt_socketpair_nonblock(fd));
+  int send_buffer = 4096;
+  CHECK(setsockopt(fd[0], SOL_SOCKET, SO_SNDBUF, &send_buffer,
+                   sizeof(send_buffer)) == 0);
   vt_ipc_queue queue = {0};
   uint16_t *pixels = calloc(640 * 360, sizeof(*pixels));
   CHECK(pixels);
@@ -365,7 +370,125 @@ static void peer_reply(vt_ipc_rx *rx, vt_ipc_kind kind, uint64_t generation,
   vt_ipc_consume(rx);
 }
 
+typedef struct {
+  vt_stream_source *streams;
+  uint64_t generation, next;
+} burst_app;
+
+static int burst_emit(burst_app *app) {
+  static const uint8_t payload[48 * 1024] = {42};
+  while (app->next <= 256) {
+    vt_stream_post_result posted =
+        vt_stream_source_post_ex(app->streams, app->generation, 0, app->next, 0,
+                                 false, payload, sizeof(payload));
+    if (posted == VT_STREAM_POST_FULL) {
+      break;
+    }
+    if (posted != VT_STREAM_POST_OK) {
+      return -1;
+    }
+    app->next++;
+  }
+  return 0;
+}
+
+static int burst_open(const vt_config *cfg, const vt_outputs *outputs,
+                      vt_app **out) {
+  burst_app *app = calloc(1, sizeof(*app));
+  if (!app)
+    return -1;
+  app->streams = cfg->streams;
+  app->generation = outputs->generation;
+  app->next = 1;
+  vt_stream_offer offer = {.name = "events/burst",
+                           .stream = "events/main",
+                           .label = "Burst",
+                           .purpose = "events",
+                           .schema = "events-v1",
+                           .type = QLINQ_CONTENT_DATA,
+                           .delivery = QLINQ_DELIVERY_RELIABLE,
+                           .queue_mode = VT_STREAM_QUEUE_ORDERED};
+  if (!vt_stream_source_declare(app->streams, app->generation, &offer, 1) ||
+      burst_emit(app) != 0) {
+    free(app);
+    return -1;
+  }
+  *out = (vt_app *)app;
+  return 0;
+}
+static int burst_describe(vt_app *app, vt_manifest *manifest) {
+  (void)app;
+  *manifest = (vt_manifest){0};
+  return 0;
+}
+static bool burst_input(vt_app *app, const vt_input *input) {
+  (void)app;
+  (void)input;
+  return true;
+}
+static int burst_reset(vt_app *app, uint32_t seat) {
+  (void)app;
+  (void)seat;
+  return 0;
+}
+static int burst_step(vt_app *app, uint64_t now, uint64_t *next) {
+  *next = now + 1000000;
+  return burst_emit((burst_app *)app);
+}
+static void burst_close(vt_app *app) { free(app); }
+static const vt_app_ops_v1 burst_ops = {.version = VT_APP_VERSION,
+                                        .open = burst_open,
+                                        .describe = burst_describe,
+                                        .input = burst_input,
+                                        .reset_seat = burst_reset,
+                                        .step = burst_step,
+                                        .close = burst_close};
+
+static void check_burst_replay(void) {
+  char directory[] = "/tmp/vultitap-burst.XXXXXX";
+  CHECK(mkdtemp(directory));
+  char executable[1024], path[1024];
+  CHECK(vt_executable_path(executable, sizeof(executable)));
+  snprintf(path, sizeof(path), "%s/burst-helper", directory);
+  CHECK(symlink(executable, path) == 0);
+  vt_stream_source *streams = vt_stream_source_create();
+  CHECK(streams);
+  vt_catalog_entry entry = {
+      "burst",
+      &vt_uds_ops,
+      {.helper_path = path, .manual_clock = true, .streams = streams}};
+  vt_session *session = vt_session_create(&entry, 1);
+  CHECK(session && vt_session_select(session, "burst") == VT_SELECT_OK);
+  uint64_t next;
+  /* leave the source full for several ticks; control must still complete */
+  for (unsigned i = 0; i < 3; i++) {
+    CHECK(vt_session_step(session, i * 1000000, &next) == 0);
+  }
+  size_t received = 0;
+  uint64_t generation = vt_session_status(session).generation;
+  for (unsigned i = 0; i < 1000 && received < 256; i++) {
+    vt_stream_sample_buf batch[VT_STREAM_ORDERED_QUEUE] = {0};
+    size_t count = vt_stream_source_take_ordered(streams, generation, 0, batch,
+                                                 VT_STREAM_ORDERED_QUEUE);
+    for (size_t j = 0; j < count; j++) {
+      /* VTS1 sequence follows its generation and binding fields */
+      CHECK(vt_get64(batch[j].bytes + 24) == received + 1);
+      received++;
+      free(batch[j].bytes);
+    }
+    CHECK(vt_session_step(session, (i + 3) * 1000000, &next) == 0);
+    poll(NULL, 0, 1);
+  }
+  CHECK(received == 256);
+  vt_session_destroy(session);
+  vt_stream_source_destroy(streams);
+  CHECK(unlink(path) == 0 && rmdir(directory) == 0);
+}
+
 static void fake_peer(const char *name) {
+  if (strstr(name, "burst-helper")) {
+    exit(vt_helper_run(&burst_ops, 2));
+  }
   if (strstr(name, "timeout")) {
     poll(NULL, 0, -1);
     return;
@@ -610,7 +733,8 @@ static void check_codec(void) {
   CHECK(vt_ipc_flush(fd[0], &q) == 1);
 
   vt_ipc_rx rx = {0};
-  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_NOTICE) == 1);
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_STREAMS_DECLARE_ORDERED) ==
+        1);
   CHECK(rx.header.kind == VT_IPC_NOTICE);
   vt_notice_level lvl = VT_NOTICE_INFO;
   char msg[64] = {0};
@@ -618,7 +742,8 @@ static void check_codec(void) {
   CHECK(lvl == VT_NOTICE_WARN && !strcmp(msg, "disk space low"));
   vt_ipc_consume(&rx);
 
-  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_NOTICE) == 1);
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_STREAMS_DECLARE_ORDERED) ==
+        1);
   CHECK(rx.header.kind == VT_IPC_STREAM_SAMPLE);
   uint32_t slot = 9;
   uint64_t seq = 0, pts = 0;
@@ -653,7 +778,7 @@ static void check_ordered_queue(void) {
   }
   CHECK(!vt_ipc_enqueue_stream_ordered(&q, VT_IPC_HEADER + 32));
 
-  /* control-ordered declare stays independent and flushes first */
+  /* a redeclaration follows every sample already accepted under old slots */
   vt_stream_offer ord = {
       .name = "events/log",
       .stream = "events/main",
@@ -669,12 +794,9 @@ static void check_ordered_queue(void) {
   CHECK(vt_ipc_flush(fd[0], &q) == 1);
 
   vt_ipc_rx rx = {0};
-  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_NOTICE) == 1);
-  CHECK(rx.header.kind == VT_IPC_STREAMS_DECLARE);
-  vt_ipc_consume(&rx);
-
   for (uint64_t seq = 1; seq <= VT_IPC_STREAM_ORDERED_SLOTS; seq++) {
-    CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_NOTICE) == 1);
+    CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO,
+                      VT_IPC_STREAMS_DECLARE_ORDERED) == 1);
     CHECK(rx.header.kind == VT_IPC_STREAM_SAMPLE);
     uint32_t slot = 9;
     uint64_t got_seq = 0, pts = 0;
@@ -688,6 +810,17 @@ static void check_ordered_queue(void) {
     vt_ipc_consume(&rx);
   }
 
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_STREAMS_DECLARE_ORDERED) ==
+        1);
+  CHECK(rx.header.kind == VT_IPC_STREAMS_DECLARE_ORDERED);
+  /* the old host's accepted range must reject this required contract */
+  CHECK(!vt_ipc_prepare_payload(&rx, VT_IPC_VIDEO, VT_IPC_NOTICE));
+  vt_ipc_consume(&rx);
+  CHECK(!q.active.capacity);
+  for (size_t i = 0; i < VT_IPC_STREAM_ORDERED_SLOTS; i++) {
+    CHECK(!q.stream_ordered[i].capacity);
+  }
+
   /* drop_streams clears queued ordered samples while keeping notice */
   vt_ipc_tx *tx = vt_ipc_enqueue_stream_ordered(&q, VT_IPC_HEADER + 32);
   CHECK(tx && vt_ipc_encode_stream_sample(tx, 5, 0, 999, 0, false, "x", 1));
@@ -696,11 +829,55 @@ static void check_ordered_queue(void) {
                              "kept"));
   vt_ipc_drop_streams(&q);
   CHECK(vt_ipc_flush(fd[0], &q) == 1);
-  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_NOTICE) == 1);
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_STREAMS_DECLARE_ORDERED) ==
+        1);
   CHECK(rx.header.kind == VT_IPC_NOTICE);
   vt_ipc_consume(&rx);
-  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_NOTICE) == 0);
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_STREAMS_DECLARE_ORDERED) ==
+        0);
 
+  ord.queue_mode = VT_STREAM_QUEUE_LATEST;
+  decl = vt_ipc_enqueue_ordered(&q);
+  CHECK(decl && vt_ipc_encode_streams_declare(decl, 5, &ord, 1));
+  CHECK(vt_ipc_flush(fd[0], &q) == 1);
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_NOTICE) == 1);
+  CHECK(rx.header.kind == VT_IPC_STREAMS_DECLARE);
+  vt_ipc_rx_free(&rx);
+  vt_ipc_queue_free(&q);
+  close(fd[0]);
+  close(fd[1]);
+}
+
+static void check_ordered_fairness(void) {
+  int fd[2];
+  CHECK(vt_socketpair_nonblock(fd));
+  vt_ipc_queue q = {0};
+  for (uint64_t seq = 1; seq <= 32; seq++) {
+    vt_ipc_tx *tx = vt_ipc_enqueue_stream_ordered(&q, VT_IPC_HEADER + 25);
+    CHECK(tx && vt_ipc_encode_stream_sample(tx, 5, 0, seq, 0, false, "x", 1));
+    vt_ipc_commit_stream_ordered(&q, tx->length);
+  }
+  CHECK(vt_ipc_encode_notice(vt_ipc_latest(&q, 0), 5, VT_NOTICE_INFO, "video"));
+  CHECK(vt_ipc_encode_notice(vt_ipc_latest(&q, 1), 5, VT_NOTICE_INFO, "audio"));
+  CHECK(
+      vt_ipc_encode_notice(vt_ipc_latest(&q, 2), 5, VT_NOTICE_INFO, "latest"));
+  CHECK(vt_ipc_flush(fd[0], &q) == 1);
+  vt_ipc_rx rx = {0};
+  unsigned media = 0;
+  uint64_t sequence = 0;
+  for (unsigned i = 0; i < 35; i++) {
+    CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO,
+                      VT_IPC_STREAMS_DECLARE_ORDERED) == 1);
+    if (rx.header.kind == VT_IPC_NOTICE) {
+      media++;
+      CHECK(i <= 26);
+    } else {
+      CHECK(rx.header.kind == VT_IPC_STREAM_SAMPLE);
+      CHECK(vt_get64(rx.payload + 8) == ++sequence);
+    }
+    vt_ipc_consume(&rx);
+  }
+  CHECK(media == 3 && sequence == 32);
   vt_ipc_rx_free(&rx);
   vt_ipc_queue_free(&q);
   close(fd[0]);
@@ -716,6 +893,8 @@ int main(int argc, char **argv) {
   check_optional_media_manifests();
   check_codec();
   check_ordered_queue();
+  check_ordered_fairness();
+  check_burst_replay();
   const vt_layout layouts[] = {VT_LAYOUT_DUAL_PAD, VT_LAYOUT_KEYBOARD_POINTER};
   for (size_t index = 0; index < 2; index++) {
     check_replay((vt_config){.width = 256,

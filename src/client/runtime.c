@@ -3,6 +3,7 @@
 #include "client/runtime.h"
 #include "client/streams.h"
 
+#include "fabric/stream_source.h"
 #include "ipc/codec.h"
 #include "media/compact.h"
 #include "platform/base.h"
@@ -43,11 +44,19 @@ typedef struct {
   uint8_t *bytes;
 } queued_predictive;
 
-enum { VT_CLIENT_CTRL_QUEUE = 64 };
+/* reserve the existing media/control budget independently of ordered DATA;
+ * keep one dispatch FIFO so state changes stay in wire order */
+enum {
+  VT_CLIENT_CTRL_QUEUE = 64,
+  VT_CLIENT_ORDERED_QUEUE = 2 * VT_STREAM_ORDERED_QUEUE,
+  VT_CLIENT_ORDERED_BYTES = 2 * VT_STREAM_ORDERED_MAX_BYTES,
+  VT_CLIENT_DEFERRED_QUEUE = VT_CLIENT_CTRL_QUEUE + VT_CLIENT_ORDERED_QUEUE
+};
 
 typedef struct {
   uint8_t *bytes;
   qlinq_event_t event;
+  bool ordered;
 } deferred_record;
 
 typedef struct {
@@ -87,6 +96,7 @@ struct vt_client_priv {
   bool allow_play;
   bool queued_records;
   size_t deferred_bytes;
+  size_t ordered_count, ordered_bytes;
   int16_t touch_x, touch_y;
   int16_t touch_sent_x, touch_sent_y;
   bool touch_pressed, touch_sent_pressed;
@@ -96,7 +106,7 @@ struct vt_client_priv {
   uint64_t touch_at, mic_sample;
   uint64_t stream_fps_last_seq;
   char last_app_id[VT_NET_APP_ID_MAX + 1];
-  deferred_record ctrl_queue[VT_CLIENT_CTRL_QUEUE];
+  deferred_record ctrl_queue[VT_CLIENT_DEFERRED_QUEUE];
   size_t ctrl_head;
   size_t ctrl_count;
 
@@ -572,11 +582,12 @@ vt_client_runtime *vt_client_create(const vt_client_config *config) {
 static void clear_deferred_ctrl(vt_client_runtime *rt) {
   vt_client_priv *p = rt->priv;
   for (size_t i = 0; i < p->ctrl_count; i++) {
-    size_t slot = (p->ctrl_head + i) % VT_CLIENT_CTRL_QUEUE;
+    size_t slot = (p->ctrl_head + i) % VT_CLIENT_DEFERRED_QUEUE;
     free(p->ctrl_queue[slot].bytes);
     p->ctrl_queue[slot].bytes = NULL;
   }
   p->ctrl_head = p->ctrl_count = p->deferred_bytes = 0;
+  p->ordered_count = p->ordered_bytes = 0;
 }
 
 static bool on_qlinq_record(void *opaque, const qlinq_event_t *event);
@@ -1974,13 +1985,22 @@ static bool on_qlinq_record(void *opaque, const qlinq_event_t *event) {
                    (event->content_type == QLINQ_CONTENT_DATA &&
                     !strcmp(event->stream_name, vt_net_catalog_stream.name));
     size_t size = event->record.size;
-    if (!control &&
-        (p->ctrl_count >= VT_CLIENT_CTRL_QUEUE - 8 || size > 4 * 1024 * 1024 ||
+    vt_defer_result admission = VT_DEFER_NORMAL;
+    if (!control) {
+      bool full = p->ordered_count >= VT_CLIENT_ORDERED_QUEUE ||
+                  size > VT_CLIENT_ORDERED_BYTES - p->ordered_bytes;
+      admission = vt_streams_defer_data(p->streams, event, full);
+      if (admission == VT_DEFER_OVERRUN)
+        return true;
+    }
+    size_t normal_count = p->ctrl_count - p->ordered_count;
+    if (admission == VT_DEFER_NORMAL && !control &&
+        (normal_count >= VT_CLIENT_CTRL_QUEUE - 8 || size > 4 * 1024 * 1024 ||
          p->deferred_bytes > 4 * 1024 * 1024 - size)) {
       /* apply QLINQ resource limit policy for reliable streams; drop lossy */
       return event->delivery != QLINQ_DELIVERY_RELIABLE;
     }
-    if (p->ctrl_count == VT_CLIENT_CTRL_QUEUE)
+    if (control && normal_count >= VT_CLIENT_CTRL_QUEUE)
       return false;
     if (control && size > VT_CATALOG_BYTES)
       size = 0;
@@ -1989,13 +2009,19 @@ static bool on_qlinq_record(void *opaque, const qlinq_event_t *event) {
       return false;
     if (size)
       memcpy(copy, event->record.data, size);
-    size_t slot = (p->ctrl_head + p->ctrl_count++) % VT_CLIENT_CTRL_QUEUE;
+    size_t slot = (p->ctrl_head + p->ctrl_count++) % VT_CLIENT_DEFERRED_QUEUE;
     deferred_record *item = &p->ctrl_queue[slot];
     item->event = *event;
     item->bytes = copy;
     item->event.record.data = copy;
     item->event.record.size = size;
-    p->deferred_bytes += size;
+    item->ordered = admission == VT_DEFER_ORDERED;
+    if (item->ordered) {
+      p->ordered_count++;
+      p->ordered_bytes += size;
+    } else {
+      p->deferred_bytes += size;
+    }
     return true;
   }
   if ((event->stream == rt->video_stream ||
@@ -2140,9 +2166,14 @@ static bool drain_deferred_ctrl(vt_client_runtime *rt) {
   while (p->ctrl_count) {
     deferred_record item = p->ctrl_queue[p->ctrl_head];
     p->ctrl_queue[p->ctrl_head].bytes = NULL;
-    p->ctrl_head = (p->ctrl_head + 1) % VT_CLIENT_CTRL_QUEUE;
+    p->ctrl_head = (p->ctrl_head + 1) % VT_CLIENT_DEFERRED_QUEUE;
     p->ctrl_count--;
-    p->deferred_bytes -= item.event.record.size;
+    if (item.ordered) {
+      p->ordered_count--;
+      p->ordered_bytes -= item.event.record.size;
+    } else {
+      p->deferred_bytes -= item.event.record.size;
+    }
     bool ok = dispatch_record(rt, &item.event);
     free(item.bytes);
     if (!ok) {
@@ -2300,6 +2331,8 @@ bool vt_client_step(vt_client_runtime *rt, int service_timeout_ms) {
   if (!drain_deferred_ctrl(rt)) {
     return false;
   }
+  if (p->streams)
+    vt_streams_flush_overruns(p->streams, rt);
   if (!rt->context) {
     return true;
   }

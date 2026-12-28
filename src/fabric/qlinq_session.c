@@ -1668,7 +1668,8 @@ static void handle_admin_request(vt_net_host *host,
 }
 
 void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event) {
-  if (event->endpoint != host->listener || !event->peer_id) {
+  if (event->endpoint != host->listener ||
+      (!event->peer_id && event->type != QLINQ_EVENT_STREAM_WRITABLE)) {
     return;
   }
   if (event->type == QLINQ_EVENT_RECORD &&
@@ -1985,8 +1986,8 @@ static void add_media_offer(vt_stream_catalog *catalog,
               video ? "video/main" : "audio/main");
   vt_str_copy(offer->label, sizeof(offer->label),
               video ? "Main display" : "Main audio");
-  vt_str_copy(offer->purpose, sizeof(offer->purpose),
-              video ? "display" : "sound");
+  snprintf(offer->purpose, sizeof(offer->purpose), "%s",
+           video ? "display" : "sound");
   vt_str_copy(offer->schema, sizeof(offer->schema),
               video ? "video-v1" : "audio-v1");
   if (video) {

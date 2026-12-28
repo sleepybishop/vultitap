@@ -7,6 +7,8 @@
 
 typedef struct {
   qlinq_stream_t *handle;
+  uint64_t pending_overrun;
+  bool failed;
   uint64_t last_sequence, last_arrival_ns, started_ns, max_gap_ns;
   uint64_t skew_seq, skew_ns;
   vt_predictive *decoder;
@@ -221,8 +223,14 @@ static void resolve(vt_client_streams *s, vt_client_runtime *rt) {
     vt_stream_selection sel =
         vt_resolve_intent(c, &s->intents[i], eligible, current);
     size_t need = 0;
-    for (size_t j = 0; j < sel.count; j++)
+    for (size_t j = 0; j < sel.count; j++) {
+      if (s->subscriptions[sel.tracks[j]].failed) {
+        sel = (vt_stream_selection){.status = VT_DISCOVERY_UNAVAILABLE};
+        need = 0;
+        break;
+      }
       need += !wanted[sel.tracks[j]];
+    }
     if (need > remaining) {
       sel = (vt_stream_selection){.status = VT_DISCOVERY_UNAVAILABLE};
     } else {
@@ -234,7 +242,7 @@ static void resolve(vt_client_streams *s, vt_client_runtime *rt) {
   }
   bool video = false;
   for (size_t i = 0; i < c->count; i++) {
-    if (!wanted[i])
+    if (!wanted[i] && !s->subscriptions[i].failed)
       release(&s->subscriptions[i]);
     else if (c->tracks[i].type == QLINQ_CONTENT_VIDEO &&
              s->subscriptions[i].last_sequence)
@@ -308,6 +316,9 @@ bool vt_streams_set(vt_client_streams *s, vt_client_runtime *rt,
                     const vt_stream_intent *intents, size_t count) {
   if (!s || !copy_intents(s, intents, count))
     return false;
+  /* reapplying intents explicitly retries failed subscriptions */
+  for (size_t i = 0; i < s->catalog.count; i++)
+    s->subscriptions[i].failed = false;
   s->reported = false;
   vt_streams_sync(s, rt, false);
   return true;
@@ -463,6 +474,81 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
                                        sample.sequence);
 }
 
+static void overrun(vt_client_streams *s, vt_client_runtime *rt, size_t index,
+                    uint64_t sequence) {
+  subscription *sub = &s->subscriptions[index];
+  release(sub);
+  sub->failed = true;
+  bool kept[VT_CATALOG_TRACKS] = {0};
+  for (size_t i = 0; i < s->count; i++) {
+    vt_stream_selection *sel = &s->selections[i];
+    bool affected = false;
+    for (size_t j = 0; j < sel->count; j++) {
+      if (sel->tracks[j] == index) {
+        affected = true;
+        break;
+      }
+    }
+    if (affected) {
+      *sel = (vt_stream_selection){.status = VT_DISCOVERY_UNAVAILABLE};
+    } else {
+      for (size_t j = 0; j < sel->count; j++) {
+        kept[sel->tracks[j]] = true;
+      }
+    }
+  }
+  bool video = false;
+  for (size_t i = 0; i < s->catalog.count; i++) {
+    if (!kept[i] && !s->subscriptions[i].failed) {
+      release(&s->subscriptions[i]);
+    } else if (kept[i] && s->catalog.tracks[i].type == QLINQ_CONTENT_VIDEO &&
+               s->subscriptions[i].last_sequence) {
+      video = true;
+    }
+  }
+  if (!video) {
+    rt->have_video = false;
+  }
+  if (rt->callbacks.on_stream_gap)
+    rt->callbacks.on_stream_gap(rt->callbacks.opaque, &s->catalog.tracks[index],
+                                VT_STREAM_GAP_OVERRUN, sequence, 0);
+  /* the catalog and unrelated subscriptions remain usable */
+  if (s->status == VT_DISCOVERY_READY && sub->failed)
+    report(s, rt, VT_DISCOVERY_READY);
+}
+
+vt_defer_result vt_streams_defer_data(vt_client_streams *s,
+                                      const qlinq_event_t *event, bool full) {
+  if (!s || !event->stream || event->delivery != QLINQ_DELIVERY_RELIABLE ||
+      event->content_type != QLINQ_CONTENT_DATA)
+    return VT_DEFER_NORMAL;
+  for (size_t i = 0; i < s->catalog.count; i++) {
+    subscription *sub = &s->subscriptions[i];
+    const vt_stream_offer *offer = &s->catalog.tracks[i];
+    if (event->stream != sub->handle ||
+        offer->queue_mode != VT_STREAM_QUEUE_ORDERED)
+      continue;
+    if (sub->pending_overrun)
+      return VT_DEFER_OVERRUN;
+    if (!full)
+      return VT_DEFER_ORDERED;
+    vt_stream_sample sample;
+    if (vt_stream_sample_decode(&event->record, s->catalog.generation,
+                                offer->binding, &sample))
+      sub->pending_overrun = sample.sequence;
+    return VT_DEFER_OVERRUN;
+  }
+  return VT_DEFER_NORMAL;
+}
+
+void vt_streams_flush_overruns(vt_client_streams *s, vt_client_runtime *rt) {
+  for (size_t i = 0; i < s->catalog.count; i++) {
+    uint64_t seq = s->subscriptions[i].pending_overrun;
+    if (seq)
+      overrun(s, rt, i, seq);
+  }
+}
+
 bool vt_streams_receive(vt_client_streams *s, vt_client_runtime *rt,
                         const qlinq_event_t *event, uint8_t *scratch) {
   if (!s || !event->stream)
@@ -508,14 +594,7 @@ bool vt_streams_receive(vt_client_streams *s, vt_client_runtime *rt,
       if (o->queue_mode != VT_STREAM_QUEUE_ORDERED) {
         return true;
       }
-      release(sub);
-      if (rt->callbacks.on_stream_gap) {
-        rt->callbacks.on_stream_gap(rt->callbacks.opaque, o,
-                                    VT_STREAM_GAP_OVERRUN, sample.sequence, 0);
-      }
-      if (rt->callbacks.on_dirty) {
-        rt->callbacks.on_dirty(rt->callbacks.opaque);
-      }
+      overrun(s, rt, i, sample.sequence);
       break;
     }
     if (sample.sequence <= sub->last_sequence)

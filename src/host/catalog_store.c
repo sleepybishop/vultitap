@@ -430,6 +430,8 @@ static bool catalog_field(char *dest, size_t cap, const char *value) {
   return true;
 }
 
+enum { CATALOG_LINE_CAPACITY = 1024 };
+
 static bool parse_catalog_ini(const char *text, vt_catalog_rev *rev, char *err,
                               size_t err_cap) {
   enum { SEC_NONE, SEC_APP, SEC_OBSERVER } sec = SEC_NONE;
@@ -443,13 +445,13 @@ static bool parse_catalog_ini(const char *text, vt_catalog_rev *rev, char *err,
     const char *nl = strchr(p, '\n');
     size_t len = nl ? (size_t)(nl - p) : strlen(p);
     p = nl ? nl + 1 : p + len;
-    if (len >= 1024) {
+    if (len >= CATALOG_LINE_CAPACITY) {
       if (err && err_cap) {
         snprintf(err, err_cap, "line %u: line too long", line_no);
       }
       return false;
     }
-    char buf[1024];
+    char buf[CATALOG_LINE_CAPACITY];
     memcpy(buf, nl ? (p - len - 1) : (p - len), len);
     buf[len] = '\0';
     char *line = trim(buf);
@@ -900,6 +902,16 @@ void vt_catalog_store_set_checker(vt_catalog_store *store,
   store->checker = checker;
 }
 
+bool vt_catalog_store_artifact_error(const vt_catalog_store *store,
+                                     const vt_app_def *def, char *err,
+                                     size_t cap) {
+  return store && store->checker && def &&
+         vt_artifact_checker_error(
+             store->checker, def->id,
+             vt_artifact_format_code(def->artifact_format),
+             def->artifact_sha256, def->artifact_bytes, err, cap);
+}
+
 int vt_catalog_store_artifact_state(const vt_catalog_store *store,
                                     const vt_app_def *def) {
   if (!store || !def || !def->artifact_sha256[0])
@@ -1206,6 +1218,17 @@ static bool write_revision(const vt_catalog_rev *rev, const char *path,
     }
     buf[pos++] = '\n';
     buf[pos] = '\0';
+  }
+  /* keep the persisted representation within the reader's line limit */
+  for (const char *line = buf; *line;) {
+    const char *nl = strchr(line, '\n');
+    size_t len = nl ? (size_t)(nl - line) : strlen(line);
+    if (len >= CATALOG_LINE_CAPACITY) {
+      free(buf);
+      set_err(err, err_cap, "serialized catalog line too long");
+      return false;
+    }
+    line += len + (nl != NULL);
   }
   bool ok = vt_file_write(path, buf, pos);
   free(buf);

@@ -429,9 +429,14 @@ bool vt_ipc_encode_streams_declare(vt_ipc_tx *tx, uint64_t generation,
   if (!length) {
     return false;
   }
+  vt_ipc_kind kind = VT_IPC_STREAMS_DECLARE;
+  for (size_t i = 0; i < count; i++) {
+    if (offers[i].queue_mode == VT_STREAM_QUEUE_ORDERED) {
+      kind = VT_IPC_STREAMS_DECLARE_ORDERED;
+    }
+  }
   uint8_t *dst =
-      vt_ipc_record(tx, (vt_ipc_header){VT_IPC_STREAMS_DECLARE,
-                                        (uint32_t)length, generation, 0});
+      vt_ipc_record(tx, (vt_ipc_header){kind, (uint32_t)length, generation, 0});
   if (!dst) {
     return false;
   }

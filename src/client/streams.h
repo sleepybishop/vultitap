@@ -16,6 +16,15 @@ size_t vt_streams_health(vt_client_streams *, vt_client_display_health *,
                          size_t, uint64_t now);
 void vt_streams_health_reset_window(vt_client_streams *);
 bool vt_streams_playable(const vt_client_streams *);
+/* a transport callback may record pressure, but cannot close a stream */
+typedef enum {
+  VT_DEFER_NORMAL,
+  VT_DEFER_ORDERED,
+  VT_DEFER_OVERRUN
+} vt_defer_result;
+vt_defer_result vt_streams_defer_data(vt_client_streams *,
+                                      const qlinq_event_t *, bool full);
+void vt_streams_flush_overruns(vt_client_streams *, vt_client_runtime *);
 bool vt_streams_receive(vt_client_streams *, vt_client_runtime *,
                         const qlinq_event_t *, uint8_t *scratch);
 void vt_client_note_stream_video(vt_client_runtime *, uint64_t sequence,

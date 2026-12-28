@@ -203,7 +203,7 @@ $(APP_RUNNER_TEST): $(call to_objs,t/app_runner_test.c src/host/app_runner.c src
 $(SESSION_TEST): $(call to_objs,t/session_switch.c $(SESSION_SOURCES)) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(VTAP_HOST_LDLIBS) $(CRYPTO_LDLIBS) $(LDLIBS)
 
-$(IPC_TEST): $(call to_objs,t/ipc.c $(SESSION_SOURCES)) | $(BUILD_DIR) $(PATTERN_HELPER)
+$(IPC_TEST): $(call to_objs,t/ipc.c src/ipc/helper.c $(SESSION_SOURCES)) | $(BUILD_DIR) $(PATTERN_HELPER)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(VTAP_HOST_LDLIBS) $(CRYPTO_LDLIBS) $(LDLIBS)
 
 APP_SDK_LIB = $(BUILD_DIR)/libvultitap-app.a
@@ -244,19 +244,8 @@ VTAP_TEST = $(BUILD_DIR)/vtap-test
 sdk: $(APP_SDK_LIB) $(CLIENT_SDK_LIB)
 
 sdk-stage: $(APP_SDK_LIB) $(CLIENT_SDK_LIB) $(QLINQ_LIB) $(if $(filter 1,$(VTAP)),$(VTAP_PACK))
-	@rm -rf -- $(SDK_DIR).tmp
-	@mkdir -p -- $(SDK_DIR).tmp/bin $(SDK_DIR).tmp/include/vultitap $(SDK_DIR).tmp/lib $(SDK_DIR).tmp/share
-	@for h in $(SDK_PUBLIC_HEADERS); do \
-		mkdir -p -- "$(SDK_DIR).tmp/include/vultitap/$$(dirname "$$h")"; \
-		cp "src/$$h" "$(SDK_DIR).tmp/include/vultitap/$$h"; \
-	done
-	@cp $(QLINQ_HEADERS) $(SDK_DIR).tmp/include/
-	@cp $(APP_SDK_LIB) $(CLIENT_SDK_LIB) $(CLIENT_SDK_LIBS) $(QLINQ_LIB) $(SDK_DIR).tmp/lib/
-	@cp src/client/sdl_common.c $(SDK_DIR).tmp/share/sdl_common.c
-	@if [ -x "$(VTAP_PACK)" ]; then cp "$(VTAP_PACK)" $(SDK_DIR).tmp/bin/vultitap-pack; fi
-	@rm -rf -- $(SDK_DIR)
-	@mv -f -- $(SDK_DIR).tmp $(SDK_DIR)
-	@printf 'Staged Vultitap SDK in %s\n' $(SDK_DIR)
+	@sh scripts/stage-sdk.sh $(call quote,$(SDK_DIR)) $(call quote,$(BUILD_DIR)) \
+		$(call quote,$(QLINQ_LIB)) $(VTAP) $(QLINQ_HEADERS) -- $(SDK_PUBLIC_HEADERS)
 
 .PHONY: check-sdk-headers
 check-sdk-headers:
@@ -366,7 +355,11 @@ $(SENDER_TEST): $(call to_objs,t/transfer_sender.c src/admin/push_app.c $(TRANSF
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(CRYPTO_LDLIBS) $(LDLIBS)
 
 ARTIFACT_TEST = $(BUILD_DIR)/artifact-store-test
-$(ARTIFACT_TEST): t/artifact_store.c src/host/artifact.c src/host/artifact.h src/host/vtap_store.h $(VTAP_HOST_SOURCES) $(CONFIG_STAMP) | $(BUILD_DIR)
+ifeq ($(VTAP),1)
+$(ARTIFACT_TEST): private override CPPFLAGS += -DVT_TEST_VTAP
+$(ARTIFACT_TEST): src/vtap/writer.c src/platform/file.c
+endif
+$(ARTIFACT_TEST): t/artifact_store.c src/host/artifact.c src/host/artifact.h src/host/artifact_check.c src/host/artifact_check.h src/host/vtap_store.h $(VTAP_HOST_SOURCES) $(CONFIG_STAMP) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) $(if $(filter 1,$(VTAP)),$(VTAP_ZSTD_CFLAGS)) -DVT_ARTIFACT_TEST_HOOKS -Isrc $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(VTAP_HOST_LDLIBS) $(CRYPTO_LDLIBS) $(LDLIBS)
 
 .PHONY: check-transfer-protocol check-transfer check-artifact-store

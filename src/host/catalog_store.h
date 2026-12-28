@@ -116,4 +116,7 @@ const vt_observer_def *vt_catalog_store_find_observer(const vt_catalog_store *,
 size_t vt_catalog_store_collect_artifacts(const vt_catalog_store *,
                                           const char **out, size_t cap);
 
+bool vt_catalog_store_artifact_error(const vt_catalog_store *,
+                                     const vt_app_def *, char *, size_t);
+
 #endif

@@ -195,13 +195,14 @@ def observe_telemetry(client_bin, invite_token, expect_lib, expect_asset,
     assert found["counter"] == expect_counter, found
 
 
-def write_approved(state_dir, app_id, sha, size):
+def write_approved(state_dir, app_id, sha, size, fmt="vtap-v1"):
     path = os.path.join(state_dir, "approved.ini")
+    format_line = f"artifact_format = {fmt}\n" if fmt else ""
     with open(path, "w") as f:
         f.write(
             f"[app.{app_id}]\n"
             "type = helper\n"
-            "artifact_format = vtap-v1\n"
+            f"{format_line}"
             f"artifact_sha256 = {sha}\n"
             f"artifact_bytes = {size}\n"
             "profile = telemetry-v1\n"
@@ -304,6 +305,11 @@ def main():
             )
             assert "manifest id" in bad.get("error", ""), bad
 
+            # Install identical bytes as raw first, then change representation.
+            # A raw executable must never count as an extracted installation.
+            write_approved(state_dir, "bundle-fx", v1_sha, v1_bytes, "")
+            admin_json(admin_bin, ["--profile", prof, "deploy-app", "bundle-fx"])
+
             # Approve v1 under matching id; push sees HAVE (already staged),
             # then deploy extracts on worker and activates.
             write_approved(state_dir, "bundle-fx", v1_sha, v1_bytes)
@@ -318,6 +324,25 @@ def main():
                 admin_bin, ["--profile", prof, "deploy-app", "bundle-fx"]
             )
             assert d1_dup["catalog_revision"] == rev1
+
+            assert os.path.isfile(os.path.join(
+                state_dir, "artifacts", "bundles", v1_sha, "bin", "app"))
+
+            # Nested additions invalidate warm verification; removing the
+            # unexpected file invalidates the negative result as well.
+            assets = os.path.join(state_dir, "artifacts", "bundles", v1_sha, "assets")
+            extra = os.path.join(assets, "unexpected")
+            os.chmod(assets, 0o700)
+            with open(extra, "w") as f:
+                f.write("unexpected")
+            os.chmod(extra, 0o400)
+            os.chmod(assets, 0o500)
+            admin_json(admin_bin, ["--profile", prof, "deploy-app", "bundle-fx"],
+                       expect_ok=False)
+            os.chmod(assets, 0o700)
+            os.unlink(extra)
+            os.chmod(assets, 0o500)
+            admin_json(admin_bin, ["--profile", prof, "deploy-app", "bundle-fx"])
 
             # Active app and generation stayed intact through push + deploy.
             st1 = admin_json(admin_bin, ["--profile", prof, "status"])

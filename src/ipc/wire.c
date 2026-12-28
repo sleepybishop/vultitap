@@ -108,12 +108,14 @@ void vt_ipc_drop(vt_ipc_queue *queue, unsigned slot) {
   }
   if (queue->latest[slot].length) {
     queue->dropped[slot]++;
-    queue->latest[slot].length = 0;
+    free(queue->latest[slot].bytes);
+    memset(&queue->latest[slot], 0, sizeof(queue->latest[slot]));
   }
   if (!queue->active_ordered && queue->active_slot == slot &&
       queue->active.length && queue->active.sent == 0) {
     queue->dropped[slot]++;
-    queue->active.length = 0;
+    free(queue->active.bytes);
+    memset(&queue->active, 0, sizeof(queue->active));
   }
 }
 
@@ -125,8 +127,9 @@ void vt_ipc_drop_streams(vt_ipc_queue *queue) {
     for (size_t i = 0; i < queue->stream_ordered_count; i++) {
       size_t idx =
           (queue->stream_ordered_head + i) % VT_IPC_STREAM_ORDERED_SLOTS;
-      queue->stream_ordered[idx].length = 0;
-      queue->stream_ordered[idx].sent = 0;
+      free(queue->stream_ordered[idx].bytes);
+      memset(&queue->stream_ordered[idx], 0,
+             sizeof(queue->stream_ordered[idx]));
     }
     queue->stream_ordered_head = 0;
     queue->stream_ordered_count = 0;
@@ -134,7 +137,8 @@ void vt_ipc_drop_streams(vt_ipc_queue *queue) {
   }
   if (queue->active_stream_ordered && queue->active.length &&
       queue->active.sent == 0) {
-    queue->active.length = 0;
+    free(queue->active.bytes);
+    memset(&queue->active, 0, sizeof(queue->active));
     queue->active_stream_ordered = false;
   }
 }
@@ -155,6 +159,7 @@ vt_ipc_tx *vt_ipc_enqueue_ordered(vt_ipc_queue *queue) {
       (queue->ordered_head + queue->ordered_count++) % VT_IPC_ORDERED_SLOTS;
   queue->ordered[idx].length = 0;
   queue->ordered[idx].sent = 0;
+  queue->ordered[idx].order = ++queue->next_order;
   return &queue->ordered[idx];
 }
 
@@ -179,6 +184,7 @@ vt_ipc_tx *vt_ipc_enqueue_stream_ordered(vt_ipc_queue *queue,
                VT_IPC_STREAM_ORDERED_SLOTS;
   queue->stream_ordered[idx].length = 0;
   queue->stream_ordered[idx].sent = 0;
+  queue->stream_ordered[idx].order = ++queue->next_order;
   return &queue->stream_ordered[idx];
 }
 
@@ -193,8 +199,8 @@ void vt_ipc_abort_stream_ordered(vt_ipc_queue *queue) {
   queue->stream_ordered_count--;
   size_t idx = (queue->stream_ordered_head + queue->stream_ordered_count) %
                VT_IPC_STREAM_ORDERED_SLOTS;
-  queue->stream_ordered[idx].length = 0;
-  queue->stream_ordered[idx].sent = 0;
+  free(queue->stream_ordered[idx].bytes);
+  memset(&queue->stream_ordered[idx], 0, sizeof(queue->stream_ordered[idx]));
 }
 
 bool vt_ipc_pending(const vt_ipc_queue *queue) {
@@ -213,25 +219,34 @@ bool vt_ipc_pending(const vt_ipc_queue *queue) {
 int vt_ipc_flush(int fd, vt_ipc_queue *queue) {
   while (vt_ipc_pending(queue)) {
     if (!queue->active.length) {
-      if (queue->ordered_count) {
+      bool control_first =
+          queue->ordered_count &&
+          (!queue->stream_ordered_count ||
+           queue->ordered[queue->ordered_head].order <
+               queue->stream_ordered[queue->stream_ordered_head].order);
+      bool media_turn = false;
+      if (queue->ordered_run >= 8) {
+        for (unsigned slot = 0; slot < VT_IPC_MEDIA_SLOTS; slot++) {
+          media_turn |=
+              queue->latest[slot].length && (!queue->ordered_count || slot < 2);
+        }
+      }
+      if (control_first && !media_turn) {
         size_t idx = queue->ordered_head;
-        vt_ipc_tx unused = queue->active;
+        free(queue->active.bytes);
         queue->active = queue->ordered[idx];
-        queue->ordered[idx] = unused;
-        queue->ordered[idx].length = 0;
-        queue->ordered[idx].sent = 0;
+        memset(&queue->ordered[idx], 0, sizeof(queue->ordered[idx]));
         queue->ordered_head = (idx + 1) % VT_IPC_ORDERED_SLOTS;
         queue->ordered_count--;
         queue->active_ordered = true;
         queue->active_stream_ordered = false;
-      } else if (queue->stream_ordered_count) {
+      } else if (queue->stream_ordered_count && !media_turn) {
         size_t idx = queue->stream_ordered_head;
         size_t len = queue->stream_ordered[idx].length;
-        vt_ipc_tx unused = queue->active;
+        free(queue->active.bytes);
         queue->active = queue->stream_ordered[idx];
-        queue->stream_ordered[idx] = unused;
-        queue->stream_ordered[idx].length = 0;
-        queue->stream_ordered[idx].sent = 0;
+        memset(&queue->stream_ordered[idx], 0,
+               sizeof(queue->stream_ordered[idx]));
         queue->stream_ordered_head = (idx + 1) % VT_IPC_STREAM_ORDERED_SLOTS;
         queue->stream_ordered_count--;
         if (queue->stream_ordered_bytes >= len) {
@@ -245,7 +260,8 @@ int vt_ipc_flush(int fd, vt_ipc_queue *queue) {
         unsigned found = VT_IPC_MEDIA_SLOTS;
         for (unsigned offset = 0; offset < VT_IPC_MEDIA_SLOTS; offset++) {
           unsigned slot = (queue->next + offset) % VT_IPC_MEDIA_SLOTS;
-          if (queue->latest[slot].length) {
+          if (queue->latest[slot].length &&
+              (!queue->ordered_count || slot < 2)) {
             found = slot;
             break;
           }
@@ -262,9 +278,17 @@ int vt_ipc_flush(int fd, vt_ipc_queue *queue) {
         queue->next = (found + 1) % VT_IPC_MEDIA_SLOTS;
       }
     }
+    bool was_ordered = queue->active_ordered;
     int result = vt_ipc_write(fd, &queue->active);
     if (result != 1) {
       return result;
+    }
+    queue->ordered_run =
+        was_ordered ? (queue->ordered_run < 8 ? queue->ordered_run + 1 : 8) : 0;
+    if (was_ordered) {
+      /* release ordered buffers so large records do not stay pinned in slots */
+      free(queue->active.bytes);
+      memset(&queue->active, 0, sizeof(queue->active));
     }
     queue->active_ordered = false;
     queue->active_stream_ordered = false;

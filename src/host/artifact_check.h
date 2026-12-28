@@ -15,4 +15,8 @@ int vt_artifact_check_fmt(vt_artifact_checker *, const char *app_id, int format,
 int vt_artifact_check_install(vt_artifact_checker *, const char *app_id,
                               int format, const char *sha, uint64_t bytes);
 
+bool vt_artifact_checker_error(vt_artifact_checker *, const char *app_id,
+                               int format, const char *sha, uint64_t bytes,
+                               char *err, size_t cap);
+
 #endif

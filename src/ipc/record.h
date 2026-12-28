@@ -33,6 +33,8 @@ typedef enum {
   VT_IPC_STREAMS_DECLARE,
   VT_IPC_STREAM_SAMPLE,
   VT_IPC_NOTICE,
+  /* required ordered delivery: unknown to hosts predating ordered support */
+  VT_IPC_STREAMS_DECLARE_ORDERED,
 } vt_ipc_kind;
 
 typedef struct {
@@ -55,6 +57,7 @@ typedef struct {
   size_t capacity;
   size_t length;
   size_t sent;
+  uint64_t order;
 } vt_ipc_tx;
 
 void vt_put16(uint8_t *, uint16_t);

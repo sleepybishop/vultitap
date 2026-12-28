@@ -332,6 +332,14 @@ static void handle_select(vt_control_env *env, const char *app_id,
   const vt_app_def *def =
       env->catalog ? vt_catalog_store_find_app(env->catalog, app_id) : NULL;
   if (def && def->artifact_sha256[0]) {
+    char worker_error[160] = {0};
+    if (vt_catalog_store_artifact_error(env->catalog, def, worker_error,
+                                        sizeof(worker_error))) {
+      vt_session_selection_rejected(env->session, app_id, VT_SELECT_INVALID,
+                                    worker_error);
+      reply_error(reply, cap, worker_error);
+      return;
+    }
     int state = vt_catalog_store_artifact_state(env->catalog, def);
     if (state == VT_ARTIFACT_CHECKING) {
       vt_session_selection_rejected(env->session, app_id, VT_SELECT_VERIFYING,
@@ -529,6 +537,12 @@ static void execute(vt_control_env *env, const char *command, char *reply,
             vt_catalog_store_find_app(env->approved, argv[1]);
         if (def && def->artifact_sha256[0]) {
           int fmt = vt_artifact_format_code(def->artifact_format);
+          char worker_error[160] = {0};
+          if (vt_catalog_store_artifact_error(env->approved, def, worker_error,
+                                              sizeof(worker_error))) {
+            reply_error(reply, reply_cap, worker_error);
+            return;
+          }
           int state = vt_catalog_store_artifact_state(env->approved, def);
           if (state == VT_ARTIFACT_UNSUPPORTED) {
             reply_error(reply, reply_cap,

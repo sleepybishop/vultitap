@@ -77,4 +77,31 @@ build CODECS=0 CPPFLAGS=-DREGRESSION CFLAGS=-O0
 rm "$scratch/build/vultitap-client.libs"
 build CODECS=0 CPPFLAGS=-DREGRESSION CFLAGS=-O0
 [ -f "$scratch/build/vultitap-client.libs" ]
+
+# Staging must never remove a sibling or an unmanaged directory. Exercise a
+# destination with spaces, a missing intermediate header, and a stale packer.
+stage="$scratch/old sdk"
+mkdir "$scratch/old" "$stage.tmp"
+touch "$scratch/old/keep" "$stage.tmp/keep" "$scratch/libqlinq.a" "$scratch/build/vultitap-pack"
+chmod +x "$scratch/build/vultitap-pack"
+stage_sdk() {
+    make --no-print-directory BUILD_DIR="$scratch/build" \
+        CC="$scratch/cc" AR="$scratch/ar" CODECS=0 VTAP=0 \
+        QLINQ_LIB="$scratch/libqlinq.a" SDK_DIR="$stage" "$@" sdk-stage
+}
+stage_sdk
+[ -f "$scratch/old/keep" ]
+[ -f "$stage.tmp/keep" ]
+[ -f "$stage/include/vultitap/client/runtime.h" ]
+[ ! -e "$stage/bin/vultitap-pack" ]
+if stage_sdk SDK_PUBLIC_HEADERS='missing.h apps/app.h' 2>/dev/null; then exit 1; fi
+[ -f "$stage/include/vultitap/client/runtime.h" ]
+stage_sdk
+ln -s "$stage" "$scratch/sdk-link"
+if stage_sdk SDK_DIR="$scratch/sdk-link/" 2>/dev/null; then exit 1; fi
+[ -L "$scratch/sdk-link" ]
+[ -f "$stage/include/vultitap/client/runtime.h" ]
+if stage_sdk SDK_DIR="$scratch/old" 2>/dev/null; then exit 1; fi
+[ -f "$scratch/old/keep" ]
+if stage_sdk SDK_DIR= 2>/dev/null; then exit 1; fi
 printf '%s\n' 'Build configuration regression passed.'

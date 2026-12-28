@@ -127,6 +127,10 @@ bool vt_stream_source_declare(vt_stream_source *s, uint64_t generation,
   uint64_t id = same ? s->last_binding : VT_CATALOG_TRACKS;
   next.revision = same ? old->revision + 1 : 2;
   uint64_t next_seq[VT_CATALOG_TRACKS] = {0};
+  ordered_ring *next_ordered[VT_CATALOG_TRACKS] = {0};
+  size_t previous[VT_CATALOG_TRACKS];
+  for (size_t i = 0; i < count; i++)
+    previous[i] = VT_CATALOG_TRACKS;
   for (size_t i = 0; i < count; i++) {
     vt_stream_offer *o = &next.tracks[i];
     if (legacy_track(o) || !strcmp(o->stream, "video/main") ||
@@ -138,6 +142,7 @@ bool vt_stream_source_declare(vt_stream_source *s, uint64_t generation,
       if (vt_offer_same_binding(o, &old->tracks[j])) {
         o->binding = old->tracks[j].binding;
         next_seq[i] = s->ordered_seq[j];
+        previous[i] = j;
         break;
       }
     }
@@ -149,7 +154,17 @@ bool vt_stream_source_declare(vt_stream_source *s, uint64_t generation,
     goto fail;
   }
   vt_stream_sink sink = s->sink;
+  /* move the FIFO and its watermark together; replaceable samples and
+   * display timing anchors still reset on declaration, as in the helper */
+  for (size_t i = 0; i < count; i++) {
+    size_t j = previous[i];
+    if (j == VT_CATALOG_TRACKS)
+      continue;
+    next_ordered[i] = s->ordered[j];
+    s->ordered[j] = NULL;
+  }
   clear_samples(s);
+  memcpy(s->ordered, next_ordered, sizeof(next_ordered));
   memcpy(s->ordered_seq, next_seq, sizeof(next_seq));
   memset(s->anchors, 0, sizeof(s->anchors));
   s->next_anchor = 0;
@@ -323,14 +338,19 @@ bool vt_stream_source_take(vt_stream_source *s, uint64_t generation,
   return true;
 }
 
-size_t vt_stream_source_take_ordered(vt_stream_source *s, uint64_t generation,
-                                     size_t slot, vt_stream_sample_buf *out,
-                                     size_t max_count) {
+size_t vt_stream_source_take_ordered_checked(vt_stream_source *s,
+                                             uint64_t generation,
+                                             uint64_t revision,
+                                             uint64_t binding, size_t slot,
+                                             vt_stream_sample_buf *out,
+                                             size_t max_count) {
   if (!s || !out || !max_count) {
     return 0;
   }
   pthread_mutex_lock(&s->lock);
   if (s->declared.generation != generation || slot >= s->declared.count ||
+      (revision && s->declared.revision != revision) ||
+      (binding && s->declared.tracks[slot].binding != binding) ||
       !s->ordered[slot]) {
     pthread_mutex_unlock(&s->lock);
     return 0;
@@ -351,4 +371,28 @@ size_t vt_stream_source_take_ordered(vt_stream_source *s, uint64_t generation,
   }
   pthread_mutex_unlock(&s->lock);
   return taken;
+}
+
+size_t vt_stream_source_take_ordered(vt_stream_source *s, uint64_t generation,
+                                     size_t slot, vt_stream_sample_buf *out,
+                                     size_t max_count) {
+  return vt_stream_source_take_ordered_checked(s, generation, 0, 0, slot, out,
+                                               max_count);
+}
+
+/* retire only the declaration rejected by publication, never a newer one */
+bool vt_stream_source_retire(vt_stream_source *s, uint64_t generation,
+                             uint64_t revision) {
+  if (!s)
+    return false;
+  pthread_mutex_lock(&s->lock);
+  bool current =
+      s->declared.generation == generation && s->declared.revision == revision;
+  if (current) {
+    clear_samples(s);
+    s->declared.count = 0;
+    s->declared.revision++;
+  }
+  pthread_mutex_unlock(&s->lock);
+  return current;
 }

@@ -124,6 +124,19 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
         command("deploy-app", "badprof", "builtin:dual-pad", "profile=bad/prof", ok=False)
         command("deploy-app", "badcfg", "builtin:dual-pad", "config.noequals", ok=False)
         command("status\nshutdown", ok=False)
+        # Serialized lines of 1023 bytes survive reload; 1024 must fail
+        # without publishing either a revision or a new persisted file.
+        command("deploy-app", "line-boundary", "builtin:dual-pad",
+                "config.test=" + "x" * (1023 - len("config.test=")))
+        command("catalog-reload", str(state / "catalog.ini"))
+        before_file = (state / "catalog.ini").read_bytes()
+        before_revision = command("status")["catalog_revision"]
+        command("deploy-app", "line-boundary", "builtin:dual-pad",
+                "config.test=" + "x" * (1024 - len("config.test=")), ok=False)
+        assert (state / "catalog.ini").read_bytes() == before_file
+        assert command("status")["catalog_revision"] == before_revision
+        command("remove-app", "line-boundary")
+
         # remove-app, remove-observer, and default-app commands.
         command("deploy-observer", "temp-obs", client_bin)
         command("remove-observer", "temp-obs")

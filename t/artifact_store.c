@@ -1,14 +1,22 @@
 /* test admission and readback independently of the paired sender */
 #define _POSIX_C_SOURCE 200809L
 #include "host/artifact.h"
+#include "host/artifact_check.h"
+#include "host/vtap_store.h"
+#ifdef VT_TEST_VTAP
+#include "platform/file.h"
+#include "vtap/vtap.h"
+#endif
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <time.h>
 #include <unistd.h>
 
 /* the test build routes statvfs here so no filesystem needs to be filled */
@@ -31,6 +39,29 @@ static int fail_after;
 static bool probe_during_sync;
 static bool gc_during_sync;
 static unsigned sync_count;
+static bool fail_raw_copy_sync;
+static atomic_bool *cancel_raw_copy_sync;
+
+static bool fail_verify_once;
+static bool mutate_after_verify;
+static char mutation_path[1024];
+
+/* force failures and a mutation at the boundary between content validation
+ * and cache publication, without requiring unreliable filesystem timing */
+bool vt_test_bundle_after_verify(void) {
+  if (fail_verify_once) {
+    fail_verify_once = false;
+    return false;
+  }
+  if (mutate_after_verify) {
+    mutate_after_verify = false;
+    assert(!chmod(mutation_path, 0700));
+    int fd = open(mutation_path, O_WRONLY | O_APPEND);
+    assert(fd >= 0 && write(fd, "X", 1) == 1);
+    assert(!fchmod(fd, 0500) && !close(fd));
+  }
+  return true;
+}
 
 static bool install(void) {
   return vt_artifact_install(&store, sha, 3, installed, sizeof installed, msg,
@@ -41,6 +72,26 @@ static bool install(void) {
  * not yet durable; exercise a retryable failure at each sync boundary */
 int vt_test_fsync(int fd) {
   ++sync_count;
+#if defined(__linux__)
+  if (fail_raw_copy_sync || cancel_raw_copy_sync) {
+    char name[64], target[1200];
+    snprintf(name, sizeof name, "/proc/self/fd/%d", fd);
+    ssize_t len = readlink(name, target, sizeof target - 1);
+    if (len >= 0) {
+      target[len] = 0;
+      if (strstr(target, "/partial/upload-")) {
+        if (cancel_raw_copy_sync) {
+          atomic_store(cancel_raw_copy_sync, true);
+          cancel_raw_copy_sync = NULL;
+        } else {
+          fail_raw_copy_sync = false;
+          errno = EIO;
+          return -1;
+        }
+      }
+    }
+  }
+#endif
   if (gc_during_sync) {
     gc_during_sync = false;
     vt_artifact_gc_stats st = {0};
@@ -207,6 +258,199 @@ static void test_gc(void) {
   assert(!unlink(partial_keep) && !unlink(junk));
 }
 
+static void wait_checker(vt_artifact_checker *checker) {
+  extern bool vt_test_artifact_checker_idle(vt_artifact_checker *);
+  for (unsigned i = 0; i < 500; i++) {
+    if (vt_test_artifact_checker_idle(checker))
+      return;
+    nanosleep(&(struct timespec){.tv_nsec = 10000000}, NULL);
+  }
+  assert(vt_test_artifact_checker_idle(checker));
+}
+
+static void test_retained_archive(void) {
+  if (!vt_artifact_format_supported(VT_ARTIFACT_FMT_VTAP_V1))
+    return;
+  char archive[1024];
+  snprintf(archive, sizeof archive, "%s/archives/%s", store.root, sha);
+  int fd = open(archive, O_WRONLY | O_CREAT | O_EXCL, 0600);
+  assert(fd >= 0);
+  assert(write(fd, "abc", 3) == 3);
+  assert(!fchmod(fd, 0400) && !close(fd));
+  assert(vt_artifact_probe_fmt(&store, "test", VT_ARTIFACT_FMT_VTAP_V1, sha,
+                               3) == VT_ARTIFACT_CHECKING);
+  assert(vt_artifact_status_fmt(&store, "test", VT_ARTIFACT_FMT_VTAP_V1, sha, 3,
+                                NULL) == VT_ARTIFACT_STAGED);
+  assert(!chmod(archive, 0600));
+  fd = open(archive, O_WRONLY | O_TRUNC);
+  assert(fd >= 0 && write(fd, "bad", 3) == 3);
+  assert(!fchmod(fd, 0400) && !close(fd));
+  assert(vt_artifact_probe_fmt(&store, "test", VT_ARTIFACT_FMT_VTAP_V1, sha,
+                               3) == VT_ARTIFACT_CHECKING);
+  assert(vt_artifact_status_fmt(&store, "test", VT_ARTIFACT_FMT_VTAP_V1, sha, 3,
+                                NULL) == VT_ARTIFACT_INVALID);
+  assert(vt_artifact_last_error(&store, "test", VT_ARTIFACT_FMT_VTAP_V1, sha, 3,
+                                msg, sizeof msg));
+  assert(strstr(msg, "upload again"));
+  /* the asynchronous control path must preserve the repair instruction */
+  vt_vtap_store_forget(&store, sha);
+  vt_artifact_checker *checker = vt_artifact_checker_open(&store);
+  assert(checker);
+  assert(vt_artifact_check_fmt(checker, "test", VT_ARTIFACT_FMT_VTAP_V1, sha,
+                               3) == VT_ARTIFACT_CHECKING);
+  wait_checker(checker);
+  assert(vt_artifact_checker_error(checker, "test", VT_ARTIFACT_FMT_VTAP_V1,
+                                   sha, 3, msg, sizeof msg));
+  assert(strstr(msg, "upload again"));
+  /* removing the bad archive invalidates any stale worker error */
+  vt_vtap_store_forget(&store, sha);
+  assert(vt_artifact_check_fmt(checker, "test", VT_ARTIFACT_FMT_VTAP_V1, sha,
+                               3) == VT_ARTIFACT_CHECKING);
+  wait_checker(checker);
+  assert(!unlink(archive));
+  assert(!vt_artifact_checker_error(checker, "test", VT_ARTIFACT_FMT_VTAP_V1,
+                                    sha, 3, msg, sizeof msg));
+  vt_artifact_checker_close(checker);
+}
+
+#ifdef VT_TEST_VTAP
+static void test_extraction_retry(void) {
+#if defined(__linux__) && defined(__GLIBC__) &&                                \
+    (defined(__x86_64__) || defined(__aarch64__))
+#ifdef __x86_64__
+  const char *arch = "x86_64";
+#else
+  const char *arch = "aarch64";
+#endif
+  available = 64 * 1024 * 1024;
+  char root[] = "/tmp/vt-extract-XXXXXX";
+  assert(mkdtemp(root));
+  char source[1024], manifest[1024], executable[1024], packed[1024];
+  snprintf(source, sizeof source, "%s/src", root);
+  snprintf(manifest, sizeof manifest, "%s/src/manifest.ini", root);
+  snprintf(executable, sizeof executable, "%s/src/bin/app", root);
+  snprintf(packed, sizeof packed, "%s/test.vtap", root);
+  char text[512];
+  int n = snprintf(text, sizeof text,
+                   "[bundle]\nformat=1\nid=retry\nipc=2\n[target]\nos="
+                   "linux\narch=%s\nabi=glibc\nabi_min=2.17\n",
+                   arch);
+  assert(vt_file_ensure_parent_dirs(manifest));
+  assert(vt_file_write(manifest, text, (size_t)n));
+  size_t length;
+  uint8_t *data = vt_file_read("/proc/self/exe", 32 * 1024 * 1024, &length);
+  assert(data && vt_file_ensure_parent_dirs(executable));
+  assert(vt_file_write(executable, data, length));
+  free(data);
+  vt_vtap_inventory inv = {0};
+  assert(vt_vtap_pack_dir(source, packed, &inv, msg, sizeof msg));
+  data = vt_file_read(packed, 32 * 1024 * 1024, &length);
+  assert(data);
+  int fd = vt_artifact_begin(&store, inv.archive_sha256, inv.archive_bytes, tmp,
+                             sizeof tmp, msg, sizeof msg);
+  assert(fd >= 0 && write(fd, data, length) == (ssize_t)length);
+  free(data);
+  assert(!fchmod(fd, 0400) && !close(fd));
+  assert(vt_artifact_commit(&store, tmp, inv.archive_sha256, inv.archive_bytes,
+                            msg, sizeof msg, NULL));
+  /* exercise conversion of an installed raw archive, including interruption
+   * while syncing its private copy. No incomplete retained name may appear. */
+  assert(vt_artifact_install_fmt(
+      &store, "retry", VT_ARTIFACT_FMT_RAW, inv.archive_sha256,
+      inv.archive_bytes, installed, sizeof installed, msg, sizeof msg, NULL));
+  fail_after = 1;
+  assert(!vt_artifact_install_fmt(
+      &store, "retry", VT_ARTIFACT_FMT_VTAP_V1, inv.archive_sha256,
+      inv.archive_bytes, installed, sizeof installed, msg, sizeof msg, NULL));
+  assert(!fail_after);
+  fail_raw_copy_sync = true;
+  assert(!vt_artifact_install_fmt(
+      &store, "retry", VT_ARTIFACT_FMT_VTAP_V1, inv.archive_sha256,
+      inv.archive_bytes, installed, sizeof installed, msg, sizeof msg, NULL));
+  assert(!fail_raw_copy_sync);
+  char retained[1024];
+  snprintf(retained, sizeof retained, "%s/archives/%s", store.root,
+           inv.archive_sha256);
+  struct stat missing;
+  assert(lstat(retained, &missing) < 0 && errno == ENOENT);
+  atomic_bool cancelled = false;
+  cancel_raw_copy_sync = &cancelled;
+  assert(!vt_artifact_install_fmt(&store, "retry", VT_ARTIFACT_FMT_VTAP_V1,
+                                  inv.archive_sha256, inv.archive_bytes,
+                                  installed, sizeof installed, msg, sizeof msg,
+                                  &cancelled));
+  assert(atomic_load(&cancelled) && !cancel_raw_copy_sync);
+  assert(lstat(retained, &missing) < 0 && errno == ENOENT);
+  assert(vt_artifact_install_fmt(
+      &store, "retry", VT_ARTIFACT_FMT_VTAP_V1, inv.archive_sha256,
+      inv.archive_bytes, installed, sizeof installed, msg, sizeof msg, NULL));
+  /* a failed cold check must not poison the same unchanged tree */
+  vt_vtap_store_forget(&store, inv.archive_sha256);
+  fail_verify_once = true;
+  assert(vt_vtap_store_status(&store, "retry", inv.archive_sha256,
+                              inv.archive_bytes, NULL) == VT_ARTIFACT_INVALID);
+  assert(!fail_verify_once);
+  assert(vt_vtap_store_probe(&store, "retry", inv.archive_sha256,
+                             inv.archive_bytes) == VT_ARTIFACT_CHECKING);
+  assert(vt_vtap_store_status(&store, "retry", inv.archive_sha256,
+                              inv.archive_bytes,
+                              NULL) == VT_ARTIFACT_INSTALLED);
+
+  /* worker failures reach finite INVALID status and a successful retry
+   * clears the old, still-unconsumed detail. */
+  vt_artifact_checker *checker = vt_artifact_checker_open(&store);
+  assert(checker);
+  vt_vtap_store_forget(&store, inv.archive_sha256);
+  fail_verify_once = true;
+  assert(vt_artifact_check_fmt(checker, "retry", VT_ARTIFACT_FMT_VTAP_V1,
+                               inv.archive_sha256,
+                               inv.archive_bytes) == VT_ARTIFACT_CHECKING);
+  wait_checker(checker);
+  assert(!fail_verify_once);
+  assert(vt_artifact_check_fmt(checker, "retry", VT_ARTIFACT_FMT_VTAP_V1,
+                               inv.archive_sha256,
+                               inv.archive_bytes) == VT_ARTIFACT_INVALID);
+  assert(vt_artifact_check_fmt(checker, "retry", VT_ARTIFACT_FMT_VTAP_V1,
+                               inv.archive_sha256,
+                               inv.archive_bytes) == VT_ARTIFACT_CHECKING);
+  wait_checker(checker);
+  assert(vt_artifact_check_fmt(checker, "retry", VT_ARTIFACT_FMT_VTAP_V1,
+                               inv.archive_sha256,
+                               inv.archive_bytes) == VT_ARTIFACT_INSTALLED);
+  assert(!vt_artifact_checker_error(checker, "retry", VT_ARTIFACT_FMT_VTAP_V1,
+                                    inv.archive_sha256, inv.archive_bytes, msg,
+                                    sizeof msg));
+  vt_artifact_checker_close(checker);
+
+  /* a nested file changed after its digest check cannot enter a positive
+   * cache under the changed file's metadata. Repair must work immediately. */
+  vt_vtap_store_forget(&store, inv.archive_sha256);
+  snprintf(mutation_path, sizeof mutation_path, "%s", installed);
+  struct stat original;
+  assert(!stat(installed, &original));
+  mutate_after_verify = true;
+  assert(vt_vtap_store_status(&store, "retry", inv.archive_sha256,
+                              inv.archive_bytes, NULL) == VT_ARTIFACT_INVALID);
+  assert(!mutate_after_verify);
+  assert(vt_vtap_store_probe(&store, "retry", inv.archive_sha256,
+                             inv.archive_bytes) == VT_ARTIFACT_CHECKING);
+  assert(!chmod(installed, 0700));
+  fd = open(installed, O_WRONLY);
+  assert(fd >= 0 && !ftruncate(fd, original.st_size));
+  assert(!fchmod(fd, 0500) && !close(fd));
+  assert(vt_vtap_store_status(&store, "retry", inv.archive_sha256,
+                              inv.archive_bytes,
+                              NULL) == VT_ARTIFACT_INSTALLED);
+  vt_artifact_gc_stats stats;
+  assert(vt_artifact_gc(&store, NULL, 0, &stats, msg, sizeof msg));
+  vt_vtap_inventory_free(&inv);
+  assert(!unlink(executable) && !unlink(manifest) && !unlink(packed));
+  snprintf(executable, sizeof executable, "%s/src/bin", root);
+  assert(!rmdir(executable) && !rmdir(source) && !rmdir(root));
+#endif
+}
+#endif
+
 int main(void) {
   char root[] = "/tmp/vt-artifact-XXXXXX";
   assert(mkdtemp(root));
@@ -223,6 +467,10 @@ int main(void) {
   test_cold_cache();
   test_promotion();
   test_gc();
+  test_retained_archive();
+#ifdef VT_TEST_VTAP
+  test_extraction_retry();
+#endif
   const char *dirs[] = {"partial", "staged", "installed", "archives",
                         "bundles"};
   for (size_t i = 0; i < 5; ++i) {

@@ -238,7 +238,10 @@ static void test_runtime_and_reports(const char *cert, const char *key) {
     vt_net_host_get_info(host, &info);
     size_t with_quality = 0;
     for (size_t i = 0; i < info.roster.count; i++) {
-      if (info.roster.entries[i].has_quality) {
+      /* a first report may cover the join, before the first decoded frame;
+       * wait for the same steady-state quality check we assert below */
+      if (info.roster.entries[i].has_quality &&
+          info.roster.entries[i].fps_tenths > 100) {
         with_quality++;
       }
     }
@@ -592,9 +595,19 @@ typedef struct {
   size_t selected;
   unsigned front, aft, samples, snapshots;
   uint64_t binding, generation, revision;
+  uint64_t overrun;
   char aft_name[64];
   bool grid, logger;
 } discovery_probe;
+
+static void local_gap(void *ctx, const vt_stream_offer *o,
+                      vt_stream_gap_reason reason, uint64_t expected,
+                      uint64_t received) {
+  discovery_probe *p = ctx;
+  assert(reason == VT_STREAM_GAP_OVERRUN && !received && !p->overrun);
+  assert(o->queue_mode == VT_STREAM_QUEUE_ORDERED);
+  p->overrun = expected;
+}
 
 static void selected(void *ctx, vt_discovery_status status,
                      const vt_stream_catalog *catalog,
@@ -647,6 +660,11 @@ static void telemetry(void *ctx, const vt_stream_offer *o, uint64_t seq,
   discovery_probe *p = ctx;
   assert(p->logger && !strcmp(o->aggregation, "combined") && seq && pts);
   char json[128];
+  if (o->queue_mode == VT_STREAM_QUEUE_ORDERED && length >= sizeof(json)) {
+    /* the byte-limit test pads the JSON record with whitespace */
+    assert(length == 512 * 1024 - VT_SAMPLE_HEADER && data[length - 1] == ' ');
+    length = sizeof(json) - 1;
+  }
   assert(length < sizeof(json));
   memcpy(json, data, length);
   json[length] = 0;
@@ -809,15 +827,24 @@ static void test_stream_discovery(const char *cert, const char *key) {
     snprintf(extras[i].name, sizeof(extras[i].name), "data/%zu", i);
     strcpy(extras[i].stream, extras[i].name);
   }
+  assert(vt_stream_source_declare(source, 2, extras, 1));
+  assert(vt_outputs_net_update(outputs, source, 2));
+  WAIT_UNTIL(panel->revision == vt_outputs_net_catalog(outputs)->revision);
+  uint64_t withdrawn =
+      vt_outputs_net_catalog(outputs)->tracks[base_count].binding;
   assert(vt_stream_source_declare(source, 2, extras, VT_CATALOG_TRACKS));
   assert(vt_outputs_net_update(outputs, source, 2));
   assert(vt_outputs_net_catalog(outputs)->count == base_count);
+  WAIT_UNTIL(panel->revision == vt_outputs_net_catalog(outputs)->revision);
   assert(vt_stream_source_declare(source, 2, extras, 1));
   uint8_t large[QLINQ_MAX_FEC_RECORD_BYTES] = {0};
   assert(
       !vt_stream_source_post(source, 2, 0, 1, 1, false, large, sizeof(large)));
   assert(vt_outputs_net_update(outputs, source, 2));
   assert(vt_outputs_net_catalog(outputs)->count == base_count + 1);
+  assert(vt_outputs_net_catalog(outputs)->tracks[base_count].binding >
+         withdrawn);
+  WAIT_UNTIL(panel->revision == vt_outputs_net_catalog(outputs)->revision);
   assert(vt_session_select(session, "sensors") == VT_SELECT_OK);
   old = panel->aft;
   unsigned samples = logger->samples;
@@ -868,6 +895,7 @@ static void test_catalog_recovery(const char *cert, const char *key) {
                         .intents = &intent,
                         .callbacks = {.opaque = &p,
                                       .on_discovery = selected,
+                                      .on_stream_gap = local_gap,
                                       .on_stream_record = telemetry}};
   vt_client_runtime *rt = p.client.rt = vt_client_create(&c);
   cfg.remote_addresses[0] = "127.0.0.1";
@@ -999,8 +1027,55 @@ static void test_catalog_recovery(const char *cert, const char *key) {
   list.generation = 2;
   list.revision = 1;
   list.tracks[0].binding = 1;
+  list.tracks[0].queue_mode = VT_STREAM_QUEUE_ORDERED;
   CATALOG();
-  DRIVE_UNTIL(p.generation == 2 && p.selected == 1);
+  DRIVE_UNTIL(p.generation == 2 && p.selected == 1 && sensor_joins == 4);
+
+  /* accumulate callbacks without draining the client FIFO; accepted samples
+   * precede the first missing sequence, and the connection remains usable */
+  vt_put64(sample + 8, 2);
+  vt_put64(sample + 16, 1);
+  const size_t sizes[] = {VT_SAMPLE_HEADER + sizeof(body) - 1, 512 * 1024};
+  for (size_t k = 0; k < 2; k++) {
+    size_t capacity = k ? 2 * VT_STREAM_ORDERED_MAX_BYTES / sizes[k]
+                        : 2 * VT_STREAM_ORDERED_QUEUE;
+    uint8_t *record = malloc(sizes[k]);
+    assert(record);
+    memset(record, ' ', sizes[k]);
+    memcpy(record, sample, sizes[0]);
+    unsigned previous_samples = p.samples;
+    p.overrun = 0;
+    qlinq_endpoint_stats_t stats;
+    assert(qlinq_endpoint_get_stats(rt->endpoint, &stats));
+    uint64_t target = stats.record_callbacks_accepted;
+    uint64_t end = vt_ipc_now() + UINT64_C(6000000000);
+    for (size_t i = 1; i <= capacity + 2; i++) {
+      vt_put64(record + 24, i);
+      SEND(sensor, record, sizes[k]);
+      target++;
+      /* service the transport only, so the test controls when dispatch runs
+       * independently of packet sizes and congestion windows. */
+      while (stats.record_callbacks_accepted < target) {
+        assert(vt_ipc_now() < end && !stats.record_callbacks_rejected);
+        assert(qlinq_service(ctx, 1) >= 0);
+        assert(qlinq_service(rt->context, 1) >= 0);
+        assert(qlinq_endpoint_get_stats(rt->endpoint, &stats));
+      }
+    }
+    free(record);
+    assert(!p.overrun && p.samples == previous_samples);
+    assert(vt_client_step(rt, 0));
+    assert(p.overrun == capacity + 1 &&
+           p.samples == previous_samples + capacity);
+    assert(p.status == VT_DISCOVERY_UNAVAILABLE && !p.selected);
+    list.revision++;
+    strcpy(list.tracks[0].label, k ? "Byte limit" : "Record limit");
+    CATALOG();
+    DRIVE_UNTIL(p.revision == list.revision);
+    assert(p.status == VT_DISCOVERY_UNAVAILABLE && !p.selected);
+    assert(vt_client_set_intents(rt, &intent, 1));
+    DRIVE_UNTIL(p.selected == 1 && sensor_joins == 5 + k);
+  }
 #undef CATALOG
 #undef SEND
 #undef DRIVE_UNTIL
@@ -1451,7 +1526,8 @@ typedef struct {
   uint64_t event_seq;
   uint64_t next_ns;
   uint16_t pad_buttons;
-  bool emitting;
+  uint64_t heartbeat_seq;
+  size_t burst_sent;
   uint8_t event_buf[49152];
 } contracts_app;
 
@@ -1467,8 +1543,7 @@ static int contracts_open(const vt_config *config, const vt_outputs *outputs,
   }
   app->streams = config->streams;
   app->generation = outputs->generation;
-  app->emitting = true;
-  vt_stream_offer offers[3] = {
+  vt_stream_offer offers[] = {
       {
           .name = "sensors/summary",
           .stream = "telemetry/samples",
@@ -1498,8 +1573,19 @@ static int contracts_open(const vt_config *config, const vt_outputs *outputs,
           .type = QLINQ_CONTENT_DATA,
           .delivery = QLINQ_DELIVERY_DATAGRAM,
       },
+      {
+          .name = "events/heartbeat",
+          .stream = "events/heartbeat",
+          .label = "Heartbeat",
+          .purpose = "events",
+          .schema = "events-v1",
+          .type = QLINQ_CONTENT_DATA,
+          .delivery = QLINQ_DELIVERY_RELIABLE,
+          .queue_mode = VT_STREAM_QUEUE_ORDERED,
+      },
   };
-  if (!vt_stream_source_declare(app->streams, app->generation, offers, 3)) {
+  if (!vt_stream_source_declare(app->streams, app->generation, offers,
+                                sizeof(offers) / sizeof(offers[0]))) {
     free(app);
     return -1;
   }
@@ -1551,20 +1637,31 @@ static int contracts_step(vt_app *opaque, uint64_t now_ns,
     (void)vt_stream_source_post(app->streams, app->generation, 2,
                                 app->summary_seq, now_ns, false, cbor,
                                 sizeof(cbor));
-    /* emit up to 4 ordered 16 KiB events per step, honoring backpressure */
-    for (int burst = 0; burst < 4 && app->emitting; burst++) {
+    /* a full batch of tiny events exercises the record limit; normally send
+     * four 48 KiB records per step to exercise the history byte limit. */
+    bool burst = app->pad_buttons == 2;
+    size_t limit = burst ? VT_STREAM_ORDERED_QUEUE - app->burst_sent : 4;
+    for (size_t i = 0; i < limit; i++) {
       uint64_t next_seq = app->event_seq + 1;
       memcpy(app->event_buf, "EV01", 4);
       vt_put64(app->event_buf + 4, next_seq);
       vt_stream_post_result r = vt_stream_source_post_ex(
           app->streams, app->generation, 1, next_seq, now_ns, false,
-          app->event_buf, sizeof(app->event_buf));
+          app->event_buf, burst ? 12 : sizeof(app->event_buf));
       if (r == VT_STREAM_POST_FULL) {
         break;
       }
       assert(r == VT_STREAM_POST_OK);
       app->event_seq = next_seq;
+      app->burst_sent += burst;
     }
+    /* keep a second ordered subscription live alongside telemetry */
+    uint64_t next = app->heartbeat_seq + 1;
+    uint8_t heartbeat[8];
+    vt_put64(heartbeat, next);
+    if (vt_stream_source_post(app->streams, app->generation, 3, next, now_ns,
+                              false, heartbeat, sizeof(heartbeat)))
+      app->heartbeat_seq = next;
     app->next_ns = now_ns + UINT64_C(5000000);
   }
   *next_wake_ns = app->next_ns;
@@ -1591,6 +1688,8 @@ typedef struct {
   uint64_t summary_count;
   unsigned last_pad;
   uint64_t cbor_count;
+  uint64_t heartbeat_seq;
+  size_t burst_count;
   uint64_t event_count;
   uint64_t first_event_seq;
   uint64_t last_event_seq;
@@ -1634,8 +1733,13 @@ static void on_contracts_record(void *opaque, const vt_stream_offer *offer,
     if (size == 4 && data[0] == 0xa1) {
       p->cbor_count++;
     }
+  } else if (!strcmp(offer->stream, "events/heartbeat")) {
+    if (size != 8 || vt_get64(data) != sequence ||
+        (p->heartbeat_seq && p->heartbeat_seq + 1 != sequence))
+      p->event_order_error = true;
+    p->heartbeat_seq = sequence;
   } else if (!strcmp(offer->schema, "events-v1") && !offer->codec[0]) {
-    if (size != 49152 || memcmp(data, "EV01", 4) != 0 ||
+    if ((size != 49152 && size != 12) || memcmp(data, "EV01", 4) != 0 ||
         vt_get64(data + 4) != sequence) {
       p->event_order_error = true;
       return;
@@ -1647,6 +1751,7 @@ static void on_contracts_record(void *opaque, const vt_stream_offer *offer,
     }
     p->last_event_seq = sequence;
     p->event_count++;
+    p->burst_count += size == 12;
     p->last_event_gen = p->client.rt->state.generation;
   }
 }
@@ -1731,6 +1836,7 @@ static void run_data_contracts_case(const char *cert, const char *key,
       {.type = QLINQ_CONTENT_DATA, .stream = "events/main"},
       {.type = QLINQ_CONTENT_DATA, .stream = "events/alt"},
       {.type = QLINQ_CONTENT_DATA, .stream = "telemetry/samples"},
+      {.type = QLINQ_CONTENT_DATA, .stream = "events/heartbeat"},
   };
   vt_client_config healthy_cfg = {
       .discover = true,
@@ -1739,7 +1845,7 @@ static void run_data_contracts_case(const char *cert, const char *key,
       .mute = true,
       .seat = 1,
       .intents = healthy_intents,
-      .intent_count = 3,
+      .intent_count = 4,
       .data_schemas = optin_all,
       .data_schema_count = 2,
       .callbacks = {.opaque = &healthy,
@@ -1801,7 +1907,7 @@ static void run_data_contracts_case(const char *cert, const char *key,
   WAIT_CONTRACT(plain.status == VT_DISCOVERY_READY &&
                     plain.sel_status[0] == VT_DISCOVERY_UNAVAILABLE &&
                     healthy.event_count >= 4 && healthy.cbor_count >= 2 &&
-                    healthy.summary_count >= 2 &&
+                    healthy.summary_count >= 2 && healthy.heartbeat_seq &&
                     healthy.client.rt->grant.seat == 1 &&
                     stalled.event_count >= 2,
                 all_clients, 3);
@@ -1820,6 +1926,16 @@ static void run_data_contracts_case(const char *cert, const char *key,
                 all_clients, 3);
   assert(plain.event_count == 0 && plain.cbor_count == 0);
 
+  uint64_t previous_heartbeat = healthy.heartbeat_seq;
+  vt_client_set_pad_held(healthy.client.rt, 2);
+  WAIT_CONTRACT(healthy.last_pad == 2 &&
+                    healthy.heartbeat_seq > previous_heartbeat &&
+                    healthy.burst_count == VT_STREAM_ORDERED_QUEUE &&
+                    stalled.burst_count == VT_STREAM_ORDERED_QUEUE,
+                all_clients, 3);
+  assert(!healthy.event_order_error && !healthy.gap_count);
+  assert(!stalled.event_order_error && !stalled.gap_count);
+
   /* freeze stalled recorder while healthy recorder + controls keep running */
   uint64_t healthy_before = healthy.event_count;
   vt_client_set_pad_held(healthy.client.rt, 0x0005);
@@ -1833,7 +1949,40 @@ static void run_data_contracts_case(const char *cert, const char *key,
   assert(stalled.last_gap_reason == VT_STREAM_GAP_OVERRUN);
   assert(!stalled.event_order_error);
   assert(stalled.last_gap_expected > stalled.last_event_seq);
+  assert(!vt_client_can_present(stalled.client.rt));
+  assert(stalled.sel_status[0] == VT_DISCOVERY_UNAVAILABLE &&
+         !stalled.sel_count[0]);
   assert(!healthy.event_order_error && healthy.gap_count == 0);
+
+  /* explicitly reapplying the intent starts a fresh subscription */
+  uint64_t stalled_before = stalled.event_count;
+  stalled.first_event_seq = stalled.last_event_seq = 0;
+  assert(vt_client_set_intents(stalled.client.rt, stalled_intents, 1));
+  WAIT_CONTRACT(stalled.event_count > stalled_before, all_clients, 3);
+  assert(stalled.sel_status[0] == VT_DISCOVERY_READY &&
+         stalled.sel_count[0] == 1);
+  assert(!stalled.event_order_error && stalled.gap_count == 1);
+
+  /* a player's failed intent closes the play gate and releases its seat;
+   * unrelated subscriptions must keep receiving records */
+  test_client *observers[] = {&plain.client, &stalled.client};
+  stalled_before = stalled.event_count;
+  WAIT_CONTRACT(stalled.event_count >= stalled_before + 160, observers, 2);
+  WAIT_CONTRACT(healthy.gap_count && !healthy.client.rt->grant.lease,
+                all_clients, 3);
+  assert(!vt_client_can_present(healthy.client.rt));
+  assert(healthy.last_gap_reason == VT_STREAM_GAP_OVERRUN);
+  assert(healthy.sel_status[0] == VT_DISCOVERY_UNAVAILABLE &&
+         !healthy.sel_count[0]);
+  for (size_t i = 1; i < 4; i++)
+    assert(healthy.sel_status[i] == VT_DISCOVERY_READY &&
+           healthy.sel_count[i] == 1);
+  previous_heartbeat = healthy.heartbeat_seq;
+  uint64_t previous_summary = healthy.summary_count;
+  WAIT_CONTRACT(healthy.heartbeat_seq > previous_heartbeat &&
+                    healthy.summary_count > previous_summary,
+                all_clients, 3);
+  assert(!healthy.event_order_error && healthy.gap_count == 1);
 
   /* app switch cuts off ordered stream; zero old records cross the switch */
   assert(vt_session_select(session, "dual-pad") == VT_SELECT_OK);

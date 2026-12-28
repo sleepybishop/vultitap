@@ -103,33 +103,96 @@ static void free_cache_entry(bundle_cache_entry *e) {
   memset(e, 0, sizeof(*e));
 }
 
-static bool snapshot_tree_stats(const char *bun_dir,
-                                const vt_vtap_inventory *inv,
-                                bundle_file_stat **out_files,
-                                size_t *out_count) {
-  *out_files = NULL;
-  *out_count = 0;
-  if (!inv || !inv->count) {
-    return true;
-  }
-  bundle_file_stat *arr = calloc(inv->count, sizeof(*arr));
-  if (!arr) {
+/* adding a nested file changes its containing directory even when neither
+ * the bundle root nor any expected regular file changes */
+static bool snapshot_walk_fd(int dir_fd, const char *prefix,
+                             bundle_file_stat **files, size_t *count,
+                             size_t *cap, const atomic_bool *cancelled) {
+  int dup_fd = dup(dir_fd);
+  if (dup_fd < 0)
+    return false;
+  (void)fcntl(dup_fd, F_SETFD, FD_CLOEXEC);
+  DIR *dir = fdopendir(dup_fd);
+  if (!dir) {
+    close(dup_fd);
     return false;
   }
-  for (size_t i = 0; i < inv->count; i++) {
-    char full[1200];
-    int n =
-        snprintf(full, sizeof(full), "%s/%s", bun_dir, inv->entries[i].path);
-    if (n <= 0 || (size_t)n >= sizeof(full) || lstat(full, &arr[i].st) != 0 ||
-        !S_ISREG(arr[i].st.st_mode)) {
-      free(arr);
-      return false;
+  bool ok = true;
+  while (ok) {
+    errno = 0;
+    struct dirent *de = readdir(dir);
+    if (!de) {
+      ok = errno == 0;
+      break;
     }
-    vt_str_copy(arr[i].path, sizeof(arr[i].path), inv->entries[i].path);
+    if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+      continue;
+    if ((cancelled && atomic_load(cancelled)) ||
+        *count >= VT_VTAP_MAX_FILES * VT_VTAP_MAX_COMPONENTS) {
+      ok = false;
+      break;
+    }
+    bundle_file_stat item = {0};
+    int n = snprintf(item.path, sizeof(item.path), "%s%s%s", prefix,
+                     *prefix ? "/" : "", de->d_name);
+    if (n < 0 || (size_t)n >= sizeof(item.path)) {
+      ok = false;
+      break;
+    }
+    if (fstatat(dirfd(dir), de->d_name, &item.st, AT_SYMLINK_NOFOLLOW) != 0) {
+      ok = false;
+      break;
+    }
+    if (*count == *cap) {
+      size_t size = *cap ? *cap * 2 : 16;
+      bundle_file_stat *next = realloc(*files, size * sizeof(**files));
+      if (!next) {
+        ok = false;
+        break;
+      }
+      *files = next;
+      *cap = size;
+    }
+    (*files)[(*count)++] = item;
+    if (S_ISDIR(item.st.st_mode)) {
+      int sub = openat(dirfd(dir), de->d_name,
+                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (sub < 0) {
+        ok = false;
+        break;
+      }
+      struct stat sub_st;
+      if (fstat(sub, &sub_st) != 0 || !same_stat(&item.st, &sub_st)) {
+        ok = false;
+      } else {
+        ok = snapshot_walk_fd(sub, item.path, files, count, cap, cancelled);
+      }
+      close(sub);
+    }
   }
-  *out_files = arr;
-  *out_count = inv->count;
-  return true;
+  closedir(dir);
+  return ok;
+}
+
+static bool snapshot_tree_stats(const char *bun_dir,
+                                const atomic_bool *cancelled,
+                                bundle_file_stat **out_files,
+                                size_t *out_count) {
+  size_t capacity = 0;
+  *out_files = NULL;
+  *out_count = 0;
+  int fd = open(bun_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0)
+    return false;
+  bool ok =
+      snapshot_walk_fd(fd, "", out_files, out_count, &capacity, cancelled);
+  close(fd);
+  if (ok)
+    return true;
+  free(*out_files);
+  *out_files = NULL;
+  *out_count = 0;
+  return false;
 }
 
 static bool entry_files_unchanged(const char *bun_dir,
@@ -610,7 +673,7 @@ static int inspect_bundle(const vt_artifact_store *s, const char *app_id,
     if (c == BUNDLE_BAD) {
       return VT_ARTIFACT_INVALID;
     }
-    return VT_ARTIFACT_STAGED;
+    return c == BUNDLE_VERIFIED ? VT_ARTIFACT_STAGED : VT_ARTIFACT_CHECKING;
   }
   /* neither archive nor bundle exists yet; check staged upload */
   if (lstat(staged, &staged_st) == 0) {
@@ -623,7 +686,8 @@ static int inspect_bundle(const vt_artifact_store *s, const char *app_id,
       return VT_ARTIFACT_INVALID;
     }
   }
-  return vt_artifact_inspect_raw(s, sha, bytes);
+  int raw = vt_artifact_inspect_raw(s, sha, bytes);
+  return raw == VT_ARTIFACT_INSTALLED ? VT_ARTIFACT_STAGED : raw;
 }
 
 bool vt_vtap_store_supported(void) { return true; }
@@ -672,6 +736,14 @@ static bool verify_installed_locked(const vt_artifact_store *s,
     return fail(err, err_cap, "installed bundle metadata invalid");
   }
 
+  /* capture the complete tree before reading any content; a later snapshot
+   * could otherwise bless a mutation that happened after its file was checked
+   */
+  bundle_file_stat *file_stats = NULL;
+  size_t file_count = 0;
+  if (!snapshot_tree_stats(bun, cancelled, &file_stats, &file_count))
+    return fail(err, err_cap, "could not snapshot bundle tree; retry");
+
   vt_vtap_inventory inv = {0};
   bool ok = vt_vtap_read_file(arch, NULL, &inv, cancelled, err, err_cap);
   if (ok &&
@@ -705,11 +777,11 @@ static bool verify_installed_locked(const vt_artifact_store *s,
       close(bun_fd);
     }
   }
-  bundle_file_stat *file_stats = NULL;
-  size_t file_count = 0;
-  if (ok && !snapshot_tree_stats(bun, &inv, &file_stats, &file_count)) {
-    ok = fail(err, err_cap, "bundle files changed during verification");
-  }
+#ifdef VT_ARTIFACT_TEST_HOOKS
+  extern bool vt_test_bundle_after_verify(void);
+  if (ok && !vt_test_bundle_after_verify())
+    ok = fail(err, err_cap, "bundle verification I/O failed; retry");
+#endif
   vt_vtap_inventory_free(&inv);
 
   if (cancelled && atomic_load(cancelled)) {
@@ -736,13 +808,19 @@ static bool verify_installed_locked(const vt_artifact_store *s,
       free(file_stats);
       return fail(err, err_cap, "failed to sync bundle store");
     }
+    if (!entry_files_unchanged(bun, file_stats, file_count) ||
+        lstat(bun, &bun_after) != 0 || !same_stat(&bun_st, &bun_after)) {
+      free(file_stats);
+      return fail(err, err_cap, "bundle changed during verification; retry");
+    }
     cache_store(s, app_id, sha, bytes, &arch_after, &bun_after, file_stats,
                 file_count, BUNDLE_VERIFIED, "");
     return true;
   }
+  /* reader and filesystem walkers return booleans for both bad content and
+   * transient I/O; preserve the outcome for this request without caching a
+   * content verdict that could prevent recovery on healthy storage */
   free(file_stats);
-  cache_store(s, app_id, sha, bytes, &arch_after, &bun_after, NULL, 0,
-              BUNDLE_BAD, err && *err ? err : "bundle verification failed");
   return false;
 }
 
@@ -772,23 +850,124 @@ int vt_vtap_store_status(const vt_artifact_store *s, const char *app_id,
                      lstat(arch, &arch_st) == 0 && lstat(bun, &bun_st) == 0;
     if (have_both) {
       char err[160] = {0};
-      (void)verify_installed_locked(s, app_id, sha, bytes, cancelled, err,
-                                    sizeof(err));
-      state = inspect_bundle(s, app_id, sha, bytes, NULL, 0);
+      bool verified = verify_installed_locked(s, app_id, sha, bytes, cancelled,
+                                              err, sizeof(err));
+      state = verified ? VT_ARTIFACT_INSTALLED : VT_ARTIFACT_INVALID;
+    } else if (archive_path(s, sha, arch, sizeof(arch)) &&
+               lstat(arch, &arch_st) == 0) {
+      int fd = open(arch, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+      char digest[65];
+      struct stat after;
+      bool read_ok = fd >= 0 && hash_file_fd(fd, bytes, digest, cancelled);
+      if (fd >= 0)
+        close(fd);
+      if (read_ok && lstat(arch, &after) == 0 && same_stat(&arch_st, &after)) {
+        bool valid = !strcmp(digest, sha);
+        cache_store(s, app_id, sha, bytes, &after, NULL, NULL, 0,
+                    valid ? BUNDLE_VERIFIED : BUNDLE_BAD,
+                    valid ? ""
+                          : "retained archive digest mismatch; remove "
+                            "archives/<sha> and upload again");
+        state = valid ? VT_ARTIFACT_STAGED : VT_ARTIFACT_INVALID;
+      }
     } else {
       vt_artifact_op_release(&op);
-      return vt_artifact_status(s, sha, bytes, cancelled);
+      int raw = vt_artifact_status(s, sha, bytes, cancelled);
+      return raw == VT_ARTIFACT_INSTALLED ? VT_ARTIFACT_STAGED : raw;
     }
   }
   vt_artifact_op_release(&op);
   return state;
 }
 
+/* publish raw archive bytes only after the complete copy is sealed and
+ * verified; an interrupted copy must never occupy the retained archive name */
+static bool retain_raw_archive(const vt_artifact_store *s, const char *raw,
+                               const struct stat *expected, const char *arch,
+                               const char *sha, uint64_t bytes,
+                               const atomic_bool *cancelled, char *err,
+                               size_t err_cap) {
+  char partial[1024] = {0};
+  int input = open(raw, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  int output = -1;
+  struct stat before, after;
+  bool ok =
+      input >= 0 && fstat(input, &before) == 0 && same_stat(expected, &before);
+  if (ok) {
+    output = vt_artifact_begin(s, sha, bytes, partial, sizeof(partial), err,
+                               err_cap);
+    ok = output >= 0;
+  }
+  uint8_t buffer[65536];
+  uint64_t total = 0;
+  while (ok && total < bytes) {
+    if (cancelled && atomic_load(cancelled)) {
+      ok = false;
+      break;
+    }
+    size_t want = bytes - total < sizeof(buffer) ? (size_t)(bytes - total)
+                                                 : sizeof(buffer);
+    ssize_t nr = read(input, buffer, want);
+    if (nr < 0 && errno == EINTR)
+      continue;
+    if (nr <= 0) {
+      ok = false;
+      break;
+    }
+    size_t off = 0;
+    while (off < (size_t)nr) {
+      if (cancelled && atomic_load(cancelled)) {
+        ok = false;
+        break;
+      }
+      ssize_t nw = write(output, buffer + off, (size_t)nr - off);
+      if (nw < 0 && errno == EINTR)
+        continue;
+      if (nw <= 0) {
+        ok = false;
+        break;
+      }
+      off += (size_t)nw;
+    }
+    total += (uint64_t)nr;
+  }
+  if (ok) {
+    ok = fstat(input, &after) == 0 && same_stat(&before, &after) &&
+         lstat(raw, &after) == 0 && same_stat(&before, &after) &&
+         fchmod(output, 0400) == 0 && vt_artifact_fsync_fd(output) == 0;
+  }
+  if (input >= 0 && close(input) != 0)
+    ok = false;
+  if (output >= 0 && close(output) != 0)
+    ok = false;
+  if (ok)
+    ok = vt_artifact_verify(partial, sha, bytes, false, cancelled);
+  if (ok && cancelled && atomic_load(cancelled))
+    ok = false;
+  if (ok && link(partial, arch) != 0) {
+    /* a complete archive from an interrupted publication is reusable; never
+     * replace an existing retained name or accept unverified bytes there */
+    ok = errno == EEXIST && lstat(arch, &after) == 0 &&
+         valid_archive_meta(&after, bytes) &&
+         vt_artifact_verify(arch, sha, bytes, false, cancelled);
+  }
+  if (ok)
+    ok = vt_artifact_sync_parent_path(arch);
+  if (output >= 0)
+    unlink(partial);
+  if (!ok)
+    return fail(err, err_cap,
+                cancelled && atomic_load(cancelled)
+                    ? "bundle installation cancelled"
+                    : "could not retain raw bundle archive; retry");
+  return true;
+}
+
 bool vt_vtap_store_install(const vt_artifact_store *s, const char *app_id,
                            const char *sha, uint64_t bytes, char *out,
                            size_t cap, char *err, size_t err_cap,
                            const atomic_bool *cancelled) {
-  char arch[1024], bun[1024], staged[1024];
+  char arch[1024], bun[1024], staged[1024], raw[1024];
   if (!s || !app_id || !*app_id || !vt_artifact_identity(sha, bytes) ||
       !archive_path(s, sha, arch, sizeof(arch)) ||
       !bundle_dir_path(s, sha, bun, sizeof(bun)) ||
@@ -817,18 +996,20 @@ bool vt_vtap_store_install(const vt_artifact_store *s, const char *app_id,
                                    err_cap);
       goto done;
     }
-    /* staged file needs cold verification before install */
+    /* verify retained and uploaded archives before acknowledging possession */
     vt_artifact_op_release(&op);
-    int st_after = vt_artifact_status(s, sha, bytes, cancelled);
+    int st_after = vt_vtap_store_status(s, app_id, sha, bytes, cancelled);
+    if (st_after == VT_ARTIFACT_INSTALLED) {
+      return true;
+    }
     if (st_after != VT_ARTIFACT_STAGED) {
       return fail(err, err_cap,
                   st_after == VT_ARTIFACT_CHECKING
-                      ? "artifact verification pending"
-                      : "staged bundle verification failed");
+                      ? "artifact verification pending; retry"
+                      : "bundle verification failed; owner repair required");
     }
-    if (!vt_artifact_op_claim(&op, s, sha)) {
+    if (!vt_artifact_op_claim(&op, s, sha))
       return fail(err, err_cap, "artifact operation in progress");
-    }
     state = inspect_bundle(s, app_id, sha, bytes, err, err_cap);
     if (state == VT_ARTIFACT_INSTALLED) {
       ok = true;
@@ -853,6 +1034,10 @@ bool vt_vtap_store_install(const vt_artifact_store *s, const char *app_id,
              valid_archive_meta(&src_st, bytes)) {
     src_path = staged;
     from_staged = true;
+  } else if (vt_artifact_path(s, sha, true, raw, sizeof(raw)) &&
+             lstat(raw, &src_st) == 0 && S_ISREG(src_st.st_mode) &&
+             (uint64_t)src_st.st_size == bytes) {
+    src_path = raw;
   } else {
     fail(err, err_cap, "staged bundle archive unavailable");
     goto done;
@@ -895,8 +1080,9 @@ bool vt_vtap_store_install(const vt_artifact_store *s, const char *app_id,
       close(x.cur_fd);
       x.cur_fd = -1;
     }
-    content_error = !(cancelled && atomic_load(cancelled)) &&
-                    (!err || !strstr(err, "insufficient artifact storage"));
+    /* reader failures include source I/O and sink failures; they are
+     * retryable and must not become a durable content verdict */
+    content_error = false;
     goto after_extract;
   }
   if (inv.archive_bytes != bytes || strcmp(inv.archive_sha256, sha) != 0) {
@@ -924,6 +1110,10 @@ bool vt_vtap_store_install(const vt_artifact_store *s, const char *app_id,
   stage_fd = -1;
 
   /* retain archive bytes under archives/<sha> before publishing bundle tree */
+  if (src_path == raw && !retain_raw_archive(s, raw, &src_st, arch, sha, bytes,
+                                             cancelled, err, err_cap)) {
+    goto after_extract;
+  }
   if (from_staged) {
     if (link(staged, arch) != 0 && errno != EEXIST) {
       fail(err, err_cap, "could not retain bundle archive");
@@ -962,7 +1152,7 @@ bool vt_vtap_store_install(const vt_artifact_store *s, const char *app_id,
   if (lstat(arch, &arch_final) != 0 || lstat(bun, &bun_final) != 0 ||
       !valid_archive_meta(&arch_final, bytes) ||
       !valid_bundle_dir_meta(&bun_final) ||
-      !snapshot_tree_stats(bun, &inv, &file_stats, &file_count)) {
+      !snapshot_tree_stats(bun, cancelled, &file_stats, &file_count)) {
     free(file_stats);
     fail(err, err_cap, "published bundle metadata mismatch");
     goto after_extract;

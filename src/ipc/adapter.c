@@ -140,7 +140,8 @@ done:
 static int receive_media(uds_app *app, bool allow_eof, unsigned limit) {
   for (unsigned budget = 0; budget < limit; budget++) {
     vt_ipc_rx *rx = &app->media_rx;
-    int ready = vt_ipc_read(app->media, rx, VT_IPC_VIDEO, VT_IPC_NOTICE);
+    int ready = vt_ipc_read(app->media, rx, VT_IPC_VIDEO,
+                            VT_IPC_STREAMS_DECLARE_ORDERED);
     if (ready < 0) {
       return allow_eof ? 0 : -1;
     }
@@ -170,7 +171,8 @@ static int receive_media(uds_app *app, bool allow_eof, unsigned limit) {
         app->outputs.audio(app->outputs.context, app->outputs.generation,
                            &audio);
       }
-    } else if (rx->header.kind == VT_IPC_STREAMS_DECLARE) {
+    } else if (rx->header.kind == VT_IPC_STREAMS_DECLARE ||
+               rx->header.kind == VT_IPC_STREAMS_DECLARE_ORDERED) {
       if (app->streams &&
           !vt_stream_source_declare_vtc1(app->streams, app->outputs.generation,
                                          rx->payload, rx->header.length)) {

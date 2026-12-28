@@ -15,6 +15,8 @@ enum {
 typedef struct {
   vt_ipc_tx active;
   vt_ipc_tx ordered[VT_IPC_ORDERED_SLOTS];
+  uint64_t next_order;
+  unsigned ordered_run;
   size_t ordered_head;
   size_t ordered_count;
   vt_ipc_tx *stream_ordered;

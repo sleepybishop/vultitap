@@ -19,9 +19,17 @@ static qlinq_send_result_t peer_results[8];
 static uint64_t peer_seqs[8][128];
 static uint32_t peer_flags[8][128];
 static size_t peer_counts[8];
+static vt_stream_source *replace_during_publish;
+static vt_stream_offer replacement;
 qlinq_stream_t *qlinq_publish(qlinq_endpoint_t *ep,
                               const qlinq_stream_config_t *cfg) {
   (void)ep;
+  if (replace_during_publish) {
+    assert(
+        vt_stream_source_declare(replace_during_publish, 1, &replacement, 1));
+    replace_during_publish = NULL;
+    return NULL;
+  }
   if (strstr(cfg->name, "events"))
     return &streams[2];
   return &streams[strstr(cfg->name, "bottom") != NULL];
@@ -233,6 +241,35 @@ static void ordered_contracts(void) {
   vt_stream_source *s = vt_stream_source_create();
   assert(vt_stream_source_declare(s, 1, ord, 1));
 
+  /* metadata edits and slot swaps preserve accepted records and watermarks */
+  assert(vt_stream_source_post(s, 1, 0, 1, 0, false, "x", 1));
+  vt_stream_catalog before, after;
+  vt_stream_sample_buf latest[VT_CATALOG_TRACKS], moved[1];
+  bool changed;
+  size_t count;
+  assert(vt_stream_source_take(s, 1, 0, &changed, &before, latest, &count));
+  strcpy(ord[0].label, "Renamed");
+  assert(vt_stream_source_declare(s, 1, ord, 1));
+  assert(vt_stream_source_take_ordered_checked(s, 1, before.revision,
+                                               before.tracks[0].binding, 0,
+                                               moved, 1) == 0);
+  vt_stream_offer swapped[2] = {ord[0], ord[0]};
+  strcpy(swapped[0].name, "events/other");
+  strcpy(swapped[0].stream, "events/other");
+  assert(vt_stream_source_declare(s, 1, swapped, 2));
+  assert(vt_stream_source_take(s, 1, 0, &changed, &after, latest, &count));
+  assert(after.tracks[1].binding == before.tracks[0].binding);
+  assert(vt_stream_source_take_ordered_checked(
+             s, 1, after.revision, before.tracks[0].binding, 1, moved, 1) == 1);
+  assert(vt_get64(moved[0].bytes + 24) == 1);
+  free(moved[0].bytes);
+  assert(vt_stream_source_post_ex(s, 1, 1, 1, 0, false, "x", 1) ==
+         VT_STREAM_POST_ERROR);
+  assert(vt_stream_source_declare(s, 1, NULL, 0));
+  assert(vt_stream_source_declare(s, 1, ord, 1));
+  assert(vt_stream_source_take(s, 1, 0, &changed, &after, latest, &count));
+  assert(after.tracks[0].binding > before.tracks[0].binding);
+
   /* producer backpressure at VT_STREAM_ORDERED_QUEUE and strict ordering */
   for (uint64_t seq = 1; seq <= VT_STREAM_ORDERED_QUEUE; seq++) {
     assert(vt_stream_source_post_ex(s, 1, 0, seq, seq * 10, false, "ev", 2) ==
@@ -323,10 +360,67 @@ static void ordered_contracts(void) {
   update(n, s);
   assert(peer_counts[1] == 5 + 75 && peer_counts[2] == 6);
 
+  /* a failed record and failed marker retry without another producer post */
+  vt_outputs_net_subscriber(n, &streams[2], 3, true);
+  peer_results[3] = QLINQ_SEND_FAILED;
+  assert(vt_stream_source_post(s, 1, 0, ++next_seq, 0, false, "x", 1));
+  update(n, s);
+  assert(vt_outputs_net_retry_at(n) > now &&
+         vt_outputs_net_retry_at(n) != UINT64_MAX);
+  now = vt_outputs_net_retry_at(n);
+  update(n, s);
+  assert(peer_counts[3] == 0);
+  assert(vt_outputs_net_retry_at(n) > now &&
+         vt_outputs_net_retry_at(n) != UINT64_MAX);
+  peer_results[3] = QLINQ_SEND_SENT;
+  now = vt_outputs_net_retry_at(n);
+  update(n, s);
+  assert(peer_counts[3] == 1 && peer_flags[3][0] == VT_SAMPLE_FLAG_OVERRUN);
+
   /* withdrawal clears ordered state cleanly */
   assert(vt_stream_source_declare(s, 1, NULL, 0));
   update(n, s);
   assert(vt_outputs_net_retry_at(n) == UINT64_MAX);
+
+  /* rejected combined catalogs retire data so IPC can reach a replacement */
+  base.count = 1;
+  base.tracks[0] = offers[0];
+  base.tracks[0].binding = 1;
+  assert(vt_outputs_net_reset(n, &base));
+  vt_stream_offer excess[VT_CATALOG_TRACKS];
+  for (size_t i = 0; i < VT_CATALOG_TRACKS; i++) {
+    excess[i] = ord[0];
+    snprintf(excess[i].name, sizeof(excess[i].name), "events/%zu", i);
+    snprintf(excess[i].stream, sizeof(excess[i].stream), "events/%zu", i);
+  }
+  assert(vt_stream_source_declare(s, 1, excess, VT_CATALOG_TRACKS));
+  assert(vt_stream_source_take(s, 1, 0, &changed, &before, latest, &count));
+  assert(vt_stream_source_post(s, 1, 0, 1, 0, false, "x", 1));
+  update(n, s);
+  assert(vt_outputs_net_catalog(n)->count == 1);
+  assert(vt_stream_source_post_ex(s, 1, 0, 2, 0, false, "x", 1) ==
+         VT_STREAM_POST_ERROR);
+  assert(vt_stream_source_declare(s, 1, excess, 1));
+  update(n, s);
+  assert(vt_outputs_net_catalog(n)->count == 2);
+  assert(vt_outputs_net_catalog(n)->tracks[1].binding >
+         before.tracks[0].binding);
+
+  /* a newer declaration can win while the network thread is opening a
+   * publisher; a failed intermediate set must not withdraw its survivor */
+  before = *vt_outputs_net_catalog(n);
+  replacement = excess[0];
+  replace_during_publish = s;
+  assert(vt_stream_source_declare(s, 1, excess, 2));
+  update(n, s);
+  assert(!replace_during_publish);
+  assert(vt_outputs_net_catalog(n)->revision == before.revision);
+  assert(vt_outputs_net_catalog(n)->count == before.count);
+  assert(vt_stream_source_post(s, 1, 0, 1, 0, false, "x", 1));
+  update(n, s);
+  assert(vt_outputs_net_catalog(n)->revision > before.revision);
+  assert(vt_outputs_net_catalog(n)->tracks[1].binding ==
+         before.tracks[1].binding);
 
   vt_outputs_net_close(n);
   vt_stream_source_destroy(s);

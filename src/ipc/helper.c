@@ -27,6 +27,7 @@ typedef struct {
   bool running;
   bool closed;
   bool failed;
+  bool used_ordered;
   bool slot_ordered[VT_CATALOG_TRACKS];
 } helper_ctx;
 
@@ -142,6 +143,16 @@ static int flush_output_until(helper_ctx *h, uint64_t deadline) {
   return 0;
 }
 
+/* ordered DATA may be waiting for the host's bounded source FIFO to drain;
+ * a synchronous control reply must release that host before waiting for more
+ * socket space; media-only replay retains its complete-tick barrier */
+static int flush_replay_output(helper_ctx *h) {
+  if (h->used_ordered) {
+    return vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) < 0 ? -1 : 0;
+  }
+  return flush_output_until(h, vt_ipc_deadline());
+}
+
 static int register_helper(helper_ctx *h) {
   uint8_t data[4];
   vt_put32(data, h->adapter_id ? h->adapter_id : 2);
@@ -206,10 +217,14 @@ static void on_notice(void *context, uint64_t generation, vt_notice_level level,
 static bool on_stream_declare(void *context, uint64_t generation,
                               const vt_stream_offer *offers, size_t count) {
   helper_ctx *h = context;
-  vt_ipc_drop_streams(&h->output);
+  /* old ordered samples must precede the replacement declaration */
+  for (unsigned slot = 2; slot < VT_IPC_MEDIA_SLOTS; slot++) {
+    vt_ipc_drop(&h->output, slot);
+  }
   memset(h->slot_ordered, 0, sizeof(h->slot_ordered));
   for (size_t i = 0; i < count && i < VT_CATALOG_TRACKS; i++) {
     h->slot_ordered[i] = offers[i].queue_mode == VT_STREAM_QUEUE_ORDERED;
+    h->used_ordered |= h->slot_ordered[i];
   }
   vt_ipc_tx *tx = vt_ipc_enqueue_ordered(&h->output);
   if (!tx || !vt_ipc_encode_streams_declare(tx, generation, offers, count)) {
@@ -361,7 +376,7 @@ static int open_app(helper_ctx *h, const uint8_t *payload, uint32_t length) {
     }
   }
   h->manual_clock = decoded.manual_clock;
-  if (flush_output_until(h, vt_ipc_deadline()) != 0) {
+  if (flush_replay_output(h) != 0) {
     return -1;
   }
   return 0;
@@ -425,7 +440,7 @@ static int handle_control(helper_ctx *h, const vt_ipc_rx *rx) {
       uint64_t next = UINT64_MAX;
       if (receive_media(h, NULL) == 0 &&
           h->ops->step(h->app, vt_get64(payload), &next) == 0 && !h->failed &&
-          flush_output_until(h, vt_ipc_deadline()) == 0) {
+          flush_replay_output(h) == 0) {
         vt_put64(small + 4, next);
         length += 8;
         status = 0;
@@ -443,7 +458,7 @@ static int handle_control(helper_ctx *h, const vt_ipc_rx *rx) {
         status = h->ops->reconfigure(h->app, text) ? 0 : -1;
         free(text);
         if (status == 0) {
-          (void)flush_output_until(h, vt_ipc_deadline());
+          (void)flush_replay_output(h);
         }
       }
     }
@@ -477,7 +492,7 @@ static int handle_control(helper_ctx *h, const vt_ipc_rx *rx) {
       h->ops->close(h->app);
       h->app = NULL;
     }
-    (void)flush_output_until(h, vt_ipc_deadline());
+    (void)flush_replay_output(h);
     h->closed = true;
     status = 0;
     break;

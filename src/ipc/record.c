@@ -105,6 +105,7 @@ static bool valid_length(vt_ipc_kind kind, uint32_t length) {
     return length == 0;
   case VT_IPC_RESTORE:
     return length > 0 && length <= VT_IPC_CHECKPOINT_MAX;
+  case VT_IPC_STREAMS_DECLARE_ORDERED:
   case VT_IPC_STREAMS_DECLARE:
     return length >= 28 && length <= 16384;
   case VT_IPC_STREAM_SAMPLE:

@@ -230,8 +230,11 @@ static void flush_ordered_track(vt_outputs_net *n, size_t index,
         s++;
       } else if (res == QLINQ_SEND_NO_SUBSCRIBERS) {
         ordered_remove_sub(ot, s);
-      } else {
+      } else if (res == QLINQ_SEND_INVALID) {
         sub->overrun_sent = true;
+        s++;
+      } else {
+        schedule_sub_backoff(n, sub, now);
         s++;
       }
       continue;
@@ -286,8 +289,7 @@ static void flush_ordered_track(vt_outputs_net *n, size_t index,
         sub->overrun_sent = false;
         sub->overrun_seq = entry->sequence;
         sub->overrun_dropped = 1;
-        sub->retry_at = 0;
-        sub->delay_ns = 0;
+        schedule_sub_backoff(n, sub, now);
         break;
       }
     }
@@ -327,7 +329,8 @@ static void close_publishers(vt_outputs_net *n) {
     n->blocked_until[i] = 0;
   }
   n->retry_at = 0;
-  for (size_t i = n->base_count; i < n->catalog.count; i++) {
+  /* a partially opened replacement may extend beyond the published catalog */
+  for (size_t i = n->base_count; i < VT_CATALOG_TRACKS; i++) {
     if (n->publishers[i]) {
       qlinq_stream_close(n->publishers[i]);
       n->publishers[i] = NULL;
@@ -497,8 +500,6 @@ static bool replace_publishers(vt_outputs_net *n,
   close_publishers(n);
   memcpy(n->publishers, keep, sizeof(keep));
   memcpy(n->ordered, keep_ordered, sizeof(keep_ordered));
-  n->catalog = next;
-  n->size = length;
   for (size_t i = n->base_count; i < next.count; i++) {
     if (n->publishers[i]) {
       continue;
@@ -514,9 +515,12 @@ static bool replace_publishers(vt_outputs_net *n,
     }
     n->publishers[i] = qlinq_publish(n->endpoint, &cfg);
     if (!n->publishers[i]) {
+      close_publishers(n);
       return false;
     }
   }
+  n->catalog = next;
+  n->size = length;
   return true;
 }
 
@@ -556,9 +560,13 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
       fputs("Cannot publish native stream set. Check track names and catalog "
             "limits.\n",
             stderr);
-      close_publishers(n);
-      n->catalog.count = n->base_count;
-      n->catalog.revision = extra.revision;
+      /* if a newer declaration already won, it may retain bindings from
+       * the last published catalog; never announce a withdrawal in between */
+      if (vt_stream_source_retire(s, generation, extra.revision)) {
+        close_publishers(n);
+        n->catalog.count = n->base_count;
+        n->catalog.revision = extra.revision;
+      }
       n->size = vt_catalog_encode(&n->catalog, n->encoded, sizeof(n->encoded));
       ok = n->size != 0;
     }
@@ -569,8 +577,9 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
     if (!n->suspended && index < n->catalog.count &&
         n->catalog.tracks[index].queue_mode == VT_STREAM_QUEUE_ORDERED) {
       vt_stream_sample_buf batch[VT_OUTPUTS_ORDERED_HISTORY];
-      size_t got = vt_stream_source_take_ordered(s, generation, i, batch,
-                                                 VT_OUTPUTS_ORDERED_HISTORY);
+      size_t got = vt_stream_source_take_ordered_checked(
+          s, generation, n->catalog.revision, n->catalog.tracks[index].binding,
+          i, batch, VT_OUTPUTS_ORDERED_HISTORY);
       ordered_track *ot = n->ordered[index];
       if (got) {
         if (ot && ot->sub_count) {
