@@ -1,6 +1,7 @@
 #include "ipc/helper.h"
 #include "fabric/stream_source.h"
 #include "ipc/codec.h"
+#include "ipc/wire.h"
 
 #include <ctype.h>
 #include <errno.h>

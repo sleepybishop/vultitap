@@ -4,6 +4,7 @@
 #include "host/session.h"
 #include "ipc/adapter.h"
 #include "ipc/codec.h"
+#include "ipc/wire.h"
 #include "platform/platform.h"
 
 #include <errno.h>

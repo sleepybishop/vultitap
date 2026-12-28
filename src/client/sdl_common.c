@@ -1,6 +1,6 @@
 #include "client/sdl_common.h"
 
-#include "ipc/wire.h"
+#include "ipc/record.h"
 
 #include <inttypes.h>
 #include <stdio.h>

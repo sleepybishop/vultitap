@@ -235,20 +235,3 @@ bool vt_stream_source_take(vt_stream_source *s, uint64_t generation,
   pthread_mutex_unlock(&s->lock);
   return true;
 }
-
-bool vt_stream_sample_decode(const qlinq_record_t *record, uint64_t generation,
-                             uint64_t binding, vt_stream_sample *out) {
-  const uint8_t *p = record ? record->data : NULL;
-  if (!p || !out || record->size <= VT_SAMPLE_HEADER ||
-      record->size > QLINQ_MAX_FEC_OBJECT_BYTES || memcmp(p, "VTS1", 4) ||
-      vt_get32(p + 4) > 1 || vt_get64(p + 8) != generation ||
-      vt_get64(p + 16) != binding || !vt_get64(p + 24)) {
-    return false;
-  }
-  *out = (vt_stream_sample){.sequence = vt_get64(p + 24),
-                            .pts_ns = vt_get64(p + 32),
-                            .keyframe = vt_get32(p + 4) != 0,
-                            .data = p + VT_SAMPLE_HEADER,
-                            .size = record->size - VT_SAMPLE_HEADER};
-  return true;
-}

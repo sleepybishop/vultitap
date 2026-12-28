@@ -1,7 +1,7 @@
 #ifndef VULTITAP_CLIENT_PREFS_H
 #define VULTITAP_CLIENT_PREFS_H
 
-#include "fabric/invite.h"
+#include "fabric/invite_token.h"
 
 #include <stdbool.h>
 #include <stddef.h>

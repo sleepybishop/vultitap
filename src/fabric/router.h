@@ -2,12 +2,7 @@
 #define VULTITAP_ROUTER_H
 
 #include "apps/app.h"
-
-typedef struct {
-  uint64_t generation;
-  uint64_t lease;
-  uint32_t seat;
-} vt_grant;
+#include "fabric/grant.h"
 
 typedef struct {
   uint64_t generation;

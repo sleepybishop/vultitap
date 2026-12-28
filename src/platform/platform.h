@@ -1,6 +1,8 @@
 #ifndef VULTITAP_PLATFORM_H
 #define VULTITAP_PLATFORM_H
 
+#include "platform/base.h"
+
 #include <pthread.h>
 #include <spawn.h>
 #include <stdbool.h>
@@ -13,9 +15,6 @@ typedef struct {
   int write_fd;
 } vt_wake;
 
-bool vt_random_bytes(void *buf, size_t size);
-void vt_secure_zero(void *buf, size_t size);
-bool vt_config_path(char *buf, size_t cap, const char *filename);
 bool vt_executable_path(char *buf, size_t cap);
 
 bool vt_wake_open(vt_wake *wake);

@@ -1,40 +1,11 @@
 #ifndef VULTITAP_INVITE_H
 #define VULTITAP_INVITE_H
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "fabric/invite_token.h"
 
-enum {
-  VT_INVITE_KEY_SIZE = 32,
-  VT_INVITE_ADDRESS_SIZE = 16,
-  VT_INVITE_NAME_SIZE = 254,
-  VT_INVITE_APP_SIZE = 64,
-  VT_INVITE_PROFILE_SIZE = 64,
-  VT_INVITE_NICK_SIZE = 32,
-  VT_INVITE_TRUST_SIZE = 4096,
-  VT_INVITE_CAPACITY = 16,
-  VT_MEMBERSHIP_CAPACITY = 32,
-  VT_INVITE_AUTH_SIZE = VT_INVITE_KEY_SIZE * 2,
-  VT_INVITE_META_SIZE = 40 + VT_INVITE_ADDRESS_SIZE + VT_INVITE_NAME_SIZE,
-  VT_INVITE_BODY_SIZE =
-      VT_INVITE_APP_SIZE + VT_INVITE_TRUST_SIZE + VT_INVITE_PROFILE_SIZE,
-  VT_INVITE_RAW_SIZE = VT_INVITE_META_SIZE + VT_INVITE_BODY_SIZE,
-  VT_INVITE_TEXT_SIZE = 4 + 4 * ((VT_INVITE_RAW_SIZE + 2) / 3) + 1,
-};
+enum { VT_INVITE_CAPACITY = 16 };
 
-typedef struct {
-  char address[VT_INVITE_ADDRESS_SIZE];
-  char tls_name[VT_INVITE_NAME_SIZE];
-  char app_id[VT_INVITE_APP_SIZE];
-  char app_profile[VT_INVITE_PROFILE_SIZE];
-  uint16_t port;
-  uint8_t seat_hint;
-  uint8_t credential[VT_INVITE_KEY_SIZE];
-  uint8_t trust[VT_INVITE_TRUST_SIZE];
-  size_t trust_size;
-} vt_invite;
-
+/* issuance, storage and admission are implemented in invite_host.c */
 typedef struct {
   uint32_t id;
   uint64_t expires_ns;
@@ -71,11 +42,7 @@ typedef struct {
   uint32_t next_invite;
 } vt_invites;
 
-bool vt_invite_encode(const vt_invite *, char text[VT_INVITE_TEXT_SIZE]);
-bool vt_invite_decode(const char *text, vt_invite *);
-bool vt_invite_read(const char *path, vt_invite *);
 bool vt_invite_write_file(const char *path, const char *text);
-bool vt_invite_valid_endpoint(const char *host, const char *tls_name);
 bool vt_invites_init(vt_invites *, const char *address, uint16_t port,
                      const char *tls_name, const char *trust_file);
 bool vt_invites_create(vt_invites *, const char *app_id, bool player,

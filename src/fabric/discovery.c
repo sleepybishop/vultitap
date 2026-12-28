@@ -532,3 +532,20 @@ vt_stream_selection vt_resolve_intent(const vt_stream_catalog *catalog,
   }
   return result;
 }
+
+bool vt_stream_sample_decode(const qlinq_record_t *record, uint64_t generation,
+                             uint64_t binding, vt_stream_sample *out) {
+  const uint8_t *p = record ? record->data : NULL;
+  if (!p || !out || record->size <= VT_SAMPLE_HEADER ||
+      record->size > QLINQ_MAX_FEC_OBJECT_BYTES || memcmp(p, "VTS1", 4) ||
+      get32(p + 4) > 1 || get64(p + 8) != generation ||
+      get64(p + 16) != binding || !get64(p + 24)) {
+    return false;
+  }
+  *out = (vt_stream_sample){.sequence = get64(p + 24),
+                            .pts_ns = get64(p + 32),
+                            .keyframe = get32(p + 4) != 0,
+                            .data = p + VT_SAMPLE_HEADER,
+                            .size = record->size - VT_SAMPLE_HEADER};
+  return true;
+}

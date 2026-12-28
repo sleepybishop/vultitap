@@ -2,7 +2,7 @@
 #define VULTITAP_IPC_CODEC_H
 
 #include "fabric/discovery.h"
-#include "ipc/wire.h"
+#include "ipc/record.h"
 
 void vt_ipc_encode_input(uint8_t bytes[32], const vt_input *);
 bool vt_ipc_decode_input(const uint8_t bytes[32], vt_input *);

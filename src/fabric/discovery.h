@@ -29,6 +29,18 @@ typedef struct {
 size_t vt_catalog_encode(const vt_stream_catalog *, uint8_t *, size_t capacity);
 bool vt_catalog_decode(const uint8_t *, size_t, vt_stream_catalog *);
 
+/* VTS1 sample bound to a track in the current catalog */
+enum { VT_SAMPLE_HEADER = 40 };
+typedef struct {
+  uint64_t sequence, pts_ns;
+  bool keyframe;
+  const uint8_t *data;
+  size_t size;
+} vt_stream_sample;
+
+bool vt_stream_sample_decode(const qlinq_record_t *, uint64_t generation,
+                             uint64_t binding, vt_stream_sample *);
+
 /* match every nonempty field; codecs ranks compatible encodings best first */
 typedef struct {
   bool all;

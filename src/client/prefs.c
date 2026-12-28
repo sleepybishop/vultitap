@@ -1,7 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "client/prefs.h"
-#include "platform/platform.h"
+#include "platform/base.h"
 
 #include <errno.h>
 #include <stdio.h>

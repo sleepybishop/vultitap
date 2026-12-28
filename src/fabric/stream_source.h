@@ -40,15 +40,4 @@ bool vt_stream_source_take(vt_stream_source *, uint64_t generation,
                            vt_stream_sample_buf samples[VT_CATALOG_TRACKS],
                            size_t *count);
 
-enum { VT_SAMPLE_HEADER = 40 };
-typedef struct {
-  uint64_t sequence, pts_ns;
-  bool keyframe;
-  const uint8_t *data;
-  size_t size;
-} vt_stream_sample;
-
-bool vt_stream_sample_decode(const qlinq_record_t *, uint64_t generation,
-                             uint64_t binding, vt_stream_sample *);
-
 #endif
