@@ -212,7 +212,51 @@ APP_SDK_OBJS = $(call to_objs,$(HELPER_SDK_SOURCES))
 CLIENT_SDK_SRCS = $(CLIENT_RUNTIME_SOURCES) src/client/prefs.c $(QLINQ_COMMON_SOURCES) $(RECORD_SOURCES) $(PLATFORM_BASE)
 CLIENT_SDK_OBJS = $(call to_objs,$(CLIENT_SDK_SRCS))
 
+SDK_DIR ?= $(BUILD_DIR)/sdk
+SDK_PUBLIC_HEADERS = \
+	apps/app.h \
+	apps/checkpoint.h \
+	client/pad_latch.h \
+	client/prefs.h \
+	client/runtime.h \
+	client/sdl_common.h \
+	client/ui_state.h \
+	fabric/discovery.h \
+	fabric/frame_worker.h \
+	fabric/grant.h \
+	fabric/invite_token.h \
+	fabric/qlinq_protocol.h \
+	fabric/stream_source.h \
+	ipc/codec.h \
+	ipc/helper.h \
+	ipc/record.h \
+	ipc/wire.h \
+	media/codecs.h \
+	platform/base.h \
+	platform/file.h \
+	platform/json.h \
+	platform/platform.h
+
+VTAP_PACK = $(BUILD_DIR)/vultitap-pack
+VTAP_TEST = $(BUILD_DIR)/vtap-test
+
+.PHONY: sdk sdk-stage
 sdk: $(APP_SDK_LIB) $(CLIENT_SDK_LIB)
+
+sdk-stage: $(APP_SDK_LIB) $(CLIENT_SDK_LIB) $(QLINQ_LIB) $(if $(filter 1,$(VTAP)),$(VTAP_PACK))
+	@rm -rf -- $(SDK_DIR).tmp
+	@mkdir -p -- $(SDK_DIR).tmp/bin $(SDK_DIR).tmp/include/vultitap $(SDK_DIR).tmp/lib $(SDK_DIR).tmp/share
+	@for h in $(SDK_PUBLIC_HEADERS); do \
+		mkdir -p -- "$(SDK_DIR).tmp/include/vultitap/$$(dirname "$$h")"; \
+		cp "src/$$h" "$(SDK_DIR).tmp/include/vultitap/$$h"; \
+	done
+	@cp $(QLINQ_HEADERS) $(SDK_DIR).tmp/include/
+	@cp $(APP_SDK_LIB) $(CLIENT_SDK_LIB) $(CLIENT_SDK_LIBS) $(QLINQ_LIB) $(SDK_DIR).tmp/lib/
+	@cp src/client/sdl_common.c $(SDK_DIR).tmp/share/sdl_common.c
+	@if [ -x "$(VTAP_PACK)" ]; then cp "$(VTAP_PACK)" $(SDK_DIR).tmp/bin/vultitap-pack; fi
+	@rm -rf -- $(SDK_DIR)
+	@mv -f -- $(SDK_DIR).tmp $(SDK_DIR)
+	@printf 'Staged Vultitap SDK in %s\n' $(SDK_DIR)
 
 .PHONY: check-sdk-headers
 check-sdk-headers:
@@ -357,9 +401,6 @@ $(INVITE_PROBE): $(call to_objs,t/invite_probe.c $(QLINQ_HOST_SOURCES) $(SESSION
 
 $(MULTICAST_TEST): $(call to_objs,t/multicast_test.c $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
-
-VTAP_PACK = $(BUILD_DIR)/vultitap-pack
-VTAP_TEST = $(BUILD_DIR)/vtap-test
 
 .PHONY: pack check-vtap
 pack: $(VTAP_PACK)

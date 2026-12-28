@@ -66,9 +66,14 @@ jobs:
           python3 t/client_smoke.py build/vultitap-host-qlinq build-zstd/vultitap-client
           rm -rf build-zstd
 
+      - name: Test vtap bundles and staged SDK
+        run: |
+          make BUILD_DIR=build-vtap VTAP=1 qlinq client pack sdk sdk-stage check check-artifact-store check-vtap check-vtap-smoke
+          rm -rf build-vtap
+
       - name: Run sanitizer test suites
         run: |
-          make SANITIZE=1 BUILD_DIR=build-san check check-qlinq check-provision check-multicast
+          make SANITIZE=1 BUILD_DIR=build-san check check-qlinq check-provision check-multicast check-vtap
           rm -rf build-san
 
   macos:
