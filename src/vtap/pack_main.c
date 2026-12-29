@@ -42,35 +42,24 @@ int main(int argc, char *argv[]) {
     usage(argc < 2 ? stderr : stdout);
     return argc < 2 ? EXIT_FAILURE : EXIT_SUCCESS;
   }
+  bool is_create = strcmp(argv[1], "create") == 0;
+  bool is_inspect = strcmp(argv[1], "inspect") == 0;
+  if ((!is_create && !is_inspect) || argc != (is_create ? 4 : 3)) {
+    usage(stderr);
+    return EXIT_FAILURE;
+  }
   char err[256] = {0};
-  if (strcmp(argv[1], "create") == 0) {
-    if (argc != 4) {
-      usage(stderr);
-      return EXIT_FAILURE;
-    }
-    vt_vtap_inventory inv = {0};
-    if (!vt_vtap_pack_dir(argv[2], argv[3], &inv, err, sizeof(err))) {
-      fprintf(stderr, "vultitap-pack: %s\n", err[0] ? err : "pack failed");
-      return EXIT_FAILURE;
-    }
-    print_inventory(&inv);
-    vt_vtap_inventory_free(&inv);
-    return EXIT_SUCCESS;
+  vt_vtap_inventory inv = {0};
+  bool ok =
+      is_create
+          ? vt_vtap_pack_dir(argv[2], argv[3], &inv, err, sizeof(err))
+          : vt_vtap_read_file(argv[2], NULL, &inv, NULL, err, sizeof(err));
+  if (!ok) {
+    fprintf(stderr, "vultitap-pack: %s\n",
+            err[0] ? err : (is_create ? "pack failed" : "invalid bundle"));
+    return EXIT_FAILURE;
   }
-  if (strcmp(argv[1], "inspect") == 0) {
-    if (argc != 3) {
-      usage(stderr);
-      return EXIT_FAILURE;
-    }
-    vt_vtap_inventory inv = {0};
-    if (!vt_vtap_read_file(argv[2], NULL, &inv, NULL, err, sizeof(err))) {
-      fprintf(stderr, "vultitap-pack: %s\n", err[0] ? err : "invalid bundle");
-      return EXIT_FAILURE;
-    }
-    print_inventory(&inv);
-    vt_vtap_inventory_free(&inv);
-    return EXIT_SUCCESS;
-  }
-  usage(stderr);
-  return EXIT_FAILURE;
+  print_inventory(&inv);
+  vt_vtap_inventory_free(&inv);
+  return EXIT_SUCCESS;
 }

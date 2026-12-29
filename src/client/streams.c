@@ -375,62 +375,6 @@ bool vt_streams_playable(const vt_client_streams *s) {
   return true;
 }
 
-static bool check_binding_set(const void *next_arr, size_t next_count,
-                              const void *old_arr, size_t old_count,
-                              size_t stride, size_t binding_off,
-                              bool (*same_fn)(const void *, const void *),
-                              uint64_t previous, uint64_t *highest,
-                              size_t *matched_old) {
-  const uint8_t *nb = next_arr;
-  const uint8_t *ob = old_arr;
-  for (size_t i = 0; i < next_count; i++) {
-    const uint8_t *ne = nb + i * stride;
-    uint64_t binding = 0;
-    memcpy(&binding, ne + binding_off, sizeof(binding));
-    if (binding > *highest) {
-      *highest = binding;
-    }
-    if (matched_old) {
-      matched_old[i] = SIZE_MAX;
-    }
-    if (binding > previous) {
-      continue;
-    }
-    bool found = false;
-    for (size_t j = 0; j < old_count; j++) {
-      const uint8_t *oe = ob + j * stride;
-      uint64_t old_binding = 0;
-      memcpy(&old_binding, oe + binding_off, sizeof(old_binding));
-      if (binding == old_binding) {
-        if (!same_fn(ne, oe)) {
-          return false;
-        }
-        if (matched_old) {
-          matched_old[i] = j;
-        }
-        found = true;
-        break;
-      }
-    }
-    if (!found) {
-      return false;
-    }
-  }
-  return true;
-}
-
-static bool same_track_binding(const void *a, const void *b) {
-  return vt_offer_same_binding(a, b);
-}
-
-static bool same_input_binding(const void *a, const void *b) {
-  return vt_input_offer_same_binding(a, b);
-}
-
-static bool same_command_binding(const void *a, const void *b) {
-  return vt_command_offer_same_binding(a, b);
-}
-
 static void snapshot(vt_client_streams *s, vt_client_runtime *rt,
                      const qlinq_record_t *record) {
   vt_stream_catalog *next = calloc(1, sizeof(*next));
@@ -458,29 +402,73 @@ static void snapshot(vt_client_streams *s, vt_client_runtime *rt,
   /* move subscriptions by binding; validate whole replacement first */
   subscription keep[VT_CATALOG_TRACKS] = {0};
   bool retained[VT_CATALOG_TRACKS] = {0};
-  size_t matched[VT_CATALOG_TRACKS];
   /* binding IDs increase within a generation to catch reuse after withdrawal */
   uint64_t previous = next->generation == old->generation ? s->max_binding : 0;
   uint64_t highest = previous;
-  if (!check_binding_set(next->tracks, next->count, old->tracks, old->count,
-                         sizeof(next->tracks[0]),
-                         offsetof(vt_stream_offer, binding), same_track_binding,
-                         previous, &highest, matched) ||
-      !check_binding_set(next->inputs, next->input_count, old->inputs,
-                         old->input_count, sizeof(next->inputs[0]),
-                         offsetof(vt_input_offer, binding), same_input_binding,
-                         previous, &highest, NULL) ||
-      !check_binding_set(next->commands, next->command_count, old->commands,
-                         old->command_count, sizeof(next->commands[0]),
-                         offsetof(vt_command_offer, binding),
-                         same_command_binding, previous, &highest, NULL)) {
-    free(next);
-    goto invalid;
-  }
   for (size_t i = 0; i < next->count; i++) {
-    if (matched[i] != SIZE_MAX) {
-      keep[i] = s->subscriptions[matched[i]];
-      retained[matched[i]] = true;
+    if (next->tracks[i].binding > highest)
+      highest = next->tracks[i].binding;
+    if (next->tracks[i].binding <= previous) {
+      bool found = false;
+      for (size_t j = 0; j < old->count; j++) {
+        if (next->tracks[i].binding == old->tracks[j].binding) {
+          if (!vt_offer_same_binding(&next->tracks[i], &old->tracks[j])) {
+            free(next);
+            goto invalid;
+          }
+          keep[i] = s->subscriptions[j];
+          retained[j] = true;
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        free(next);
+        goto invalid;
+      }
+    }
+  }
+  for (size_t i = 0; i < next->input_count; i++) {
+    if (next->inputs[i].binding > highest)
+      highest = next->inputs[i].binding;
+    if (next->inputs[i].binding <= previous) {
+      bool found = false;
+      for (size_t j = 0; j < old->input_count; j++) {
+        if (next->inputs[i].binding == old->inputs[j].binding) {
+          if (!vt_input_offer_same_binding(&next->inputs[i], &old->inputs[j])) {
+            free(next);
+            goto invalid;
+          }
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        free(next);
+        goto invalid;
+      }
+    }
+  }
+  for (size_t i = 0; i < next->command_count; i++) {
+    if (next->commands[i].binding > highest)
+      highest = next->commands[i].binding;
+    if (next->commands[i].binding <= previous) {
+      bool found = false;
+      for (size_t j = 0; j < old->command_count; j++) {
+        if (next->commands[i].binding == old->commands[j].binding) {
+          if (!vt_command_offer_same_binding(&next->commands[i],
+                                             &old->commands[j])) {
+            free(next);
+            goto invalid;
+          }
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        free(next);
+        goto invalid;
+      }
     }
   }
   s->max_binding = highest;
@@ -501,6 +489,18 @@ invalid:
   report(s, rt, VT_DISCOVERY_ERROR);
 }
 
+static bool ensure_pixels_buf(vt_client_streams *s, size_t pixels) {
+  if (pixels > s->pixels_cap) {
+    uint16_t *grown = realloc(s->pixels, pixels * sizeof(*grown));
+    if (!grown) {
+      return false;
+    }
+    s->pixels = grown;
+    s->pixels_cap = pixels;
+  }
+  return true;
+}
+
 static bool ensure_video_buf(vt_client_streams *s, bool use_yuv, uint32_t w,
                              uint32_t h) {
   size_t pixels = (size_t)w * h;
@@ -516,15 +516,7 @@ static bool ensure_video_buf(vt_client_streams *s, bool use_yuv, uint32_t w,
     }
     return true;
   }
-  if (pixels > s->pixels_cap) {
-    uint16_t *grown = realloc(s->pixels, pixels * sizeof(*grown));
-    if (!grown) {
-      return false;
-    }
-    s->pixels = grown;
-    s->pixels_cap = pixels;
-  }
-  return true;
+  return ensure_pixels_buf(s, pixels);
 }
 
 /* returns 1 on decoded frame ready, 0 to skip sample, -1 on OOM */
@@ -615,7 +607,7 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
   } else if (legacy(o)) {
     if (sample.sequence <= sub->last_sequence)
       return true;
-    if (!ensure_video_buf(s, false, VT_VIDEO_PIXELS, 1))
+    if (!ensure_pixels_buf(s, VT_VIDEO_PIXELS))
       return false;
     if (!vt_net_decode_video_ex(&rt->state, event, scratch, s->pixels,
                                 s->pixels_cap, &frame))

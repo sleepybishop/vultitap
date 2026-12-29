@@ -312,21 +312,22 @@ size_t vt_net_encode_app_message_resp(uint8_t *buf, size_t cap,
   return APP_MESSAGE_RESP_HEADER + payload_len;
 }
 
-static bool
-decode_app_message_envelope(const qlinq_record_t *record, uint16_t kind,
-                            size_t header_size, size_t len_offset,
-                            uint64_t *participant, uint64_t *request_id,
-                            const uint8_t **payload, size_t *payload_len) {
+bool vt_net_decode_app_message_req(const qlinq_record_t *record,
+                                   uint64_t *participant, uint64_t *request_id,
+                                   uint64_t *generation,
+                                   const uint8_t **payload,
+                                   size_t *payload_len) {
   const uint8_t *bytes = record ? record->data : NULL;
-  if (!bytes || record->size < header_size || vt_get16(bytes) != VERSION ||
-      vt_get16(bytes + 2) != kind) {
+  if (!bytes || record->size < APP_MESSAGE_REQ_HEADER ||
+      vt_get16(bytes) != VERSION || vt_get16(bytes + 2) != APP_MESSAGE_REQ) {
     return false;
   }
   uint64_t pid = vt_get64(bytes + 4);
   uint64_t rid = vt_get64(bytes + 12);
-  uint32_t len = vt_get32(bytes + len_offset);
+  uint64_t gen = vt_get64(bytes + 20);
+  uint32_t len = vt_get32(bytes + 28);
   if (!pid || !rid || len > VT_APP_MSG_MAX ||
-      record->size != header_size + len) {
+      record->size != (size_t)APP_MESSAGE_REQ_HEADER + len) {
     return false;
   }
   if (participant) {
@@ -335,27 +336,14 @@ decode_app_message_envelope(const qlinq_record_t *record, uint16_t kind,
   if (request_id) {
     *request_id = rid;
   }
+  if (generation) {
+    *generation = gen;
+  }
   if (payload) {
-    *payload = len ? bytes + header_size : NULL;
+    *payload = len ? bytes + APP_MESSAGE_REQ_HEADER : NULL;
   }
   if (payload_len) {
     *payload_len = len;
-  }
-  return true;
-}
-
-bool vt_net_decode_app_message_req(const qlinq_record_t *record,
-                                   uint64_t *participant, uint64_t *request_id,
-                                   uint64_t *generation,
-                                   const uint8_t **payload,
-                                   size_t *payload_len) {
-  if (!decode_app_message_envelope(record, APP_MESSAGE_REQ,
-                                   APP_MESSAGE_REQ_HEADER, 28, participant,
-                                   request_id, payload, payload_len)) {
-    return false;
-  }
-  if (generation) {
-    *generation = vt_get64((const uint8_t *)record->data + 20);
   }
   return true;
 }
@@ -364,17 +352,33 @@ bool vt_net_decode_app_message_resp(const qlinq_record_t *record,
                                     uint64_t *participant, uint64_t *request_id,
                                     bool *ok, const uint8_t **payload,
                                     size_t *payload_len) {
-  uint32_t flag =
-      record && record->data && record->size >= APP_MESSAGE_RESP_HEADER
-          ? vt_get32((const uint8_t *)record->data + 20)
-          : 2u;
-  if (flag > 1u || !decode_app_message_envelope(
-                       record, APP_MESSAGE_RESP, APP_MESSAGE_RESP_HEADER, 24,
-                       participant, request_id, payload, payload_len)) {
+  const uint8_t *bytes = record ? record->data : NULL;
+  if (!bytes || record->size < APP_MESSAGE_RESP_HEADER ||
+      vt_get16(bytes) != VERSION || vt_get16(bytes + 2) != APP_MESSAGE_RESP) {
     return false;
+  }
+  uint64_t pid = vt_get64(bytes + 4);
+  uint64_t rid = vt_get64(bytes + 12);
+  uint32_t flag = vt_get32(bytes + 20);
+  uint32_t len = vt_get32(bytes + 24);
+  if (!pid || !rid || flag > 1u || len > VT_APP_MSG_MAX ||
+      record->size != (size_t)APP_MESSAGE_RESP_HEADER + len) {
+    return false;
+  }
+  if (participant) {
+    *participant = pid;
+  }
+  if (request_id) {
+    *request_id = rid;
   }
   if (ok) {
     *ok = flag != 0;
+  }
+  if (payload) {
+    *payload = len ? bytes + APP_MESSAGE_RESP_HEADER : NULL;
+  }
+  if (payload_len) {
+    *payload_len = len;
   }
   return true;
 }

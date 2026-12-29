@@ -403,6 +403,78 @@ static bool open_network(vt_host_runtime *host,
   return true;
 }
 
+static bool init_state_dir(const char *state_dir, vt_host_profile *profile,
+                           int *state_lock_out) {
+  char err[256] = {0};
+  int lock = vt_provision_lock_dir(state_dir, err, sizeof(err));
+  if (lock < 0) {
+    fprintf(stderr, "%s\n", err);
+    return false;
+  }
+  char saved[600];
+  snprintf(saved, sizeof(saved), "%s/host.conf", state_dir);
+  struct stat saved_st;
+  if (lstat(saved, &saved_st) == 0) {
+    if (!S_ISREG(saved_st.st_mode) ||
+        !vt_provision_load_profile(saved, profile, err, sizeof(err))) {
+      fprintf(stderr, "%s\n",
+              err[0] ? err : "could not read existing host.conf");
+      close(lock);
+      return false;
+    }
+  } else if (errno != ENOENT) {
+    fprintf(stderr, "could not inspect %s: %s\n", saved, strerror(errno));
+    close(lock);
+    return false;
+  }
+  *state_lock_out = lock;
+  return true;
+}
+
+static bool init_host_catalog(vt_host_runtime *host, const char *state_dir,
+                              const char *catalog_path, bool managed) {
+  bool initial_catalog = state_dir && *state_dir && catalog_path &&
+                         *catalog_path && access(catalog_path, F_OK) != 0 &&
+                         errno == ENOENT;
+  host->catalog = vt_catalog_store_create();
+  if (!host->catalog) {
+    fputs("could not initialize catalog store\n", stderr);
+    return false;
+  }
+  vt_catalog_store_set_storage_root(host->catalog, host->profile.storage_root);
+  if (host->profile.state_dir[0]) {
+    snprintf(host->approved_path, sizeof(host->approved_path),
+             "%s/approved.ini", host->profile.state_dir);
+    char error[160] = {0};
+    if (!vt_artifact_init(&host->artifacts, host->profile.state_dir, error,
+                          sizeof(error))) {
+      fprintf(stderr, "Helper uploads unavailable: %s\n", error);
+      host->artifacts.root[0] = '\0';
+    }
+    vt_catalog_store_set_artifacts(host->catalog, &host->artifacts);
+  }
+  /* a managed host stays available for repairs after a failed boot */
+  vt_catalog_store_allow_missing_observers(host->catalog, managed);
+  if (catalog_path && *catalog_path) {
+    char cerr[256] = {0};
+    bool loaded =
+        initial_catalog
+            ? vt_catalog_store_save_file(host->catalog, catalog_path, cerr,
+                                         sizeof(cerr))
+            : vt_catalog_store_load_initial_file(host->catalog, catalog_path,
+                                                 NULL, cerr, sizeof(cerr));
+    if (!loaded) {
+      fprintf(stderr, "catalog error: %s\n", cerr);
+      if (!managed) {
+        return false;
+      }
+    }
+  }
+  vt_catalog_store_allow_missing_observers(host->catalog, false);
+  vt_catalog_store_set_path(host->catalog, catalog_path);
+  return true;
+}
+
 int main(int argc, char *argv[]) {
   vt_host_cli_options opts;
   int exit_code = EXIT_FAILURE;
@@ -411,30 +483,13 @@ int main(int argc, char *argv[]) {
   }
 
   vt_host_runtime host = {.app_wake = {-1, -1}, .upload = {.fd = -1}};
-  char err[256] = {0};
+  vt_session *session = NULL;
+  int status = EXIT_FAILURE;
   int state_lock = -1;
-  if (opts.state_dir && *opts.state_dir) {
-    state_lock = vt_provision_lock_dir(opts.state_dir, err, sizeof(err));
-    if (state_lock < 0) {
-      fprintf(stderr, "%s\n", err);
-      return EXIT_FAILURE;
-    }
-    char saved[600];
-    snprintf(saved, sizeof(saved), "%s/host.conf", opts.state_dir);
-    struct stat saved_st;
-    if (lstat(saved, &saved_st) == 0) {
-      if (!S_ISREG(saved_st.st_mode) ||
-          !vt_provision_load_profile(saved, &host.profile, err, sizeof(err))) {
-        fprintf(stderr, "%s\n",
-                err[0] ? err : "could not read existing host.conf");
-        close(state_lock);
-        return EXIT_FAILURE;
-      }
-    } else if (errno != ENOENT) {
-      fprintf(stderr, "could not inspect %s: %s\n", saved, strerror(errno));
-      close(state_lock);
-      return EXIT_FAILURE;
-    }
+  char err[256] = {0};
+  if (opts.state_dir && *opts.state_dir &&
+      !init_state_dir(opts.state_dir, &host.profile, &state_lock)) {
+    goto done;
   }
 
   qlinq_group_delivery_config_t group_delivery = {0};
@@ -443,27 +498,19 @@ int main(int argc, char *argv[]) {
   const char *tls_name = NULL;
   if (!vt_host_cli_apply_profile(&opts, &host.profile, &group_delivery,
                                  &bind_address, &adv, &tls_name)) {
-    if (state_lock >= 0) {
-      close(state_lock);
-    }
-    return EXIT_FAILURE;
+    goto done;
   }
   if (opts.state_dir && *opts.state_dir &&
       !vt_provision_init_dir(opts.state_dir, &host.profile, err, sizeof(err))) {
     fprintf(stderr, "%s\n", err);
-    if (state_lock >= 0) {
-      close(state_lock);
-    }
-    return EXIT_FAILURE;
+    goto done;
   }
 
   const char *catalog_path = host.profile.catalog_path;
   const char *control_socket = host.profile.control_socket;
-  bool local_display = host.profile.display_enabled;
-  const char *waiting_bin = host.profile.waiting_bin;
-  const char *display_driver = host.profile.display_driver;
   const char *startup_app =
       host.profile.default_app[0] ? host.profile.default_app : NULL;
+  bool managed = control_socket && *control_socket;
 
   qlinq_endpoint_config_t config = opts.listen_config;
   const char *trust_arg = opts.trust_arg;
@@ -490,10 +537,7 @@ int main(int argc, char *argv[]) {
       fputs("could not configure the invite address or public trust "
             "certificate\n",
             stderr);
-      if (state_lock >= 0) {
-        close(state_lock);
-      }
-      return EXIT_FAILURE;
+      goto done;
     }
     char op_store[600] = {0};
     if (host.profile.state_dir[0]) {
@@ -503,89 +547,25 @@ int main(int argc, char *argv[]) {
     if (!vt_operators_init(&host.operators, op_store[0] ? op_store : NULL, adv,
                            config.port, tls_name, trust_arg)) {
       fputs("could not initialize operator trust store\n", stderr);
-      vt_invites_clear(&host.invites);
-      if (state_lock >= 0) {
-        close(state_lock);
-      }
-      return EXIT_FAILURE;
+      goto done;
     }
   }
   if (!install_signals()) {
     perror("sigaction");
-    vt_operators_clear(&host.operators);
-    vt_invites_clear(&host.invites);
-    if (state_lock >= 0) {
-      close(state_lock);
-    }
-    return EXIT_FAILURE;
+    goto done;
   }
   setvbuf(stdout, NULL, _IOLBF, 0);
 
-  bool initial_catalog = opts.state_dir && *opts.state_dir && catalog_path &&
-                         *catalog_path && access(catalog_path, F_OK) != 0 &&
-                         errno == ENOENT;
-  host.catalog = vt_catalog_store_create();
-  if (!host.catalog) {
-    fputs("could not initialize catalog store\n", stderr);
-    vt_operators_clear(&host.operators);
-    vt_invites_clear(&host.invites);
-    if (state_lock >= 0) {
-      close(state_lock);
-    }
-    return EXIT_FAILURE;
+  if (!init_host_catalog(&host, opts.state_dir, catalog_path, managed)) {
+    goto done;
   }
-  vt_catalog_store_set_storage_root(host.catalog, host.profile.storage_root);
-  if (host.profile.state_dir[0]) {
-    snprintf(host.approved_path, sizeof(host.approved_path), "%s/approved.ini",
-             host.profile.state_dir);
-    char error[160] = {0};
-    if (!vt_artifact_init(&host.artifacts, host.profile.state_dir, error,
-                          sizeof(error))) {
-      fprintf(stderr, "Helper uploads unavailable: %s\n", error);
-      host.artifacts.root[0] = '\0';
-    }
-    vt_catalog_store_set_artifacts(host.catalog, &host.artifacts);
-  }
-  /* a managed host stays available for repairs after a failed boot */
-  bool managed = control_socket && *control_socket;
-  vt_catalog_store_allow_missing_observers(host.catalog, managed);
-  if (catalog_path && *catalog_path) {
-    char cerr[256] = {0};
-    bool loaded =
-        initial_catalog
-            ? vt_catalog_store_save_file(host.catalog, catalog_path, cerr,
-                                         sizeof(cerr))
-            : vt_catalog_store_load_initial_file(host.catalog, catalog_path,
-                                                 NULL, cerr, sizeof(cerr));
-    if (!loaded) {
-      fprintf(stderr, "catalog error: %s\n", cerr);
-      if (!managed) {
-        vt_catalog_store_destroy(host.catalog);
-        vt_operators_clear(&host.operators);
-        vt_invites_clear(&host.invites);
-        if (state_lock >= 0) {
-          close(state_lock);
-        }
-        return EXIT_FAILURE;
-      }
-    }
-  }
-  vt_catalog_store_allow_missing_observers(host.catalog, false);
-  vt_catalog_store_set_path(host.catalog, catalog_path);
 
-  vt_session *session = vt_session_create(NULL, 0);
+  session = vt_session_create(NULL, 0);
   if (!session) {
-    vt_catalog_store_destroy(host.catalog);
-    vt_operators_clear(&host.operators);
-    vt_invites_clear(&host.invites);
-    if (state_lock >= 0) {
-      close(state_lock);
-    }
     fputs("could not allocate session\n", stderr);
-    return EXIT_FAILURE;
+    goto done;
   }
   host.session = session;
-  int status = EXIT_FAILURE;
   if (host.artifacts.root[0]) {
     host.artifact_checker = vt_artifact_checker_open(&host.artifacts);
     if (!host.artifact_checker) {
@@ -598,19 +578,14 @@ int main(int argc, char *argv[]) {
   if (config.port && !open_network(&host, &config)) {
     goto done;
   }
-  if (local_display) {
+  if (host.profile.display_enabled) {
     vt_display_config dcfg = {.enabled = true};
-    if (waiting_bin) {
-      snprintf(dcfg.waiting_bin, sizeof(dcfg.waiting_bin), "%s", waiting_bin);
-    }
-    if (display_driver) {
-      snprintf(dcfg.display_driver, sizeof(dcfg.display_driver), "%s",
-               display_driver);
-    }
-    if (host.profile.state_dir[0]) {
-      snprintf(dcfg.state_dir, sizeof(dcfg.state_dir), "%s",
-               host.profile.state_dir);
-    }
+    snprintf(dcfg.waiting_bin, sizeof(dcfg.waiting_bin), "%s",
+             host.profile.waiting_bin);
+    snprintf(dcfg.display_driver, sizeof(dcfg.display_driver), "%s",
+             host.profile.display_driver);
+    snprintf(dcfg.state_dir, sizeof(dcfg.state_dir), "%s",
+             host.profile.state_dir);
     host.display = vt_display_create(&dcfg);
   }
   host.approved = vt_catalog_store_create();

@@ -920,18 +920,84 @@ static bool handle_av_adjust(client *viewer, int delta) {
   return true;
 }
 
+static void set_overlay(client *viewer, overlay_screen screen) {
+  viewer->overlay = screen;
+  viewer->overlay_cursor = 0;
+  if (screen == OVERLAY_CONTROLLER) {
+    viewer->rebind_slot = -1;
+  }
+  viewer->dirty = true;
+}
+
+static void resume_from_overlay(client *viewer) {
+  set_overlay(viewer, OVERLAY_NONE);
+  vt_client_set_paused(viewer->rt, false);
+}
+
+static int wrap_cursor(int cur, int count, int dir) {
+  return (cur + count + dir) % count;
+}
+
+static void handle_main_menu_action(client *viewer, vt_overlay_action action,
+                                    bool *quit) {
+  vt_client_runtime *rt = viewer->rt;
+  switch (action) {
+  case VT_OVERLAY_RESUME:
+    resume_from_overlay(viewer);
+    break;
+  case VT_OVERLAY_PARTICIPANTS:
+    set_overlay(viewer, OVERLAY_PARTICIPANTS);
+    break;
+  case VT_OVERLAY_RELEASE_SEAT:
+    vt_client_release_seat(rt);
+    resume_from_overlay(viewer);
+    push_toast(viewer, VT_TOAST_INFO, "Controller released - now watching");
+    break;
+  case VT_OVERLAY_CLAIM_SEAT_1:
+  case VT_OVERLAY_CLAIM_SEAT_2:
+  case VT_OVERLAY_CLAIM_SEAT_3:
+  case VT_OVERLAY_CLAIM_SEAT_4: {
+    uint32_t target = (uint32_t)(action - VT_OVERLAY_CLAIM_SEAT_1) + 1;
+    vt_client_request_seat(rt, target);
+    resume_from_overlay(viewer);
+    if (vt_client_seat_lease(&rt->state, target)) {
+      char msg[96];
+      snprintf(msg, sizeof(msg), "Player %u is occupied - will claim when free",
+               target);
+      push_toast(viewer, VT_TOAST_WARN, msg);
+    }
+    break;
+  }
+  case VT_OVERLAY_CONTROLLER:
+    set_overlay(viewer, OVERLAY_CONTROLLER);
+    break;
+  case VT_OVERLAY_AUDIO_VIDEO:
+    set_overlay(viewer, OVERLAY_AV);
+    break;
+  case VT_OVERLAY_STATS:
+    set_overlay(viewer, OVERLAY_STATS);
+    break;
+  case VT_OVERLAY_LEAVE:
+    if (viewer->from_launch) {
+      viewer->return_to_launch = true;
+      viewer->launch_error[0] = '\0';
+      viewer->dirty = true;
+    } else {
+      *quit = true;
+    }
+    break;
+  }
+}
+
 static bool handle_menu_nav(client *viewer, int dir, bool confirm, bool back,
                             bool *quit) {
-  vt_client_runtime *rt = viewer->rt;
   if (viewer->in_launch && !viewer->launch_settings) {
     enum { LAUNCH_ITEMS = 4 };
     if (back) {
       *quit = true;
-      return true;
-    }
-    if (dir != 0) {
+    } else if (dir != 0) {
       viewer->launch_cursor =
-          (viewer->launch_cursor + LAUNCH_ITEMS + dir) % LAUNCH_ITEMS;
+          wrap_cursor(viewer->launch_cursor, LAUNCH_ITEMS, dir);
       viewer->dirty = true;
     } else if (confirm) {
       if (viewer->launch_cursor == 0) {
@@ -940,9 +1006,7 @@ static bool handle_menu_nav(client *viewer, int dir, bool confirm, bool back,
         open_invite_dialog(viewer);
       } else if (viewer->launch_cursor == 2) {
         viewer->launch_settings = true;
-        viewer->overlay = OVERLAY_AV;
-        viewer->overlay_cursor = 0;
-        viewer->dirty = true;
+        set_overlay(viewer, OVERLAY_AV);
       } else {
         *quit = true;
       }
@@ -955,74 +1019,17 @@ static bool handle_menu_nav(client *viewer, int dir, bool confirm, bool back,
     size_t count = 0;
     build_current_menu(viewer, items, &count);
     if (back) {
-      viewer->overlay = OVERLAY_NONE;
-      vt_client_set_paused(rt, false);
-      viewer->dirty = true;
-      return true;
-    }
-    if (dir != 0 && count) {
+      resume_from_overlay(viewer);
+    } else if (dir != 0 && count) {
       viewer->overlay_cursor =
-          (viewer->overlay_cursor + (int)count + dir) % (int)count;
+          wrap_cursor(viewer->overlay_cursor, (int)count, dir);
       viewer->dirty = true;
     } else if (confirm && count) {
       if (viewer->overlay_cursor >= (int)count) {
         viewer->overlay_cursor = 0;
       }
-      vt_overlay_action action = items[viewer->overlay_cursor].action;
-      switch (action) {
-      case VT_OVERLAY_RESUME:
-        viewer->overlay = OVERLAY_NONE;
-        vt_client_set_paused(rt, false);
-        break;
-      case VT_OVERLAY_PARTICIPANTS:
-        viewer->overlay = OVERLAY_PARTICIPANTS;
-        viewer->overlay_cursor = 0;
-        break;
-      case VT_OVERLAY_RELEASE_SEAT:
-        vt_client_release_seat(rt);
-        viewer->overlay = OVERLAY_NONE;
-        vt_client_set_paused(rt, false);
-        push_toast(viewer, VT_TOAST_INFO, "Controller released - now watching");
-        break;
-      case VT_OVERLAY_CLAIM_SEAT_1:
-      case VT_OVERLAY_CLAIM_SEAT_2:
-      case VT_OVERLAY_CLAIM_SEAT_3:
-      case VT_OVERLAY_CLAIM_SEAT_4: {
-        uint32_t target = (uint32_t)(action - VT_OVERLAY_CLAIM_SEAT_1) + 1;
-        vt_client_request_seat(rt, target);
-        viewer->overlay = OVERLAY_NONE;
-        vt_client_set_paused(rt, false);
-        if (vt_client_seat_lease(&rt->state, target)) {
-          char msg[96];
-          snprintf(msg, sizeof(msg),
-                   "Player %u is occupied - will claim when free", target);
-          push_toast(viewer, VT_TOAST_WARN, msg);
-        }
-        break;
-      }
-      case VT_OVERLAY_CONTROLLER:
-        viewer->overlay = OVERLAY_CONTROLLER;
-        viewer->overlay_cursor = 0;
-        viewer->rebind_slot = -1;
-        break;
-      case VT_OVERLAY_AUDIO_VIDEO:
-        viewer->overlay = OVERLAY_AV;
-        viewer->overlay_cursor = 0;
-        break;
-      case VT_OVERLAY_STATS:
-        viewer->overlay = OVERLAY_STATS;
-        viewer->overlay_cursor = 0;
-        break;
-      case VT_OVERLAY_LEAVE:
-        if (viewer->from_launch) {
-          viewer->return_to_launch = true;
-          viewer->launch_error[0] = '\0';
-        } else {
-          *quit = true;
-        }
-        break;
-      }
-      viewer->dirty = true;
+      handle_main_menu_action(viewer, items[viewer->overlay_cursor].action,
+                              quit);
     }
     return true;
   }
@@ -1032,29 +1039,16 @@ static bool handle_menu_nav(client *viewer, int dir, bool confirm, bool back,
     if (back) {
       if (viewer->in_launch) {
         viewer->launch_settings = false;
-        viewer->overlay = OVERLAY_NONE;
-      } else {
-        viewer->overlay = OVERLAY_MAIN;
-        viewer->overlay_cursor = 0;
       }
-      viewer->dirty = true;
-      return true;
-    }
-    if (dir != 0) {
+      set_overlay(viewer, viewer->in_launch ? OVERLAY_NONE : OVERLAY_MAIN);
+    } else if (dir != 0) {
       viewer->overlay_cursor =
-          (viewer->overlay_cursor + AV_ITEMS + dir) % AV_ITEMS;
+          wrap_cursor(viewer->overlay_cursor, AV_ITEMS, dir);
       viewer->dirty = true;
     } else if (confirm) {
       if (viewer->overlay_cursor == 7) {
-        if (viewer->in_launch) {
-          viewer->overlay = OVERLAY_CONTROLLER;
-          viewer->overlay_cursor = 0;
-          viewer->rebind_slot = -1;
-        } else {
-          viewer->overlay = OVERLAY_MAIN;
-          viewer->overlay_cursor = 0;
-        }
-        viewer->dirty = true;
+        set_overlay(viewer,
+                    viewer->in_launch ? OVERLAY_CONTROLLER : OVERLAY_MAIN);
       } else {
         handle_av_adjust(viewer, 1);
       }
@@ -1064,50 +1058,33 @@ static bool handle_menu_nav(client *viewer, int dir, bool confirm, bool back,
 
   if (viewer->overlay == OVERLAY_CONTROLLER) {
     enum { CTRL_ITEMS = VT_PAD_BUTTON_COUNT + 2 };
+    overlay_screen parent = viewer->in_launch ? OVERLAY_AV : OVERLAY_MAIN;
     if (back) {
-      if (viewer->in_launch) {
-        viewer->overlay = OVERLAY_AV;
-        viewer->overlay_cursor = 0;
-      } else {
-        viewer->overlay = OVERLAY_MAIN;
-        viewer->overlay_cursor = 0;
-      }
-      viewer->dirty = true;
-      return true;
-    }
-    if (dir != 0) {
+      set_overlay(viewer, parent);
+    } else if (dir != 0) {
       viewer->overlay_cursor =
-          (viewer->overlay_cursor + CTRL_ITEMS + dir) % CTRL_ITEMS;
+          wrap_cursor(viewer->overlay_cursor, CTRL_ITEMS, dir);
       viewer->dirty = true;
     } else if (confirm) {
       if (viewer->overlay_cursor < VT_PAD_BUTTON_COUNT) {
         viewer->rebind_slot = viewer->overlay_cursor;
+        viewer->dirty = true;
       } else if (viewer->overlay_cursor == VT_PAD_BUTTON_COUNT) {
         vt_client_prefs_reset_bindings(&viewer->prefs);
         save_prefs(viewer);
         push_toast(viewer, VT_TOAST_INFO, "Controller bindings reset");
-      } else if (viewer->in_launch) {
-        viewer->overlay = OVERLAY_AV;
-        viewer->overlay_cursor = 0;
       } else {
-        viewer->overlay = OVERLAY_MAIN;
-        viewer->overlay_cursor = 0;
+        set_overlay(viewer, parent);
       }
-      viewer->dirty = true;
     }
     return true;
   }
 
-  if (viewer->overlay == OVERLAY_PARTICIPANTS ||
-      viewer->overlay == OVERLAY_STATS) {
-    if (back || confirm) {
-      viewer->overlay = OVERLAY_MAIN;
-      viewer->overlay_cursor = 0;
-      viewer->dirty = true;
-    }
-    return true;
+  if ((viewer->overlay == OVERLAY_PARTICIPANTS ||
+       viewer->overlay == OVERLAY_STATS) &&
+      (back || confirm)) {
+    set_overlay(viewer, OVERLAY_MAIN);
   }
-
   return true;
 }
 

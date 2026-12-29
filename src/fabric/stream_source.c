@@ -105,38 +105,6 @@ static bool legacy_track(const vt_stream_offer *offer) {
   return false;
 }
 
-static void assign_bindings(void *next_arr, size_t next_count,
-                            const void *old_arr, size_t old_count,
-                            size_t stride, size_t binding_off,
-                            bool (*same_fn)(const void *, const void *),
-                            bool same_gen, uint64_t *next_id) {
-  uint8_t *nb = next_arr;
-  const uint8_t *ob = old_arr;
-  for (size_t i = 0; i < next_count; i++) {
-    uint8_t *ne = nb + i * stride;
-    uint64_t binding = 0;
-    for (size_t j = 0; same_gen && j < old_count; j++) {
-      const uint8_t *oe = ob + j * stride;
-      if (same_fn(ne, oe)) {
-        memcpy(&binding, oe + binding_off, sizeof(binding));
-        break;
-      }
-    }
-    if (!binding) {
-      binding = ++(*next_id);
-    }
-    memcpy(ne + binding_off, &binding, sizeof(binding));
-  }
-}
-
-static bool same_input_binding(const void *a, const void *b) {
-  return vt_input_offer_same_binding(a, b);
-}
-
-static bool same_command_binding(const void *a, const void *b) {
-  return vt_command_offer_same_binding(a, b);
-}
-
 bool vt_stream_source_declare_catalog(
     vt_stream_source *s, uint64_t generation, const vt_stream_offer *offers,
     size_t count, const vt_input_offer *inputs, size_t input_count,
@@ -210,13 +178,32 @@ bool vt_stream_source_declare_catalog(
       o->binding = ++id;
     }
   }
-  assign_bindings(next->inputs, input_count, old->inputs, old->input_count,
-                  sizeof(next->inputs[0]), offsetof(vt_input_offer, binding),
-                  same_input_binding, same, &id);
-  assign_bindings(next->commands, command_count, old->commands,
-                  old->command_count, sizeof(next->commands[0]),
-                  offsetof(vt_command_offer, binding), same_command_binding,
-                  same, &id);
+  for (size_t i = 0; i < input_count; i++) {
+    vt_input_offer *in = &next->inputs[i];
+    in->binding = 0;
+    for (size_t j = 0; same && j < old->input_count; j++) {
+      if (vt_input_offer_same_binding(in, &old->inputs[j])) {
+        in->binding = old->inputs[j].binding;
+        break;
+      }
+    }
+    if (!in->binding) {
+      in->binding = ++id;
+    }
+  }
+  for (size_t i = 0; i < command_count; i++) {
+    vt_command_offer *cmd = &next->commands[i];
+    cmd->binding = 0;
+    for (size_t j = 0; same && j < old->command_count; j++) {
+      if (vt_command_offer_same_binding(cmd, &old->commands[j])) {
+        cmd->binding = old->commands[j].binding;
+        break;
+      }
+    }
+    if (!cmd->binding) {
+      cmd->binding = ++id;
+    }
+  }
   if (!vt_catalog_encode(next, encoded, VT_CATALOG_BYTES)) {
     goto fail;
   }
