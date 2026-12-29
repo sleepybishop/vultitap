@@ -4,8 +4,15 @@
 #include "fabric/discovery.h"
 #include "ipc/record.h"
 
+enum {
+  VT_IPC_INPUT_SIZE = 32,
+  VT_IPC_INPUT_MAX = 40,
+};
 void vt_ipc_encode_input(uint8_t bytes[32], const vt_input *);
 bool vt_ipc_decode_input(const uint8_t bytes[32], vt_input *);
+size_t vt_ipc_encode_input_ex(uint8_t bytes[VT_IPC_INPUT_MAX],
+                              const vt_input *);
+bool vt_ipc_decode_input_ex(const uint8_t *bytes, size_t len, vt_input *);
 /* network session advertises common fields; local helper manifest always
  * includes additional app capabilities */
 enum {
@@ -42,6 +49,8 @@ bool vt_ipc_encode_audio(vt_ipc_tx *, uint64_t generation, uint64_t lease,
                          const vt_audio *);
 bool vt_ipc_decode_video(const vt_ipc_rx *, const vt_manifest *, uint16_t *,
                          vt_video *);
+bool vt_ipc_decode_video_ex(const vt_ipc_rx *, const vt_manifest *, uint16_t *,
+                            size_t pixels_cap, vt_video *);
 bool vt_ipc_decode_video_yuv(const vt_ipc_rx *, const vt_manifest *, uint8_t *,
                              size_t yuv_cap, vt_video *);
 bool vt_ipc_decode_video_shm(const vt_ipc_rx *, const vt_manifest *,

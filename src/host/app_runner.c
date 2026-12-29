@@ -112,12 +112,11 @@ static void wake_app(vt_app_runner *runner) {
 static void output_video(void *context, uint64_t generation,
                          const vt_video *frame) {
   vt_app_runner *runner = context;
-  if (generation != runner->generation || !frame || !frame->width ||
-      !frame->height || frame->width > VT_VIDEO_MAX_WIDTH ||
+  if (generation != runner->generation || !frame || !runner->manifest.width ||
+      !runner->manifest.height || !frame->width || !frame->height ||
+      frame->width > VT_VIDEO_MAX_WIDTH ||
       frame->height > VT_VIDEO_MAX_HEIGHT ||
       frame->width > VT_VIDEO_MAX_PIXELS / frame->height ||
-      frame->width != runner->manifest.width ||
-      frame->height != runner->manifest.height ||
       frame->echo_count > VT_MAX_ENDPOINTS) {
     return;
   }

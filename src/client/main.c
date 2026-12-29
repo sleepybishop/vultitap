@@ -62,7 +62,7 @@ typedef struct {
   FILE *trace;
   uint64_t connect_deadline, frame_deadline, last_ui_tick_ns;
   bool new_frame, dirty;
-  bool pixel_art;
+  bool pixel_art, abs_pointer;
   bool from_launch, in_launch, launch_settings, return_to_launch;
   bool cli_mute_override, cli_pixel_override;
   char launch_error[160];
@@ -306,14 +306,16 @@ static bool create_texture(client *viewer, uint32_t width, uint32_t height) {
 }
 
 static bool update_texture(client *viewer, const vt_video *frame) {
-  if (!viewer->texture || frame->width != viewer->texture_w ||
-      frame->height != viewer->texture_h) {
+  if (!frame || !frame->width || !frame->height) {
     return true;
   }
-  if (frame->format != viewer->texture_format &&
-      !create_texture_format(viewer, frame->width, frame->height,
-                             frame->format)) {
-    return false;
+  if (!viewer->texture || frame->width != viewer->texture_w ||
+      frame->height != viewer->texture_h ||
+      frame->format != viewer->texture_format) {
+    if (!create_texture_format(viewer, frame->width, frame->height,
+                               frame->format)) {
+      return false;
+    }
   }
   viewer->new_frame = viewer->dirty = true;
   if (frame->format == VT_PIXFMT_YUV420P) {
@@ -618,6 +620,19 @@ static void latch_pad_press(client *viewer, SDL_Scancode key,
 static int32_t pointer_delta(float delta) {
   /* SDL reports floating point motion; clamp before converting to wire type */
   return (int32_t)SDL_clamp(delta, -32767.0f, 32767.0f);
+}
+
+static int16_t pointer_wheel_delta(float delta) {
+  float scaled = SDL_clamp(delta * 120.0f, -32767.0f, 32767.0f);
+  return (int16_t)SDL_lroundf(scaled);
+}
+
+static uint16_t pointer_abs_coord(float pos, uint32_t extent) {
+  if (extent <= 1) {
+    return 0;
+  }
+  float norm = SDL_clamp(pos / (float)(extent - 1), 0.0f, 1.0f);
+  return (uint16_t)SDL_lroundf(norm * 65535.0f);
 }
 
 static void toggle_overlay(client *viewer) {
@@ -1360,25 +1375,56 @@ static bool local_events(client *viewer, bool *quit) {
     }
     case SDL_EVENT_MOUSE_MOTION:
       if (!gameplay_paused(viewer) &&
-          SDL_GetWindowRelativeMouseMode(viewer->window) &&
           SDL_ConvertEventToRenderCoordinates(viewer->renderer, &event)) {
-        vt_client_queue_pointer(rt, pointer_delta(event.motion.xrel),
-                                pointer_delta(event.motion.yrel),
-                                viewer->pointer_buttons);
+        if (SDL_GetWindowRelativeMouseMode(viewer->window)) {
+          vt_client_queue_pointer(rt, pointer_delta(event.motion.xrel),
+                                  pointer_delta(event.motion.yrel),
+                                  viewer->pointer_buttons);
+        } else if (viewer->abs_pointer && viewer->texture_w &&
+                   viewer->texture_h &&
+                   vt_client_input_endpoint(rt, VT_DEVICE_POINTER)) {
+          vt_client_queue_pointer_abs(
+              rt, pointer_abs_coord(event.motion.x, viewer->texture_w),
+              pointer_abs_coord(event.motion.y, viewer->texture_h),
+              viewer->pointer_buttons);
+        }
       }
       break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
-      if (!gameplay_paused(viewer) &&
-          SDL_GetWindowRelativeMouseMode(viewer->window) &&
-          event.button.button >= 1 && event.button.button <= 16) {
-        uint16_t bit = (uint16_t)SDL_BUTTON_MASK(event.button.button);
-        if (event.button.down) {
-          viewer->pointer_buttons |= bit;
-        } else {
-          viewer->pointer_buttons &= (uint16_t)~bit;
+      if (!gameplay_paused(viewer) && event.button.button >= 1 &&
+          event.button.button <= 16) {
+        bool rel = SDL_GetWindowRelativeMouseMode(viewer->window);
+        bool abs = !rel && viewer->abs_pointer && viewer->texture_w &&
+                   viewer->texture_h &&
+                   vt_client_input_endpoint(rt, VT_DEVICE_POINTER);
+        if (rel || abs) {
+          uint16_t bit = (uint16_t)SDL_BUTTON_MASK(event.button.button);
+          if (event.button.down) {
+            viewer->pointer_buttons |= bit;
+          } else {
+            viewer->pointer_buttons &= (uint16_t)~bit;
+          }
+          if (abs &&
+              SDL_ConvertEventToRenderCoordinates(viewer->renderer, &event)) {
+            vt_client_queue_pointer_abs(
+                rt, pointer_abs_coord(event.button.x, viewer->texture_w),
+                pointer_abs_coord(event.button.y, viewer->texture_h),
+                viewer->pointer_buttons);
+          } else {
+            vt_client_queue_pointer(rt, 0, 0, viewer->pointer_buttons);
+          }
         }
-        vt_client_queue_pointer(rt, 0, 0, viewer->pointer_buttons);
+      }
+      break;
+    case SDL_EVENT_MOUSE_WHEEL:
+      if (!gameplay_paused(viewer) &&
+          vt_client_input_endpoint(rt, VT_DEVICE_POINTER)) {
+        int16_t wx = pointer_wheel_delta(event.wheel.x);
+        int16_t wy = pointer_wheel_delta(event.wheel.y);
+        if (wx || wy) {
+          vt_client_queue_pointer_wheel(rt, wx, wy, viewer->pointer_buttons);
+        }
       }
       break;
     default:
@@ -2013,8 +2059,8 @@ static bool run(client *viewer, uint64_t frame_limit) {
         viewer->last_ui_tick_ns = now;
         viewer->dirty = true;
       }
-      bool relative = !gameplay_paused(viewer) && rt->focused &&
-                      rt->grant.lease && !rt->release &&
+      bool relative = !viewer->abs_pointer && !gameplay_paused(viewer) &&
+                      rt->focused && rt->grant.lease && !rt->release &&
                       vt_client_input_endpoint(rt, VT_DEVICE_POINTER);
       if (relative != SDL_GetWindowRelativeMouseMode(viewer->window)) {
         SDL_SetWindowRelativeMouseMode(viewer->window, relative);
@@ -2282,6 +2328,7 @@ int main(int argc, char **argv) {
   size_t data_schema_count = 0;
   uint32_t seat = invite.seat_hint;
   bool mute = false, observe = false, follow = false, pixel_art = false;
+  bool abs_pointer = false;
   bool local_observer = getenv("VULTITAP_LOCAL_OBSERVER") != NULL;
   bool cli_mute = false, cli_pixel = false;
   const char *multicast_env = getenv("VULTITAP_MULTICAST");
@@ -2347,6 +2394,8 @@ int main(int argc, char **argv) {
       multicast_iface = argv[++i];
     } else if (!strcmp(argv[i], "--pixel-art")) {
       pixel_art = cli_pixel = true;
+    } else if (!strcmp(argv[i], "--abs-pointer")) {
+      abs_pointer = true;
     } else if (!strcmp(argv[i], "--playout-ms") && i + 1 < argc) {
       playout_ms = number(argv[++i]);
       if (playout_ms > VT_AV_SYNC_MAX_PLAYOUT_MS) {
@@ -2526,6 +2575,7 @@ int main(int argc, char **argv) {
     }
   }
   viewer->pixel_art = pixel_art;
+  viewer->abs_pointer = abs_pointer;
   if (playout_ms && !observe) {
     viewer->av_sync = vt_av_sync_create((uint32_t)playout_ms);
     if (!viewer->av_sync) {

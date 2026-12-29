@@ -125,16 +125,16 @@ void vt_net_encode_request(uint8_t bytes[VT_NET_REQUEST_SIZE],
 qlinq_send_result_t vt_net_send_input(qlinq_stream_t *stream,
                                       const vt_grant *grant,
                                       const vt_input *input) {
-  uint8_t bytes[VT_NET_INPUT_SIZE];
+  uint8_t bytes[VT_NET_INPUT_MAX_SIZE];
   vt_put16(bytes, VERSION);
   vt_put16(bytes + 2, INPUT);
   vt_net_put_grant(bytes + 4, grant);
-  vt_ipc_encode_input(bytes + 24, input);
+  size_t payload_len = vt_ipc_encode_input_ex(bytes + 24, input);
   qlinq_record_t record = {
       .sequence = input->sequence,
       .group_id = grant->generation,
       .data = bytes,
-      .size = sizeof(bytes),
+      .size = 24 + payload_len,
       .priority = VT_NET_PRIO_HIGH,
   };
   return qlinq_stream_send(stream, &record);
@@ -524,15 +524,15 @@ bool vt_net_media_current(const vt_net_state *state,
           (kind == VT_IPC_AUDIO || kind == VT_NET_OPUS_KIND));
 }
 
-bool vt_net_decode_video(const vt_net_state *state, const qlinq_event_t *event,
-                         uint8_t scratch[VT_NET_VIDEO_PAYLOAD_MAX],
-                         uint16_t *pixels, vt_video *frame) {
+bool vt_net_decode_video_ex(const vt_net_state *state,
+                            const qlinq_event_t *event,
+                            uint8_t scratch[VT_NET_VIDEO_PAYLOAD_MAX],
+                            uint16_t *pixels, size_t pixels_cap,
+                            vt_video *frame) {
   const vt_manifest *manifest = &state->manifest;
   if (event->content_type != QLINQ_CONTENT_VIDEO ||
       !vt_net_media_current(state, event) || !manifest->width ||
-      !manifest->height ||
-      manifest->width > VT_VIDEO_PIXELS / manifest->height ||
-      manifest->endpoint_count > VT_MAX_ENDPOINTS) {
+      !manifest->height || manifest->endpoint_count > VT_MAX_ENDPOINTS) {
     return false;
   }
   const uint8_t *bytes = event->record.data;
@@ -543,18 +543,40 @@ bool vt_net_decode_video(const vt_net_state *state, const qlinq_event_t *event,
   vt_ipc_rx rx = {.header.kind = VT_IPC_VIDEO,
                   .header.length = vt_get32(bytes),
                   .payload = (uint8_t *)bytes + VT_IPC_HEADER};
-  size_t expected = 28 + 12 * manifest->endpoint_count +
-                    2 * (size_t)manifest->width * manifest->height;
   if (kind == VIDEO_ZSTD_KIND) {
-    if (rx.header.length >= expected ||
-        !vt_compact_decode(scratch, expected, rx.payload, rx.header.length)) {
+    size_t decoded = vt_compact_decode_bound(scratch, VT_NET_VIDEO_PAYLOAD_MAX,
+                                             rx.payload, rx.header.length);
+    if (!decoded || rx.header.length >= decoded) {
       return false;
     }
     rx.payload = scratch;
-    rx.header.length = (uint32_t)expected;
+    rx.header.length = (uint32_t)decoded;
   }
+  if (rx.header.length < 28U) {
+    return false;
+  }
+  uint32_t w = vt_get32(rx.payload);
+  uint32_t h = vt_get32(rx.payload + 4);
+  if (!w || !h || w > VT_VIDEO_MAX_WIDTH || h > VT_VIDEO_MAX_HEIGHT ||
+      w > VT_VIDEO_PIXELS / h) {
+    return false;
+  }
+  size_t expected = 28 + 12 * manifest->endpoint_count + 2 * (size_t)w * h;
   return rx.header.length == expected &&
-         vt_ipc_decode_video(&rx, manifest, pixels, frame);
+         vt_ipc_decode_video_ex(&rx, manifest, pixels, pixels_cap, frame);
+}
+
+bool vt_net_decode_video(const vt_net_state *state, const qlinq_event_t *event,
+                         uint8_t scratch[VT_NET_VIDEO_PAYLOAD_MAX],
+                         uint16_t *pixels, vt_video *frame) {
+  const vt_manifest *manifest = &state->manifest;
+  if (!manifest->width || !manifest->height ||
+      manifest->width > VT_VIDEO_PIXELS / manifest->height) {
+    return false;
+  }
+  return vt_net_decode_video_ex(state, event, scratch, pixels,
+                                (size_t)manifest->width * manifest->height,
+                                frame);
 }
 
 bool vt_net_predictive_payload_ex(const vt_net_state *state,
@@ -566,9 +588,6 @@ bool vt_net_predictive_payload_ex(const vt_net_state *state,
   }
   const vt_manifest *manifest = &state->manifest;
   if (!manifest->width || !manifest->height ||
-      manifest->width > VT_VIDEO_MAX_WIDTH ||
-      manifest->height > VT_VIDEO_MAX_HEIGHT ||
-      manifest->width > VT_VIDEO_MAX_PIXELS / manifest->height ||
       manifest->endpoint_count > VT_MAX_ENDPOINTS) {
     return false;
   }
@@ -577,15 +596,17 @@ bool vt_net_predictive_payload_ex(const vt_net_state *state,
     return false;
   }
   const uint8_t *fields = bytes + VT_IPC_HEADER;
-  if (vt_get32(fields) != manifest->width ||
-      vt_get32(fields + 4) != manifest->height ||
+  uint32_t width = vt_get32(fields);
+  uint32_t height = vt_get32(fields + 4);
+  if (!width || !height || width > VT_VIDEO_MAX_WIDTH ||
+      height > VT_VIDEO_MAX_HEIGHT || width > VT_VIDEO_MAX_PIXELS / height ||
       vt_get32(fields + 24) != manifest->endpoint_count) {
     return false;
   }
   *video = (vt_video){
-      .width = manifest->width,
-      .height = manifest->height,
-      .pitch_bytes = 2 * manifest->width,
+      .width = width,
+      .height = height,
+      .pitch_bytes = 2 * width,
       .index = vt_get64(fields + 8),
       .pts_ns = vt_get64(fields + 16),
       .echo_count = manifest->endpoint_count,

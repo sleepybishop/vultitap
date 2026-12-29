@@ -27,6 +27,7 @@ enum {
 enum {
   VT_NET_REQUEST_SIZE = 40,
   VT_NET_INPUT_SIZE = 56,
+  VT_NET_INPUT_MAX_SIZE = 64,
   VT_NET_DECISION_SIZE = 44,
   VT_NET_WELCOME_SIZE = 17,
   VT_NET_REPORT_SIZE = 32,
@@ -213,5 +214,8 @@ bool vt_net_media_current(const vt_net_state *, const qlinq_event_t *);
 bool vt_net_decode_video(const vt_net_state *, const qlinq_event_t *,
                          uint8_t scratch[VT_NET_VIDEO_PAYLOAD_MAX], uint16_t *,
                          vt_video *);
+bool vt_net_decode_video_ex(const vt_net_state *, const qlinq_event_t *,
+                            uint8_t scratch[VT_NET_VIDEO_PAYLOAD_MAX],
+                            uint16_t *, size_t pixels_cap, vt_video *);
 
 #endif

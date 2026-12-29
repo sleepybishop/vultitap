@@ -80,7 +80,7 @@ static bool valid_length(vt_ipc_kind kind, uint32_t length) {
   case VT_IPC_OPEN:
     return length >= 24 && length <= VT_IPC_CONTROL_MAX;
   case VT_IPC_INPUT:
-    return length == 32;
+    return length == 32 || length == 40;
   case VT_IPC_BIND_MEDIA:
     return length == 12;
   case VT_IPC_DESCRIBE:

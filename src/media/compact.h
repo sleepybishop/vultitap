@@ -17,5 +17,8 @@ void vt_compact_close(vt_compact_encoder *encoder);
 /* accept only a complete frame of the expected decoded size */
 bool vt_compact_decode(uint8_t *dst, size_t expected, const uint8_t *src,
                        size_t size);
+/* decompress up to cap bytes; returns decoded length or zero on error */
+size_t vt_compact_decode_bound(uint8_t *dst, size_t cap, const uint8_t *src,
+                               size_t size);
 
 #endif

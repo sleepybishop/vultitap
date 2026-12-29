@@ -31,3 +31,12 @@ bool vt_compact_decode(uint8_t *dst, size_t expected, const uint8_t *src,
   size_t decoded = ZSTD_decompress(dst, expected, src, size);
   return !ZSTD_isError(decoded) && decoded == expected;
 }
+
+size_t vt_compact_decode_bound(uint8_t *dst, size_t cap, const uint8_t *src,
+                               size_t size) {
+  if (!dst || !src || !cap) {
+    return 0;
+  }
+  size_t decoded = ZSTD_decompress(dst, cap, src, size);
+  return ZSTD_isError(decoded) ? 0 : decoded;
+}

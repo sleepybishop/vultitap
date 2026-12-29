@@ -733,6 +733,26 @@ int main(void) {
         hevc_vid_out.slice_more &&
         hevc_vid_out.encoded_size == sizeof(fake_hevc) &&
         memcmp(hevc_vid_out.encoded, fake_hevc, sizeof(fake_hevc)) == 0);
+
+  /* mid-session resolution change: decode resized frame against smaller
+   * manifest */
+  vt_manifest small_m = {.width = 320, .height = 240, .ticks_per_second = 60};
+  vt_video resized_hevc = hevc_vid_in;
+  resized_hevc.width = 1920;
+  resized_hevc.height = 1080;
+  vt_ipc_tx rtx = {.bytes = vbuf, .capacity = sizeof(vbuf)};
+  CHECK(vt_ipc_encode_video(&rtx, 9, 0, &resized_hevc));
+  vt_ipc_rx rrx = {
+      .header = {.kind = (vt_ipc_kind)vt_get16(vbuf + 6),
+                 .length = vt_get32(vbuf),
+                 .generation = vt_get64(vbuf + 8),
+                 .request = vt_get64(vbuf + 16)},
+      .payload = vbuf + VT_IPC_HEADER,
+  };
+  vt_video resized_out = {0};
+  CHECK(vt_ipc_decode_video_h264(&rrx, &small_m, &resized_out));
+  CHECK(resized_out.width == 1920 && resized_out.height == 1080);
+
   puts("Native session switch passed with held input, stale output and failed "
        "startup.");
   return EXIT_SUCCESS;

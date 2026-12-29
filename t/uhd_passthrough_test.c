@@ -23,17 +23,25 @@
 typedef struct {
   uint32_t width;
   uint32_t height;
+  uint32_t resize_width;
+  uint32_t resize_height;
+  bool with_pointer;
   vt_video_format format;
   unsigned idr_slices;
   size_t idr_slice_bytes;
   atomic_uint keyframe_requests;
   atomic_uint bitrate_updates;
+  atomic_bool got_abs_pointer;
+  atomic_bool got_wheel;
 } mock_encoded_opts;
 
 struct vt_app {
   vt_manifest manifest;
   vt_outputs outputs;
   mock_encoded_opts *opts;
+  uint32_t cur_width;
+  uint32_t cur_height;
+  uint64_t last_echo_seq;
   uint64_t frame_index;
   uint64_t next_wake_ns;
   bool started;
@@ -60,12 +68,17 @@ static int mock_open(const vt_config *cfg, const vt_outputs *out,
       .height = opts->height,
       .ticks_per_second = 60,
       .audio_rate = 0,
-      .endpoint_count = 0,
+      .endpoint_count = opts->with_pointer ? 1 : 0,
       .native_video_fps = 60,
       .reconfigure = true,
       .encoded_video = true,
       .encoded_format = (uint8_t)opts->format,
   };
+  if (opts->with_pointer) {
+    app->manifest.endpoints[0] = (vt_endpoint){1, 1, VT_DEVICE_POINTER};
+  }
+  app->cur_width = opts->width;
+  app->cur_height = opts->height;
   snprintf(app->manifest.profile, sizeof(app->manifest.profile), "av-v1");
   app->force_idr = true;
   *res = app;
@@ -78,9 +91,27 @@ static int mock_describe(vt_app *app, vt_manifest *m) {
 }
 
 static bool mock_input(vt_app *app, const vt_input *in) {
-  (void)app;
-  (void)in;
-  return false;
+  if (!app->opts->with_pointer || !in || in->device != VT_DEVICE_POINTER) {
+    return false;
+  }
+  app->last_echo_seq = in->sequence;
+  if (in->state.pointer.absolute && in->state.pointer.x == 32768 &&
+      in->state.pointer.y == 49152 && in->state.pointer.buttons == 1) {
+    atomic_store(&app->opts->got_abs_pointer, true);
+  }
+  if (in->state.pointer.wheel_x == -120 && in->state.pointer.wheel_y == 240) {
+    atomic_store(&app->opts->got_wheel, true);
+  }
+  if (app->opts->resize_width && app->opts->resize_height &&
+      atomic_load(&app->opts->got_abs_pointer) &&
+      atomic_load(&app->opts->got_wheel) &&
+      (app->cur_width != app->opts->resize_width ||
+       app->cur_height != app->opts->resize_height)) {
+    app->cur_width = app->opts->resize_width;
+    app->cur_height = app->opts->resize_height;
+    app->force_idr = true;
+  }
+  return true;
 }
 
 static int mock_reset(vt_app *app, uint32_t seat) {
@@ -128,10 +159,12 @@ static int mock_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
         app->slice_buf[3] = 0x01;
         app->slice_buf[4] = app->opts->format == VT_PIXFMT_HEVC ? 0x26 : 0x65;
         vt_video f = {
-            .width = app->manifest.width,
-            .height = app->manifest.height,
+            .width = app->cur_width,
+            .height = app->cur_height,
             .index = idx,
             .pts_ns = now_ns,
+            .echo_count = app->manifest.endpoint_count,
+            .echoes = {{1, app->last_echo_seq}},
             .format = app->opts->format,
             .encoded = app->slice_buf,
             .encoded_size = len,
@@ -152,10 +185,12 @@ static int mock_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
       app->slice_buf[3] = 0x01;
       app->slice_buf[4] = app->opts->format == VT_PIXFMT_HEVC ? 0x02 : 0x41;
       vt_video f = {
-          .width = app->manifest.width,
-          .height = app->manifest.height,
+          .width = app->cur_width,
+          .height = app->cur_height,
           .index = idx,
           .pts_ns = now_ns,
+          .echo_count = app->manifest.endpoint_count,
+          .echoes = {{1, app->last_echo_seq}},
           .format = app->opts->format,
           .encoded = app->slice_buf,
           .encoded_size = len,
@@ -193,11 +228,14 @@ typedef struct {
   vt_video_format expected_format;
   uint32_t expected_w;
   uint32_t expected_h;
+  uint32_t resized_w;
+  uint32_t resized_h;
   unsigned expected_idr_slices;
   size_t expected_slice_bytes;
   uint64_t frames;
   uint64_t keyframes;
   uint64_t pframes;
+  uint64_t resized_frames;
   size_t max_au_bytes;
 } rx_state;
 
@@ -205,7 +243,15 @@ static bool on_encoded_cb(void *opaque, const vt_video *frame,
                           const vt_client_video_timing *timing) {
   rx_state *rx = opaque;
   assert(frame->format == rx->expected_format);
-  assert(frame->width == rx->expected_w && frame->height == rx->expected_h);
+  bool initial_dims =
+      frame->width == rx->expected_w && frame->height == rx->expected_h;
+  bool resized_dims = rx->resized_w && rx->resized_h &&
+                      frame->width == rx->resized_w &&
+                      frame->height == rx->resized_h;
+  assert(initial_dims || resized_dims);
+  if (resized_dims) {
+    rx->resized_frames++;
+  }
   assert(frame->encoded != NULL && frame->encoded_size > 0);
   assert(!frame->slice_more);
   assert(timing->payload_bytes == frame->encoded_size);
@@ -403,6 +449,134 @@ static void run_case(const char *cert, const char *key, const char *label,
   unsetenv("VULTITAP_CODECS");
 }
 
+static void run_resize_and_pointer_case(const char *cert, const char *key) {
+  assert(setenv("VULTITAP_CODECS", "0", 1) == 0);
+  mock_encoded_opts opts = {
+      .width = 1280,
+      .height = 720,
+      .resize_width = 2560,
+      .resize_height = 1440,
+      .with_pointer = true,
+      .format = VT_PIXFMT_H264,
+      .idr_slices = 1,
+      .idr_slice_bytes = 64u * 1024u,
+  };
+  atomic_init(&opts.keyframe_requests, 0);
+  atomic_init(&opts.bitrate_updates, 0);
+  atomic_init(&opts.got_abs_pointer, false);
+  atomic_init(&opts.got_wheel, false);
+
+  vt_catalog_entry entry = {
+      .id = "dyn-app",
+      .ops = &mock_ops,
+      .config = {.width = 1280, .height = 720, .options = &opts},
+  };
+  vt_wake wake = {-1, -1};
+  assert(vt_wake_open(&wake));
+  vt_session *session = vt_session_create(&entry, 1);
+  assert(session);
+  vt_session_use_app_thread(session, wake.write_fd);
+  assert(vt_session_select(session, "dyn-app") == VT_SELECT_OK);
+
+  uint16_t port = pick_udp_port();
+  vt_invites invites;
+  assert(vt_invites_init(&invites, "127.0.0.1", port, "127.0.0.1", cert));
+  qlinq_context_t *hctx = qlinq_context_create(NULL);
+  assert(hctx);
+  qlinq_endpoint_config_t hcfg = {
+      .bind_addresses = {"127.0.0.1"},
+      .bind_address_count = 1,
+      .port = port,
+      .idle_timeout_ms = 5000,
+      .security =
+          {
+              .certificate_file = cert,
+              .private_key_file = key,
+              .allow_insecure_peer = true,
+          },
+  };
+  vt_net_host *host = vt_net_host_open_invites(hctx, &hcfg, session, &invites);
+  assert(host);
+
+  char token[VT_INVITE_TEXT_SIZE];
+  vt_invite inv;
+  assert(vt_invites_create(&invites, "dyn-app", true, 1, "",
+                           UINT64_C(600000000000), vt_ipc_now(), token, NULL));
+  assert(vt_invite_decode(token, &inv));
+
+  rx_state rx = {
+      .expected_format = VT_PIXFMT_H264,
+      .expected_w = 1280,
+      .expected_h = 720,
+      .resized_w = 2560,
+      .resized_h = 1440,
+      .expected_idr_slices = 1,
+      .expected_slice_bytes = 64u * 1024u,
+  };
+  vt_client_config ccfg = {
+      .allow_play = true,
+      .observe = false,
+      .follow = true,
+      .mute = true,
+      .seat = 1,
+      .raw_encoded_video = true,
+      .callbacks =
+          {
+              .opaque = &rx,
+              .on_encoded_video = on_encoded_cb,
+              .on_disconnected = on_disc_cb,
+          },
+  };
+  snprintf(ccfg.nickname, sizeof(ccfg.nickname), "DynPointer");
+  snprintf(ccfg.bind_address, sizeof(ccfg.bind_address), "127.0.0.1");
+  vt_client_runtime *rt = vt_client_create(&ccfg);
+  assert(rt);
+  vt_client_set_focused(rt, true);
+  char err[160] = {0};
+  assert(vt_client_connect_invite(rt, &inv, err, sizeof(err)));
+
+  uint64_t deadline = vt_ipc_now() + UINT64_C(6000000000);
+  bool sent_pointer = false;
+  while (vt_ipc_now() < deadline) {
+    uint64_t now = vt_ipc_now(), next = 0;
+    vt_wake_drain(wake.read_fd);
+    assert(vt_session_step(session, now, &next) == 0);
+    assert(qlinq_service(hctx, 1) >= QLINQ_STATUS_OK);
+    qlinq_event_t ev;
+    while (qlinq_next_event(hctx, &ev)) {
+      vt_net_host_event(host, &ev);
+      qlinq_event_release(&ev);
+    }
+    assert(vt_net_host_publish(host) == 0);
+    assert(vt_client_step(rt, 1));
+    if (!sent_pointer && rt->grant.lease && rx.frames >= 1) {
+      vt_client_queue_pointer_abs(rt, 32768, 49152, 1);
+      vt_client_queue_pointer_wheel(rt, -120, 240, 1);
+      sent_pointer = true;
+    }
+    if (sent_pointer && atomic_load(&opts.got_abs_pointer) &&
+        atomic_load(&opts.got_wheel) && rx.resized_frames >= 2) {
+      break;
+    }
+  }
+  printf("%-18s 1280x720->2560x1440 H264  abs_ptr=%d  wheel=%d  "
+         "resized_frames=%" PRIu64 "\n",
+         "Dynamic Resize+Ptr", atomic_load(&opts.got_abs_pointer) ? 1 : 0,
+         atomic_load(&opts.got_wheel) ? 1 : 0, rx.resized_frames);
+  fflush(stdout);
+  assert(atomic_load(&opts.got_abs_pointer));
+  assert(atomic_load(&opts.got_wheel));
+  assert(rx.resized_frames >= 2);
+
+  vt_client_destroy(rt);
+  vt_net_host_close(host);
+  qlinq_context_destroy(hctx);
+  vt_invites_clear(&invites);
+  vt_session_destroy(session);
+  vt_wake_close(&wake);
+  unsetenv("VULTITAP_CODECS");
+}
+
 int main(int argc, char **argv) {
   if (argc != 3) {
     fprintf(stderr, "usage: %s <cert> <key>\n", argv[0]);
@@ -415,7 +589,8 @@ int main(int argc, char **argv) {
   /* 2K H.264: 3 x 400 KiB = 1.2 MiB (> 1 MiB FEC object ceiling!) */
   run_case(argv[1], argv[2], "2K H264 1.2MiB", 2560, 1440, VT_PIXFMT_H264, 3,
            400u * 1024u);
-  puts("2K/4K multi-slice passthrough, HEVC track, raw client callback, and "
-       "host->app keyframe feedback passed.");
+  run_resize_and_pointer_case(argv[1], argv[2]);
+  puts("2K/4K multi-slice passthrough, HEVC track, raw client callback, "
+       "dynamic resize, and pointer extensions passed.");
   return EXIT_SUCCESS;
 }

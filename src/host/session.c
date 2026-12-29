@@ -122,8 +122,8 @@ static void queue_video(void *context, uint64_t generation,
   vt_session *session = context;
   const vt_manifest *manifest = &session->router.manifest;
   if (!session->entry || generation != session->router.generation || !frame ||
-      !manifest->width || !manifest->height ||
-      frame->width != manifest->width || frame->height != manifest->height ||
+      !manifest->width || !manifest->height || !frame->width ||
+      !frame->height || !valid_dimensions(frame->width, frame->height) ||
       frame->echo_count > VT_MAX_ENDPOINTS) {
     return;
   }

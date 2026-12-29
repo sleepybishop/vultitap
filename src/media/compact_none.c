@@ -22,3 +22,12 @@ bool vt_compact_decode(uint8_t *dst, size_t expected, const uint8_t *src,
   (void)size;
   return false;
 }
+
+size_t vt_compact_decode_bound(uint8_t *dst, size_t cap, const uint8_t *src,
+                               size_t size) {
+  (void)dst;
+  (void)cap;
+  (void)src;
+  (void)size;
+  return 0;
+}

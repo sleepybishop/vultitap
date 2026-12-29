@@ -201,11 +201,29 @@ static int register_helper(helper_ctx *h) {
   return -1;
 }
 
+static size_t video_shm_bytes(const vt_video *video) {
+  if (!video || !video->width || !video->height ||
+      video->width > VT_VIDEO_MAX_WIDTH ||
+      video->height > VT_VIDEO_MAX_HEIGHT ||
+      video->width > VT_VIDEO_MAX_PIXELS / video->height) {
+    return 0;
+  }
+  if (video->format == VT_PIXFMT_RGB565) {
+    return 2 * (size_t)video->width * video->height;
+  }
+  if (video->format == VT_PIXFMT_YUV420P && (video->width & 1u) == 0 &&
+      (video->height & 1u) == 0) {
+    size_t y_size = (size_t)video->width * video->height;
+    return y_size + 2 * (size_t)(video->width / 2) * (video->height / 2);
+  }
+  return 0;
+}
+
 static bool write_shm_video(helper_ctx *h, uint64_t generation,
                             const vt_video *video) {
-  if (!video || video->width != h->manifest.width ||
-      video->height != h->manifest.height ||
-      video->echo_count > VT_MAX_ENDPOINTS) {
+  size_t need = video_shm_bytes(video);
+  if (!need || !h->manifest.width || !h->manifest.height ||
+      need > h->shm_slot_bytes || video->echo_count > VT_MAX_ENDPOINTS) {
     return false;
   }
   if (vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) < 0) {
@@ -307,10 +325,13 @@ static void on_video(void *context, uint64_t generation,
     return;
   }
   if (h->shm_base) {
-    if (!write_shm_video(h, generation, video)) {
-      h->failed = true;
+    size_t need = video_shm_bytes(video);
+    if (need && need <= h->shm_slot_bytes) {
+      if (!write_shm_video(h, generation, video)) {
+        h->failed = true;
+      }
+      return;
     }
-    return;
   }
   if (!vt_ipc_encode_video(vt_ipc_latest(&h->output, 0), generation, 0,
                            video)) {
@@ -571,7 +592,8 @@ static int handle_control(helper_ctx *h, const vt_ipc_rx *rx) {
   }
   if (rx->header.kind == VT_IPC_INPUT) {
     vt_input input;
-    if (!h->running || id || !vt_ipc_decode_input(payload, &input)) {
+    if (!h->running || id ||
+        !vt_ipc_decode_input_ex(payload, rx->header.length, &input)) {
       return -1;
     }
     return h->ops->input(h->app, &input) ? 0 : -1;

@@ -104,7 +104,7 @@ static void check_framing(void) {
   close(fd[1]);
 
   /* touch input encode/decode round-trip */
-  uint8_t raw_input[32] = {0};
+  uint8_t raw_input[VT_IPC_INPUT_MAX] = {0};
   vt_input touch_in = {
       .seat = 1,
       .endpoint = 2,
@@ -113,12 +113,53 @@ static void check_framing(void) {
       .state.touch = {.x = -12345, .y = 23456, .pressed = true},
   };
   vt_input touch_out = {0};
-  vt_ipc_encode_input(raw_input, &touch_in);
+  CHECK(vt_ipc_encode_input_ex(raw_input, &touch_in) == VT_IPC_INPUT_SIZE);
   CHECK(vt_ipc_decode_input(raw_input, &touch_out));
   CHECK(touch_out.seat == 1 && touch_out.endpoint == 2 &&
         touch_out.device == VT_DEVICE_TOUCH && touch_out.sequence == 77 &&
         touch_out.state.touch.x == -12345 && touch_out.state.touch.y == 23456 &&
         touch_out.state.touch.pressed);
+
+  /* relative pointer stays 32 bytes; absolute/wheel uses 40-byte extension */
+  vt_input rel_ptr = {
+      .seat = 1,
+      .endpoint = 2,
+      .device = VT_DEVICE_POINTER,
+      .sequence = 78,
+      .state.pointer = {.dx = -15, .dy = 22, .buttons = 3},
+  };
+  vt_input ptr_out = {0};
+  CHECK(vt_ipc_encode_input_ex(raw_input, &rel_ptr) == VT_IPC_INPUT_SIZE);
+  CHECK(vt_ipc_decode_input_ex(raw_input, VT_IPC_INPUT_SIZE, &ptr_out));
+  CHECK(ptr_out.device == VT_DEVICE_POINTER &&
+        ptr_out.state.pointer.dx == -15 && ptr_out.state.pointer.dy == 22 &&
+        ptr_out.state.pointer.buttons == 3 && !ptr_out.state.pointer.absolute &&
+        ptr_out.state.pointer.wheel_x == 0 &&
+        ptr_out.state.pointer.wheel_y == 0);
+
+  vt_input abs_ptr = {
+      .seat = 1,
+      .endpoint = 2,
+      .device = VT_DEVICE_POINTER,
+      .sequence = 79,
+      .state.pointer = {.buttons = 1,
+                        .wheel_x = -120,
+                        .wheel_y = 240,
+                        .x = 32768,
+                        .y = 65535,
+                        .absolute = true},
+  };
+  CHECK(vt_ipc_encode_input_ex(raw_input, &abs_ptr) == VT_IPC_INPUT_MAX);
+  CHECK(vt_ipc_decode_input_ex(raw_input, VT_IPC_INPUT_MAX, &ptr_out));
+  CHECK(ptr_out.device == VT_DEVICE_POINTER && ptr_out.sequence == 79 &&
+        ptr_out.state.pointer.buttons == 1 &&
+        ptr_out.state.pointer.wheel_x == -120 &&
+        ptr_out.state.pointer.wheel_y == 240 &&
+        ptr_out.state.pointer.x == 32768 && ptr_out.state.pointer.y == 65535 &&
+        ptr_out.state.pointer.absolute);
+  /* reserved pointer flags must fail decode */
+  raw_input[38] = 2;
+  CHECK(!vt_ipc_decode_input_ex(raw_input, VT_IPC_INPUT_MAX, &ptr_out));
 }
 
 static void compare_manifest(const vt_manifest *native,

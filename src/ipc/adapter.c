@@ -27,7 +27,10 @@ typedef struct {
 
 extern char **environ;
 
-enum { INPUT_RECORD = VT_IPC_HEADER + 32, MAX_QUEUED_INPUTS = 64 };
+enum {
+  INPUT_RECORD = VT_IPC_HEADER + VT_IPC_INPUT_MAX,
+  MAX_QUEUED_INPUTS = 64
+};
 
 typedef struct {
   int control;
@@ -47,6 +50,7 @@ typedef struct {
   bool failed;
   bool manual_clock;
   uint16_t *pixels;
+  size_t pixels_cap;
   uint8_t *yuv;
   size_t yuv_cap;
   uint8_t *shm_base;
@@ -223,31 +227,47 @@ static int receive_media(uds_app *app, bool allow_eof, unsigned limit) {
       return -1;
     }
     if (rx->header.kind == VT_IPC_VIDEO) {
-      vt_video video;
-      uint16_t *tmp = NULL;
-      uint16_t *dst = app->pixels;
-      if (!dst && app->shm_base) {
-        /* handle a single pre-SHM frame emitted between DESCRIBE and SHM_INIT
-         */
-        tmp = malloc((size_t)app->manifest.width * app->manifest.height *
-                     sizeof(*tmp));
-        dst = tmp;
+      if (rx->header.length < 28U) {
+        return -1;
       }
-      if (!dst || !vt_ipc_decode_video(rx, &app->manifest, dst, &video)) {
-        free(tmp);
+      uint32_t w = vt_get32(rx->payload);
+      uint32_t h = vt_get32(rx->payload + 4);
+      if (!w || !h || w > VT_VIDEO_MAX_WIDTH || h > VT_VIDEO_MAX_HEIGHT ||
+          w > VT_VIDEO_MAX_PIXELS / h) {
+        return -1;
+      }
+      size_t need = (size_t)w * h;
+      if (need > app->pixels_cap) {
+        uint16_t *grown = realloc(app->pixels, need * sizeof(*grown));
+        if (!grown) {
+          return -1;
+        }
+        app->pixels = grown;
+        app->pixels_cap = need;
+      }
+      vt_video video;
+      if (!vt_ipc_decode_video_ex(rx, &app->manifest, app->pixels,
+                                  app->pixels_cap, &video)) {
         return -1;
       }
       if (app->outputs.video) {
         app->outputs.video(app->outputs.context, app->outputs.generation,
                            &video);
       }
-      free(tmp);
     } else if (rx->header.kind == VT_IPC_VIDEO_SHM) {
       vt_video video;
       uint32_t slot = 0;
       if (!app->shm_base ||
           !vt_ipc_decode_video_shm(rx, &app->manifest, app->shm_slots, &slot,
                                    &video)) {
+        return -1;
+      }
+      size_t need =
+          video.format == VT_PIXFMT_RGB565
+              ? 2 * (size_t)video.width * video.height
+              : (size_t)video.width * video.height +
+                    2 * (size_t)(video.width / 2) * (video.height / 2);
+      if (need > app->shm_slot_bytes) {
         return -1;
       }
       shm_header *hdr = (shm_header *)app->shm_base;
@@ -273,9 +293,18 @@ static int receive_media(uds_app *app, bool allow_eof, unsigned limit) {
       }
       atomic_store_explicit(&hdr->slot_busy[slot], 0u, memory_order_release);
     } else if (rx->header.kind == VT_IPC_VIDEO_YUV) {
-      size_t y_size = (size_t)app->manifest.width * app->manifest.height;
-      size_t uv_size =
-          (size_t)(app->manifest.width / 2) * (app->manifest.height / 2);
+      if (rx->header.length < 28U) {
+        return -1;
+      }
+      uint32_t w = vt_get32(rx->payload);
+      uint32_t h = vt_get32(rx->payload + 4);
+      if (!w || !h || (w & 1u) != 0 || (h & 1u) != 0 ||
+          w > VT_VIDEO_MAX_WIDTH || h > VT_VIDEO_MAX_HEIGHT ||
+          w > VT_VIDEO_MAX_PIXELS / h) {
+        return -1;
+      }
+      size_t y_size = (size_t)w * h;
+      size_t uv_size = (size_t)(w / 2) * (h / 2);
       size_t need = y_size + 2 * uv_size;
       if (need > app->yuv_cap) {
         uint8_t *grown = realloc(app->yuv, need);
@@ -675,6 +704,7 @@ static int uds_describe(vt_app *opaque, vt_manifest *manifest) {
   }
   free(app->pixels);
   app->pixels = NULL;
+  app->pixels_cap = 0;
   if (app->shm_base) {
     munmap(app->shm_base, app->shm_size);
     app->shm_base = NULL;
@@ -689,12 +719,13 @@ static int uds_describe(vt_app *opaque, vt_manifest *manifest) {
       }
     }
     if (!app->shm_base) {
-      app->pixels = malloc((size_t)app->manifest.width * app->manifest.height *
-                           sizeof(*app->pixels));
+      size_t need = (size_t)app->manifest.width * app->manifest.height;
+      app->pixels = malloc(need * sizeof(*app->pixels));
       if (!app->pixels) {
         app->failed = true;
         return -1;
       }
+      app->pixels_cap = need;
     }
   }
   *manifest = app->manifest;
@@ -720,15 +751,18 @@ static bool uds_input(vt_app *opaque, const vt_input *input) {
   if (!queue->length) {
     app->input_deadline = vt_ipc_deadline();
   }
+  uint8_t encoded[VT_IPC_INPUT_MAX];
+  size_t payload_len = vt_ipc_encode_input_ex(encoded, input);
   vt_ipc_tx record = {.bytes = queue->bytes + queue->length,
                       .capacity = INPUT_RECORD};
-  vt_ipc_header header = {VT_IPC_INPUT, 32, app->outputs.generation, 0};
+  vt_ipc_header header = {VT_IPC_INPUT, (uint32_t)payload_len,
+                          app->outputs.generation, 0};
   uint8_t *data = vt_ipc_record(&record, header);
   if (!data) {
     app->failed = true;
     return false;
   }
-  vt_ipc_encode_input(data, input);
+  memcpy(data, encoded, payload_len);
   queue->length += record.length;
   app->failed = flush_input(app) < 0;
   return !app->failed;

@@ -203,6 +203,10 @@ void vt_client_latch_pad_bits(vt_client_runtime *rt, uint16_t pressed_bits);
 void vt_client_queue_key(vt_client_runtime *rt, uint8_t scancode, bool down);
 void vt_client_queue_pointer(vt_client_runtime *rt, int32_t dx, int32_t dy,
                              uint16_t buttons);
+void vt_client_queue_pointer_abs(vt_client_runtime *rt, uint16_t x, uint16_t y,
+                                 uint16_t buttons);
+void vt_client_queue_pointer_wheel(vt_client_runtime *rt, int16_t wheel_x,
+                                   int16_t wheel_y, uint16_t buttons);
 void vt_client_set_touch(vt_client_runtime *rt, int16_t x, int16_t y,
                          bool pressed);
 bool vt_client_send_microphone(vt_client_runtime *rt, const int16_t *mono,

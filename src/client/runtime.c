@@ -176,6 +176,8 @@ struct vt_client_priv {
   size_t audio_reorder_count;
 
   vt_predictive *predictive_decoder;
+  uint32_t predictive_width;
+  uint32_t predictive_height;
   vt_opus *opus_decoder;
   vt_frame_worker *decoder;
   queued_predictive predictive_queue[VT_CLIENT_PREDICTIVE_QUEUE];
@@ -551,10 +553,14 @@ static bool decode_predictive(vt_client_runtime *rt, const video_record *record,
     return false;
   }
   if (p->predictive_epoch != record->epoch ||
+      p->predictive_width != decoded->frame.width ||
+      p->predictive_height != decoded->frame.height ||
       (p->predictive_last_decoded &&
        step_seq != p->predictive_last_decoded + 1)) {
     vt_predictive_close(&p->predictive_decoder);
     p->predictive_epoch = record->epoch;
+    p->predictive_width = decoded->frame.width;
+    p->predictive_height = decoded->frame.height;
     p->predictive_last_decoded = 0;
   }
   if (key || p->predictive_decoder) {
@@ -610,6 +616,7 @@ static bool decode_predictive(vt_client_runtime *rt, const video_record *record,
     }
   }
   vt_predictive_close(&p->predictive_decoder);
+  p->predictive_width = p->predictive_height = 0;
   p->predictive_last_decoded = 0;
   decoded->waiting_for_keyframe = true;
   return true;
@@ -639,8 +646,21 @@ static bool decode_video(void *opaque, const void *input, void *output) {
     ok = decode_predictive(rt, record, decoded);
   } else {
     const vt_manifest *m = &record->state.manifest;
-    if (m->width && m->height && m->width <= VT_VIDEO_PIXELS / m->height) {
-      size_t need = (size_t)m->width * m->height;
+    size_t need = 0;
+    if (m->width && m->height && record->length >= VT_IPC_HEADER) {
+      uint16_t kind = vt_get16(record->bytes + 6);
+      if (kind == VT_IPC_VIDEO && record->length >= VT_IPC_HEADER + 8) {
+        uint32_t w = vt_get32(record->bytes + VT_IPC_HEADER);
+        uint32_t h = vt_get32(record->bytes + VT_IPC_HEADER + 4);
+        if (w && h && w <= VT_VIDEO_MAX_WIDTH && h <= VT_VIDEO_MAX_HEIGHT &&
+            w <= VT_VIDEO_PIXELS / h) {
+          need = (size_t)w * h;
+        }
+      } else if (kind != VT_IPC_VIDEO) {
+        need = VT_VIDEO_PIXELS;
+      }
+    }
+    if (need) {
       if (need > decoded->pixels_cap) {
         uint16_t *grown = realloc(decoded->pixels, need * sizeof(*grown));
         if (!grown) {
@@ -649,8 +669,9 @@ static bool decode_video(void *opaque, const void *input, void *output) {
         decoded->pixels = grown;
         decoded->pixels_cap = need;
       }
-      ok = vt_net_decode_video(&record->state, &event, p->video_scratch,
-                               decoded->pixels, &decoded->frame);
+      ok = vt_net_decode_video_ex(&record->state, &event, p->video_scratch,
+                                  decoded->pixels, decoded->pixels_cap,
+                                  &decoded->frame);
       if (ok) {
         decoded->frame.format = VT_PIXFMT_RGB565;
       }
@@ -1058,15 +1079,31 @@ static void queue_input_raw(vt_client_runtime *rt, vt_input input) {
     size_t last = (p->input_head + p->input_count - 1) % VT_CLIENT_INPUT_QUEUE;
     vt_input *tail = &p->inputs[last];
     if (tail->device == VT_DEVICE_POINTER &&
-        tail->state.pointer.buttons == input.state.pointer.buttons) {
-      int64_t dx = (int64_t)tail->state.pointer.dx + input.state.pointer.dx;
-      int64_t dy = (int64_t)tail->state.pointer.dy + input.state.pointer.dy;
-      tail->state.pointer.dx = dx < INT32_MIN   ? INT32_MIN
-                               : dx > INT32_MAX ? INT32_MAX
-                                                : (int32_t)dx;
-      tail->state.pointer.dy = dy < INT32_MIN   ? INT32_MIN
-                               : dy > INT32_MAX ? INT32_MAX
-                                                : (int32_t)dy;
+        tail->state.pointer.buttons == input.state.pointer.buttons &&
+        tail->state.pointer.absolute == input.state.pointer.absolute) {
+      if (input.state.pointer.absolute) {
+        tail->state.pointer.x = input.state.pointer.x;
+        tail->state.pointer.y = input.state.pointer.y;
+      } else {
+        int64_t dx = (int64_t)tail->state.pointer.dx + input.state.pointer.dx;
+        int64_t dy = (int64_t)tail->state.pointer.dy + input.state.pointer.dy;
+        tail->state.pointer.dx = dx < INT32_MIN   ? INT32_MIN
+                                 : dx > INT32_MAX ? INT32_MAX
+                                                  : (int32_t)dx;
+        tail->state.pointer.dy = dy < INT32_MIN   ? INT32_MIN
+                                 : dy > INT32_MAX ? INT32_MAX
+                                                  : (int32_t)dy;
+      }
+      int32_t wx =
+          (int32_t)tail->state.pointer.wheel_x + input.state.pointer.wheel_x;
+      int32_t wy =
+          (int32_t)tail->state.pointer.wheel_y + input.state.pointer.wheel_y;
+      tail->state.pointer.wheel_x = wx < INT16_MIN   ? INT16_MIN
+                                    : wx > INT16_MAX ? INT16_MAX
+                                                     : (int16_t)wx;
+      tail->state.pointer.wheel_y = wy < INT16_MIN   ? INT16_MIN
+                                    : wy > INT16_MAX ? INT16_MAX
+                                                     : (int16_t)wy;
       return;
     }
   }
@@ -1136,7 +1173,37 @@ void vt_client_queue_pointer(vt_client_runtime *rt, int32_t dx, int32_t dy,
     rt->priv->pointer_buttons = buttons;
   }
   queue_input(rt, (vt_input){.device = VT_DEVICE_POINTER,
-                             .state.pointer = {dx, dy, buttons}});
+                             .state.pointer = {
+                                 .dx = dx, .dy = dy, .buttons = buttons}});
+}
+
+void vt_client_queue_pointer_abs(vt_client_runtime *rt, uint16_t x, uint16_t y,
+                                 uint16_t buttons) {
+  if (!rt || !rt->priv) {
+    return;
+  }
+  if (vt_client_can_present(rt)) {
+    rt->priv->pointer_buttons = buttons;
+  }
+  queue_input(
+      rt,
+      (vt_input){.device = VT_DEVICE_POINTER,
+                 .state.pointer = {
+                     .buttons = buttons, .x = x, .y = y, .absolute = true}});
+}
+
+void vt_client_queue_pointer_wheel(vt_client_runtime *rt, int16_t wheel_x,
+                                   int16_t wheel_y, uint16_t buttons) {
+  if (!rt || !rt->priv) {
+    return;
+  }
+  if (vt_client_can_present(rt)) {
+    rt->priv->pointer_buttons = buttons;
+  }
+  queue_input(rt, (vt_input){.device = VT_DEVICE_POINTER,
+                             .state.pointer = {.buttons = buttons,
+                                               .wheel_x = wheel_x,
+                                               .wheel_y = wheel_y}});
 }
 
 void vt_client_set_touch(vt_client_runtime *rt, int16_t x, int16_t y,

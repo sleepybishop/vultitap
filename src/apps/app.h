@@ -102,6 +102,11 @@ typedef struct {
       int32_t dx;
       int32_t dy;
       uint16_t buttons;
+      int16_t wheel_x; /* 120 units per standard detent */
+      int16_t wheel_y; /* 120 units per standard detent */
+      uint16_t x;      /* normalized 0..65535 when absolute is true */
+      uint16_t y;      /* normalized 0..65535 when absolute is true */
+      bool absolute;
     } pointer;
     struct {
       int16_t x;

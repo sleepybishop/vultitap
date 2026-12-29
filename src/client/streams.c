@@ -13,6 +13,7 @@ typedef struct {
   uint64_t last_arrival_ns, started_ns, max_gap_ns;
   uint64_t skew_seq, skew_ns;
   vt_predictive *decoder;
+  uint32_t decoder_w, decoder_h;
 } subscription;
 
 struct vt_client_streams {
@@ -479,6 +480,24 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
                          &rt->state, sample.data, sample.size, &frame,
                          &sample.data, &sample.size, &sample.keyframe))
       return true;
+    uint32_t fw = frame.width, fh = frame.height;
+    size_t f_pixels = (size_t)fw * fh;
+    if (use_yuv) {
+      size_t f_yuv = f_pixels + 2 * (size_t)(fw / 2) * (fh / 2);
+      if (f_yuv > s->yuv_cap) {
+        uint8_t *grown = realloc(s->yuv, f_yuv);
+        if (!grown)
+          return false;
+        s->yuv = grown;
+        s->yuv_cap = f_yuv;
+      }
+    } else if (f_pixels > s->pixels_cap) {
+      uint16_t *grown = realloc(s->pixels, f_pixels * sizeof(*grown));
+      if (!grown)
+        return false;
+      s->pixels = grown;
+      s->pixels_cap = f_pixels;
+    }
     if (sample.sequence <= sub->last_sequence &&
         (!sample.keyframe || sample.sequence <= sub->last_keyframe_sequence ||
          sample.sequence <= sub->last_decoded_sequence))
@@ -497,9 +516,12 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
     if (sub->last_decoded_sequence &&
         sample.sequence <= sub->last_decoded_sequence)
       return true;
-    if (sub->last_decoded_sequence &&
-        sample.sequence != sub->last_decoded_sequence + 1) {
+    if ((sub->last_decoded_sequence &&
+         sample.sequence != sub->last_decoded_sequence + 1) ||
+        sub->decoder_w != fw || sub->decoder_h != fh) {
       vt_predictive_close(&sub->decoder);
+      sub->decoder_w = fw;
+      sub->decoder_h = fh;
       sub->last_decoded_sequence = 0;
     }
     if (!sample.keyframe && !sub->decoder) {
@@ -508,13 +530,14 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
       return true;
     }
     bool decoded_ok =
-        use_yuv ? vt_predictive_decode_yuv(&sub->decoder, mode, o->width,
-                                           o->height, sample.data, sample.size,
-                                           s->yuv, s->yuv_cap)
-                : vt_predictive_decode(&sub->decoder, mode, o->width, o->height,
-                                       sample.data, sample.size, s->pixels);
+        use_yuv
+            ? vt_predictive_decode_yuv(&sub->decoder, mode, fw, fh, sample.data,
+                                       sample.size, s->yuv, s->yuv_cap)
+            : vt_predictive_decode(&sub->decoder, mode, fw, fh, sample.data,
+                                   sample.size, s->pixels);
     if (!decoded_ok) {
       vt_predictive_close(&sub->decoder);
+      sub->decoder_w = sub->decoder_h = 0;
       sub->last_decoded_sequence = 0;
       if (legacy(o))
         vt_client_note_keyframe_state(rt, sample.sequence, false, true);
@@ -524,7 +547,15 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
   } else if (legacy(o)) {
     if (sample.sequence <= sub->last_sequence)
       return true;
-    if (!vt_net_decode_video(&rt->state, event, scratch, s->pixels, &frame))
+    if (VT_VIDEO_PIXELS > s->pixels_cap) {
+      uint16_t *grown = realloc(s->pixels, VT_VIDEO_PIXELS * sizeof(*grown));
+      if (!grown)
+        return false;
+      s->pixels = grown;
+      s->pixels_cap = VT_VIDEO_PIXELS;
+    }
+    if (!vt_net_decode_video_ex(&rt->state, event, scratch, s->pixels,
+                                s->pixels_cap, &frame))
       return true;
   } else {
     if (sample.sequence <= sub->last_sequence)
@@ -540,16 +571,16 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
       s->pixels[p] = vt_get16(sample.data + 2 * p);
   }
   if (use_yuv) {
-    size_t y_size = (size_t)o->width * o->height;
-    size_t uv_size = (size_t)(o->width / 2) * (o->height / 2);
+    size_t y_size = (size_t)frame.width * frame.height;
+    size_t uv_size = (size_t)(frame.width / 2) * (frame.height / 2);
     frame.format = VT_PIXFMT_YUV420P;
     frame.pixels = NULL;
     frame.planes[0] = s->yuv;
     frame.planes[1] = s->yuv + y_size;
     frame.planes[2] = s->yuv + y_size + uv_size;
-    frame.plane_pitch[0] = o->width;
-    frame.plane_pitch[1] = o->width / 2;
-    frame.plane_pitch[2] = o->width / 2;
+    frame.plane_pitch[0] = frame.width;
+    frame.plane_pitch[1] = frame.width / 2;
+    frame.plane_pitch[2] = frame.width / 2;
   } else {
     frame.format = VT_PIXFMT_RGB565;
     frame.pixels = s->pixels;

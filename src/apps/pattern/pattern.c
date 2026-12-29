@@ -145,10 +145,21 @@ static bool pattern_input(vt_app *app, const vt_input *input) {
     app->keys[app->last_key] = input->state.key.pressed;
     break;
   case VT_DEVICE_POINTER:
-    app->pointer.x = move_pointer(app->pointer.x, input->state.pointer.dx,
-                                  app->manifest.width);
-    app->pointer.y = move_pointer(app->pointer.y, input->state.pointer.dy,
-                                  app->manifest.height);
+    if (input->state.pointer.absolute) {
+      app->pointer.x = app->manifest.width > 1
+                           ? (uint32_t)input->state.pointer.x *
+                                 (app->manifest.width - 1) / 65535u
+                           : 0;
+      app->pointer.y = app->manifest.height > 1
+                           ? (uint32_t)input->state.pointer.y *
+                                 (app->manifest.height - 1) / 65535u
+                           : 0;
+    } else {
+      app->pointer.x = move_pointer(app->pointer.x, input->state.pointer.dx,
+                                    app->manifest.width);
+      app->pointer.y = move_pointer(app->pointer.y, input->state.pointer.dy,
+                                    app->manifest.height);
+    }
     app->pointer.buttons = input->state.pointer.buttons;
     app->pointer.visible = true;
     break;
