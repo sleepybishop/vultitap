@@ -47,6 +47,30 @@ void vt_sdl_audio_reset(vt_sdl_audio *audio) {
     audio->stream = NULL;
   }
   audio->started = false;
+  audio->have_clock = false;
+  audio->sample_rate = 0;
+  audio->pushed_end_ns = 0;
+}
+
+static uint64_t samples_to_ns(uint64_t samples, uint32_t rate) {
+  if (!rate) {
+    return 0;
+  }
+  return (samples / rate) * UINT64_C(1000000000) +
+         ((samples % rate) * UINT64_C(1000000000)) / rate;
+}
+
+bool vt_sdl_audio_clock_ns(const vt_sdl_audio *audio, uint64_t *clock_ns) {
+  if (!audio || !clock_ns || !audio->stream || !audio->started ||
+      !audio->have_clock || !audio->sample_rate) {
+    return false;
+  }
+  int queued = SDL_GetAudioStreamQueued(audio->stream);
+  uint64_t queued_samples = queued > 0 ? (uint64_t)queued / 4u : 0;
+  uint64_t queued_ns = samples_to_ns(queued_samples, audio->sample_rate);
+  *clock_ns =
+      audio->pushed_end_ns > queued_ns ? audio->pushed_end_ns - queued_ns : 0;
+  return true;
 }
 
 void vt_sdl_audio_apply_gain(vt_sdl_audio *audio, int volume_pct, bool muted) {
@@ -96,6 +120,12 @@ bool vt_sdl_audio_push(vt_sdl_audio *audio, const vt_audio *block,
   if (!SDL_PutAudioStreamData(audio->stream, block->samples,
                               (int)(block->frame_count * 4))) {
     return false;
+  }
+  if (!concealed && sample_rate) {
+    audio->sample_rate = sample_rate;
+    audio->pushed_end_ns =
+        samples_to_ns(block->first_sample + block->frame_count, sample_rate);
+    audio->have_clock = true;
   }
   if (!concealed && buffered && !audio->started &&
       SDL_GetAudioStreamQueued(audio->stream) >=

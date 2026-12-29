@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include "client/av_sync.h"
 #include "client/intent_cli.h"
 #include "client/prefs.h"
 #include "client/runtime.h"
@@ -52,6 +53,7 @@ typedef struct {
   uint32_t texture_w, texture_h;
   vt_video_format texture_format;
   vt_sdl_audio audio;
+  vt_av_sync *av_sync;
   SDL_Gamepad *pad;
   dialog_state *dialog;
 
@@ -271,6 +273,9 @@ static void clear_texture(client *viewer) {
     viewer->texture = NULL;
     viewer->texture_w = viewer->texture_h = 0;
     viewer->texture_format = VT_PIXFMT_RGB565;
+  }
+  if (viewer->av_sync) {
+    vt_av_sync_reset(viewer->av_sync);
   }
   viewer->new_frame = false;
 }
@@ -546,6 +551,10 @@ static bool on_rt_video_frame(void *opaque, const vt_video *frame,
   if (viewer->rt->observe) {
     trace_presentation(viewer, timing);
     return observe_frame(viewer, frame, timing->sequence);
+  }
+  if (viewer->av_sync) {
+    return vt_av_sync_push(viewer->av_sync, viewer->rt->state.generation, frame,
+                           vt_ipc_now());
   }
   return update_texture(viewer, frame);
 }
@@ -1973,7 +1982,11 @@ static bool run(client *viewer, uint64_t frame_limit) {
     if (!rt->observe) {
       vt_client_set_pad_held(rt, poll_pad_held(viewer));
     }
-    if (!vt_client_step(rt, vt_client_has_pending_predictive(rt) ? 1 : 4)) {
+    int wait_ms = vt_client_has_pending_predictive(rt) ? 1 : 4;
+    if (viewer->av_sync && vt_av_sync_get_stats(viewer->av_sync).queue_depth) {
+      wait_ms = 1;
+    }
+    if (!vt_client_step(rt, wait_ms)) {
       if (stop_requested) {
         break;
       }
@@ -1981,6 +1994,16 @@ static bool run(client *viewer, uint64_t frame_limit) {
     }
     if (viewer->return_to_launch) {
       continue;
+    }
+    if (!rt->observe && viewer->av_sync) {
+      uint64_t audio_clk = 0;
+      bool have_audio =
+          !rt->mute && vt_sdl_audio_clock_ns(&viewer->audio, &audio_clk);
+      const vt_video *due = vt_av_sync_pop_due(viewer->av_sync, vt_ipc_now(),
+                                               have_audio, audio_clk);
+      if (due && !update_texture(viewer, due)) {
+        return false;
+      }
     }
     if (!rt->observe) {
       if (viewer->toasts.count || rt->reconnecting ||
@@ -2283,6 +2306,7 @@ int main(int argc, char **argv) {
     multicast_iface = NULL;
   }
   unsigned long sample_hz = 0;
+  unsigned long playout_ms = 0;
   const char *sample_file = NULL;
   const char *cli_name = NULL;
   for (int i = options; i < argc; i++) {
@@ -2323,6 +2347,16 @@ int main(int argc, char **argv) {
       multicast_iface = argv[++i];
     } else if (!strcmp(argv[i], "--pixel-art")) {
       pixel_art = cli_pixel = true;
+    } else if (!strcmp(argv[i], "--playout-ms") && i + 1 < argc) {
+      playout_ms = number(argv[++i]);
+      if (playout_ms > VT_AV_SYNC_MAX_PLAYOUT_MS) {
+        goto usage;
+      }
+    } else if (!strncmp(argv[i], "--playout-ms=", 13)) {
+      playout_ms = number(argv[i] + 13);
+      if (playout_ms > VT_AV_SYNC_MAX_PLAYOUT_MS) {
+        goto usage;
+      }
     } else if (!strcmp(argv[i], "--sample-file") && i + 1 < argc) {
       sample_file = argv[++i];
     } else if (!strcmp(argv[i], "--sample-hz") && i + 1 < argc) {
@@ -2365,7 +2399,7 @@ int main(int argc, char **argv) {
   if (local_observer) {
     seat = 0;
   }
-  if ((observe && (!invited || seat || pixel_art)) ||
+  if ((observe && (!invited || seat || pixel_art || playout_ms)) ||
       (!observe && (sample_file || sample_hz)) ||
       (discover && (!invited || seat)) || (list_streams && intent_count) ||
       (launch_screen && (observe || seat || frame_limit))) {
@@ -2492,6 +2526,15 @@ int main(int argc, char **argv) {
     }
   }
   viewer->pixel_art = pixel_art;
+  if (playout_ms && !observe) {
+    viewer->av_sync = vt_av_sync_create((uint32_t)playout_ms);
+    if (!viewer->av_sync) {
+      vt_secure_zero(&invite, sizeof(invite));
+      vt_client_destroy(viewer->rt);
+      free(viewer);
+      return EXIT_FAILURE;
+    }
+  }
   viewer->cli_mute_override = cli_mute;
   viewer->cli_pixel_override = cli_pixel;
   viewer->from_launch = launch_screen;
@@ -2575,6 +2618,7 @@ int main(int argc, char **argv) {
             detail);
   }
   disconnect_session(viewer);
+  vt_av_sync_destroy(viewer->av_sync);
   vt_client_destroy(viewer->rt);
   if (viewer->trace) {
     fclose(viewer->trace);
@@ -2596,7 +2640,8 @@ usage:
   fprintf(stderr,
           "usage: %s [VT1-... | <file.vti> | --invite-file <path>] [--name "
           "<nick>] [--seat 1..4] [--mute] [--follow] [--multicast] "
-          "[--multicast-interface <ip>] [--pixel-art] [--frames N]\n"
+          "[--multicast-interface <ip>] [--pixel-art] [--playout-ms N] "
+          "[--frames N]\n"
           "watch a single video with --intent "
           "type=video,purpose=camera,facing=aft\n"
           "observer: use a watch invite with --observe [--multicast] "

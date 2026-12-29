@@ -18,6 +18,9 @@ enum {
 typedef struct {
   SDL_AudioStream *stream;
   bool started;
+  bool have_clock;
+  uint32_t sample_rate;
+  uint64_t pushed_end_ns;
   uint64_t clears;
 } vt_sdl_audio;
 
@@ -25,6 +28,7 @@ bool vt_sdl_audio_prepare(void);
 void vt_sdl_audio_warmup(void);
 void vt_sdl_audio_reset(vt_sdl_audio *audio);
 void vt_sdl_audio_apply_gain(vt_sdl_audio *audio, int volume_pct, bool muted);
+bool vt_sdl_audio_clock_ns(const vt_sdl_audio *audio, uint64_t *clock_ns);
 bool vt_sdl_audio_push(vt_sdl_audio *audio, const vt_audio *block,
                        uint32_t sample_rate, bool opus, bool protected_audio,
                        bool concealed, uint64_t missing_samples, int volume_pct,
