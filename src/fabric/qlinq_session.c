@@ -140,6 +140,7 @@ struct vt_net_host {
   uint64_t passthrough_pending_gen;
   uint64_t passthrough_pending_index;
   uint64_t passthrough_pending_expires;
+  uint64_t passthrough_retry_at;
   bool app_keyframe_pending;
   bool app_bitrate_pending;
   uint64_t last_app_keyframe_ns;
@@ -1955,6 +1956,8 @@ uint64_t vt_net_host_retry_at(const vt_net_host *host) {
     if (transfer_retry < next)
       next = transfer_retry;
   }
+  if (host->passthrough_retry_at && host->passthrough_retry_at < next)
+    next = host->passthrough_retry_at;
   if (host->video_retry_at && host->video_retry_at < next)
     next = host->video_retry_at;
   if (host->switch_heartbeat && host->switch_heartbeat < next)
@@ -2442,15 +2445,19 @@ static qlinq_send_result_t send_pcm(qlinq_stream_t *stream,
   return qlinq_stream_send_independent(stream, &record);
 }
 
-static qlinq_send_result_t
-send_video(qlinq_stream_t *stream, qlinq_record_t record, uint64_t expires_ns) {
+static qlinq_send_result_t send_video(qlinq_stream_t *stream,
+                                      qlinq_record_t record,
+                                      uint64_t expires_ns,
+                                      vt_track_send_stats *stats) {
   uint64_t now = vt_ipc_now();
   if (expires_ns <= now || expires_ns - now < 1000) {
     return QLINQ_SEND_WOULD_BLOCK;
   }
   record.deadline_mode = QLINQ_DEADLINE_FINITE;
   record.deadline_budget_us = (expires_ns - now) / 1000;
-  return qlinq_stream_send(stream, &record);
+  qlinq_send_result_t result = qlinq_stream_send(stream, &record);
+  vt_track_note_send(stats, result);
+  return result;
 }
 
 static bool media_send_valid(qlinq_send_result_t result) {
@@ -2609,8 +2616,8 @@ void vt_net_host_checkpoint_loaded(vt_net_host *host, uint64_t floor_ns) {
 }
 
 bool vt_net_host_video_pending(vt_net_host *host) {
-  return ((host->video_sending || host->passthrough_pending) &&
-          !host->video_retry_at) ||
+  return (host->video_sending && !host->video_retry_at) ||
+         (host->passthrough_pending && !host->passthrough_retry_at) ||
          vt_frame_worker_busy(host->encoder);
 }
 
@@ -2636,17 +2643,20 @@ static bool flush_passthrough_pending(vt_net_host *host, uint64_t generation) {
   }
   if (host->passthrough_pending_gen != generation) {
     host->passthrough_pending = false;
+    host->passthrough_retry_at = 0;
     return true;
   }
   uint64_t now = vt_ipc_now();
-  if (host->video_retry_at && now < host->video_retry_at) {
-    return true;
-  }
-  host->video_retry_at = 0;
   qlinq_stream_t *pub =
       ensure_passthrough_video(host, host->passthrough_pending_hevc);
   if (!pub || !has_subscribers(pub)) {
     host->passthrough_pending = false;
+    host->passthrough_retry_at = 0;
+    return true;
+  }
+  /* the encoder runs first on every host wake and has its own retry timer */
+  if (now < host->passthrough_retry_at &&
+      now + 1000 <= host->passthrough_pending_expires) {
     return true;
   }
   qlinq_record_t record = {
@@ -2658,24 +2668,33 @@ static bool flush_passthrough_pending(vt_net_host *host, uint64_t generation) {
       .priority =
           host->passthrough_pending_key ? VT_NET_PRIO_HIGH : VT_NET_PRIO_DELTA,
   };
+  vt_track_send_stats *stats = vt_outputs_net_media_stats(
+      host->outputs, host->passthrough_pending_hevc ? &vt_net_hevc_stream
+                                                    : &vt_net_h264_stream);
   qlinq_send_result_t res =
-      send_video(pub, record, host->passthrough_pending_expires);
+      send_video(pub, record, host->passthrough_pending_expires, stats);
   if (res == QLINQ_SEND_SENT || res == QLINQ_SEND_BUFFERED ||
       res == QLINQ_SEND_PARTIAL) {
     note_media_tx(host, host->passthrough_pending_size,
                   !host->passthrough_pending_slice_more, now);
     host->passthrough_pending = false;
+    host->passthrough_retry_at = 0;
     return true;
   }
+  now = vt_ipc_now();
   if (res == QLINQ_SEND_WOULD_BLOCK &&
       now + 1000 <= host->passthrough_pending_expires) {
     uint64_t retry = now + UINT64_C(1000000);
-    host->video_retry_at = retry < host->passthrough_pending_expires
-                               ? retry
-                               : host->passthrough_pending_expires;
+    host->passthrough_retry_at = retry < host->passthrough_pending_expires
+                                     ? retry
+                                     : host->passthrough_pending_expires;
     return true;
   }
   host->passthrough_pending = false;
+  host->passthrough_retry_at = 0;
+  if (stats && res == QLINQ_SEND_WOULD_BLOCK) {
+    stats->expired++;
+  }
   if (res != QLINQ_SEND_NO_SUBSCRIBERS) {
     host->video_deadline_skips++;
     host->passthrough_drop_until_key = true;
@@ -2703,6 +2722,7 @@ static bool send_passthrough_video(vt_net_host *host, const vt_video *video,
     host->passthrough_drop_until_key = false;
     host->passthrough_drop_has_index = false;
     host->passthrough_pending = false;
+    host->passthrough_retry_at = 0;
   }
   if (host->passthrough_drop_until_key) {
     if (!video->keyframe || (host->passthrough_drop_has_index &&
@@ -2751,7 +2771,6 @@ static bool send_passthrough_video(vt_net_host *host, const vt_video *video,
   host->passthrough_pending_gen = generation;
   host->passthrough_pending_index = video->index;
   host->passthrough_pending_expires = expires_ns;
-  host->video_retry_at = 0;
   return flush_passthrough_pending(host, generation);
 }
 
@@ -2999,6 +3018,16 @@ static void note_media_tx(vt_net_host *host, size_t bytes, bool is_video,
   }
 }
 
+static void note_abandoned_video(vt_track_send_stats *stats,
+                                 qlinq_send_result_t result, bool expired) {
+  if (stats && result == QLINQ_SEND_WOULD_BLOCK) {
+    if (expired)
+      stats->expired++;
+    else
+      stats->replaced++;
+  }
+}
+
 static bool publish_video(vt_net_host *host, uint64_t generation) {
   const encoded_video *frame = host->video_sending;
   if (frame && frame->generation == generation &&
@@ -3051,6 +3080,7 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
    * service cycles to finish its FEC subblocks under the same sequence */
   uint64_t expires_ns = frame->captured_ns + host->video_budget_ns;
   uint64_t sequence = host->video_sequence;
+  vt_track_send_stats *raw = NULL, *compact = NULL, *predictive = NULL;
   if (host->raw_send == QLINQ_SEND_WOULD_BLOCK) {
     qlinq_record_t record = {
         .sequence = sequence,
@@ -3059,7 +3089,8 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
         .size = frame->raw_size,
         .priority = VT_NET_PRIO_STANDARD,
     };
-    host->raw_send = send_video(host->video, record, expires_ns);
+    raw = vt_outputs_net_media_stats(host->outputs, &vt_net_video_stream);
+    host->raw_send = send_video(host->video, record, expires_ns, raw);
   }
   if (host->compact_send == QLINQ_SEND_WOULD_BLOCK) {
     const uint8_t *bytes =
@@ -3073,7 +3104,10 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
         .size = size,
         .priority = VT_NET_PRIO_STANDARD,
     };
-    host->compact_send = send_video(host->compact_video, record, expires_ns);
+    compact =
+        vt_outputs_net_media_stats(host->outputs, &vt_net_compact_video_stream);
+    host->compact_send =
+        send_video(host->compact_video, record, expires_ns, compact);
   }
   if (host->predictive_send == QLINQ_SEND_WOULD_BLOCK) {
     qlinq_record_t record = {
@@ -3084,7 +3118,11 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
         .keyframe = frame->keyframe,
         .priority = frame->keyframe ? VT_NET_PRIO_HIGH : VT_NET_PRIO_DELTA,
     };
-    host->predictive_send = send_video(host->predictive, record, expires_ns);
+    predictive = vt_outputs_net_media_stats(
+        host->outputs, host->codec_mode == VT_VIDEO_ZMBV ? &vt_net_zmbv_stream
+                                                         : &vt_net_h264_stream);
+    host->predictive_send =
+        send_video(host->predictive, record, expires_ns, predictive);
   }
   if (!media_send_valid(host->raw_send) ||
       !media_send_valid(host->compact_send) ||
@@ -3119,6 +3157,10 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
       host->video_retry_at = retry < expires_ns ? retry : expires_ns;
       return true;
     }
+    bool expired = now + 1000 > expires_ns;
+    note_abandoned_video(raw, host->raw_send, expired);
+    note_abandoned_video(compact, host->compact_send, expired);
+    note_abandoned_video(predictive, host->predictive_send, expired);
     host->video_deadline_skips++;
     if (host->predictive_send == QLINQ_SEND_WOULD_BLOCK) {
       atomic_store(&host->force_key, true);
@@ -3167,6 +3209,11 @@ static bool publish_opus(void *context, uint64_t first_sample,
     record.deadline_budget_us = QLINQ_DEADLINE_MS(85);
   }
   qlinq_send_result_t sent = qlinq_stream_send(host->opus, &record);
+  vt_track_note_send(vt_outputs_net_media_stats(
+                         host->outputs, host->audio_fec
+                                            ? &vt_net_protected_audio_stream
+                                            : &vt_net_opus_stream),
+                     sent);
   if (sent == QLINQ_SEND_WOULD_BLOCK || sent == QLINQ_SEND_PARTIAL) {
     host->audio_backpressure++;
   }
@@ -3229,6 +3276,9 @@ int vt_net_host_publish(vt_net_host *host) {
       qlinq_send_result_t sent =
           send_pcm(host->audio, host->media.bytes, host->media.length,
                    ++host->audio_sequence, generation);
+      vt_track_note_send(
+          vt_outputs_net_media_stats(host->outputs, &vt_net_audio_stream),
+          sent);
       if (!media_send_valid(sent)) {
         host->audio_backpressure++;
       }

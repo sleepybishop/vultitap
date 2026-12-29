@@ -133,7 +133,7 @@ QLINQ_HOST_SOURCES = $(QLINQ_COMMON_SOURCES) $(TRANSFER_SOURCES) src/fabric/outp
 QLINQ_HEADERS = $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/repair_policy.h $(QLINQ_DIR)/src/common/qlinq_scheduler.h
 HOST_PROVISION_SOURCES = src/host/display.c src/host/control.c src/host/app_upload.c
 
-CODEC_SENSITIVE = src/fabric/qlinq_session.c src/media/codecs.c src/client/runtime.c t/client_recovery.c t/shutdown_drain_test.c
+CODEC_SENSITIVE = src/fabric/qlinq_session.c src/media/codecs.c src/client/runtime.c t/client_recovery.c t/shutdown_drain_test.c t/passthrough_pacing_test.c
 SDL_SENSITIVE = src/client/sdl_common.c src/client/main.c
 to_objs = $(foreach s,$(1),$(if $(filter $(s),$(SDL_SENSITIVE)),$(BUILD_DIR)/sdl/$(s:.c=.o),$(if $(filter $(s),$(CODEC_SENSITIVE)),$(BUILD_DIR)/codec/$(s:.c=.o),$(BUILD_DIR)/obj/$(s:.c=.o))))
 
@@ -306,10 +306,17 @@ $(OUTPUT_PACING_TEST): $(call to_objs,t/output_pacing.c src/fabric/outputs.c src
 check-output-pacing: $(OUTPUT_PACING_TEST)
 	$(OUTPUT_PACING_TEST)
 
+PASSTHROUGH_PACING_TEST = $(BUILD_DIR)/passthrough-pacing-test
+$(PASSTHROUGH_PACING_TEST): $(call to_objs,t/passthrough_pacing_test.c $(filter-out src/fabric/qlinq_session.c,$(QLINQ_HOST_SOURCES)) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+.PHONY: check-passthrough-pacing
+check-passthrough-pacing: $(PASSTHROUGH_PACING_TEST)
+	$(PASSTHROUGH_PACING_TEST)
+
 $(DISCOVERY_TEST): $(call to_objs,t/discovery.c src/fabric/discovery.c) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-check-qlinq: qlinq $(BUILD_DIR)/client-recovery-test $(DISCOVERY_TEST) $(IPC_TEST) $(CLIENT_UI_TEST) $(CLIENT_RUNTIME_TEST) $(TEST_APP_HELPER)
+check-qlinq: qlinq check-passthrough-pacing $(BUILD_DIR)/client-recovery-test $(DISCOVERY_TEST) $(IPC_TEST) $(CLIENT_UI_TEST) $(CLIENT_RUNTIME_TEST) $(TEST_APP_HELPER)
 	python3 -B t/host_startup.py $(QLINQ_HOST) $(ADMIN_CLI)
 	$(DISCOVERY_TEST)
 	$(CLIENT_UI_TEST)
@@ -328,7 +335,7 @@ check-hd-interactive: $(HD_INTERACTIVE_BENCH)
 	@test -n "$(SCENE_HELPER)" || { echo "set SCENE_HELPER=/path/to/vultitap-scene" >&2; exit 1; }
 	$(HD_INTERACTIVE_BENCH) $(SCENE_HELPER)
 
-check-uhd: $(UHD_PASSTHROUGH_TEST)
+check-uhd: check-passthrough-pacing $(UHD_PASSTHROUGH_TEST)
 	sh t/network_bench.sh $(UHD_PASSTHROUGH_TEST) 0
 
 $(CLIENT_UI_TEST): $(call to_objs,t/client_ui_test.c $(CLIENT_UI_SOURCES) $(PLATFORM_BASE)) | $(BUILD_DIR)

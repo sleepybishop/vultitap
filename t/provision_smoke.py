@@ -852,6 +852,9 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
                     m = run_admin(admin_bin, remote + ["members"], env)
                     guest, = (x for x in m["members"] if x["name"] == "RemoteP1" and x["seat"] == 1)
                     assert {"has_quality", "video_dropped", "rtt_ms"} <= guest.keys()
+                    stats = run_admin(admin_bin, remote + ["stats"], env)
+                    assert stats["generation"] == gen_pad and not stats["streams_truncated"]
+                    assert any(t["type"] == "video" and t["sent"] for t in stats["streams"])
                     member_id = str(guest["id"])
                     run_admin(admin_bin, remote + ["nickname", member_id, "Remote Guest"], env)
                     roster = run_admin(admin_bin, local + ["members"], env)["members"]

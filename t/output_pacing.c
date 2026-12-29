@@ -118,6 +118,13 @@ static void pacing(void) {
   update(n, s);
   assert(calls[0] == 2 && calls[1] == 2);
   assert(vt_outputs_net_retry_at(n) == UINT64_MAX);
+  vt_stream_send_view view = vt_outputs_net_send_view(n);
+  assert(view.catalog->count == 2);
+  const vt_track_send_stats *top = &view.tracks[0], *bottom = &view.tracks[1];
+  assert(top->blocked == 1 && top->replaced == 1 && top->partial == 1);
+  assert(!top->sent && !top->expired && !top->failed);
+  assert(bottom->blocked == 1 && bottom->sent == 1);
+  assert(!bottom->replaced && !bottom->partial && !bottom->expired);
 
   /* samples doomed before cooldown end drop immediately while keeping cooldown
    */
@@ -131,6 +138,11 @@ static void pacing(void) {
   post(s, 0, 4, 4);
   update(n, s);
   assert(calls[0] == 3 && vt_outputs_net_retry_at(n) == UINT64_MAX);
+  /* one blocked send and one local expiry during cooldown; both records
+   * missed their deadline, only the first reached the transport */
+  view = vt_outputs_net_send_view(n);
+  assert(view.tracks[0].blocked == 2 && view.tracks[0].expired == 2);
+  assert(view.tracks[1].blocked == 1 && !view.tracks[1].expired);
   /* replacement surviving past cooldown is retained for cooldown expiry */
   now = 20800000;
   post(s, 0, 5, 5);
@@ -141,8 +153,23 @@ static void pacing(void) {
   post(s, 0, 6, 6);
   update(n, s);
   assert(calls[0] == 4 && sequences[0] == 6);
+  /* move the surviving track, then rebind its name to a different format */
+  vt_stream_offer moved[] = {offers[1], offers[0]};
+  assert(vt_stream_source_declare(s, 1, moved, 2));
+  update(n, s);
+  view = vt_outputs_net_send_view(n);
+  assert(!strcmp(view.catalog->tracks[1].name, "display/top"));
+  assert(view.tracks[1].blocked == 3 && view.tracks[1].partial == 1);
+  assert(view.tracks[0].sent == 1 && !view.tracks[0].partial);
+  moved[1].width = 2;
+  assert(vt_stream_source_declare(s, 1, moved, 2));
+  update(n, s);
+  view = vt_outputs_net_send_view(n);
+  assert(!view.tracks[1].blocked && !view.tracks[1].partial);
+  assert(view.tracks[0].sent == 1);
   vt_outputs_net_clear(n);
   assert(vt_outputs_net_retry_at(n) == UINT64_MAX);
+  assert(!vt_outputs_net_send_view(n).catalog->count);
   vt_outputs_net_close(n);
   vt_stream_source_destroy(s);
 }
@@ -320,6 +347,8 @@ static void ordered_contracts(void) {
   }
   update(n, s);
   assert(peer_counts[1] == 5 && peer_counts[2] == 0);
+  vt_stream_send_view view = vt_outputs_net_send_view(n);
+  assert(view.tracks[0].sent == 5 && view.tracks[0].blocked == 1);
   assert(vt_outputs_net_retry_at(n) == now + 1000000);
   peer_results[2] = QLINQ_SEND_SENT;
   now += 1000000;
@@ -376,6 +405,10 @@ static void ordered_contracts(void) {
   now = vt_outputs_net_retry_at(n);
   update(n, s);
   assert(peer_counts[3] == 1 && peer_flags[3][0] == VT_SAMPLE_FLAG_OVERRUN);
+  view = vt_outputs_net_send_view(n);
+  assert(view.tracks[0].failed == 2);
+  assert(view.tracks[0].sent ==
+         peer_counts[1] + peer_counts[2] + peer_counts[3]);
 
   /* withdrawal clears ordered state cleanly */
   assert(vt_stream_source_declare(s, 1, NULL, 0));

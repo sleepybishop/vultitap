@@ -440,6 +440,14 @@ static void run_case(const char *cert, const char *key, const char *label,
   assert(strcmp(vt_client_codec_label(rt),
                 format == VT_PIXFMT_HEVC ? "HEVC" : "H.264") == 0);
 
+  /* each keyframe is delivered in several records on one encoded track */
+  vt_stream_send_view tx = vt_outputs_net_send_view(vt_net_host_outputs(host));
+  assert(tx.catalog && tx.catalog->count == 1);
+  assert(!strcmp(tx.catalog->tracks[0].name, vt_client_video_stream_name(rt)));
+  assert(tx.tracks[0].sent + tx.tracks[0].partial >=
+         rx.keyframes * slices + rx.pframes);
+  assert(!tx.tracks[0].failed);
+
   vt_client_destroy(rt);
   vt_net_host_close(host);
   qlinq_context_destroy(hctx);

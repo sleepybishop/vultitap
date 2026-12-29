@@ -173,7 +173,45 @@ static size_t split_tokens(char *line, char *argv[], size_t max_args) {
   return argc;
 }
 
-static void handle_stats(vt_net_host *network, char *reply, size_t cap) {
+static void append_stream_stats(json_buf *jb, vt_stream_send_view view,
+                                const char *track) {
+  const vt_stream_catalog *catalog = view.catalog;
+  jb_printf(jb, ",\"generation\":%" PRIu64 ",\"streams\":[",
+            catalog ? catalog->generation : 0);
+  bool first = true, truncated = false;
+  for (size_t i = 0; catalog && i < catalog->count; i++) {
+    const vt_stream_offer *offer = &catalog->tracks[i];
+    if (track && strcmp(track, offer->name)) {
+      continue;
+    }
+    const vt_track_send_stats *s = &view.tracks[i];
+    const char *type = offer->type == QLINQ_CONTENT_VIDEO   ? "video"
+                       : offer->type == QLINQ_CONTENT_AUDIO ? "audio"
+                                                            : "data";
+    /* commit only whole rows; large catalogs can be queried by track */
+    json_buf row = *jb;
+    jb_append(&row, first ? "{\"track\":" : ",{\"track\":");
+    jb_string(&row, offer->name);
+    jb_printf(&row,
+              ",\"type\":\"%s\",\"binding\":%" PRIu64 ",\"sent\":%" PRIu64
+              ",\"partial\":%" PRIu64 ",\"blocked\":%" PRIu64
+              ",\"failed\":%" PRIu64 ",\"no_subscribers\":%" PRIu64
+              ",\"expired\":%" PRIu64 ",\"replaced\":%" PRIu64 "}",
+              type, offer->binding, s->sent, s->partial, s->blocked, s->failed,
+              s->no_subscribers, s->expired, s->replaced);
+    if (row.overflow ||
+        row.cap - row.len < sizeof("],\"streams_truncated\":false}")) {
+      truncated = true;
+      break;
+    }
+    *jb = row;
+    first = false;
+  }
+  jb_printf(jb, "],\"streams_truncated\":%s}", truncated ? "true" : "false");
+}
+
+static void handle_stats(vt_net_host *network, const char *track, char *reply,
+                         size_t cap) {
   if (!network) {
     reply_error(reply, cap, "network not active");
     return;
@@ -205,7 +243,7 @@ static void handle_stats(vt_net_host *network, char *reply, size_t cap) {
       ",\"obsolete_repairs_dropped\":%" PRIu64
       ",\"adapt_enabled\":%s,\"adapt_level\":%u"
       ",\"adapt_step_downs\":%" PRIu64 ",\"adapt_recoveries\":%" PRIu64
-      ",\"video_fps_cap\":%u}",
+      ",\"video_fps_cap\":%u",
       stats->group_packets_sent, stats->group_native_packets_sent,
       stats->group_fallbacks, stats->group_rekeys, stats->active_group_flows,
       stats->active_group_members, stats->active_connections,
@@ -217,6 +255,8 @@ static void handle_stats(vt_net_host *network, char *reply, size_t cap) {
       stats->obsolete_repairs_dropped, info.adapt_enabled ? "true" : "false",
       info.adapt_level, info.adapt_step_downs, info.adapt_recoveries,
       info.video_fps_cap);
+  append_stream_stats(
+      &jb, vt_outputs_net_send_view(vt_net_host_outputs(network)), track);
   jb_finish(&jb);
 }
 
@@ -1407,7 +1447,11 @@ static void execute(vt_control_env *env, const char *command, char *reply,
       reply_ok_msg(reply, reply_cap, "video-fps updated");
     }
   } else if (!strcmp(cmd, "stats")) {
-    handle_stats(env->network, reply, reply_cap);
+    if (argc > 2) {
+      reply_error(reply, reply_cap, "usage: stats [track]");
+      return;
+    }
+    handle_stats(env->network, argc == 2 ? argv[1] : NULL, reply, reply_cap);
   } else if (!strcmp(cmd, "pair-create")) {
     if (!env->operators || !env->operators->profile.port) {
       reply_error(reply, reply_cap, "operator pairing unavailable");

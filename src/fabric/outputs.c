@@ -46,6 +46,7 @@ typedef struct {
 struct vt_outputs_net {
   qlinq_endpoint_t *endpoint;
   qlinq_stream_t *publishers[VT_CATALOG_TRACKS];
+  vt_track_send_stats stats[VT_CATALOG_TRACKS];
   ordered_track *ordered[VT_CATALOG_TRACKS];
   vt_stream_sample_buf pending[VT_CATALOG_TRACKS];
   uint64_t retry_at;
@@ -60,6 +61,52 @@ struct vt_outputs_net {
   uint8_t encoded[VT_CATALOG_BYTES];
   size_t size;
 };
+
+vt_stream_send_view vt_outputs_net_send_view(const vt_outputs_net *n) {
+  return n ? (vt_stream_send_view){&n->catalog, n->stats}
+           : (vt_stream_send_view){0};
+}
+
+/* only legacy A/V needs a name lookup; app outputs use their catalog index */
+vt_track_send_stats *
+vt_outputs_net_media_stats(vt_outputs_net *n,
+                           const qlinq_stream_config_t *cfg) {
+  if (n) {
+    for (size_t i = 0; i < n->base_count; i++) {
+      const vt_stream_offer *o = &n->catalog.tracks[i];
+      if (o->type == cfg->content_type && !strcmp(o->name, cfg->name)) {
+        return &n->stats[i];
+      }
+    }
+  }
+  return NULL;
+}
+
+void vt_track_note_send(vt_track_send_stats *stats,
+                        qlinq_send_result_t result) {
+  if (!stats) {
+    return;
+  }
+  switch (result) {
+  case QLINQ_SEND_SENT:
+  case QLINQ_SEND_BUFFERED:
+    stats->sent++;
+    break;
+  case QLINQ_SEND_PARTIAL:
+    stats->partial++;
+    break;
+  case QLINQ_SEND_WOULD_BLOCK:
+    stats->blocked++;
+    break;
+  case QLINQ_SEND_NO_SUBSCRIBERS:
+    stats->no_subscribers++;
+    break;
+  case QLINQ_SEND_INVALID:
+  case QLINQ_SEND_FAILED:
+    stats->failed++;
+    break;
+  }
+}
 
 static bool same_track(const vt_stream_offer *a, const vt_stream_offer *b) {
   return a->type == b->type && !strcmp(a->name, b->name);
@@ -219,6 +266,7 @@ static void flush_ordered_track(vt_outputs_net *n, size_t index,
       };
       qlinq_send_result_t res =
           qlinq_stream_send_peer(publisher, sub->peer_id, &rec);
+      vt_track_note_send(&n->stats[index], res);
       if (res == QLINQ_SEND_SENT || res == QLINQ_SEND_BUFFERED) {
         n->tx_bytes += rec.size;
         sub->overrun_sent = true;
@@ -272,6 +320,7 @@ static void flush_ordered_track(vt_outputs_net *n, size_t index,
       };
       qlinq_send_result_t res =
           qlinq_stream_send_peer(publisher, sub->peer_id, &rec);
+      vt_track_note_send(&n->stats[index], res);
       if (res == QLINQ_SEND_SENT || res == QLINQ_SEND_BUFFERED) {
         n->tx_bytes += rec.size;
         sub->next_id++;
@@ -364,6 +413,7 @@ bool vt_outputs_net_reset(vt_outputs_net *n, const vt_stream_catalog *base) {
   }
   close_publishers(n);
   n->last_video_sequence = 0;
+  memset(n->stats, 0, sizeof(n->stats));
   n->base_count = base->count;
   n->suspended = false;
   n->catalog = *base;
@@ -481,6 +531,7 @@ static bool replace_publishers(vt_outputs_net *n,
   /* preserve publisher handles across label changes and slot reordering */
   qlinq_stream_t *keep[VT_CATALOG_TRACKS] = {0};
   ordered_track *keep_ordered[VT_CATALOG_TRACKS] = {0};
+  vt_track_send_stats keep_stats[VT_CATALOG_TRACKS] = {0};
   for (size_t i = n->base_count; i < next.count; i++) {
     const vt_stream_offer *o = &next.tracks[i];
     for (size_t j = n->base_count; j < n->catalog.count; j++) {
@@ -491,6 +542,9 @@ static bool replace_publishers(vt_outputs_net *n,
       if (same_track(o, old) && o->delivery == old->delivery && same_ordered) {
         keep[i] = n->publishers[j];
         keep_ordered[i] = n->ordered[j];
+        if (o->binding == old->binding) {
+          keep_stats[i] = n->stats[j];
+        }
         n->publishers[j] = NULL;
         n->ordered[j] = NULL;
         break;
@@ -519,6 +573,8 @@ static bool replace_publishers(vt_outputs_net *n,
       return false;
     }
   }
+  memcpy(n->stats + n->base_count, keep_stats + n->base_count,
+         (next.count - n->base_count) * sizeof(*keep_stats));
   n->catalog = next;
   n->size = length;
   return true;
@@ -600,6 +656,7 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
     }
     if (n->pending[i].bytes) {
       if (samples[i].bytes) {
+        n->stats[index].replaced++;
         free(n->pending[i].bytes);
       } else {
         samples[i] = n->pending[i];
@@ -639,10 +696,13 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
         expired = true;
       }
       /* busy receiver may skip a sample; catalog retries happen separately */
-      if (!expired) {
+      if (expired) {
+        n->stats[index].expired++;
+      } else {
         qlinq_send_result_t sent =
             reliable ? qlinq_stream_send_independent(publisher, &rec)
                      : qlinq_stream_send(publisher, &rec);
+        vt_track_note_send(&n->stats[index], sent);
         if (sent == QLINQ_SEND_SENT || sent == QLINQ_SEND_BUFFERED ||
             sent == QLINQ_SEND_PARTIAL) {
           n->tx_bytes += rec.size;
@@ -656,6 +716,7 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
             offer->type == QLINQ_CONTENT_VIDEO) {
           n->blocked_until[i] = vt_ipc_now() + UINT64_C(1000000);
           if (!retain_sample(n, i, samples[i])) {
+            n->stats[index].expired++;
             free(bytes);
           }
           continue;

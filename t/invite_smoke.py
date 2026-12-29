@@ -261,7 +261,14 @@ def run_test(host_binary, client_binary, probe, test_app=None, zstd="0"):
             subprocess.run([probe, "reject", str(invite_file)], env=env, check=True, timeout=10)
 
             admin("video-fps", "10")
-            assert admin("stats")["video_fps_cap"] == 10
+            stats = admin("stats")
+            assert stats["video_fps_cap"] == 10 and stats["generation"] == 1
+            assert not stats["streams_truncated"]
+            tracks = {s["track"]: s for s in stats["streams"]}
+            assert tracks[video_track]["type"] == "video" and tracks[video_track]["sent"] > 0
+            assert tracks["audio/main"]["type"] == "audio" and tracks["audio/main"]["sent"] > 0
+            audio, = admin("stats", "audio/main")["streams"]
+            assert audio["track"] == "audio/main" and audio["sent"] >= tracks["audio/main"]["sent"]
             capped = run([client_binary, "--invite-file", str(issue("capped.vti")),
                           "--observe", "--sample-hz", "60", "--frames", "14"],
                          dict(env, VULTITAP_TRACE_FILE=str(client_trace)))
@@ -351,6 +358,12 @@ def run_test(host_binary, client_binary, probe, test_app=None, zstd="0"):
             assert not any(e["event"] == "frame" for e in events), events
             records = [e for e in events if e["event"] == "record"]
             assert len(records) == 3, events
+            stats = admin("stats")
+            tracks = {s["track"]: s for s in stats["streams"]}
+            assert stats["generation"] == 2 and video_track not in tracks
+            assert tracks["sensors/summary"]["type"] == "data"
+            assert tracks["sensors/summary"]["sent"] >= len(records)
+            assert admin("stats", "audio/main")["streams"] == []
             for record in records:
                 assert record["generation"] == 2 and record["stream"] == "telemetry/samples"
                 assert record["samples"]["speed_mm_s"] > 0 and record["samples"]["battery_mv"] > 0

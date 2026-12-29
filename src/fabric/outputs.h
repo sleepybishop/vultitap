@@ -5,6 +5,25 @@
 
 typedef struct vt_outputs_net vt_outputs_net;
 
+/* send results count attempts, including retries; expiry and replacement
+ * count locally discarded records, even if no send was attempted */
+typedef struct {
+  uint64_t sent, partial, blocked, failed, no_subscribers;
+  uint64_t expired, replaced;
+} vt_track_send_stats;
+
+/* borrowed on the host thread until the next publish; track counters use
+ * the same index as the current catalog, including its base A/V offers */
+typedef struct {
+  const vt_stream_catalog *catalog;
+  const vt_track_send_stats *tracks;
+} vt_stream_send_view;
+
+vt_stream_send_view vt_outputs_net_send_view(const vt_outputs_net *);
+vt_track_send_stats *vt_outputs_net_media_stats(vt_outputs_net *,
+                                                const qlinq_stream_config_t *);
+void vt_track_note_send(vt_track_send_stats *, qlinq_send_result_t);
+
 /* host network thread only; base catalog describes legacy A/V */
 vt_outputs_net *vt_outputs_net_open(qlinq_endpoint_t *);
 void vt_outputs_net_set_video_policy(vt_outputs_net *,
