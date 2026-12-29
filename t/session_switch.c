@@ -1,8 +1,9 @@
-#include "apps/pattern/pattern.h"
 #include "host/session.h"
 #include "ipc/adapter.h"
 #include "ipc/codec.h"
+#include "pattern.h"
 #include "platform/platform.h"
+#include "test_catalog.h"
 
 #include <poll.h>
 
@@ -280,9 +281,9 @@ int main(void) {
 
   vt_session_destroy(NULL);
 
-  CHECK(vt_builtin_catalog_count >= 1);
+  CHECK(vt_test_catalog_count >= 1);
   vt_catalog_entry catalog[] = {
-      vt_builtin_catalog[0],
+      vt_test_catalog[0],
       {"keyboard-pointer",
        &vt_pattern_ops,
        {.width = 256, .height = 224, .layout = VT_LAYOUT_KEYBOARD_POINTER}},
@@ -520,7 +521,7 @@ int main(void) {
   vt_wake_close(&wake);
   /* selecting an offline helper must not retire the active app or its seat */
   const vt_catalog_entry offline_catalog[] = {
-      vt_builtin_catalog[0],
+      vt_test_catalog[0],
       {"offline-helper",
        &vt_uds_ops,
        {.helper_path = "/nonexistent/vultitap-offline-helper"}},

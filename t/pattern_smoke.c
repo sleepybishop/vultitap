@@ -1,4 +1,4 @@
-#include "apps/pattern/pattern.h"
+#include "pattern.h"
 
 #include <stdio.h>
 #include <stdlib.h>

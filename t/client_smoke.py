@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-from host_service import issue_invite, loopback_env, running_host
+from host_service import issue_invite, loopback_env, running_host, write_pattern_catalog
 from provision_smoke import pick_port
 
 
@@ -19,9 +19,11 @@ def main(host_binary, client_binary, mode=None):
         invite = path / "watch.vti"
         trace = path / "client.jsonl"
         host_trace = path / "host.jsonl"
-        args = ["--state-dir", str(path), "--port", pick_port(), "--select", "dual-pad"]
+        catalog = write_pattern_catalog(path, host_binary)
+        args = ["--state-dir", str(path), "--catalog", str(catalog),
+                "--port", pick_port(), "--select", "quad-pad"]
         with running_host(host_binary, path, args, dict(env, VULTITAP_TRACE_FILE=str(host_trace))) as admin:
-            assert admin("status")["app"] == "dual-pad"
+            assert admin("status")["app"] == "quad-pad"
             issue_invite(admin, invite)
             result = subprocess.run(
                 [client_binary, "--invite-file", invite, "--frames", "12"],

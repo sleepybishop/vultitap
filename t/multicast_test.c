@@ -1,11 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "apps/pattern/pattern.h"
 #include "fabric/invite.h"
 #include "fabric/qlinq_session.h"
 #include "ipc/codec.h"
 #include "ipc/wire.h"
 #include "media/compact.h"
+#include "pattern.h"
 
 #include <arpa/inet.h>
 #include <errno.h>

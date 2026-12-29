@@ -11,7 +11,7 @@ import sys
 import tempfile
 import threading
 
-from host_service import issue_invite, loopback_env, loopback_identity, running_host
+from host_service import issue_invite, loopback_env, loopback_identity, pattern_binary, running_host, write_pattern_catalog
 from provision_smoke import pick_port
 
 
@@ -53,13 +53,13 @@ def encode_invite(data):
 
 def check_revoke(admin, path, probe, env):
     for ttl in ("0", "3601"):
-        failed = admin("invite", "watch", "dual-pad", f"ttl_s={ttl}", ok=False)
+        failed = admin("invite", "watch", "quad-pad", f"ttl_s={ttl}", ok=False)
         assert "ttl_s" in failed["error"], failed
     revoked = path / "revoked.vti"
-    invite_id = issue_invite(admin, revoked, "player", "dual-pad", 2, "nick=Alex", "ttl_s=300")
+    invite_id = issue_invite(admin, revoked, "player", "quad-pad", 2, "nick=Alex", "ttl_s=300")
     pending, = (entry for entry in admin("invites")["invites"] if entry["id"] == invite_id)
     assert "token" not in pending and 270 < pending["ttl_s"] <= 300
-    assert pending["app"] == "dual-pad" and pending["name"] == "Alex"
+    assert pending["app"] == "quad-pad" and pending["name"] == "Alex"
     assert pending["player"] and pending["seat_hint"] == 2
     admin("revoke-invite-id", str(invite_id))
     assert all(entry["id"] != invite_id for entry in admin("invites")["invites"])
@@ -167,7 +167,7 @@ def check_network_reconnect(client_binary, invite, healthy_invite, port, env, di
                 try:
                     assert select.select([client.stdout], [], [], 5)[0], "client never connected"
                     assert client.stdout.readline().strip() == "QLINQ connected"
-                    assert client.stdout.readline().strip() == "Playing dual-pad (generation 1)"
+                    assert client.stdout.readline().strip() == "Playing quad-pad (generation 1)"
                     blocked.set()
                     healthy = subprocess.run(
                         [client_binary, "--invite-file", str(healthy_invite), "--mute", "--frames", "90"],
@@ -196,10 +196,11 @@ def run_test(host_binary, client_binary, probe, stream_helper=None, zstd="0"):
         if stream_helper is None:
             stream_helper = str(Path(host_binary).resolve().parent / "stream-fixture")
         stream_helper = os.path.abspath(stream_helper)
+        pattern_helper = pattern_binary(host_binary)
         catalog_path = path / "catalog.ini"
         catalog_path.write_text(
-            "[app.dual-pad]\ntype = builtin\nbuiltin = dual-pad\n\n"
-            "[app.quad-pad]\ntype = builtin\nbuiltin = quad-pad\n\n"
+            f"[app.quad-pad]\ntype = helper\nexecutable = {pattern_helper}\n"
+            "config.layout = quad-pad\n\n"
             f"[app.sensors]\ntype = helper\nexecutable = {stream_helper}\n"
             "profile = telemetry-v1\n"
         )
@@ -208,9 +209,10 @@ def run_test(host_binary, client_binary, probe, stream_helper=None, zstd="0"):
         env = dict(loopback_env(), SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy")
         listener = ["--listen-invites", port, cert, key, cert]
         # Advertising an address must not change where the listener binds.
-        args = [*listener, "--advertise", "192.0.2.1", "--tls-name", "127.0.0.1", "--select", "dual-pad"]
+        args = [*listener, "--catalog", str(catalog_path),
+                "--advertise", "192.0.2.1", "--tls-name", "127.0.0.1", "--select", "quad-pad"]
         with running_host(host_binary, path, args, env) as admin:
-            reply = admin("invite", "watch", "dual-pad")
+            reply = admin("invite", "watch", "quad-pad")
             data = decode_invite(check_invite_export(reply, path, env))
             assert data[39 : 39 + data[2]] == b"192.0.2.1"
             data[39 : 39 + data[2]] = b"127.0.0.1"
@@ -222,9 +224,9 @@ def run_test(host_binary, client_binary, probe, stream_helper=None, zstd="0"):
         subprocess.run([probe, "expiry", cert, str(expired)], env=env, check=True)
         assert expired.stat().st_mode & 0o777 == 0o600
         host_trace, client_trace = path / "host-trace.jsonl", path / "observer-trace.jsonl"
-        args = [*listener, "--catalog", str(catalog_path), "--select", "dual-pad"]
+        args = [*listener, "--catalog", str(catalog_path), "--select", "quad-pad"]
         with running_host(host_binary, path, args, dict(env, VULTITAP_TRACE_FILE=str(host_trace))) as admin:
-            def issue(name, role="watch", app="dual-pad", seat=None):
+            def issue(name, role="watch", app="quad-pad", seat=None):
                 invite_file = path / name
                 issue_invite(admin, invite_file, role, app, seat)
                 return invite_file
@@ -233,7 +235,7 @@ def run_test(host_binary, client_binary, probe, stream_helper=None, zstd="0"):
                 return run([client_binary, *args, "--frames", "12"], env)
 
             live = admin("status")
-            assert live["app"] == "dual-pad" and live["generation"] == 1, live
+            assert live["app"] == "quad-pad" and live["generation"] == 1, live
             check_discovery(client_binary, issue, path, env, video_track)
 
             invalid = path / "bad.vti"

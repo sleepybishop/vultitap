@@ -533,20 +533,9 @@ static void close_app(uds_app *app) {
 static int uds_open(const vt_config *config, const vt_outputs *outputs,
                     vt_app **result) {
   *result = NULL;
-  char sibling[PATH_MAX];
-  const char *path = config->helper_path;
-  if (!path) {
-    static const char name[] = "vultitap-pattern";
-    if (!vt_executable_path(sibling, sizeof(sibling))) {
-      return -1;
-    }
-    char *base = strrchr(sibling, '/');
-    if (!base ||
-        (size_t)(base + 1 - sibling) + sizeof(name) > sizeof(sibling)) {
-      return -1;
-    }
-    memcpy(base + 1, name, sizeof(name));
-    path = sibling;
+  const char *path = config ? config->helper_path : NULL;
+  if (!path || !*path) {
+    return -1;
   }
   uds_app *app = calloc(1, sizeof(*app));
   if (!app) {

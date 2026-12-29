@@ -24,6 +24,22 @@ def loopback_identity(path):
     return cert, key
 
 
+def pattern_binary(host_binary):
+    return str(Path(host_binary).resolve().with_name("vultitap-pattern"))
+
+
+def write_pattern_catalog(path, host_binary, *extra_ids, name="pattern-catalog.ini"):
+    helper = pattern_binary(host_binary)
+    ids = ("quad-pad", *extra_ids)
+    blocks = [
+        f"[app.{app_id}]\ntype = helper\nexecutable = {helper}\nconfig.layout = quad-pad\n"
+        for app_id in ids
+    ]
+    cat = Path(path) / name
+    cat.write_text("\n".join(blocks))
+    return cat
+
+
 @contextmanager
 def running_host(host_binary, path, args, env):
     """Run with closed stdin. Wait for each managed app switch to complete."""
@@ -47,7 +63,7 @@ def running_host(host_binary, path, args, env):
         stop_host(host, admin_binary, sock)
 
 
-def issue_invite(admin, file_path, role="watch", app="dual-pad", seat=None, *options):
+def issue_invite(admin, file_path, role="watch", app="quad-pad", seat=None, *options):
     """Save the single-use token privately and return the ID for revocation."""
     hint = [str(seat)] if seat is not None else []
     reply = admin("invite", role, app, *hint, *options)

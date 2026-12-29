@@ -22,8 +22,6 @@ typedef struct {
 
 typedef struct vt_app_def {
   char id[VT_CATALOG_ID_MAX];
-  bool is_helper;
-  char builtin[VT_CATALOG_ID_MAX];
   char executable[VT_CATALOG_PATH_MAX];
   char artifact_format[32];
   char artifact_sha256[65];
@@ -42,10 +40,8 @@ typedef struct vt_catalog_store vt_catalog_store;
 bool vt_catalog_store_app_active(const vt_catalog_store *,
                                  const vt_session_view *, const char *id);
 
-/* create an empty or builtin-seeded declarative catalog store */
-vt_catalog_store *vt_catalog_store_create(const vt_catalog_entry *builtins,
-                                          size_t builtin_count,
-                                          bool seed_builtins);
+/* create an empty declarative catalog store */
+vt_catalog_store *vt_catalog_store_create(void);
 void vt_catalog_store_destroy(vt_catalog_store *);
 
 /* parse and validate a declarative INI catalog without activating it */

@@ -286,13 +286,27 @@ def main():
         prof = os.path.join(tmp, "ops.profile")
         sock = os.path.join(state_dir, "control.sock")
 
+        pattern_bin = os.path.join(
+            os.path.dirname(os.path.abspath(vtap_host)), "vultitap-pattern"
+        )
         host = start_host(vtap_host, state_dir, port, run_cwd)
         try:
             pair_operator(admin_bin, sock, prof)
 
-            # Start dual-pad and ensure upload + deploy leave it undisturbed.
-            admin_json(admin_bin, ["--profile", prof, "select", "dual-pad", "none"])
-            st0 = wait_selected(admin_bin, prof, "dual-pad")
+            # Start quad-pad and ensure upload + deploy leave it undisturbed.
+            admin_json(
+                admin_bin,
+                [
+                    "--socket",
+                    sock,
+                    "deploy-app",
+                    "quad-pad",
+                    f"helper:{pattern_bin}",
+                    "config.layout=quad-pad",
+                ],
+            )
+            admin_json(admin_bin, ["--profile", prof, "select", "quad-pad", "none"])
+            st0 = wait_selected(admin_bin, prof, "quad-pad")
             gen0 = st0["generation"]
 
             # Mismatched manifest id vs approved app id must fail deploy.
@@ -346,7 +360,7 @@ def main():
 
             # Active app and generation stayed intact through push + deploy.
             st1 = admin_json(admin_bin, ["--profile", prof, "status"])
-            assert st1["app"] == "dual-pad" and st1["generation"] == gen0
+            assert st1["app"] == "quad-pad" and st1["generation"] == gen0
 
             # Launch v1 and verify private lib + asset + save counter = 1.
             admin_json(admin_bin, ["--profile", prof, "select", "bundle-fx", "none"])
@@ -418,7 +432,7 @@ def main():
             # Collect unreferenced artifacts: v2 stays in previous catalog slot
             # until overwritten; trigger another catalog update (or stop + reload)
             # so v2 is unreferenced, then gc-artifacts removes v2 archive+bundle.
-            admin_json(admin_bin, ["--socket", sock, "remove-app", "dual-pad"])
+            admin_json(admin_bin, ["--socket", sock, "remove-app", "quad-pad"])
             gc = admin_json(admin_bin, ["--socket", sock, "artifact-gc"])
             assert gc["removed"] >= 2, gc
             assert not os.path.exists(

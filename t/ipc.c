@@ -1,13 +1,14 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "apps/pattern/pattern.h"
 #include "fabric/stream_source.h"
 #include "host/session.h"
 #include "ipc/adapter.h"
 #include "ipc/codec.h"
 #include "ipc/helper.h"
 #include "ipc/wire.h"
+#include "pattern.h"
 #include "platform/platform.h"
+#include "test_catalog.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -211,9 +212,13 @@ static void compare_output(vt_session *native, vt_session *child,
 }
 
 static void check_replay(vt_config config) {
+  char helper[PATH_MAX];
+  vt_config uds_config = config;
+  uds_config.helper_path = vt_test_pattern_helper(helper);
+  CHECK(uds_config.helper_path != NULL);
   vt_catalog_entry entries[] = {
       {"pattern", &vt_pattern_ops, config},
-      {"pattern-uds", &vt_uds_ops, config},
+      {"pattern-uds", &vt_uds_ops, uds_config},
   };
   vt_session *native = vt_session_create(entries, 2);
   vt_session *child = vt_session_create(entries, 2);
@@ -342,10 +347,14 @@ static void check_replay(vt_config config) {
 }
 
 static void check_stalled_reader(void) {
+  char helper[PATH_MAX];
   const vt_catalog_entry entry = {
       "pattern-uds",
       &vt_uds_ops,
-      {.width = 640, .height = 360, .layout = VT_LAYOUT_DUAL_PAD},
+      {.width = 640,
+       .height = 360,
+       .layout = VT_LAYOUT_DUAL_PAD,
+       .helper_path = vt_test_pattern_helper(helper)},
   };
   vt_session *session = vt_session_create(&entry, 1);
   CHECK(session && vt_session_select(session, entry.id) == VT_SELECT_OK);
@@ -614,8 +623,9 @@ static void check_helper_lifecycle(void) {
   const char *modes[] = {"timeout", "version", "partial", "stall", "early-pcm"};
   enum { peer_count = sizeof(modes) / sizeof(modes[0]) };
   char paths[peer_count][128];
+  char helper[PATH_MAX];
   vt_catalog_entry entries[peer_count + 2];
-  entries[0] = vt_builtin_catalog[0];
+  entries[0] = vt_test_catalog[0];
   for (size_t index = 0; index < peer_count; index++) {
     snprintf(paths[index], sizeof(paths[index]), "%s/%s", directory,
              modes[index]);
@@ -629,7 +639,10 @@ static void check_helper_lifecycle(void) {
   entries[peer_count + 1] = (vt_catalog_entry){
       "bad-open",
       &vt_uds_ops,
-      {.width = 320, .height = 224, .layout = VT_LAYOUT_DUAL_PAD},
+      {.width = 320,
+       .height = 224,
+       .layout = VT_LAYOUT_DUAL_PAD,
+       .helper_path = vt_test_pattern_helper(helper)},
   };
   vt_session *session = vt_session_create(entries, peer_count + 2);
   CHECK(session);

@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 
+from host_service import write_pattern_catalog
 from provision_smoke import pick_port, run_admin, start_host, stop_host, wait_status
 
 
@@ -13,13 +14,15 @@ def main(host_bin, admin_bin):
            if not key.startswith("VULTITAP_")}
     with tempfile.TemporaryDirectory(prefix="vultitap-shutdown-") as tmp:
         root = Path(tmp)
+        catalog = write_pattern_catalog(root, host_bin)
         # Repeat with fresh hosts: the final reply must not depend on poll timing.
         for iteration in range(3):
             state = root / str(iteration)
             sock = state / "control.sock"
             local = ["--socket", str(sock)]
-            args = ["--service", "--state-dir", str(state), "--port", pick_port(),
-                    "--bind", "127.0.0.1", "--tls-name", "testbox.example"]
+            args = ["--service", "--state-dir", str(state), "--catalog", str(catalog),
+                    "--port", pick_port(), "--bind", "127.0.0.1",
+                    "--tls-name", "testbox.example"]
             host = start_host(host_bin, args, env)
             try:
                 for role in ("operator", "owner"):
@@ -35,9 +38,9 @@ def main(host_bin, admin_bin):
                 assert denied.get("error") == "owner authorization required", denied
                 assert host.poll() is None
                 if iteration == 1:
-                    run_admin(admin_bin, local + ["select", "dual-pad"], env)
+                    run_admin(admin_bin, local + ["select", "quad-pad"], env)
                     wait_status(admin_bin, local, env,
-                                lambda s: s["app"] == "dual-pad" and not s["switching"])
+                                lambda s: s["app"] == "quad-pad" and not s["switching"])
                 started = time.monotonic()
                 owner = ["--profile", str(state / "owner.profile")]
                 reply = run_admin(admin_bin, owner + ["shutdown"], env)

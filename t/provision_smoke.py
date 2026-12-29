@@ -82,6 +82,7 @@ def stop_host(proc, admin_bin, sock):
 
 def check_local_service(host_bin, admin_bin, client_bin, root, env):
     """The local socket must be usable even without a configured listener."""
+    pattern_bin = str(Path(host_bin).resolve().with_name("vultitap-pattern"))
     state = root / "local-only"
     sock = state / "control.sock"
     base = ["--service", "--state-dir", str(state)]
@@ -97,13 +98,16 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
         command("save-state", str(root / "idle.state"), ok=False)
         assert command("status")["checkpoint_result"] == "failed"
         assert not command("list")["apps"]
-        command("deploy-app", "first", "builtin:dual-pad")
-        command("deploy-app", "second", "builtin:quad-pad")
+        command("deploy-app", "first", f"helper:{pattern_bin}", "config.layout=quad-pad")
+        command("deploy-app", "second", f"helper:{pattern_bin}", "config.layout=quad-pad")
         command("catalog-rollback")
         staged = root / "staged.ini"
-        staged.write_text("[app.later]\ntype = builtin\nbuiltin = dual-pad\n")
+        staged.write_text(
+            f"[app.later]\ntype = helper\nexecutable = {pattern_bin}\n"
+            "config.layout = quad-pad\n"
+        )
         command("catalog-stage", str(staged))
-        command("deploy-app", "other", "builtin:quad-pad", ok=False)
+        command("deploy-app", "other", f"helper:{pattern_bin}", ok=False)
         command("deploy-observer", "viewer", client_bin, ok=False)
         assert command("status")["has_staged"]
         assert [app["id"] for app in command("list")["apps"]] == ["first"]
@@ -124,17 +128,17 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
             assert json.loads(lines[0])["ok"] is True
             assert json.loads(lines[1])["ok"] is True
         # Validation checks: invalid profile, config without '=', newline injection.
-        command("deploy-app", "badprof", "builtin:dual-pad", "profile=bad/prof", ok=False)
-        command("deploy-app", "badcfg", "builtin:dual-pad", "config.noequals", ok=False)
+        command("deploy-app", "badprof", f"helper:{pattern_bin}", "profile=bad/prof", ok=False)
+        command("deploy-app", "badcfg", f"helper:{pattern_bin}", "config.noequals", ok=False)
         command("status\nshutdown", ok=False)
         # Serialized lines of 1023 bytes survive reload; 1024 must fail
         # without publishing either a revision or a new persisted file.
-        command("deploy-app", "line-boundary", "builtin:dual-pad",
+        command("deploy-app", "line-boundary", f"helper:{pattern_bin}",
                 "config.test=" + "x" * (1023 - len("config.test=")))
         command("catalog-reload", str(state / "catalog.ini"))
         before_file = (state / "catalog.ini").read_bytes()
         before_revision = command("status")["catalog_revision"]
-        command("deploy-app", "line-boundary", "builtin:dual-pad",
+        command("deploy-app", "line-boundary", f"helper:{pattern_bin}",
                 "config.test=" + "x" * (1024 - len("config.test=")), ok=False)
         assert (state / "catalog.ini").read_bytes() == before_file
         assert command("status")["catalog_revision"] == before_revision
@@ -143,7 +147,7 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
         # remove-app, remove-observer, and default-app commands.
         command("deploy-observer", "temp-obs", client_bin)
         command("remove-observer", "temp-obs")
-        command("deploy-app", "temp-app", "builtin:quad-pad")
+        command("deploy-app", "temp-app", f"helper:{pattern_bin}")
         command("default-app", "temp-app")
         command("default-app", "none")
         command("remove-app", "temp-app")
@@ -230,7 +234,7 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
         catalog.rename(saved)
         catalog.mkdir()
         try:
-            command("deploy-app", "lost", "builtin:dual-pad", ok=False)
+            command("deploy-app", "lost", f"helper:{pattern_bin}", ok=False)
             assert not command("status")["has_staged"]
             assert [app["id"] for app in command("list")["apps"]] == ["first"]
         finally:
@@ -242,19 +246,21 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
     # Losing an optional viewer between boots must not take down the app or block later deploys.
     catalog.write_text(
         f"[observer.stale]\nexecutable = {root / 'absent-viewer'}\n"
-        "[app.first]\ntype = builtin\nbuiltin = dual-pad\nobserver = stale\n"
+        f"[app.first]\ntype = helper\nexecutable = {pattern_bin}\n"
+        "config.layout = quad-pad\nobserver = stale\n"
     )
     proc = start_host(host_bin, base + ["--no-local-display"], env)
     try:
         command("select", "first")
         assert command("status")["app"] == "first"
-        command("deploy-app", "second", "builtin:quad-pad")
+        command("deploy-app", "second", f"helper:{pattern_bin}", "config.layout=quad-pad")
         command("deploy-observer", "newbad", str(root / "still-absent"), ok=False)
     finally:
         stop_host(proc, admin_bin, sock)
 
 
 def check_catalog_recovery(host_bin, admin_bin, helper, root, env):
+    pattern_bin = str(Path(host_bin).resolve().with_name("vultitap-pattern"))
     state = root / "before"
     installed = root / "installed"
     installed.symlink_to(helper)
@@ -269,7 +275,7 @@ def check_catalog_recovery(host_bin, admin_bin, helper, root, env):
 
     host = boot("--empty-catalog")
     try:
-        command("deploy-app", "good", "builtin:dual-pad")
+        command("deploy-app", "good", f"helper:{pattern_bin}", "config.layout=quad-pad")
         command("deploy-app", "external", f"helper:{installed}")
         command("default-app", "external")
         command("deploy-app", "explicit", f"helper:{helper}", f"save_dir={custom}")
@@ -303,7 +309,7 @@ def check_catalog_recovery(host_bin, admin_bin, helper, root, env):
         command("select", "external", ok=False)
         assert command("status")["generation"] == gen
         assert command("status")["app"] == "good"
-        command("deploy-app", "other", "builtin:quad-pad")
+        command("deploy-app", "other", f"helper:{pattern_bin}", "config.layout=quad-pad")
         command("deploy-app", "newbad", f"helper:{installed}", ok=False)
         command("deploy-app", "directory", f"helper:{root}", ok=False)
         installed.symlink_to(helper)
@@ -327,7 +333,7 @@ def check_catalog_recovery(host_bin, admin_bin, helper, root, env):
     host = boot()
     try:
         assert command("status")["catalog_recovery_required"]
-        command("deploy-app", "other", "builtin:quad-pad", ok=False)
+        command("deploy-app", "other", f"helper:{pattern_bin}", ok=False)
         assert path.read_text() == "[app.invalid\n"
         path.write_text(saved)
         command("catalog-reload")
@@ -417,14 +423,15 @@ def check_exclusive_display_handoff(host_bin, admin_bin, root, env):
             local + ["deploy-observer", "obs-b", str(mock_disp), "args=obs-b"],
             excl_env,
         )
+        pattern_bin = str(Path(host_bin).resolve().with_name("vultitap-pattern"))
         run_admin(
             admin_bin,
-            local + ["deploy-app", "app-a", "builtin:dual-pad", "observer=obs-a"],
+            local + ["deploy-app", "app-a", f"helper:{pattern_bin}", "config.layout=quad-pad", "observer=obs-a"],
             excl_env,
         )
         run_admin(
             admin_bin,
-            local + ["deploy-app", "app-b", "builtin:quad-pad", "observer=obs-b"],
+            local + ["deploy-app", "app-b", f"helper:{pattern_bin}", "config.layout=quad-pad", "observer=obs-b"],
             excl_env,
         )
         # Select app-a -> waiting releases DRM lock -> obs-a acquires it.
@@ -624,7 +631,7 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
                 ["catalog-activate"],
                 ["catalog-discard"],
                 ["default-app", "none"],
-                ["remove-app", "dual-pad"],
+                ["remove-app", "quad-pad"],
                 ["remove-observer", "video-viewer"],
                 ["save-state", str(root / "guest.state")],
                 ["load-state", str(root / "guest.state")],
@@ -637,8 +644,9 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
             run_admin(admin_bin, ["--profile", str(admin2_profile), "status"], env, expect_ok=False)
 
             # 4. The owner approves complete definitions. Remote deploy uses only IDs.
+            pattern_bin = str(Path(host_bin).resolve().with_name("vultitap-pattern"))
             approved = state_dir / "approved.ini"
-            run_admin(admin_bin, remote + ["deploy-app", "dual-pad"], env, expect_ok=False)
+            run_admin(admin_bin, remote + ["deploy-app", "quad-pad"], env, expect_ok=False)
             approved.write_text(
                 f"[observer.video-viewer]\nexecutable = {client_bin}\nprofile = av-v1\n"
                 "args = --local-observer --mute\n"
@@ -646,19 +654,20 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
                 "args = --local-observer --intent type=video,purpose=camera,facing=front\n"
                 f"[observer.telemetry-dash]\nexecutable = {client_bin}\n"
                 "args = --local-observer --intent type=data,purpose=telemetry,aggregation=combined\n"
-                "[app.dual-pad]\ntype = builtin\nbuiltin = dual-pad\nprofile = av-v1\n"
+                f"[app.quad-pad]\ntype = helper\nexecutable = {pattern_bin}\n"
+                "profile = av-v1\nconfig.layout = quad-pad\n"
                 f"[app.sensors]\ntype = helper\nexecutable = {stream_helper}\n"
                 "profile = telemetry-v1\nconfig.mode = both\n"
             )
             choices = run_admin(admin_bin, remote + ["list-approved"], env)
-            assert {a["id"] for a in choices["apps"]} == {"dual-pad", "sensors"}
+            assert {a["id"] for a in choices["apps"]} == {"quad-pad", "sensors"}
             assert all("executable" not in o for o in choices["observers"])
             for command in (
                 ["deploy-app", "unknown"],
                 ["deploy-observer", "unknown"],
                 ["deploy-app", "sensors", f"helper:{stream_helper}"],
                 ["deploy-app", "sensors", "config.mode=front"],
-                ["deploy-app", "dual-pad", "builtin:quad-pad"],
+                ["deploy-app", "quad-pad", f"helper:{pattern_bin}"],
                 ["deploy-observer", "video-viewer", client_bin, "args=--mute"],
             ):
                 run_admin(admin_bin, remote + command, env, expect_ok=False)
@@ -666,7 +675,7 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
             assert not empty["apps"] and not empty["observers"]
             for viewer in ("video-viewer", "cam-viewer", "telemetry-dash"):
                 run_admin(admin_bin, remote + ["deploy-observer", viewer], env)
-            for app in ("dual-pad", "sensors"):
+            for app in ("quad-pad", "sensors"):
                 run_admin(admin_bin, remote + ["deploy-app", app], env)
             # Only identical deployments are no-ops. Changing the observer's
             # arguments alone must publish the approved revision.
@@ -687,7 +696,10 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
             assert len(run_admin(admin_bin, remote + ["list"], env)["apps"]) == 2
             approved.unlink()
             run_admin(admin_bin, remote + ["deploy-observer", "video-viewer"], env, expect_ok=False)
-            approved.write_text(allowed + "[app.quad-pad]\ntype = builtin\nbuiltin = quad-pad\n")
+            approved.write_text(
+                allowed + f"[app.extra-pad]\ntype = helper\nexecutable = {pattern_bin}\n"
+                "config.layout = quad-pad\n"
+            )
 
             assert (state_dir / "saves" / "sensors").is_dir()
 
@@ -695,7 +707,7 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
             # Use a catalog-only entry and leave the invite unredeemed.
             local = ["--socket", str(sock)]
             run_admin(admin_bin, local + ["deploy-app", "two-screens",
-                      "builtin:dual-pad", "profile=dual-screen-v1"], env)
+                      f"helper:{pattern_bin}", "profile=dual-screen-v1"], env)
             guest = run_admin(admin_bin, local + ["invite", "watch", "two-screens"], env)
             wrong = subprocess.run(
                 [client_bin, guest["token"], "--frames", "1"],
@@ -731,19 +743,19 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
                     "--profile",
                     str(admin_profile),
                     "deploy-app",
-                    "quad-pad",
+                    "extra-pad",
                 ],
                 env,
             )
             lst = run_admin(admin_bin, ["--profile", str(admin_profile), "list"], env)
-            assert any(a["id"] == "quad-pad" for a in lst["apps"]), lst
+            assert any(a["id"] == "extra-pad" for a in lst["apps"]), lst
             run_admin(
                 admin_bin,
                 local + ["catalog-rollback"],
                 env,
             )
             lst = run_admin(admin_bin, ["--profile", str(admin_profile), "list"], env)
-            assert not any(a["id"] == "quad-pad" for a in lst["apps"]), lst
+            assert not any(a["id"] == "extra-pad" for a in lst["apps"]), lst
 
             # Failed app startup must leave host alive and manageable in idle.
             broken_bin = root / "broken.sh"
@@ -768,20 +780,20 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
                 lambda s: not s["switching"] and s["idle"] and s["display_state"] == "waiting",
             )
 
-            # 5. Run dual-pad remotely WITHOUT a local observer: waiting screen stays visible.
-            run_admin(admin_bin, ["--profile", str(admin_profile), "select", "dual-pad"], env)
+            # 5. Run quad-pad remotely WITHOUT a local observer: waiting screen stays visible.
+            run_admin(admin_bin, ["--profile", str(admin_profile), "select", "quad-pad"], env)
             st = wait_status(
                 admin_bin,
                 ["--profile", str(admin_profile)],
                 env,
-                lambda s: not s["switching"] and s["app"] == "dual-pad",
+                lambda s: not s["switching"] and s["app"] == "quad-pad",
             )
             gen_pad = st["generation"]
             assert st["display_state"] == "waiting" and st["waiting_pid"] > 0
 
             inv = run_admin(
                 admin_bin,
-                ["--profile", str(admin_profile), "invite", "player", "dual-pad", "1", "nick=RemoteP1"],
+                ["--profile", str(admin_profile), "invite", "player", "quad-pad", "1", "nick=RemoteP1"],
                 env,
             )
             with subprocess.Popen(
@@ -933,6 +945,11 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
         ]:
             p2 = pick_port()
             s2 = root / f"state-{mode_name}"
+            cat2 = root / f"catalog-{mode_name}.ini"
+            cat2.write_text(
+                f"[app.quad-pad]\ntype = helper\nexecutable = {pattern_bin}\n"
+                "config.layout = quad-pad\n"
+            )
             sock2 = s2 / "control.sock"
             h2 = start_host(
                 host_bin,
@@ -940,10 +957,12 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
                     "--service",
                     "--state-dir",
                     str(s2),
+                    "--catalog",
+                    str(cat2),
                     "--port",
                     p2,
                     "--select",
-                    "dual-pad",
+                    "quad-pad",
                 ]
                 + extra_args,
                 env,
@@ -953,11 +972,11 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
                     admin_bin,
                     ["--socket", str(sock2)],
                     env,
-                    lambda s: s["display_state"] == expected_disp and s["app"] == "dual-pad",
+                    lambda s: s["display_state"] == expected_disp and s["app"] == "quad-pad",
                 )
                 inv2 = run_admin(
                     admin_bin,
-                    ["--socket", str(sock2), "invite", "watch", "dual-pad"],
+                    ["--socket", str(sock2), "invite", "watch", "quad-pad"],
                     env,
                 )
                 cli = subprocess.run(

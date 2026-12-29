@@ -17,8 +17,7 @@ static bool approved(const vt_app_upload *u, const char *app, const char *sha,
     *out_fmt = VT_ARTIFACT_FMT_RAW;
   if (!vt_artifact_identity(sha, bytes))
     return false;
-  vt_catalog_store *defs = vt_catalog_store_create(
-      vt_builtin_catalog, vt_builtin_catalog_count, false);
+  vt_catalog_store *defs = vt_catalog_store_create();
   if (!defs)
     return false;
   vt_catalog_store_set_artifacts(defs, u->store);
@@ -29,7 +28,7 @@ static bool approved(const vt_app_upload *u, const char *app, const char *sha,
           ? vt_catalog_store_find_app(defs, app)
           : NULL;
   int fmt = def ? vt_artifact_format_code(def->artifact_format) : -1;
-  bool ok = def && def->is_helper && def->artifact_bytes == bytes &&
+  bool ok = def && def->artifact_bytes == bytes &&
             !strcmp(def->artifact_sha256, sha) &&
             vt_artifact_format_supported(fmt);
   if (ok && out_fmt)

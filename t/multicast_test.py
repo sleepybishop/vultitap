@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 
-from host_service import loopback_env, loopback_identity, running_host
+from host_service import loopback_env, loopback_identity, running_host, write_pattern_catalog
 from provision_smoke import pick_port
 
 
@@ -44,8 +44,10 @@ def main(test_binary, host_binary):
         expect_failure("invalid multicast interface address", group,
                        "--multicast-port", group_port, "--multicast-interface", "0.0.0.0")
 
-        args = [*listener, "--multicast-group", group, "--multicast-port", group_port,
-                "--multicast-interface", "127.0.0.1", "--select", "dual-pad"]
+        catalog = write_pattern_catalog(path, host_binary)
+        args = [*listener, "--catalog", str(catalog),
+                "--multicast-group", group, "--multicast-port", group_port,
+                "--multicast-interface", "127.0.0.1", "--select", "quad-pad"]
         with running_host(host_binary, path, args, env) as admin:
             stats = admin("stats")
             assert stats["multicast"] is True and stats["group"] == group, stats

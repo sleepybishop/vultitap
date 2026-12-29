@@ -21,7 +21,7 @@ static void expired(const char *trust, const char *path) {
   uint64_t now = UINT64_C(4500000000000);
   CHECK(vt_invites_init(&invites, "127.0.0.1", 12345, "127.0.0.1", trust));
   char token[VT_INVITE_TEXT_SIZE];
-  CHECK(vt_invites_create(&invites, "dual-pad", false, 0, NULL, 0, now, token,
+  CHECK(vt_invites_create(&invites, "quad-pad", false, 0, NULL, 0, now, token,
                           NULL));
   CHECK(vt_invite_write_file(path, token));
   CHECK(vt_invite_read(path, &invite));
@@ -30,7 +30,7 @@ static void expired(const char *trust, const char *path) {
                           now + UINT64_C(900000000000)));
 
   uint32_t id1 = 0, id2 = 0;
-  CHECK(vt_invites_create(&invites, "dual-pad", true, 2, "Mike",
+  CHECK(vt_invites_create(&invites, "quad-pad", true, 2, "Mike",
                           UINT64_C(300000000000), now, token, &id1));
   CHECK(id1 > 1 && vt_invite_decode(token, &invite) && invite.seat_hint == 2);
   CHECK(vt_invites_admit(&invites, 42, invite.credential,
@@ -160,7 +160,7 @@ static vt_grant play_seat_two(connection conn, vt_grant old_grant) {
           CHECK(welcome.can_play && welcome.invited && welcome.member_id != 0);
           have_welcome = true;
         } else if (vt_net_decode_state(&event.record, &state)) {
-          CHECK(!strcmp(state.app_id, "dual-pad"));
+          CHECK(!strcmp(state.app_id, "quad-pad"));
         } else if (vt_net_decode_decision(&event.record, &decision) &&
                    decision.participant == 1001 && decision.id == request.id) {
           CHECK(decision.accepted && decision.grant.seat == 2 &&

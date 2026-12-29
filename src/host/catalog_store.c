@@ -31,8 +31,6 @@ struct vt_catalog_rev {
 };
 
 struct vt_catalog_store {
-  vt_catalog_entry builtins[VT_CATALOG_MAX_APPS];
-  size_t builtin_count;
   char persist_path[VT_CATALOG_PATH_MAX];
   char storage_root[VT_CATALOG_PATH_MAX];
   vt_artifact_store artifacts;
@@ -55,10 +53,9 @@ static void set_err(char *err, size_t cap, const char *msg) {
 /* compare fields rather than padding; an owner can change configuration
  * independently of the executable */
 bool vt_app_def_equal(const vt_app_def *a, const vt_app_def *b) {
-  return a && b && a->is_helper == b->is_helper &&
-         a->artifact_bytes == b->artifact_bytes && a->width == b->width &&
-         a->height == b->height && a->layout == b->layout &&
-         !strcmp(a->id, b->id) && !strcmp(a->builtin, b->builtin) &&
+  return a && b && a->artifact_bytes == b->artifact_bytes &&
+         a->width == b->width && a->height == b->height &&
+         a->layout == b->layout && !strcmp(a->id, b->id) &&
          !strcmp(a->executable, b->executable) &&
          !strcmp(a->artifact_format, b->artifact_format) &&
          !strcmp(a->artifact_sha256, b->artifact_sha256) &&
@@ -105,16 +102,6 @@ static void rev_release(void *opaque) {
   }
 }
 
-static const vt_catalog_entry *find_builtin(const vt_catalog_store *store,
-                                            const char *name) {
-  for (size_t i = 0; i < store->builtin_count; i++) {
-    if (store->builtins[i].id && !strcmp(store->builtins[i].id, name)) {
-      return &store->builtins[i];
-    }
-  }
-  return NULL;
-}
-
 static bool parse_u32(const char *s, uint32_t *out) {
   if (!s || !isdigit((unsigned char)s[0])) {
     return false;
@@ -147,7 +134,7 @@ static bool observer_unchanged_from_active(const vt_catalog_store *store,
 static bool app_unchanged_from_active(const vt_catalog_store *store,
                                       const vt_app_def *def) {
   const vt_app_def *prev = vt_catalog_store_find_app(store, def->id);
-  return prev && prev->is_helper && !strcmp(prev->executable, def->executable);
+  return prev && !strcmp(prev->executable, def->executable);
 }
 
 static bool edits_allowed(const vt_catalog_store *store, char *err,
@@ -237,88 +224,60 @@ static bool build_rev_entries(const vt_catalog_store *store,
     int fmt = vt_artifact_format_code(def->artifact_format);
     bool managed = def->artifact_sha256[0] || def->artifact_bytes ||
                    def->artifact_format[0];
-    if (fmt < 0 || (managed && (!def->is_helper || def->executable[0] ||
+    if (fmt < 0 || (managed && (def->executable[0] ||
                                 !vt_artifact_identity(def->artifact_sha256,
                                                       def->artifact_bytes)))) {
       set_err(err, err_cap, "conflicting or incomplete artifact definition");
       return false;
     }
-    if (def->is_helper) {
-      char *helper = rev->helper_paths[i];
-      if (managed) {
-        if (!vt_artifact_exec_path(&store->artifacts, def->artifact_sha256, fmt,
-                                   helper, VT_CATALOG_PATH_MAX)) {
-          /* approval catalogs may be parsed without configured storage */
-          helper[0] = 0;
-        }
-      } else
-        snprintf(helper, VT_CATALOG_PATH_MAX, "%s", def->executable);
-      char *save_dir = rev->effective_save_dirs[i];
-      snprintf(save_dir, VT_CATALOG_PATH_MAX, "%s", def->save_dir);
-      if (!save_dir[0] && store->storage_root[0]) {
-        int n = snprintf(save_dir, VT_CATALOG_PATH_MAX, "%s/%s",
-                         store->storage_root, def->id);
-        if (n < 0 || (size_t)n >= VT_CATALOG_PATH_MAX) {
-          set_err(err, err_cap, "app storage path too long");
-          return false;
-        }
+    char *helper = rev->helper_paths[i];
+    if (managed) {
+      if (!vt_artifact_exec_path(&store->artifacts, def->artifact_sha256, fmt,
+                                 helper, VT_CATALOG_PATH_MAX)) {
+        /* approval catalogs may be parsed without configured storage */
+        helper[0] = 0;
       }
-      if (!managed &&
-          (!def->executable[0] ||
-           (!store->loading_initial && !app_unchanged_from_active(store, def) &&
-            !vt_catalog_executable_available(def->executable)))) {
-        if (err && err_cap) {
-          snprintf(err, err_cap, "app %s executable not runnable: %s", def->id,
-                   def->executable);
-        }
+    } else
+      snprintf(helper, VT_CATALOG_PATH_MAX, "%s", def->executable);
+    char *save_dir = rev->effective_save_dirs[i];
+    snprintf(save_dir, VT_CATALOG_PATH_MAX, "%s", def->save_dir);
+    if (!save_dir[0] && store->storage_root[0]) {
+      int n = snprintf(save_dir, VT_CATALOG_PATH_MAX, "%s/%s",
+                       store->storage_root, def->id);
+      if (n < 0 || (size_t)n >= VT_CATALOG_PATH_MAX) {
+        set_err(err, err_cap, "app storage path too long");
         return false;
       }
-      rev->streams[i] = vt_stream_source_create();
-      if (!rev->streams[i]) {
-        set_err(err, err_cap, "out of memory creating stream source");
-        return false;
-      }
-      rev->entries[i] = (vt_catalog_entry){
-          .id = def->id,
-          .ops = &vt_uds_ops,
-          .config = {
-              .width = def->width,
-              .height = def->height,
-              .layout = def->layout,
-              .helper_path = helper,
-              .app_id = def->id,
-              .save_dir = save_dir[0] ? save_dir : NULL,
-              .config_text = def->config_text[0] ? def->config_text : NULL,
-              .profile = def->profile[0] ? def->profile : NULL,
-              .streams = rev->streams[i],
-          }};
-    } else {
-      const char *bname = def->builtin[0] ? def->builtin : def->id;
-      const vt_catalog_entry *b = find_builtin(store, bname);
-      if (!b) {
-        if (err && err_cap) {
-          snprintf(err, err_cap, "app %s references unknown builtin: %s",
-                   def->id, bname);
-        }
-        return false;
-      }
-      vt_catalog_entry e = *b;
-      e.id = def->id;
-      if (def->width && def->height) {
-        e.config.width = def->width;
-        e.config.height = def->height;
-      }
-      if (def->save_dir[0]) {
-        e.config.save_dir = def->save_dir;
-      }
-      if (def->config_text[0]) {
-        e.config.config_text = def->config_text;
-      }
-      if (def->profile[0]) {
-        e.config.profile = def->profile;
-      }
-      rev->entries[i] = e;
     }
+    if (!managed &&
+        (!def->executable[0] ||
+         (!store->loading_initial && !app_unchanged_from_active(store, def) &&
+          !vt_catalog_executable_available(def->executable)))) {
+      if (err && err_cap) {
+        snprintf(err, err_cap, "app %s executable not runnable: %s", def->id,
+                 def->executable);
+      }
+      return false;
+    }
+    rev->streams[i] = vt_stream_source_create();
+    if (!rev->streams[i]) {
+      set_err(err, err_cap, "out of memory creating stream source");
+      return false;
+    }
+    rev->entries[i] = (vt_catalog_entry){
+        .id = def->id,
+        .ops = &vt_uds_ops,
+        .config = {
+            .width = def->width,
+            .height = def->height,
+            .layout = def->layout,
+            .helper_path = helper,
+            .app_id = def->id,
+            .save_dir = save_dir[0] ? save_dir : NULL,
+            .config_text = def->config_text[0] ? def->config_text : NULL,
+            .profile = def->profile[0] ? def->profile : NULL,
+            .streams = rev->streams[i],
+        }};
   }
   return true;
 }
@@ -348,39 +307,16 @@ static vt_catalog_rev *rev_clone(const vt_catalog_rev *src, uint64_t revision) {
   return rev;
 }
 
-vt_catalog_store *vt_catalog_store_create(const vt_catalog_entry *builtins,
-                                          size_t builtin_count,
-                                          bool seed_builtins) {
-  if (builtin_count > VT_CATALOG_MAX_APPS) {
-    return NULL;
-  }
+vt_catalog_store *vt_catalog_store_create(void) {
   vt_catalog_store *store = calloc(1, sizeof(*store));
   if (!store) {
     return NULL;
-  }
-  if (builtin_count && builtins) {
-    memcpy(store->builtins, builtins, builtin_count * sizeof(*builtins));
-    store->builtin_count = builtin_count;
   }
   store->next_revision = 1;
   vt_catalog_rev *initial = rev_alloc(store->next_revision++);
   if (!initial) {
     free(store);
     return NULL;
-  }
-  if (seed_builtins) {
-    for (size_t i = 0; i < store->builtin_count; i++) {
-      vt_app_def *def = &initial->app_defs[initial->app_count++];
-      snprintf(def->id, sizeof(def->id), "%s", store->builtins[i].id);
-      snprintf(def->builtin, sizeof(def->builtin), "%s", store->builtins[i].id);
-      def->width = store->builtins[i].config.width;
-      def->height = store->builtins[i].config.height;
-      def->layout = store->builtins[i].config.layout;
-      if (store->builtins[i].config.profile) {
-        snprintf(def->profile, sizeof(def->profile), "%s",
-                 store->builtins[i].config.profile);
-      }
-    }
   }
   char err[128];
   if (!build_rev_entries(store, initial, err, sizeof(err))) {
@@ -516,20 +452,13 @@ static bool parse_catalog_ini(const char *text, vt_catalog_rev *rev, char *err,
     char *val = trim(eq + 1);
     if (sec == SEC_APP) {
       if (!strcmp(key, "type")) {
-        if (!strcmp(val, "helper")) {
-          cur_app->is_helper = true;
-        } else if (!strcmp(val, "builtin")) {
-          cur_app->is_helper = false;
-        } else {
+        if (strcmp(val, "helper") != 0) {
           if (err && err_cap) {
             snprintf(err, err_cap, "line %u: unknown app type: %s", line_no,
                      val);
           }
           return false;
         }
-      } else if (!strcmp(key, "builtin")) {
-        if (!catalog_field(cur_app->builtin, sizeof(cur_app->builtin), val))
-          goto too_long;
       } else if (!strcmp(key, "executable")) {
         if (!catalog_field(cur_app->executable, sizeof(cur_app->executable),
                            val))
@@ -975,9 +904,8 @@ static bool provision_rev_storage(const vt_catalog_store *store,
   }
   size_t root_len = strlen(store->storage_root);
   for (size_t i = 0; i < rev->app_count; i++) {
-    const vt_app_def *def = &rev->app_defs[i];
     const char *save_dir = rev->entries[i].config.save_dir;
-    if (!def->is_helper || !save_dir || !save_dir[0]) {
+    if (!save_dir || !save_dir[0]) {
       continue;
     }
     if (!strncmp(save_dir, store->storage_root, root_len) &&
@@ -1145,30 +1073,24 @@ static bool write_revision(const vt_catalog_rev *rev, const char *path,
   }
   for (size_t i = 0; i < rev->app_count; i++) {
     const vt_app_def *a = &rev->app_defs[i];
-    int n = snprintf(buf + pos, cap - pos, "[app.%s]\ntype = %s\n", a->id,
-                     a->is_helper ? "helper" : "builtin");
+    int n = snprintf(buf + pos, cap - pos, "[app.%s]\ntype = helper\n", a->id);
     if (n < 0 || pos + (size_t)n >= cap) {
       goto overflow;
     }
     pos += (size_t)n;
-    if (a->is_helper) {
-      if (a->artifact_sha256[0]) {
-        if (a->artifact_format[0])
-          n = snprintf(buf + pos, cap - pos,
-                       "artifact_format = %s\nartifact_sha256 = "
-                       "%s\nartifact_bytes = %llu\n",
-                       a->artifact_format, a->artifact_sha256,
-                       (unsigned long long)a->artifact_bytes);
-        else
-          n = snprintf(buf + pos, cap - pos,
-                       "artifact_sha256 = %s\nartifact_bytes = %llu\n",
-                       a->artifact_sha256,
-                       (unsigned long long)a->artifact_bytes);
-      } else
-        n = snprintf(buf + pos, cap - pos, "executable = %s\n", a->executable);
+    if (a->artifact_sha256[0]) {
+      if (a->artifact_format[0])
+        n = snprintf(buf + pos, cap - pos,
+                     "artifact_format = %s\nartifact_sha256 = "
+                     "%s\nartifact_bytes = %llu\n",
+                     a->artifact_format, a->artifact_sha256,
+                     (unsigned long long)a->artifact_bytes);
+      else
+        n = snprintf(buf + pos, cap - pos,
+                     "artifact_sha256 = %s\nartifact_bytes = %llu\n",
+                     a->artifact_sha256, (unsigned long long)a->artifact_bytes);
     } else {
-      n = snprintf(buf + pos, cap - pos, "builtin = %s\n",
-                   a->builtin[0] ? a->builtin : a->id);
+      n = snprintf(buf + pos, cap - pos, "executable = %s\n", a->executable);
     }
     if (n < 0 || pos + (size_t)n >= cap) {
       goto overflow;
@@ -1324,11 +1246,10 @@ vt_catalog_store_find_observer(const vt_catalog_store *store, const char *id) {
 bool vt_catalog_store_app_available(const vt_catalog_store *store,
                                     const char *id) {
   const vt_app_def *def = vt_catalog_store_find_app(store, id);
-  return def && (!def->is_helper ||
-                 (def->artifact_sha256[0]
-                      ? vt_catalog_store_artifact_state(store, def) ==
-                            VT_ARTIFACT_INSTALLED
-                      : vt_catalog_executable_available(def->executable)));
+  return def && (def->artifact_sha256[0]
+                     ? vt_catalog_store_artifact_state(store, def) ==
+                           VT_ARTIFACT_INSTALLED
+                     : vt_catalog_executable_available(def->executable));
 }
 
 static void collect_rev_artifacts(const vt_catalog_rev *rev, const char **out,

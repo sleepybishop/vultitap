@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-from host_service import issue_invite, loopback_env, loopback_identity, running_host
+from host_service import issue_invite, loopback_env, loopback_identity, running_host, write_pattern_catalog
 from multicast_test import multicast_ports
 
 
@@ -24,11 +24,13 @@ def main(host_binary, client_binary):
         port, mport = multicast_ports()
         env = dict(loopback_env(), SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy")
 
+        catalog = write_pattern_catalog(path, host_binary)
         args = ["--listen-invites", port, cert, key, cert, "--bind", "127.0.0.1",
+                "--catalog", str(catalog),
                 "--multicast-group", "232.42.42.25", "--multicast-port", mport,
-                "--multicast-interface", "127.0.0.1", "--select", "dual-pad"]
+                "--multicast-interface", "127.0.0.1", "--select", "quad-pad"]
         with running_host(host_binary, path, args, env) as admin, ExitStack() as children:
-            assert admin("status")["app"] == "dual-pad"
+            assert admin("status")["app"] == "quad-pad"
             inv_p1 = path / "p1.vti"
             inv_obs = path / "obs.vti"
             inv_fb = path / "fb.vti"

@@ -51,7 +51,8 @@ def main(host, admin, client, stream_helper, pattern):
         # Several credit windows, with a short final record.
         large = root / "large"
         large.write_bytes(b"vt" * (1024 * 1024) + b"!")
-        base = "[app.dual-pad]\ntype = builtin\nbuiltin = dual-pad\n"
+        base = (f"[app.quad-pad]\ntype = helper\nexecutable = {pattern}\n"
+                "config.layout = quad-pad\n")
         allowed = base + definition("survey", source) + definition("large", large)
 
         def owner(*args, ok=True):
@@ -134,7 +135,7 @@ def main(host, admin, client, stream_helper, pattern):
             approval.write_text(allowed)
             assert approved("survey") == "missing"
             remote("deploy-app", "survey", ok=False)
-            for name in ("unknown", "dual-pad", "large"):
+            for name in ("unknown", "quad-pad", "large"):
                 remote("push-app", name, source, ok=False)
             wrong = root / "wrong"
             wrong.write_bytes(b"!" + source.read_bytes()[1:])
@@ -192,10 +193,10 @@ def main(host, admin, client, stream_helper, pattern):
             eventually(lambda: approved("survey") == "staged", "cold check failed")
             push("survey", source, "have")
             assert not staged.exists()
-            remote("deploy-app", "dual-pad")
-            remote("select", "dual-pad")
-            pad = status("dual-pad")
-            invite = remote("invite", "player", "dual-pad", "1", "nick=TransferP1")
+            remote("deploy-app", "quad-pad")
+            remote("select", "quad-pad")
+            pad = status("quad-pad")
+            invite = remote("invite", "player", "quad-pad", "1", "nick=TransferP1")
             with subprocess.Popen([client, invite["token"], "--follow", "--frames", "240",
                                    "--name", "TransferP1"], env=env,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as guest:
@@ -206,9 +207,9 @@ def main(host, admin, client, stream_helper, pattern):
                     eventually(seated, "player did not get seat 1")
                     push("large", large, "committed")
                     assert (store / "staged" / digest(large)).read_bytes() == large.read_bytes()
-                    assert status("dual-pad")["catalog_revision"] == pad["catalog_revision"]
+                    assert status("quad-pad")["catalog_revision"] == pad["catalog_revision"]
                     remote("deploy-app", "survey")
-                    assert status("dual-pad")["generation"] == pad["generation"]
+                    assert status("quad-pad")["generation"] == pad["generation"]
                     assert guest.poll() is None and seated()
                     out, _ = guest.communicate(timeout=12)
                     result = re.search(r"Presented (\d+) frames and received (\d+) (?:PCM|Opus) blocks", out)
@@ -239,8 +240,8 @@ def main(host, admin, client, stream_helper, pattern):
             assert running["generation"] == active["generation"]
             assert running["running_artifact_sha256"] == digest(source)
             assert installed.read_bytes() == source.read_bytes()
-            remote("select", "dual-pad")
-            status("dual-pad")
+            remote("select", "quad-pad")
+            status("quad-pad")
             remote("select", "survey")
             assert status("survey")["running_artifact_sha256"] == digest(pattern)
             assert row("list")["active"]
@@ -352,8 +353,8 @@ def main(host, admin, client, stream_helper, pattern):
         try:
             assert not (state / "artifacts" / "partial" / orphan.name).exists()
             assert status("survey")["running_artifact_sha256"] == digest(stream_helper)
-            remote("select", "dual-pad")
-            status("dual-pad")
+            remote("select", "quad-pad")
+            status("quad-pad")
             damaged = state / "artifacts" / "installed" / digest(stream_helper)
             # Both admin transports wait for an explicit cold preflight.
             for select in (remote, owner):
@@ -361,14 +362,14 @@ def main(host, admin, client, stream_helper, pattern):
                 damaged.chmod(0o500)
                 select("select", "survey")
                 status("survey")
-                remote("select", "dual-pad")
-                pad = status("dual-pad")
+                remote("select", "quad-pad")
+                pad = status("quad-pad")
             damaged.chmod(0o700)
             damaged.write_bytes(wrong.read_bytes())
             damaged.chmod(0o500)
             remote("select", "survey", ok=False)
-            assert status("dual-pad")["generation"] == pad["generation"]
-            owner("default-app", "dual-pad")
+            assert status("quad-pad")["generation"] == pad["generation"]
+            owner("default-app", "quad-pad")
         finally:
             stop_host(proc, admin, state / "control.sock")
 
@@ -379,7 +380,7 @@ def main(host, admin, client, stream_helper, pattern):
         damaged.chmod(0o500)
         proc = start_host(host, ["--state-dir", str(state)], env)
         try:
-            assert owner("status")["app"] == "dual-pad"
+            assert owner("status")["app"] == "quad-pad"
             owner("select", "survey")
             assert status("survey")["running_artifact_sha256"] == digest(stream_helper)
         finally:

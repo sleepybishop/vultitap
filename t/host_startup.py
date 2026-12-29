@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 
+from host_service import write_pattern_catalog
 from provision_smoke import run_admin, start_host, stop_host
 
 
@@ -28,8 +29,9 @@ def main(host_bin, admin_bin):
 
     with tempfile.TemporaryDirectory(prefix="vt-start-") as tmp:
         root = Path(tmp)
+        catalog = write_pattern_catalog(root, host_bin, "alt-pad")
         sock = root / "control.sock"
-        args = ["--control-socket", str(sock)]
+        args = ["--control-socket", str(sock), "--catalog", str(catalog)]
 
         def command(*cmd, ok=True):
             return run_admin(admin_bin, ["--socket", str(sock), *cmd], env, expect_ok=ok)
@@ -38,21 +40,21 @@ def main(host_bin, admin_bin):
             status = command("status")
             assert (status["app"], status["generation"]) == (app, generation), status
             entries = command("list")["apps"]
-            assert [entry["id"] for entry in entries] == ["dual-pad", "quad-pad"]
+            assert [entry["id"] for entry in entries] == ["quad-pad", "alt-pad"]
             assert [entry["id"] for entry in entries if entry["active"]] == ([app] if app else [])
 
         # Inherited input must neither control nor stop a default host. The
         # shared file offset also detects reads that silently discard input.
         with tempfile.TemporaryFile(buffering=0) as inherited:
-            inherited.write(b"select quad-pad\nstop\n")
+            inherited.write(b"select alt-pad\nstop\n")
             inherited.seek(0)
-            proc = start_host(host_bin, args + ["--select", "dual-pad"], env, stdin=inherited)
+            proc = start_host(host_bin, args + ["--select", "quad-pad"], env, stdin=inherited)
             try:
-                check_active("dual-pad", 1)
+                check_active("quad-pad", 1)
                 assert command("select", "missing", ok=False)["error"] == "unknown app"
-                check_active("dual-pad", 1)
-                command("select", "quad-pad")
-                check_active("quad-pad", 2)
+                check_active("quad-pad", 1)
+                command("select", "alt-pad")
+                check_active("alt-pad", 2)
                 command("shutdown")
                 assert proc.wait(timeout=3) == 0
                 assert inherited.tell() == 0
@@ -68,10 +70,10 @@ def main(host_bin, admin_bin):
                 if extra:
                     failed = command("status")["selection"]
                     assert failed["app"] == "missing" and failed["result"] == "unknown", failed
+                command("select", "alt-pad")
+                check_active("alt-pad", 1)
                 command("select", "quad-pad")
-                check_active("quad-pad", 1)
-                command("select", "dual-pad")
-                check_active("dual-pad", 2)
+                check_active("quad-pad", 2)
                 command("shutdown")
                 assert proc.wait(timeout=3) == 0
             finally:

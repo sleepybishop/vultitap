@@ -1,6 +1,5 @@
 #define _GNU_SOURCE
 
-#include "apps/pattern/pattern.h"
 #include "client/runtime.h"
 #include "dual_screen_fixture.h"
 #include "fabric/invite.h"
@@ -10,8 +9,10 @@
 #include "ipc/codec.h"
 #include "ipc/helper.h"
 #include "media/compact.h"
+#include "pattern.h"
 #include "platform/platform.h"
 #include "stream_fixture.h"
+#include "test_catalog.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -175,7 +176,7 @@ static void test_runtime_and_reports(const char *cert, const char *key) {
     assert(setenv("VULTITAP_H264_BITRATE_KBPS", "250", 1) == 0);
   }
   vt_session *session =
-      vt_session_create(vt_builtin_catalog, vt_builtin_catalog_count);
+      vt_session_create(vt_test_catalog, vt_test_catalog_count);
   assert(session);
   assert(vt_session_select(session, "dual-pad") == VT_SELECT_OK);
 
@@ -473,7 +474,7 @@ static void test_decoupled_env_knobs(const char *cert, const char *key) {
   assert(setenv("VULTITAP_AUDIO_FEC", "0", 1) == 0);
 
   vt_session *session =
-      vt_session_create(vt_builtin_catalog, vt_builtin_catalog_count);
+      vt_session_create(vt_test_catalog, vt_test_catalog_count);
   assert(session);
   assert(vt_session_select(session, "dual-pad") == VT_SELECT_OK);
 
@@ -510,7 +511,7 @@ static void test_decoupled_env_knobs(const char *cert, const char *key) {
 
 static void test_four_players(const char *cert, const char *key) {
   vt_session *session =
-      vt_session_create(vt_builtin_catalog, vt_builtin_catalog_count);
+      vt_session_create(vt_test_catalog, vt_test_catalog_count);
   assert(session);
   assert(vt_session_select(session, "quad-pad") == VT_SELECT_OK);
 
@@ -702,7 +703,7 @@ static void test_stream_discovery(const char *cert, const char *key) {
   vt_catalog_entry apps[] = {{.id = "sensors",
                               .ops = &vt_stream_fixture_ops,
                               .config = {.streams = source}},
-                             vt_builtin_catalog[0]};
+                             vt_test_catalog[0]};
   vt_session *session = vt_session_create(apps, 2);
   assert(session && vt_session_select(session, "sensors") == VT_SELECT_OK);
   uint16_t port = pick_udp_port();
@@ -1219,7 +1220,7 @@ static void test_dual_screen_touch_mic(const char *cert, const char *key) {
       {.id = "dual-display",
        .ops = &ops,
        .config = {.streams = source, .options = &fixture}},
-      vt_builtin_catalog[0]};
+      vt_test_catalog[0]};
   vt_session *session = vt_session_create(apps, 2);
   vt_wake wake;
   assert(session && vt_wake_open(&wake));
@@ -1793,7 +1794,7 @@ static void run_data_contracts_case(const char *cert, const char *key,
           .config = {.streams = source,
                      .helper_path = use_uds ? self_exe : NULL},
       },
-      vt_builtin_catalog[0],
+      vt_test_catalog[0],
   };
   vt_session *session = vt_session_create(apps, 2);
   assert(session && vt_session_select(session, "contracts") == VT_SELECT_OK);
@@ -2096,7 +2097,7 @@ static bool on_shared_audio_block(void *opaque, const vt_audio *block,
 }
 
 static void test_shared_audio_discovery(const char *cert, const char *key) {
-  vt_session *session = vt_session_create(vt_builtin_catalog, 1);
+  vt_session *session = vt_session_create(vt_test_catalog, 1);
   assert(session && vt_session_select(session, "dual-pad") == VT_SELECT_OK);
   uint16_t port = pick_udp_port();
   vt_invites invites;

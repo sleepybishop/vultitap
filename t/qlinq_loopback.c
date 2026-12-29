@@ -1,11 +1,12 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "apps/pattern/pattern.h"
 #include "client/pad_latch.h"
 #include "fabric/qlinq_session.h"
 #include "ipc/adapter.h"
 #include "ipc/wire.h"
 #include "media/compact.h"
+#include "pattern.h"
+#include "test_catalog.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -595,8 +596,7 @@ static void wait_snapshots(loopback *test, client *viewer, uint64_t generation,
 static void check_discovery(qlinq_endpoint_config_t config) {
   loopback test = {
       .context = qlinq_context_create(NULL),
-      .session =
-          vt_session_create(vt_builtin_catalog, vt_builtin_catalog_count),
+      .session = vt_session_create(vt_test_catalog, vt_test_catalog_count),
       .relay_in = -1,
   };
   CHECK(test.context && test.session);
@@ -716,7 +716,7 @@ static void check_host_cc(qlinq_endpoint_config_t base) {
     config.experimental_cuback = cases[i].experimental_cuback;
     qlinq_context_t *ctx = qlinq_context_create(NULL);
     vt_session *session =
-        vt_session_create(vt_builtin_catalog, vt_builtin_catalog_count);
+        vt_session_create(vt_test_catalog, vt_test_catalog_count);
     CHECK(ctx && session);
     vt_net_host *host = vt_net_host_open(ctx, &config, session);
     CHECK(host);
@@ -771,11 +771,15 @@ int main(int argc, char **argv) {
   };
   check_discovery(base);
   qlinq_endpoint_config_t config = base;
+  char helper[PATH_MAX];
   vt_catalog_entry catalog[] = {
-      vt_builtin_catalog[0],
+      vt_test_catalog[0],
       {"pattern-uds",
        &vt_uds_ops,
-       {.width = 256, .height = 224, .manual_clock = true}},
+       {.width = 256,
+        .height = 224,
+        .helper_path = vt_test_pattern_helper(helper),
+        .manual_clock = true}},
       {"broken-helper",
        &vt_uds_ops,
        {.width = 256, .height = 224, .helper_path = argv[3]}},

@@ -1,12 +1,13 @@
 #define _GNU_SOURCE
 
-#include "apps/pattern/pattern.h"
 #include "client/runtime.h"
 #include "fabric/invite.h"
 #include "fabric/qlinq_session.h"
 #include "host/session.h"
 #include "ipc/codec.h"
 #include "media/compact.h"
+#include "pattern.h"
+#include "test_catalog.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -484,7 +485,7 @@ static bool run_scenario(const char *cert, const char *key,
   bool small = !h264 && !vt_compact_available() && !spec->full_size_raw;
   vt_session *session =
       small ? vt_session_create(&small_card, 1)
-            : vt_session_create(vt_builtin_catalog, vt_builtin_catalog_count);
+            : vt_session_create(vt_test_catalog, vt_test_catalog_count);
   assert(session);
   assert(vt_session_select(session, "dual-pad") == VT_SELECT_OK);
 

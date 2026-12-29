@@ -300,8 +300,7 @@ static void handle_list(vt_control_env *env, const vt_catalog_store *catalog,
       jb_append(&jb, "{\"id\":");
       jb_string(&jb, a->id);
       bool running = vt_catalog_store_app_active(catalog, &view, a->id);
-      jb_printf(&jb, ",\"type\":\"%s\",\"active\":%s,\"profile\":",
-                a->is_helper ? "helper" : "builtin",
+      jb_printf(&jb, ",\"type\":\"helper\",\"active\":%s,\"profile\":",
                 running ? "true" : "false");
       jb_string(&jb, a->profile);
       int status = vt_catalog_store_artifact_state(catalog, a);
@@ -687,8 +686,7 @@ static bool save_approval_entry(vt_control_env *env, const vt_app_def *app,
     snprintf(err, err_cap, "approvals path unavailable");
     return false;
   }
-  vt_catalog_store *tmp = vt_catalog_store_create(
-      vt_builtin_catalog, vt_builtin_catalog_count, false);
+  vt_catalog_store *tmp = vt_catalog_store_create();
   if (!tmp) {
     snprintf(err, err_cap, "out of memory");
     return false;
@@ -964,11 +962,11 @@ static void execute(vt_control_env *env, const char *command, char *reply,
                   "activate or discard the staged catalog first");
       return;
     }
-    /* deploy-app <id> helper:<exec>|builtin:<name> [observer=<id>]
+    /* deploy-app <id> helper:<exec> [observer=<id>]
      * [profile=<p>] [save_dir=<d>] [config.<k>=<v>...] */
     if (!env->catalog || argc < 3) {
       reply_error(reply, reply_cap,
-                  "usage: deploy-app <id> helper:<exec>|builtin:<name> "
+                  "usage: deploy-app <id> helper:<exec> "
                   "[observer=...] [profile=...] [save_dir=...] "
                   "[config.k=v...]");
       return;
@@ -979,20 +977,12 @@ static void execute(vt_control_env *env, const char *command, char *reply,
       return;
     }
     if (!strncmp(argv[2], "helper:", 7)) {
-      def.is_helper = true;
       if (!copy_field(def.executable, sizeof(def.executable), argv[2] + 7)) {
         reply_error(reply, reply_cap, "executable path too long");
         return;
       }
-    } else if (!strncmp(argv[2], "builtin:", 8)) {
-      def.is_helper = false;
-      if (!copy_field(def.builtin, sizeof(def.builtin), argv[2] + 8)) {
-        reply_error(reply, reply_cap, "builtin name too long");
-        return;
-      }
     } else {
-      reply_error(reply, reply_cap,
-                  "target must start with helper: or builtin:");
+      reply_error(reply, reply_cap, "target must start with helper:");
       return;
     }
     for (size_t i = 3; i < argc; i++) {
@@ -1087,7 +1077,7 @@ static void execute(vt_control_env *env, const char *command, char *reply,
                   "[height=...] [profile=...] [save_dir=...] [config.k=v...]");
       return;
     }
-    vt_app_def def = {.is_helper = true};
+    vt_app_def def = {0};
     if (!copy_field(def.id, sizeof(def.id), argv[1])) {
       reply_error(reply, reply_cap, "app id too long");
       return;

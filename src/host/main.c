@@ -515,23 +515,10 @@ int main(int argc, char *argv[]) {
   }
   setvbuf(stdout, NULL, _IOLBF, 0);
 
-  vt_catalog_entry builtins[16];
-  size_t builtin_count = vt_builtin_catalog_count;
-  if (builtin_count >= 16) {
-    vt_operators_clear(&host.operators);
-    vt_invites_clear(&host.invites);
-    if (state_lock >= 0) {
-      close(state_lock);
-    }
-    return EXIT_FAILURE;
-  }
-  memcpy(builtins, vt_builtin_catalog, builtin_count * sizeof(*builtins));
   bool initial_catalog = opts.state_dir && *opts.state_dir && catalog_path &&
                          *catalog_path && access(catalog_path, F_OK) != 0 &&
                          errno == ENOENT;
-  bool seed = !opts.empty_catalog &&
-              (initial_catalog || !catalog_path || !*catalog_path);
-  host.catalog = vt_catalog_store_create(builtins, builtin_count, seed);
+  host.catalog = vt_catalog_store_create();
   if (!host.catalog) {
     fputs("could not initialize catalog store\n", stderr);
     vt_operators_clear(&host.operators);
@@ -620,7 +607,7 @@ int main(int argc, char *argv[]) {
     }
     host.display = vt_display_create(&dcfg);
   }
-  host.approved = vt_catalog_store_create(builtins, builtin_count, false);
+  host.approved = vt_catalog_store_create();
   if (!host.approved) {
     fputs("could not initialize approved definitions store\n", stderr);
     goto done;

@@ -39,10 +39,9 @@ typedef struct {
   uint32_t width;
   uint32_t height;
   vt_layout layout;
-  const char
-      *helper_path;     /* NULL uses the sibling vultitap-pattern executable */
-  const char *app_id;   /* optional catalog ID passed to external helpers */
-  const char *save_dir; /* optional app-specific storage root */
+  const char *helper_path; /* executable path for external helper apps */
+  const char *app_id;      /* optional catalog ID passed to external helpers */
+  const char *save_dir;    /* optional app-specific storage root */
   const char *config_text; /* optional newline-delimited key=value settings */
   const char *profile;     /* optional presentation profile hint (e.g. av-v1) */
   bool manual_clock;       /* deterministic replay instead of live UTC */
