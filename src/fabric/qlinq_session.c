@@ -68,8 +68,16 @@ typedef struct {
   bool raw, compact, predictive;
   unsigned fps, bitrate_kbps;
   vt_video video;
-  uint16_t pixels[VT_VIDEO_PIXELS];
+  uint16_t *pixels;
+  size_t pixels_cap;
 } video_job;
+
+static void free_video_job(void *opaque) {
+  video_job *job = opaque;
+  free(job->pixels);
+  job->pixels = NULL;
+  job->pixels_cap = 0;
+}
 
 typedef struct {
   uint64_t generation, frame, captured_ns, queued_ns, encode_start_ns,
@@ -119,6 +127,7 @@ struct vt_net_host {
   uint64_t capture_floor, predictive_capture_floor;
   unsigned predictive_fps, video_fps, base_video_fps, h264_bitrate_kbps,
       base_h264_bitrate_kbps;
+  bool explicit_h264_bitrate;
   bool loss_tolerant;
   bool audio_fec;
   bool adapt_enabled;
@@ -300,14 +309,15 @@ static vt_net_host *open_host(qlinq_context_t *context,
   const char *bitrate = getenv("VULTITAP_H264_BITRATE_KBPS");
   if (codecs && host->codec_mode != VT_VIDEO_ZMBV && bitrate && *bitrate) {
     unsigned long kbps;
-    if (!parse_range(bitrate, 100, 50000, &kbps)) {
-      fputs(
-          "VULTITAP_H264_BITRATE_KBPS must be an integer from 100 to 50000.\n",
-          stderr);
+    if (!parse_range(bitrate, 100, 100000, &kbps)) {
+      fputs("VULTITAP_H264_BITRATE_KBPS must be an integer from 100 to "
+            "100000.\n",
+            stderr);
       free(host);
       return NULL;
     }
     host->h264_bitrate_kbps = (unsigned)kbps;
+    host->explicit_h264_bitrate = true;
   }
   host->base_h264_bitrate_kbps = host->h264_bitrate_kbps;
   if (codecs && !vt_predictive_available(host->codec_mode)) {
@@ -330,8 +340,8 @@ static vt_net_host *open_host(qlinq_context_t *context,
   bool compact_enabled = vt_compact_available();
   size_t output_size =
       sizeof(encoded_video) + (compact_enabled ? VIDEO_RECORD_MAX : 0);
-  host->encoder =
-      vt_frame_worker_open(sizeof(video_job), output_size, encode_video, host);
+  host->encoder = vt_frame_worker_open_ex(
+      sizeof(video_job), output_size, encode_video, free_video_job, NULL, host);
   if (!host->encoder) {
     free(host);
     return NULL;
@@ -2008,9 +2018,11 @@ static bool reset_catalog(vt_net_host *host, vt_session_view view) {
   vt_stream_catalog base = {.generation = view.generation, .revision = 1};
   const vt_manifest *m = view.manifest;
   if (m && m->width && m->height) {
-    add_media_offer(&base, m, &vt_net_video_stream, "rgb565");
-    if (host->compact_video) {
-      add_media_offer(&base, m, &vt_net_compact_video_stream, "zstd");
+    if (m->width <= VT_VIDEO_PIXELS / m->height) {
+      add_media_offer(&base, m, &vt_net_video_stream, "rgb565");
+      if (host->compact_video) {
+        add_media_offer(&base, m, &vt_net_compact_video_stream, "zstd");
+      }
     }
     if (host->predictive && vt_predictive_dimensions_supported(
                                 host->codec_mode, m->width, m->height)) {
@@ -2386,8 +2398,16 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
   if (video->captured_ns < host->capture_floor) {
     return true;
   }
-  bool compact = has_subscribers(host->compact_video);
-  bool raw = has_subscribers(host->video);
+  if (!video || !video->width || !video->height ||
+      video->width > VT_VIDEO_MAX_WIDTH ||
+      video->height > VT_VIDEO_MAX_HEIGHT ||
+      video->width > VT_VIDEO_MAX_PIXELS / video->height ||
+      video->pitch_bytes != 2 * video->width || !video->pixels) {
+    return false;
+  }
+  bool fits_raw = video->width <= VT_VIDEO_PIXELS / video->height;
+  bool compact = fits_raw && has_subscribers(host->compact_video);
+  bool raw = fits_raw && has_subscribers(host->video);
   bool predictive = has_subscribers(host->predictive) &&
                     vt_predictive_dimensions_supported(
                         host->codec_mode, video->width, video->height);
@@ -2424,12 +2444,17 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
       return true;
     }
   }
-  if (!video->width || !video->height ||
-      video->width > VT_VIDEO_PIXELS / video->height ||
-      video->pitch_bytes != 2 * video->width || !video->pixels) {
-    return false;
-  }
+  size_t need = (size_t)video->width * video->height;
   video_job *job = vt_frame_worker_input(host->encoder);
+  if (need > job->pixels_cap) {
+    uint16_t *grown = realloc(job->pixels, need * sizeof(*grown));
+    if (!grown) {
+      vt_frame_worker_cancel(host->encoder);
+      return false;
+    }
+    job->pixels = grown;
+    job->pixels_cap = need;
+  }
   job->generation = generation;
   job->queued_ns = vt_ipc_now();
   job->capture_floor = host->capture_floor;
@@ -2442,7 +2467,21 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
   if (host->video_fps && host->video_fps < job->fps) {
     job->fps = host->video_fps;
   }
-  job->bitrate_kbps = host->h264_bitrate_kbps;
+  unsigned bitrate_kbps = host->h264_bitrate_kbps;
+  if (!host->explicit_h264_bitrate && host->base_h264_bitrate_kbps &&
+      need > 640u * 360u) {
+    unsigned res_base = need >= 3840u * 2160u   ? 24000u
+                        : need >= 2560u * 1440u ? 14000u
+                        : need >= 1920u * 1080u ? 8000u
+                        : need >= 1280u * 720u  ? 4000u
+                                                : host->base_h264_bitrate_kbps;
+    bitrate_kbps = (unsigned)(((uint64_t)res_base * host->h264_bitrate_kbps) /
+                              host->base_h264_bitrate_kbps);
+    if (bitrate_kbps < 300u) {
+      bitrate_kbps = 300u;
+    }
+  }
+  job->bitrate_kbps = bitrate_kbps;
   job->video = *video;
   memcpy(job->pixels, video->pixels, video->pitch_bytes * video->height);
   job->video.pixels = job->pixels;

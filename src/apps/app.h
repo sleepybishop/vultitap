@@ -12,6 +12,10 @@ enum {
   VT_MAX_ENDPOINTS = 4,
   /* fits raw RGB565 plus maximum video framing inside 1 MiB FEC objects */
   VT_VIDEO_PIXELS = 524238,
+  /* decoded picture ceiling for predictive / local paths (up to 4K UHD) */
+  VT_VIDEO_MAX_WIDTH = 4096,
+  VT_VIDEO_MAX_HEIGHT = 2160,
+  VT_VIDEO_MAX_PIXELS = 3840 * 2160,
   VT_AUDIO_FRAMES = 2048,
   VT_PROFILE_MAX = 64,
   VT_NOTICE_MAX = 256,
@@ -109,6 +113,11 @@ typedef struct {
   uint64_t sequence;
 } vt_input_echo;
 
+typedef enum {
+  VT_PIXFMT_RGB565 = 0,
+  VT_PIXFMT_YUV420P = 1,
+} vt_video_format;
+
 typedef struct {
   const uint16_t *pixels; /* tightly packed native-endian RGB565 */
   uint32_t width;
@@ -119,6 +128,9 @@ typedef struct {
   uint64_t captured_ns; /* host handoff timestamp, never serialized */
   size_t echo_count;
   vt_input_echo echoes[VT_MAX_ENDPOINTS];
+  vt_video_format format;
+  const uint8_t *planes[3]; /* Y, U, V when format == VT_PIXFMT_YUV420P */
+  size_t plane_pitch[3];
 } vt_video;
 
 typedef struct {

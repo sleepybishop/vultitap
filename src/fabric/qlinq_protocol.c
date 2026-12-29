@@ -554,7 +554,9 @@ bool vt_net_predictive_payload(const vt_net_state *state, const uint8_t *bytes,
   }
   const vt_manifest *manifest = &state->manifest;
   if (!manifest->width || !manifest->height ||
-      manifest->width > VT_VIDEO_PIXELS / manifest->height ||
+      manifest->width > VT_VIDEO_MAX_WIDTH ||
+      manifest->height > VT_VIDEO_MAX_HEIGHT ||
+      manifest->width > VT_VIDEO_MAX_PIXELS / manifest->height ||
       manifest->endpoint_count > VT_MAX_ENDPOINTS) {
     return false;
   }

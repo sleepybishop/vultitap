@@ -31,6 +31,9 @@ struct vt_client_streams {
   size_t size;
   subscription subscriptions[VT_CATALOG_TRACKS];
   uint16_t *pixels;
+  size_t pixels_cap;
+  uint8_t *yuv;
+  size_t yuv_cap;
 };
 
 static bool copy_intents(vt_client_streams *s, const vt_stream_intent *intents,
@@ -100,6 +103,10 @@ void vt_streams_reset(vt_client_streams *s, vt_client_runtime *rt) {
   s->max_binding = 0;
   free(s->pixels);
   s->pixels = NULL;
+  s->pixels_cap = 0;
+  free(s->yuv);
+  s->yuv = NULL;
+  s->yuv_cap = 0;
 }
 
 void vt_streams_destroy(vt_client_streams *s) {
@@ -177,13 +184,14 @@ static bool supported(const vt_client_streams *s, const vt_client_runtime *rt,
   }
   switch (o->type) {
   case QLINQ_CONTENT_VIDEO: {
-    if (strcmp(o->schema, "video-v1") || !o->height ||
-        o->width > VT_VIDEO_PIXELS / o->height)
+    if (strcmp(o->schema, "video-v1") || !o->width || !o->height ||
+        o->width > VT_VIDEO_MAX_WIDTH || o->height > VT_VIDEO_MAX_HEIGHT ||
+        o->width > VT_VIDEO_MAX_PIXELS / o->height)
       return false;
     if (!strcmp(o->codec, "rgb565"))
-      return true;
+      return o->width <= VT_VIDEO_PIXELS / o->height;
     if (!strcmp(o->codec, "zstd"))
-      return vt_compact_available();
+      return o->width <= VT_VIDEO_PIXELS / o->height && vt_compact_available();
     vt_video_codec mode = predictive(o->codec);
     return vt_predictive_dimensions_supported(mode, o->width, o->height) &&
            vt_predictive_can_decode(mode);
@@ -436,10 +444,25 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
   const vt_stream_offer *o = &s->catalog.tracks[i];
   subscription *sub = &s->subscriptions[i];
   vt_video_codec mode = predictive(o->codec);
-  if (!s->pixels) {
-    s->pixels = malloc(VT_VIDEO_PIXELS * sizeof(*s->pixels));
-    if (!s->pixels)
+  bool use_yuv = rt->prefer_yuv420p && mode == VT_VIDEO_H264;
+  size_t need_pixels = (size_t)o->width * o->height;
+  if (use_yuv) {
+    size_t y_size = need_pixels;
+    size_t uv_size = (size_t)(o->width / 2) * (o->height / 2);
+    size_t need_yuv = y_size + 2 * uv_size;
+    if (need_yuv > s->yuv_cap) {
+      uint8_t *grown = realloc(s->yuv, need_yuv);
+      if (!grown)
+        return false;
+      s->yuv = grown;
+      s->yuv_cap = need_yuv;
+    }
+  } else if (need_pixels > s->pixels_cap) {
+    uint16_t *grown = realloc(s->pixels, need_pixels * sizeof(*grown));
+    if (!grown)
       return false;
+    s->pixels = grown;
+    s->pixels_cap = need_pixels;
   }
   vt_video frame = {.width = o->width,
                     .height = o->height,
@@ -479,8 +502,13 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
         vt_client_note_keyframe_state(rt, sample.sequence, false, true);
       return true;
     }
-    if (!vt_predictive_decode(&sub->decoder, mode, o->width, o->height,
-                              sample.data, sample.size, s->pixels)) {
+    bool decoded_ok =
+        use_yuv ? vt_predictive_decode_yuv(&sub->decoder, mode, o->width,
+                                           o->height, sample.data, sample.size,
+                                           s->yuv, s->yuv_cap)
+                : vt_predictive_decode(&sub->decoder, mode, o->width, o->height,
+                                       sample.data, sample.size, s->pixels);
+    if (!decoded_ok) {
       vt_predictive_close(&sub->decoder);
       sub->last_decoded_sequence = 0;
       if (legacy(o))
@@ -506,7 +534,21 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
     for (size_t p = 0; p < size / 2; p++)
       s->pixels[p] = vt_get16(sample.data + 2 * p);
   }
-  frame.pixels = s->pixels;
+  if (use_yuv) {
+    size_t y_size = (size_t)o->width * o->height;
+    size_t uv_size = (size_t)(o->width / 2) * (o->height / 2);
+    frame.format = VT_PIXFMT_YUV420P;
+    frame.pixels = NULL;
+    frame.planes[0] = s->yuv;
+    frame.planes[1] = s->yuv + y_size;
+    frame.planes[2] = s->yuv + y_size + uv_size;
+    frame.plane_pitch[0] = o->width;
+    frame.plane_pitch[1] = o->width / 2;
+    frame.plane_pitch[2] = o->width / 2;
+  } else {
+    frame.format = VT_PIXFMT_RGB565;
+    frame.pixels = s->pixels;
+  }
   uint64_t arrived = vt_ipc_now();
   if (sub->last_arrival_ns && arrived - sub->last_arrival_ns > sub->max_gap_ns)
     sub->max_gap_ns = arrived - sub->last_arrival_ns;

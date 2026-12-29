@@ -16,12 +16,18 @@ typedef struct {
 /* one running job and one pending job; new input replaces the pending job */
 vt_frame_worker *vt_frame_worker_open(size_t input_size, size_t output_size,
                                       vt_frame_transform, void *context);
+vt_frame_worker *vt_frame_worker_open_ex(size_t input_size, size_t output_size,
+                                         vt_frame_transform,
+                                         void (*free_input)(void *),
+                                         void (*free_output)(void *),
+                                         void *context);
 void vt_frame_worker_close(vt_frame_worker *);
 
 /* fill the returned slot and call submit on the same thread before taking
  * output */
 void *vt_frame_worker_input(vt_frame_worker *);
 void vt_frame_worker_submit(vt_frame_worker *);
+void vt_frame_worker_cancel(vt_frame_worker *);
 
 /* borrowed until the next successful take or close */
 const void *vt_frame_worker_take(vt_frame_worker *, bool *ok);

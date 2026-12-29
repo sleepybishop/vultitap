@@ -77,7 +77,8 @@ struct vt_session {
   bool audio_pending;
   vt_video video;
   vt_audio audio;
-  uint16_t pixels[VT_VIDEO_PIXELS];
+  uint16_t *pixels;
+  size_t pixels_cap;
   int16_t samples[VT_AUDIO_FRAMES * 2];
 };
 
@@ -85,7 +86,8 @@ static bool valid_dimensions(uint32_t width, uint32_t height) {
   if (width == 0 && height == 0) {
     return true;
   }
-  return width != 0 && height != 0 && width <= VT_VIDEO_PIXELS / height;
+  return width != 0 && height != 0 && width <= VT_VIDEO_MAX_WIDTH &&
+         height <= VT_VIDEO_MAX_HEIGHT && width <= VT_VIDEO_MAX_PIXELS / height;
 }
 
 static bool valid_manifest(const vt_manifest *manifest) {
@@ -121,6 +123,15 @@ static void queue_video(void *context, uint64_t generation,
       frame->pitch_bytes != frame->width * sizeof(*frame->pixels) ||
       frame->echo_count > VT_MAX_ENDPOINTS) {
     return;
+  }
+  size_t need = (size_t)frame->width * frame->height;
+  if (need > session->pixels_cap) {
+    uint16_t *grown = realloc(session->pixels, need * sizeof(*grown));
+    if (!grown) {
+      return;
+    }
+    session->pixels = grown;
+    session->pixels_cap = need;
   }
   memcpy(session->pixels, frame->pixels, frame->pitch_bytes * frame->height);
   session->video = *frame;
@@ -314,6 +325,7 @@ void vt_session_destroy(vt_session *session) {
   }
   retire_app(session, session->router.generation);
   release_ref(&session->catalog_owner, &session->catalog_release);
+  free(session->pixels);
   free(session);
 }
 

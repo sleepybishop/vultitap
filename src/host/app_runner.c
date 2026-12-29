@@ -15,7 +15,8 @@ enum { INPUT_SLOTS = 512, AUDIO_SLOTS = 4, MIC_SLOTS = 8, NOTICE_SLOTS = 8 };
 
 typedef struct {
   vt_video frame;
-  uint16_t pixels[VT_VIDEO_PIXELS];
+  uint16_t *pixels;
+  size_t pixels_cap;
 } picture;
 
 typedef struct {
@@ -84,20 +85,31 @@ static void output_video(void *context, uint64_t generation,
                          const vt_video *frame) {
   vt_app_runner *runner = context;
   if (generation != runner->generation || !frame || !frame->pixels ||
-      !frame->width || !frame->height ||
-      frame->width > VT_VIDEO_PIXELS / frame->height ||
+      !frame->width || !frame->height || frame->width > VT_VIDEO_MAX_WIDTH ||
+      frame->height > VT_VIDEO_MAX_HEIGHT ||
+      frame->width > VT_VIDEO_MAX_PIXELS / frame->height ||
       frame->width != runner->manifest.width ||
       frame->height != runner->manifest.height ||
       frame->pitch_bytes != frame->width * sizeof(*frame->pixels) ||
       frame->echo_count > VT_MAX_ENDPOINTS) {
     return;
   }
+  size_t need = (size_t)frame->width * frame->height;
   uint64_t captured = vt_ipc_now();
   pthread_mutex_lock(&runner->lock);
+  picture *slot = &runner->video[runner->write_picture];
+  if (need > slot->pixels_cap) {
+    uint16_t *grown = realloc(slot->pixels, need * sizeof(*grown));
+    if (!grown) {
+      pthread_mutex_unlock(&runner->lock);
+      return;
+    }
+    slot->pixels = grown;
+    slot->pixels_cap = need;
+  }
   if (runner->video_ready) {
     runner->stats.video_replaced++;
   }
-  picture *slot = &runner->video[runner->write_picture];
   memcpy(slot->pixels, frame->pixels, frame->pitch_bytes * frame->height);
   slot->frame = *frame;
   slot->frame.pixels = slot->pixels;
@@ -433,6 +445,8 @@ void vt_app_runner_close_notices(vt_app_runner *runner,
   }
   vt_cond_destroy(runner->wake);
   pthread_mutex_destroy(&runner->lock);
+  free(runner->video[0].pixels);
+  free(runner->video[1].pixels);
   free(runner);
 }
 

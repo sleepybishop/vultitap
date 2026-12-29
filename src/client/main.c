@@ -50,6 +50,7 @@ typedef struct {
   SDL_Renderer *renderer;
   SDL_Texture *texture;
   uint32_t texture_w, texture_h;
+  vt_video_format texture_format;
   vt_sdl_audio audio;
   SDL_Gamepad *pad;
   dialog_state *dialog;
@@ -269,24 +270,34 @@ static void clear_texture(client *viewer) {
     SDL_DestroyTexture(viewer->texture);
     viewer->texture = NULL;
     viewer->texture_w = viewer->texture_h = 0;
+    viewer->texture_format = VT_PIXFMT_RGB565;
   }
   viewer->new_frame = false;
 }
 
-static bool create_texture(client *viewer, uint32_t width, uint32_t height) {
+static bool create_texture_format(client *viewer, uint32_t width,
+                                  uint32_t height, vt_video_format format) {
   clear_texture(viewer);
   if (!apply_logical_presentation(viewer, (int)width, (int)height)) {
     return false;
   }
+  SDL_PixelFormat sdl_fmt = format == VT_PIXFMT_YUV420P
+                                ? SDL_PIXELFORMAT_IYUV
+                                : SDL_PIXELFORMAT_RGB565;
   viewer->texture =
-      SDL_CreateTexture(viewer->renderer, SDL_PIXELFORMAT_RGB565,
-                        SDL_TEXTUREACCESS_STREAMING, (int)width, (int)height);
+      SDL_CreateTexture(viewer->renderer, sdl_fmt, SDL_TEXTUREACCESS_STREAMING,
+                        (int)width, (int)height);
   if (!viewer->texture || !apply_texture_scale(viewer)) {
     return false;
   }
   viewer->texture_w = width;
   viewer->texture_h = height;
+  viewer->texture_format = format;
   return true;
+}
+
+static bool create_texture(client *viewer, uint32_t width, uint32_t height) {
+  return create_texture_format(viewer, width, height, VT_PIXFMT_RGB565);
 }
 
 static bool update_texture(client *viewer, const vt_video *frame) {
@@ -294,7 +305,18 @@ static bool update_texture(client *viewer, const vt_video *frame) {
       frame->height != viewer->texture_h) {
     return true;
   }
+  if (frame->format != viewer->texture_format &&
+      !create_texture_format(viewer, frame->width, frame->height,
+                             frame->format)) {
+    return false;
+  }
   viewer->new_frame = viewer->dirty = true;
+  if (frame->format == VT_PIXFMT_YUV420P) {
+    return SDL_UpdateYUVTexture(viewer->texture, NULL, frame->planes[0],
+                                (int)frame->plane_pitch[0], frame->planes[1],
+                                (int)frame->plane_pitch[1], frame->planes[2],
+                                (int)frame->plane_pitch[2]);
+  }
   return SDL_UpdateTexture(viewer->texture, NULL, frame->pixels,
                            (int)frame->pitch_bytes);
 }
@@ -2408,6 +2430,7 @@ int main(int argc, char **argv) {
       .data_schema_count = data_schema_count,
       .data_schemas = data_schema_count ? data_schemas : NULL,
       .observe = observe,
+      .prefer_yuv420p = !observe,
       .follow = follow,
       .mute = mute,
       .multicast = multicast,

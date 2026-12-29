@@ -2196,6 +2196,12 @@ int main(int argc, char **argv) {
   assert(!vt_net_is_loopback_address("0.0.0.0"));
   assert(!vt_net_is_loopback_address("::"));
   assert(!vt_net_is_loopback_address("192.0.2.1"));
+  assert(vt_predictive_dimensions_supported(VT_VIDEO_H264, 1280, 720));
+  assert(vt_predictive_dimensions_supported(VT_VIDEO_H264, 1920, 1080));
+  assert(vt_predictive_dimensions_supported(VT_VIDEO_H264, 2560, 1440));
+  assert(vt_predictive_dimensions_supported(VT_VIDEO_H264, 3840, 2160));
+  assert(!vt_predictive_dimensions_supported(VT_VIDEO_H264, 4096, 2160));
+  assert(!vt_predictive_dimensions_supported(VT_VIDEO_ZMBV, 1280, 720));
   test_data_contracts(argv[1], argv[2], self_exe);
   test_catalog_recovery(argv[1], argv[2]);
   test_stream_discovery(argv[1], argv[2]);

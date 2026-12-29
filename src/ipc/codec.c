@@ -100,7 +100,9 @@ bool vt_decode_session_manifest(const uint8_t *bytes, size_t length,
   };
   bool has_video = decoded.width != 0 || decoded.height != 0;
   if (has_video && (!decoded.width || !decoded.height ||
-                    decoded.width > VT_VIDEO_PIXELS / decoded.height)) {
+                    decoded.width > VT_VIDEO_MAX_WIDTH ||
+                    decoded.height > VT_VIDEO_MAX_HEIGHT ||
+                    decoded.width > VT_VIDEO_MAX_PIXELS / decoded.height)) {
     return false;
   }
   if ((decoded.camera && !has_video) ||
@@ -268,8 +270,11 @@ bool vt_ipc_decode_open(const uint8_t *bytes, size_t length, vt_ipc_open *out) {
 
 bool vt_ipc_encode_video(vt_ipc_tx *tx, uint64_t generation, uint64_t lease,
                          const vt_video *video) {
+  size_t max_pixels = lease ? VT_VIDEO_PIXELS : VT_VIDEO_MAX_PIXELS;
   if (!tx || !video->pixels || !video->width || !video->height ||
-      video->width > VT_VIDEO_PIXELS / video->height ||
+      video->width > VT_VIDEO_MAX_WIDTH ||
+      video->height > VT_VIDEO_MAX_HEIGHT ||
+      video->width > max_pixels / video->height ||
       video->pitch_bytes != 2 * video->width ||
       video->echo_count > VT_MAX_ENDPOINTS) {
     return false;
@@ -312,11 +317,16 @@ bool vt_ipc_decode_video(const vt_ipc_rx *rx, const vt_manifest *manifest,
   if (!rx || !rx->payload || !manifest || !pixels || !video ||
       (rx->header.kind != VT_IPC_VIDEO && rx->header.kind != VT_IPC_CAMERA) ||
       !manifest->width || !manifest->height ||
-      manifest->width > VT_VIDEO_PIXELS / manifest->height ||
+      manifest->width > VT_VIDEO_MAX_WIDTH ||
+      manifest->height > VT_VIDEO_MAX_HEIGHT ||
       manifest->endpoint_count > VT_MAX_ENDPOINTS) {
     return false;
   }
   bool camera = rx->header.kind == VT_IPC_CAMERA;
+  size_t max_pixels = camera ? VT_VIDEO_PIXELS : VT_VIDEO_MAX_PIXELS;
+  if (manifest->width > max_pixels / manifest->height) {
+    return false;
+  }
   if (rx->header.length < (camera ? 32U : 28U)) {
     return false;
   }

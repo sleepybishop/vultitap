@@ -95,6 +95,7 @@ typedef struct {
   size_t data_schema_count;
   const vt_data_schema *data_schemas;
   bool observe;
+  bool prefer_yuv420p;
   bool follow;
   bool mute;
   bool multicast;
@@ -132,7 +133,7 @@ typedef struct {
   uint32_t seat;
   vt_video_codec codec_mode;
 
-  bool observe, follow, mute, multicast;
+  bool observe, prefer_yuv420p, follow, mute, multicast;
   bool invited, joined, ready, reconnecting;
   bool can_play, have_welcome, want_any_seat;
   bool have_state, have_roster, have_video, have_latency;

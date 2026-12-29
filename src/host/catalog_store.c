@@ -200,7 +200,9 @@ static bool build_rev_entries(const vt_catalog_store *store,
       return false;
     }
     if ((def->width == 0) != (def->height == 0) ||
-        (def->width && def->width > VT_VIDEO_PIXELS / def->height)) {
+        (def->width && (def->width > VT_VIDEO_MAX_WIDTH ||
+                        def->height > VT_VIDEO_MAX_HEIGHT ||
+                        def->width > VT_VIDEO_MAX_PIXELS / def->height))) {
       set_err(err, err_cap, "invalid app video dimensions");
       return false;
     }

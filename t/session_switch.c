@@ -26,6 +26,89 @@ static bool fail_next_step;
 static int describe_failure_mode;
 static bool bad_describe_closed;
 
+typedef struct {
+  vt_outputs outputs;
+  uint16_t *pixels;
+  bool emitted;
+} hires_app;
+
+static int hires_open(const vt_config *config, const vt_outputs *outputs,
+                      vt_app **app) {
+  (void)config;
+  hires_app *h = calloc(1, sizeof(*h));
+  if (!h) {
+    return -1;
+  }
+  h->pixels = calloc(1920u * 1080u, sizeof(*h->pixels));
+  if (!h->pixels) {
+    free(h);
+    return -1;
+  }
+  h->pixels[0] = 0x1234;
+  h->pixels[1920u * 1080u - 1] = 0x5678;
+  h->outputs = *outputs;
+  *app = (vt_app *)h;
+  return 0;
+}
+
+static int hires_describe(vt_app *app, vt_manifest *manifest) {
+  (void)app;
+  *manifest = (vt_manifest){
+      .width = 1920,
+      .height = 1080,
+      .ticks_per_second = 60,
+  };
+  return 0;
+}
+
+static bool hires_input(vt_app *app, const vt_input *input) {
+  (void)app;
+  (void)input;
+  return false;
+}
+
+static int hires_reset(vt_app *app, uint32_t seat) {
+  (void)app;
+  (void)seat;
+  return 0;
+}
+
+static int hires_step(vt_app *app, uint64_t now, uint64_t *wake) {
+  hires_app *h = (hires_app *)app;
+  if (!h->emitted) {
+    vt_video frame = {
+        .pixels = h->pixels,
+        .width = 1920,
+        .height = 1080,
+        .pitch_bytes = 1920u * 2u,
+        .index = 1,
+        .pts_ns = now,
+    };
+    h->outputs.video(h->outputs.context, h->outputs.generation, &frame);
+    h->emitted = true;
+  }
+  *wake = now + 16000000;
+  return 0;
+}
+
+static void hires_close(vt_app *app) {
+  hires_app *h = (hires_app *)app;
+  if (h) {
+    free(h->pixels);
+    free(h);
+  }
+}
+
+static const vt_app_ops_v1 hires_ops = {
+    .version = VT_APP_VERSION,
+    .open = hires_open,
+    .describe = hires_describe,
+    .input = hires_input,
+    .reset_seat = hires_reset,
+    .step = hires_step,
+    .close = hires_close,
+};
+
 static int record_open(const vt_config *config, const vt_outputs *outputs,
                        vt_app **app) {
   old_outputs = *outputs;
@@ -461,10 +544,30 @@ int main(void) {
   memset(temp_err, 'X', sizeof(temp_err) - 1);
   CHECK(!strcmp(vt_session_selection_status(session).error,
                 "temporary artifact error"));
-  /* advertised max video pixels fits inside 1 MiB FEC object with framing */
+  /* advertised raw wire max fits inside 1 MiB FEC object with framing, while
+   * decoded picture limits and dynamic buffers scale up to 4K UHD */
   CHECK(1024u * 512u > VT_VIDEO_PIXELS);
   CHECK(1024u * 511u <= VT_VIDEO_PIXELS);
+  CHECK(3840u * 2160u <= VT_VIDEO_MAX_PIXELS);
   vt_session_destroy(session);
+
+  /* verify dynamic host pixel buffers deliver 1080p frames cleanly */
+  const vt_catalog_entry hires_catalog[] = {
+      {.id = "hd-1080p",
+       .ops = &hires_ops,
+       .config = {.width = 1920, .height = 1080}}};
+  vt_session *hd = vt_session_create(hires_catalog, 1);
+  CHECK(hd != NULL);
+  CHECK(vt_session_select(hd, "hd-1080p") == VT_SELECT_OK);
+  uint64_t hd_wake = 0;
+  CHECK(vt_session_step(hd, 1000, &hd_wake) == 0);
+  uint64_t hd_gen = 0;
+  const vt_video *hd_frame = vt_session_take_video(hd, &hd_gen);
+  CHECK(hd_frame != NULL);
+  CHECK(hd_frame->width == 1920 && hd_frame->height == 1080);
+  CHECK(hd_frame->pixels[0] == 0x1234 &&
+        hd_frame->pixels[1920u * 1080u - 1] == 0x5678);
+  vt_session_destroy(hd);
   puts("Native session switch passed with held input, stale output and failed "
        "startup.");
   return EXIT_SUCCESS;

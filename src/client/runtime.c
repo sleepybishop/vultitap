@@ -64,8 +64,21 @@ typedef struct {
   vt_client_video_timing timing;
   bool waiting_for_keyframe;
   vt_video frame;
-  uint16_t pixels[VT_VIDEO_PIXELS];
+  uint16_t *pixels;
+  size_t pixels_cap;
+  uint8_t *yuv;
+  size_t yuv_cap;
 } decoded_video;
+
+static void free_decoded_video(void *opaque) {
+  decoded_video *decoded = opaque;
+  free(decoded->pixels);
+  free(decoded->yuv);
+  decoded->pixels = NULL;
+  decoded->pixels_cap = 0;
+  decoded->yuv = NULL;
+  decoded->yuv_cap = 0;
+}
 
 struct vt_client_priv {
   vt_net_request pending;
@@ -517,14 +530,56 @@ static bool decode_predictive(vt_client_runtime *rt, const video_record *record,
     p->predictive_epoch = record->epoch;
     p->predictive_last_decoded = 0;
   }
-  if ((key || p->predictive_decoder) &&
-      vt_predictive_decode(&p->predictive_decoder, decoded->timing.codec_mode,
-                           decoded->frame.width, decoded->frame.height, payload,
-                           length, decoded->pixels)) {
-    p->predictive_last_decoded = record->sequence;
-    decoded->frame.pixels = decoded->pixels;
-    decoded->timing.keyframe = key;
-    return true;
+  if (key || p->predictive_decoder) {
+    uint32_t w = decoded->frame.width;
+    uint32_t h = decoded->frame.height;
+    if (rt->prefer_yuv420p && decoded->timing.codec_mode == VT_VIDEO_H264) {
+      size_t y_size = (size_t)w * h;
+      size_t uv_size = (size_t)(w / 2) * (h / 2);
+      size_t need = y_size + 2 * uv_size;
+      if (need > decoded->yuv_cap) {
+        uint8_t *grown = realloc(decoded->yuv, need);
+        if (!grown) {
+          return false;
+        }
+        decoded->yuv = grown;
+        decoded->yuv_cap = need;
+      }
+      if (vt_predictive_decode_yuv(&p->predictive_decoder,
+                                   decoded->timing.codec_mode, w, h, payload,
+                                   length, decoded->yuv, decoded->yuv_cap)) {
+        p->predictive_last_decoded = record->sequence;
+        decoded->frame.format = VT_PIXFMT_YUV420P;
+        decoded->frame.pixels = NULL;
+        decoded->frame.planes[0] = decoded->yuv;
+        decoded->frame.planes[1] = decoded->yuv + y_size;
+        decoded->frame.planes[2] = decoded->yuv + y_size + uv_size;
+        decoded->frame.plane_pitch[0] = w;
+        decoded->frame.plane_pitch[1] = w / 2;
+        decoded->frame.plane_pitch[2] = w / 2;
+        decoded->timing.keyframe = key;
+        return true;
+      }
+    } else {
+      size_t need = (size_t)w * h;
+      if (need > decoded->pixels_cap) {
+        uint16_t *grown = realloc(decoded->pixels, need * sizeof(*grown));
+        if (!grown) {
+          return false;
+        }
+        decoded->pixels = grown;
+        decoded->pixels_cap = need;
+      }
+      if (vt_predictive_decode(&p->predictive_decoder,
+                               decoded->timing.codec_mode, w, h, payload,
+                               length, decoded->pixels)) {
+        p->predictive_last_decoded = record->sequence;
+        decoded->frame.format = VT_PIXFMT_RGB565;
+        decoded->frame.pixels = decoded->pixels;
+        decoded->timing.keyframe = key;
+        return true;
+      }
+    }
   }
   vt_predictive_close(&p->predictive_decoder);
   p->predictive_last_decoded = 0;
@@ -551,10 +606,28 @@ static bool decode_video(void *opaque, const void *input, void *output) {
       .content_type = QLINQ_CONTENT_VIDEO,
       .record = {.data = record->bytes, .size = record->length},
   };
-  bool ok = decoded->timing.codec_mode != VT_VIDEO_RAW
-                ? decode_predictive(rt, record, decoded)
-                : vt_net_decode_video(&record->state, &event, p->video_scratch,
-                                      decoded->pixels, &decoded->frame);
+  bool ok = false;
+  if (decoded->timing.codec_mode != VT_VIDEO_RAW) {
+    ok = decode_predictive(rt, record, decoded);
+  } else {
+    const vt_manifest *m = &record->state.manifest;
+    if (m->width && m->height && m->width <= VT_VIDEO_PIXELS / m->height) {
+      size_t need = (size_t)m->width * m->height;
+      if (need > decoded->pixels_cap) {
+        uint16_t *grown = realloc(decoded->pixels, need * sizeof(*grown));
+        if (!grown) {
+          return false;
+        }
+        decoded->pixels = grown;
+        decoded->pixels_cap = need;
+      }
+      ok = vt_net_decode_video(&record->state, &event, p->video_scratch,
+                               decoded->pixels, &decoded->frame);
+      if (ok) {
+        decoded->frame.format = VT_PIXFMT_RGB565;
+      }
+    }
+  }
   decoded->timing.decode_end_ns = vt_ipc_now();
   if (ok && !decoded->waiting_for_keyframe) {
     decoded->timing.frame = decoded->frame.index;
@@ -576,6 +649,7 @@ vt_client_runtime *vt_client_create(const vt_client_config *config) {
     p->allow_play = config->allow_play;
     p->queued_records = config->queued_records;
     rt->observe = config->observe;
+    rt->prefer_yuv420p = config->prefer_yuv420p && !config->observe;
     rt->follow = config->follow;
     rt->mute = config->mute;
     rt->multicast = config->multicast;
@@ -601,8 +675,9 @@ vt_client_runtime *vt_client_create(const vt_client_config *config) {
     }
     return rt;
   }
-  p->decoder = vt_frame_worker_open(sizeof(video_record), sizeof(decoded_video),
-                                    decode_video, rt);
+  p->decoder =
+      vt_frame_worker_open_ex(sizeof(video_record), sizeof(decoded_video),
+                              decode_video, NULL, free_decoded_video, rt);
   if (!p->decoder) {
     free(p);
     free(rt);

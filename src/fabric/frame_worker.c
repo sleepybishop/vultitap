@@ -8,6 +8,8 @@ struct vt_frame_worker {
   pthread_mutex_t lock;
   pthread_cond_t wake;
   vt_frame_transform transform;
+  void (*free_input)(void *);
+  void (*free_output)(void *);
   void *context;
   void *pending_input, *working_input;
   void *completed_output, *working_output, *borrowed_output;
@@ -51,6 +53,25 @@ static void *work(void *opaque) {
 }
 
 static void free_slots(vt_frame_worker *worker) {
+  if (worker->free_input) {
+    if (worker->pending_input) {
+      worker->free_input(worker->pending_input);
+    }
+    if (worker->working_input) {
+      worker->free_input(worker->working_input);
+    }
+  }
+  if (worker->free_output) {
+    if (worker->completed_output) {
+      worker->free_output(worker->completed_output);
+    }
+    if (worker->working_output) {
+      worker->free_output(worker->working_output);
+    }
+    if (worker->borrowed_output) {
+      worker->free_output(worker->borrowed_output);
+    }
+  }
   free(worker->pending_input);
   free(worker->working_input);
   free(worker->completed_output);
@@ -59,19 +80,23 @@ static void free_slots(vt_frame_worker *worker) {
   free(worker);
 }
 
-vt_frame_worker *vt_frame_worker_open(size_t input_size, size_t output_size,
-                                      vt_frame_transform transform,
-                                      void *context) {
+vt_frame_worker *vt_frame_worker_open_ex(size_t input_size, size_t output_size,
+                                         vt_frame_transform transform,
+                                         void (*free_input)(void *),
+                                         void (*free_output)(void *),
+                                         void *context) {
   vt_frame_worker *worker = calloc(1, sizeof(*worker));
   if (!worker) {
     return NULL;
   }
-  worker->pending_input = malloc(input_size);
-  worker->working_input = malloc(input_size);
-  worker->completed_output = malloc(output_size);
-  worker->working_output = malloc(output_size);
-  worker->borrowed_output = malloc(output_size);
+  worker->pending_input = calloc(1, input_size);
+  worker->working_input = calloc(1, input_size);
+  worker->completed_output = calloc(1, output_size);
+  worker->working_output = calloc(1, output_size);
+  worker->borrowed_output = calloc(1, output_size);
   worker->transform = transform;
+  worker->free_input = free_input;
+  worker->free_output = free_output;
   worker->context = context;
   if (!worker->pending_input || !worker->working_input ||
       !worker->completed_output || !worker->working_output ||
@@ -92,6 +117,13 @@ vt_frame_worker *vt_frame_worker_open(size_t input_size, size_t output_size,
     return NULL;
   }
   return worker;
+}
+
+vt_frame_worker *vt_frame_worker_open(size_t input_size, size_t output_size,
+                                      vt_frame_transform transform,
+                                      void *context) {
+  return vt_frame_worker_open_ex(input_size, output_size, transform, NULL, NULL,
+                                 context);
 }
 
 void vt_frame_worker_close(vt_frame_worker *worker) {
@@ -118,6 +150,10 @@ void vt_frame_worker_submit(vt_frame_worker *worker) {
   }
   worker->pending = true;
   pthread_cond_signal(&worker->wake);
+  pthread_mutex_unlock(&worker->lock);
+}
+
+void vt_frame_worker_cancel(vt_frame_worker *worker) {
   pthread_mutex_unlock(&worker->lock);
 }
 
