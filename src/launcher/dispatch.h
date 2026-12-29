@@ -24,8 +24,8 @@ typedef struct {
   size_t count;
 } vt_handler_registry;
 
-/* load compiled-in defaults (av-v1 -> vultitap-client, dual-screen-v1 ->
- * vultitap-ds) overlaid with optional <store_dir>/handlers.ini */
+/* load compiled-in defaults (av-v1 -> vultitap-client) overlaid with
+ * optional <store_dir>/handlers.ini */
 void vt_handlers_load(const char *store_dir, vt_handler_registry *reg);
 
 /* select an installed executable for profile (or explicit client_override);

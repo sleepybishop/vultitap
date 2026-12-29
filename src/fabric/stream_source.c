@@ -229,8 +229,6 @@ bool vt_stream_source_declare_catalog(
   bool ok = true;
   if (sink.on_declare_catalog) {
     ok = sink.on_declare_catalog(sink.context, generation, next);
-  } else if (sink.on_declare) {
-    ok = sink.on_declare(sink.context, generation, next->tracks, next->count);
   }
   free(next);
   return ok;
@@ -294,16 +292,10 @@ vt_stream_post_result vt_stream_source_post_ex(vt_stream_source *s,
     return VT_STREAM_POST_ERROR;
   }
   vt_stream_sink sink = s->sink;
-  if (sink.on_post_ex || sink.on_post) {
+  if (sink.on_post_ex) {
     pthread_mutex_unlock(&s->lock);
-    vt_stream_post_result res =
-        sink.on_post_ex
-            ? sink.on_post_ex(sink.context, generation, slot, sequence, pts_ns,
-                              keyframe, data, size)
-            : (sink.on_post(sink.context, generation, slot, sequence, pts_ns,
-                            keyframe, data, size)
-                   ? VT_STREAM_POST_OK
-                   : VT_STREAM_POST_ERROR);
+    vt_stream_post_result res = sink.on_post_ex(
+        sink.context, generation, slot, sequence, pts_ns, keyframe, data, size);
     if (ordered && res == VT_STREAM_POST_OK) {
       pthread_mutex_lock(&s->lock);
       if (generation == s->declared.generation && slot < s->declared.count &&

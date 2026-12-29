@@ -18,13 +18,8 @@ typedef enum {
 
 typedef struct {
   void *context;
-  bool (*on_declare)(void *context, uint64_t generation,
-                     const vt_stream_offer *offers, size_t count);
   bool (*on_declare_catalog)(void *context, uint64_t generation,
                              const vt_stream_catalog *catalog);
-  bool (*on_post)(void *context, uint64_t generation, size_t slot,
-                  uint64_t sequence, uint64_t pts_ns, bool keyframe,
-                  const void *data, size_t size);
   vt_stream_post_result (*on_post_ex)(void *context, uint64_t generation,
                                       size_t slot, uint64_t sequence,
                                       uint64_t pts_ns, bool keyframe,

@@ -119,11 +119,6 @@ void vt_handlers_load(const char *store_dir, vt_handler_registry *reg) {
     (void)copy_str(av->profile, sizeof(av->profile), "av-v1");
     (void)copy_str(av->executable, sizeof(av->executable), "vultitap-client");
   }
-  vt_client_handler *ds = find_or_add_handler(reg, "vultitap-ds");
-  if (ds) {
-    (void)copy_str(ds->profile, sizeof(ds->profile), "dual-screen-v1");
-    (void)copy_str(ds->executable, sizeof(ds->executable), "vultitap-ds");
-  }
 
   if (!store_dir || !*store_dir) {
     return;
