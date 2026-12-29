@@ -33,7 +33,6 @@ bool vt_ipc_decode_manifest_ex(const uint8_t *, size_t length, vt_manifest *,
 size_t vt_ipc_encode_open(uint8_t *, size_t capacity, const vt_config *);
 typedef struct {
   uint32_t width, height;
-  vt_layout layout;
   bool manual_clock;
   char app_id[64];
   char save_dir[512];

@@ -31,7 +31,6 @@ typedef struct vt_app_def {
   char default_observer[VT_CATALOG_ID_MAX];
   char config_text[VT_CATALOG_CONFIG_MAX];
   uint32_t width, height;
-  vt_layout layout;
 } vt_app_def;
 
 bool vt_app_def_equal(const vt_app_def *, const vt_app_def *);

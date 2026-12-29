@@ -55,8 +55,7 @@ static void set_err(char *err, size_t cap, const char *msg) {
 bool vt_app_def_equal(const vt_app_def *a, const vt_app_def *b) {
   return a && b && a->artifact_bytes == b->artifact_bytes &&
          a->width == b->width && a->height == b->height &&
-         a->layout == b->layout && !strcmp(a->id, b->id) &&
-         !strcmp(a->executable, b->executable) &&
+         !strcmp(a->id, b->id) && !strcmp(a->executable, b->executable) &&
          !strcmp(a->artifact_format, b->artifact_format) &&
          !strcmp(a->artifact_sha256, b->artifact_sha256) &&
          !strcmp(a->save_dir, b->save_dir) && !strcmp(a->profile, b->profile) &&
@@ -270,7 +269,6 @@ static bool build_rev_entries(const vt_catalog_store *store,
         .config = {
             .width = def->width,
             .height = def->height,
-            .layout = def->layout,
             .helper_path = helper,
             .app_id = def->id,
             .save_dir = save_dir[0] ? save_dir : NULL,

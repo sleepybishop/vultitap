@@ -785,7 +785,9 @@ int main(int argc, char **argv) {
        {.width = 256, .height = 224, .helper_path = argv[3]}},
       {"keyboard-pointer",
        &vt_pattern_ops,
-       {.width = 256, .height = 224, .layout = VT_LAYOUT_KEYBOARD_POINTER}},
+       {.width = 256,
+        .height = 224,
+        .config_text = "layout=keyboard-pointer\n"}},
   };
   loopback test = {
       .context = qlinq_context_create(NULL),

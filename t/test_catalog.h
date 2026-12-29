@@ -11,10 +11,10 @@
 static const vt_catalog_entry vt_test_catalog[] = {
     {"dual-pad",
      &vt_pattern_ops,
-     {.width = 256, .height = 224, .layout = VT_LAYOUT_DUAL_PAD}},
+     {.width = 256, .height = 224, .config_text = "layout=dual-pad\n"}},
     {"quad-pad",
      &vt_pattern_ops,
-     {.width = 256, .height = 224, .layout = VT_LAYOUT_QUAD_PAD}},
+     {.width = 256, .height = 224, .config_text = "layout=quad-pad\n"}},
 };
 
 static const size_t vt_test_catalog_count =

@@ -479,9 +479,7 @@ static bool run_scenario(const char *cert, const char *key,
   /* exercise full-sized raw frames on clean links; under impairment keep the
    * raw payload close to the compressed test card's wire size */
   static const vt_catalog_entry small_card = {
-      "dual-pad",
-      &vt_pattern_ops,
-      {.width = 64, .height = 56, .layout = VT_LAYOUT_DUAL_PAD}};
+      "dual-pad", &vt_pattern_ops, {.width = 64, .height = 56}};
   bool small = !h264 && !vt_compact_available() && !spec->full_size_raw;
   vt_session *session =
       small ? vt_session_create(&small_card, 1)

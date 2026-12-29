@@ -225,10 +225,12 @@ static void check_replay(vt_config config) {
   CHECK(native && child);
   CHECK(vt_session_select(native, "pattern") == VT_SELECT_OK);
   CHECK(vt_session_select(child, "pattern") == VT_SELECT_OK);
+  bool dual_pad =
+      !config.config_text || !strstr(config.config_text, "keyboard-pointer");
   vt_grant old;
   CHECK(vt_session_claim(child, 1, 1, &old));
   vt_input held = {.seat = 1, .endpoint = 1, .sequence = 1};
-  if (config.layout == VT_LAYOUT_DUAL_PAD) {
+  if (dual_pad) {
     held.device = VT_DEVICE_GAMEPAD;
     held.state.pad_buttons = 1;
   } else {
@@ -268,7 +270,7 @@ static void check_replay(vt_config config) {
                           .data.audio = {samples, 1, 10, 42}};
   for (size_t i = 0; i < 2; i++) {
     CHECK(vt_session_claim(sessions[i], 1, 1, &pad[i]));
-    if (config.layout == VT_LAYOUT_DUAL_PAD) {
+    if (dual_pad) {
       CHECK(vt_session_claim(sessions[i], 2, 2, &second[i]));
     } else {
       second[i] = pad[i];
@@ -291,7 +293,7 @@ static void check_replay(vt_config config) {
                         .sequence = 2,
                         .state.pad_buttons = 0x8000};
       uint64_t other_owner = 2;
-      if (config.layout == VT_LAYOUT_KEYBOARD_POINTER) {
+      if (!dual_pad) {
         other = (vt_input){.seat = 1,
                            .endpoint = 2,
                            .device = VT_DEVICE_POINTER,
@@ -353,7 +355,6 @@ static void check_stalled_reader(void) {
       &vt_uds_ops,
       {.width = 640,
        .height = 360,
-       .layout = VT_LAYOUT_DUAL_PAD,
        .helper_path = vt_test_pattern_helper(helper)},
   };
   vt_session *session = vt_session_create(&entry, 1);
@@ -641,7 +642,6 @@ static void check_helper_lifecycle(void) {
       &vt_uds_ops,
       {.width = 320,
        .height = 224,
-       .layout = VT_LAYOUT_DUAL_PAD,
        .helper_path = vt_test_pattern_helper(helper)},
   };
   vt_session *session = vt_session_create(entries, peer_count + 2);
@@ -742,7 +742,6 @@ static void check_codec(void) {
   vt_config cfg = {
       .width = 256,
       .height = 192,
-      .layout = VT_LAYOUT_DUAL_PAD,
       .app_id = "demo-app",
       .save_dir = "/tmp/demo-saves",
       .config_text = "mode=raw\nflag=1\n",
@@ -949,15 +948,15 @@ int main(int argc, char **argv) {
   check_ordered_queue();
   check_ordered_fairness();
   check_burst_replay();
-  const vt_layout layouts[] = {VT_LAYOUT_DUAL_PAD, VT_LAYOUT_KEYBOARD_POINTER};
+  const char *layouts[] = {"layout=dual-pad\n", "layout=keyboard-pointer\n"};
   for (size_t index = 0; index < 2; index++) {
     check_replay((vt_config){.width = 256,
                              .height = 224,
-                             .layout = layouts[index],
+                             .config_text = layouts[index],
                              .manual_clock = true});
     check_replay((vt_config){.width = 640,
                              .height = 360,
-                             .layout = layouts[index],
+                             .config_text = layouts[index],
                              .manual_clock = true});
   }
   check_stalled_reader();

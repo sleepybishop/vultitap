@@ -263,7 +263,7 @@ size_t vt_ipc_encode_open(uint8_t *bytes, size_t capacity,
   }
   vt_put32(bytes, config->width);
   vt_put32(bytes + 4, config->height);
-  vt_put32(bytes + 8, (uint32_t)config->layout);
+  vt_put32(bytes + 8, 0);
   vt_put32(bytes + 12, (uint32_t)config->manual_clock);
   vt_put16(bytes + 16, (uint16_t)app_len);
   vt_put16(bytes + 18, (uint16_t)save_len);
@@ -306,7 +306,6 @@ bool vt_ipc_decode_open(const uint8_t *bytes, size_t length, vt_ipc_open *out) {
   }
   out->width = vt_get32(bytes);
   out->height = vt_get32(bytes + 4);
-  out->layout = (vt_layout)vt_get32(bytes + 8);
   out->manual_clock = mode != 0;
   if (app_len) {
     memcpy(out->app_id, bytes + pos, app_len);

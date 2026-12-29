@@ -24,12 +24,6 @@ enum {
 };
 
 typedef enum {
-  VT_LAYOUT_DUAL_PAD,
-  VT_LAYOUT_KEYBOARD_POINTER,
-  VT_LAYOUT_QUAD_PAD,
-} vt_layout;
-
-typedef enum {
   VT_NOTICE_INFO = 0,
   VT_NOTICE_WARN = 1,
   VT_NOTICE_ERROR = 2,
@@ -38,7 +32,6 @@ typedef enum {
 typedef struct {
   uint32_t width;
   uint32_t height;
-  vt_layout layout;
   const char *helper_path; /* executable path for external helper apps */
   const char *app_id;      /* optional catalog ID passed to external helpers */
   const char *save_dir;    /* optional app-specific storage root */

@@ -485,7 +485,6 @@ static int open_app(helper_ctx *h, const uint8_t *payload, uint32_t length) {
   vt_config cfg = {
       .width = decoded.width,
       .height = decoded.height,
-      .layout = decoded.layout,
       .app_id = decoded.app_id[0] ? decoded.app_id : NULL,
       .save_dir = decoded.save_dir[0] ? decoded.save_dir : NULL,
       .config_text = decoded.config_text,

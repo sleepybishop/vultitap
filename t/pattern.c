@@ -90,6 +90,12 @@ static bool parse_u32_opt(const char *cfg, const char *key, uint32_t *out) {
   return true;
 }
 
+typedef enum {
+  PATTERN_DUAL_PAD = 0,
+  PATTERN_KEYBOARD_POINTER = 1,
+  PATTERN_QUAD_PAD = 2,
+} pattern_layout;
+
 static int pattern_open(const vt_config *config, const vt_outputs *outputs,
                         vt_app **result) {
   *result = NULL;
@@ -101,16 +107,16 @@ static int pattern_open(const vt_config *config, const vt_outputs *outputs,
     (void)parse_u32_opt(config->config_text, "width", &width);
     (void)parse_u32_opt(config->config_text, "height", &height);
   }
-  vt_layout layout = config->layout;
+  pattern_layout layout = PATTERN_DUAL_PAD;
   char layout_name[32];
   if (config_kv(config->config_text, "layout", layout_name,
                 sizeof(layout_name))) {
     if (!strcmp(layout_name, "quad-pad")) {
-      layout = VT_LAYOUT_QUAD_PAD;
+      layout = PATTERN_QUAD_PAD;
     } else if (!strcmp(layout_name, "dual-pad")) {
-      layout = VT_LAYOUT_DUAL_PAD;
+      layout = PATTERN_DUAL_PAD;
     } else if (!strcmp(layout_name, "keyboard-pointer")) {
-      layout = VT_LAYOUT_KEYBOARD_POINTER;
+      layout = PATTERN_KEYBOARD_POINTER;
     } else {
       fprintf(stderr, "unsupported pattern layout %s\n", layout_name);
       return -1;
@@ -119,18 +125,11 @@ static int pattern_open(const vt_config *config, const vt_outputs *outputs,
   bool supported_size = (width == 64 && height == 56) ||
                         (width == 256 && height == 224) ||
                         (width == 640 && height == 360);
-  bool supported_layout = layout == VT_LAYOUT_DUAL_PAD ||
-                          layout == VT_LAYOUT_KEYBOARD_POINTER ||
-                          layout == VT_LAYOUT_QUAD_PAD;
   if (!supported_size) {
     fprintf(stderr,
             "unsupported pattern size %ux%u (expected 64x56, 256x224, or "
             "640x360)\n",
             width, height);
-    return -1;
-  }
-  if (!supported_layout) {
-    fprintf(stderr, "unsupported pattern layout %u\n", (unsigned)layout);
     return -1;
   }
 
@@ -154,10 +153,10 @@ static int pattern_open(const vt_config *config, const vt_outputs *outputs,
       .microphone = true,
       .endpoints = {{1, 1, VT_DEVICE_GAMEPAD}, {2, 2, VT_DEVICE_GAMEPAD}},
   };
-  if (layout == VT_LAYOUT_KEYBOARD_POINTER) {
+  if (layout == PATTERN_KEYBOARD_POINTER) {
     app->manifest.endpoints[0] = (vt_endpoint){1, 1, VT_DEVICE_KEYBOARD};
     app->manifest.endpoints[1] = (vt_endpoint){1, 2, VT_DEVICE_POINTER};
-  } else if (layout == VT_LAYOUT_QUAD_PAD) {
+  } else if (layout == PATTERN_QUAD_PAD) {
     app->manifest.endpoint_count = VT_MAX_ENDPOINTS;
     for (uint32_t i = 0; i < VT_MAX_ENDPOINTS; i++) {
       app->manifest.endpoints[i] =

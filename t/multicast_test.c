@@ -212,11 +212,11 @@ static harness *open_harness(const char *cert, const char *key,
   vt_config config = {
       .width = vt_compact_available() ? 256 : 64,
       .height = vt_compact_available() ? 224 : 56,
-      .layout = VT_LAYOUT_DUAL_PAD,
+      .config_text = "layout=dual-pad\n",
       .manual_clock = true,
   };
   h->catalog[0] = (vt_catalog_entry){"dual-pad", &vt_pattern_ops, config};
-  config.layout = VT_LAYOUT_KEYBOARD_POINTER;
+  config.config_text = "layout=keyboard-pointer\n";
   h->catalog[1] =
       (vt_catalog_entry){"keyboard-pointer", &vt_pattern_ops, config};
   h->session = vt_session_create(h->catalog, 2);

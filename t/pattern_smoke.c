@@ -81,7 +81,10 @@ static void capture_video(void *context, uint64_t generation,
   capture->input_lights[0] = frame->pixels[lights + 13 * scale];
   capture->input_lights[1] = frame->pixels[lights + 21 * scale + card_width];
   CHECK(frame->pixels[70 * frame->width + frame->width * 5 / 14] == 0x8e1a);
-  if (capture->config.layout == VT_LAYOUT_DUAL_PAD) {
+  bool is_dual_pad =
+      !capture->config.config_text ||
+      strstr(capture->config.config_text, "keyboard-pointer") == NULL;
+  if (is_dual_pad) {
     size_t row = (size_t)(panel_top + 57 * scale) * frame->width;
     for (uint32_t pad = 0; pad < 2; pad++) {
       uint32_t left = 13 * scale + pad * (card_width + 8 * scale);
@@ -159,7 +162,8 @@ static void check_pattern(vt_config config, uint64_t start_ns,
   vt_app *app;
   vt_manifest manifest;
   uint64_t next_wake_ns;
-  bool dual_pad = config.layout == VT_LAYOUT_DUAL_PAD;
+  bool dual_pad = !config.config_text ||
+                  strstr(config.config_text, "keyboard-pointer") == NULL;
 
   CHECK(ops->version == VT_APP_VERSION);
   CHECK(ops->open(&config, &outputs, &app) == 0);
@@ -267,20 +271,19 @@ static void check_replay(vt_config config) {
 static void check_invalid_and_clamp(void) {
   const vt_outputs empty = {0};
   vt_app *app = (vt_app *)&empty;
-  CHECK(vt_pattern_ops.open(&(vt_config){.width = 320,
-                                         .height = 224,
-                                         .layout = VT_LAYOUT_DUAL_PAD},
-                            &empty, &app) != 0);
+  CHECK(vt_pattern_ops.open(&(vt_config){.width = 320, .height = 224}, &empty,
+                            &app) != 0);
   CHECK(app == NULL);
   app = (vt_app *)&empty;
-  CHECK(vt_pattern_ops.open(
-            &(vt_config){.width = 256, .height = 224, .layout = (vt_layout)99},
-            &empty, &app) != 0);
+  CHECK(vt_pattern_ops.open(&(vt_config){.width = 256,
+                                         .height = 224,
+                                         .config_text = "layout=bogus\n"},
+                            &empty, &app) != 0);
   CHECK(app == NULL);
 
   pattern_checksums checksums;
   vt_config config = {
-      .width = 256, .height = 224, .layout = VT_LAYOUT_KEYBOARD_POINTER};
+      .width = 256, .height = 224, .config_text = "layout=keyboard-pointer\n"};
   pattern_capture capture = {.config = config, .checksums = &checksums};
   const vt_outputs outputs = {&capture, capture_video, capture_audio, 1, NULL};
   uint64_t next_wake_ns;
@@ -316,14 +319,14 @@ static void check_stalled_fps(void) {
 int main(void) {
   check_invalid_and_clamp();
   check_stalled_fps();
-  check_replay(
-      (vt_config){.width = 256, .height = 224, .layout = VT_LAYOUT_DUAL_PAD});
-  check_replay(
-      (vt_config){.width = 640, .height = 360, .layout = VT_LAYOUT_DUAL_PAD});
   check_replay((vt_config){
-      .width = 256, .height = 224, .layout = VT_LAYOUT_KEYBOARD_POINTER});
+      .width = 256, .height = 224, .config_text = "layout=dual-pad\n"});
   check_replay((vt_config){
-      .width = 640, .height = 360, .layout = VT_LAYOUT_KEYBOARD_POINTER});
+      .width = 640, .height = 360, .config_text = "layout=dual-pad\n"});
+  check_replay((vt_config){
+      .width = 256, .height = 224, .config_text = "layout=keyboard-pointer\n"});
+  check_replay((vt_config){
+      .width = 640, .height = 360, .config_text = "layout=keyboard-pointer\n"});
   puts("Native pattern replay passed for both layouts at 256 x 224 and 640 x "
        "360.");
   return EXIT_SUCCESS;
