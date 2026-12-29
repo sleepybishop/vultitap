@@ -161,7 +161,7 @@ static const char *delivery_name(qlinq_delivery_t delivery) {
   }
 }
 
-/* escape all peer-provided text to printable ASCII JSON */
+/* encode peer-provided text as valid UTF-8 JSON */
 static bool write_json_str(const char *s) { return vt_json_fputs(stdout, s); }
 
 static bool write_json_kv(const char *key, const char *value) {

@@ -153,6 +153,12 @@ $(SDL_STAMP): FORCE | $(BUILD_DIR)
 	@printf '%s\n' $(call quote,SDL_CFLAGS=$(SDL_CFLAGS)) $(call quote,SDL_LIBS=$(SDL_LIBS)) > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@
 
+# Keep standalone VTAP Zstandard discovery and flag changes local to VTAP targets.
+VTAP_STAMP = $(BUILD_DIR)/.vtap-config
+$(VTAP_STAMP): FORCE | $(BUILD_DIR)
+	@printf '%s\n' $(call quote,VTAP_ZSTD_CFLAGS=$(VTAP_ZSTD_CFLAGS)) $(call quote,VTAP_ZSTD_LDLIBS=$(VTAP_ZSTD_LDLIBS)) > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@
+
 # Let each object track its own headers so client builds are independent of
 # host and helper headers. QLINQ uses -isystem and is tracked explicitly.
 DEP_DIRS = $(addprefix $(BUILD_DIR)/,obj codec sdl)
@@ -162,6 +168,7 @@ $(BUILD_DIR)/obj/src/optional/zstd.o: private override CPPFLAGS += $(COMPACT_CFL
 $(BUILD_DIR)/obj/src/vtap/%.o: private override CPPFLAGS += $(VTAP_ZSTD_CFLAGS)
 $(BUILD_DIR)/obj/src/host/vtap_store.o: private override CPPFLAGS += $(VTAP_ZSTD_CFLAGS)
 $(BUILD_DIR)/obj/t/vtap_test.o: private override CPPFLAGS += $(VTAP_ZSTD_CFLAGS)
+$(call to_objs,src/vtap/pack_main.c $(VTAP_SOURCES) src/host/vtap_store.c t/vtap_test.c): $(VTAP_STAMP)
 $(BUILD_DIR)/obj/%.o: %.c Makefile $(CONFIG_STAMP) $(QLINQ_HEADERS) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
@@ -361,7 +368,7 @@ $(SENDER_TEST): $(call to_objs,t/transfer_sender.c src/admin/push_app.c $(TRANSF
 ARTIFACT_TEST = $(BUILD_DIR)/artifact-store-test
 ifeq ($(VTAP),1)
 $(ARTIFACT_TEST): private override CPPFLAGS += -DVT_TEST_VTAP
-$(ARTIFACT_TEST): src/vtap/writer.c src/platform/file.c
+$(ARTIFACT_TEST): src/vtap/writer.c src/platform/file.c $(VTAP_STAMP)
 endif
 $(ARTIFACT_TEST): t/artifact_store.c src/host/artifact.c src/host/artifact.h src/host/artifact_check.c src/host/artifact_check.h src/host/vtap_store.h $(VTAP_HOST_SOURCES) $(CONFIG_STAMP) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) $(if $(filter 1,$(VTAP)),$(VTAP_ZSTD_CFLAGS)) -DVT_ARTIFACT_TEST_HOOKS -Isrc $(CFLAGS) $(VULTITAP_CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(VTAP_HOST_LDLIBS) $(CRYPTO_LDLIBS) $(LDLIBS)
@@ -402,11 +409,11 @@ $(MULTICAST_TEST): $(call to_objs,t/multicast_test.c $(QLINQ_HOST_SOURCES) $(SES
 .PHONY: pack check-vtap
 pack: $(VTAP_PACK)
 
-$(VTAP_PACK): $(call to_objs,src/vtap/pack_main.c $(VTAP_SOURCES) src/platform/file.c) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(VTAP_ZSTD_LDLIBS) $(CRYPTO_LDLIBS) $(LDLIBS)
+$(VTAP_PACK): $(call to_objs,src/vtap/pack_main.c $(VTAP_SOURCES) src/platform/file.c) $(VTAP_STAMP) | $(BUILD_DIR)
+	$(CC) -pthread $(LDFLAGS) -o $@ $(filter %.o,$^) $(VTAP_ZSTD_LDLIBS) $(CRYPTO_LDLIBS) $(LDLIBS)
 
-$(VTAP_TEST): $(call to_objs,t/vtap_test.c $(VTAP_SOURCES) src/platform/file.c) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(VTAP_ZSTD_LDLIBS) $(CRYPTO_LDLIBS) $(LDLIBS)
+$(VTAP_TEST): $(call to_objs,t/vtap_test.c $(VTAP_SOURCES) src/platform/file.c) $(VTAP_STAMP) | $(BUILD_DIR)
+	$(CC) -pthread $(LDFLAGS) -o $@ $(filter %.o,$^) $(VTAP_ZSTD_LDLIBS) $(CRYPTO_LDLIBS) $(LDLIBS)
 
 check-vtap: $(VTAP_PACK) $(VTAP_TEST)
 	$(VTAP_TEST)

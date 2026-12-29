@@ -72,6 +72,38 @@ static void test_prefs(void) {
   CHECK(vt_json_escape_byte(0x7f, esc) == 6 && !memcmp(esc, "\\u007f", 6));
   CHECK(vt_json_escape_byte('A', esc) == 1 && esc[0] == 'A');
 
+  /* UTF-8 strings pass through valid multibyte sequences and replace bad bytes
+   */
+  size_t consumed = 0;
+  const unsigned char utf8_2[] = {0xc3, 0xa9, 0};
+  const unsigned char utf8_3[] = {0xe2, 0x82, 0xac, 0};
+  const unsigned char utf8_4[] = {0xf0, 0x9f, 0x98, 0x80, 0};
+  const unsigned char bad_overlong[] = {0xc0, 0xaf, 0};
+  const unsigned char bad_surrogate[] = {0xed, 0xa0, 0x80, 0};
+  const unsigned char bad_trunc[] = {0xc3, 0};
+  CHECK(vt_json_escape_next(utf8_2, &consumed, esc) == 2 && consumed == 2 &&
+        !memcmp(esc, utf8_2, 2));
+  CHECK(vt_json_escape_next(utf8_3, &consumed, esc) == 3 && consumed == 3 &&
+        !memcmp(esc, utf8_3, 3));
+  CHECK(vt_json_escape_next(utf8_4, &consumed, esc) == 4 && consumed == 4 &&
+        !memcmp(esc, utf8_4, 4));
+  CHECK(vt_json_escape_next(bad_overlong, &consumed, esc) == 6 &&
+        consumed == 1 && !memcmp(esc, "\\ufffd", 6));
+  CHECK(vt_json_escape_next(bad_surrogate, &consumed, esc) == 6 &&
+        consumed == 1 && !memcmp(esc, "\\ufffd", 6));
+  CHECK(vt_json_escape_next(bad_trunc, &consumed, esc) == 6 && consumed == 1 &&
+        !memcmp(esc, "\\ufffd", 6));
+
+  FILE *jf = tmpfile();
+  CHECK(jf != NULL);
+  CHECK(vt_json_fputs(jf, "caf\xc3\xa9-\xf0\x9f\x98\x80-\xff"));
+  rewind(jf);
+  char jbuf[64] = {0};
+  size_t jn = fread(jbuf, 1, sizeof(jbuf) - 1, jf);
+  fclose(jf);
+  CHECK(jn == strlen("\"caf\xc3\xa9-\xf0\x9f\x98\x80-\\ufffd\"") &&
+        !strcmp(jbuf, "\"caf\xc3\xa9-\xf0\x9f\x98\x80-\\ufffd\""));
+
   unlink(path);
   char nested[256];
   snprintf(nested, sizeof(nested), "%s/nested", dir);

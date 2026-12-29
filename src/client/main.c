@@ -81,6 +81,7 @@ typedef struct {
   uint64_t data_sequence;
   char data_text[256];
   uint64_t discovery_count, discovery_limit;
+  uint64_t observe_count, observe_limit;
   vt_discovery_status selection_status;
   uint64_t selected_generation;
   vt_stream_offer selected;
@@ -216,6 +217,9 @@ static bool sample_frame(client *viewer, const vt_video *frame) {
 static bool observe_frame(client *viewer, const vt_video *frame,
                           uint64_t sequence) {
   vt_client_runtime *rt = viewer->rt;
+  if (viewer->observe_limit && viewer->observe_count >= viewer->observe_limit) {
+    return true;
+  }
   if (rt->have_video && sequence > rt->video_record_sequence + 1) {
     printf("{\"v\":1,\"event\":\"gap\",\"generation\":%" PRIu64
            ",\"after\":%" PRIu64 ",\"before\":%" PRIu64 "}\n",
@@ -248,6 +252,7 @@ static bool observe_frame(client *viewer, const vt_video *frame,
            dstats.active_group_flows);
   }
   puts("}");
+  viewer->observe_count++;
   return true;
 }
 
@@ -1882,11 +1887,20 @@ static bool present(client *viewer) {
 
 static bool run(client *viewer, uint64_t frame_limit) {
   vt_client_runtime *rt = viewer->rt;
-  uint64_t deadline = vt_ipc_now() + UINT64_C(10000000000);
-  if (!viewer->in_launch) {
-    viewer->connect_deadline = deadline;
-    viewer->frame_deadline = frame_limit ? deadline : 0;
+  uint64_t stall_ns = UINT64_C(10000000000);
+  if (viewer->sample_interval &&
+      viewer->sample_interval <= (UINT64_MAX - UINT64_C(2000000000)) / 2) {
+    uint64_t min_stall = viewer->sample_interval * 2 + UINT64_C(2000000000);
+    if (min_stall > stall_ns) {
+      stall_ns = min_stall;
+    }
   }
+  uint64_t start_ns = vt_ipc_now();
+  if (!viewer->in_launch) {
+    viewer->connect_deadline = start_ns + UINT64_C(10000000000);
+    viewer->frame_deadline = frame_limit ? start_ns + stall_ns : 0;
+  }
+  uint64_t last_progress = 0;
   while (!stop_requested) {
     bool quit = false;
     if (!rt->observe && !local_events(viewer, &quit)) {
@@ -1974,7 +1988,8 @@ static bool run(client *viewer, uint64_t frame_limit) {
       }
       return true;
     }
-    if (!viewer->discover && frame_limit && rt->frames >= frame_limit &&
+    uint64_t observed_frames = rt->observe ? viewer->observe_count : rt->frames;
+    if (!viewer->discover && frame_limit && observed_frames >= frame_limit &&
         (rt->observe || rt->mute || rt->blocks)) {
       if (!rt->observe) {
         printf("Presented %" PRIu64 " frames and received %" PRIu64
@@ -1983,6 +1998,17 @@ static bool run(client *viewer, uint64_t frame_limit) {
                vt_client_uses_opus(rt) ? "Opus" : "PCM");
       }
       return true;
+    }
+    if (frame_limit) {
+      uint64_t progress =
+          viewer->discover ? viewer->discovery_count : observed_frames;
+      if (progress != last_progress && progress < frame_limit) {
+        last_progress = progress;
+        uint64_t next_deadline = vt_ipc_now() + stall_ns;
+        if (next_deadline > viewer->frame_deadline) {
+          viewer->frame_deadline = next_deadline;
+        }
+      }
     }
     if ((!rt->ready && vt_ipc_now() >= viewer->connect_deadline) ||
         (frame_limit && vt_ipc_now() >= viewer->frame_deadline)) {
@@ -2342,6 +2368,7 @@ int main(int argc, char **argv) {
   viewer->local_observer = local_observer;
   viewer->data_dashboard = !observe && single_data;
   viewer->discovery_limit = discover ? frame_limit : 0;
+  viewer->observe_limit = (!discover && observe) ? frame_limit : 0;
   viewer->rt = vt_client_create(&rt_cfg);
   if (invited && !launch_screen && viewer->rt) {
     char err[160] = {0};
@@ -2456,7 +2483,9 @@ usage:
           "watch a single video with --intent "
           "type=video,purpose=camera,facing=aft\n"
           "observer: use a watch invite with --observe [--multicast] "
-          "[--multicast-interface <ip>] [--sample-hz N] [--sample-file PATH]\n"
+          "[--multicast-interface <ip>] [--sample-hz N] [--sample-file PATH] "
+          "[--frames N]\n"
+          "  In --observe, --frames N counts emitted samples or records.\n"
           "  --list-streams watches catalog snapshots. Add --frames 1 to list "
           "once.\n"
           "  --intent type=video|audio|data[,select=one|all][,stream=ID]"

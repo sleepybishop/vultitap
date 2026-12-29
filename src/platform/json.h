@@ -3,7 +3,9 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 /* encode one byte for printable ASCII JSON output; returns 1, 2, or 6 */
 static inline size_t vt_json_escape_byte(unsigned char c, char out[7]) {
@@ -52,16 +54,57 @@ static inline size_t vt_json_escape_byte(unsigned char c, char out[7]) {
   }
 }
 
+/* encode next UTF-8 sequence from a NUL-terminated JSON string; returns 1..6 */
+static inline size_t vt_json_escape_next(const unsigned char *p,
+                                         size_t *consumed, char out[7]) {
+  unsigned char b = p[0];
+  if (b < 0x80) {
+    *consumed = 1;
+    return vt_json_escape_byte(b, out);
+  }
+  if (b >= 0xc2 && b <= 0xdf && (p[1] & 0xc0) == 0x80) {
+    memcpy(out, p, 2);
+    *consumed = 2;
+    return 2;
+  }
+  if (b >= 0xe0 && b <= 0xef && (p[1] & 0xc0) == 0x80 &&
+      (p[2] & 0xc0) == 0x80) {
+    uint32_t cp = ((uint32_t)(b & 0x0f) << 12) |
+                  ((uint32_t)(p[1] & 0x3f) << 6) | (p[2] & 0x3f);
+    if (cp >= 0x800 && !(cp >= 0xd800 && cp <= 0xdfff)) {
+      memcpy(out, p, 3);
+      *consumed = 3;
+      return 3;
+    }
+  }
+  if (b >= 0xf0 && b <= 0xf4 && (p[1] & 0xc0) == 0x80 &&
+      (p[2] & 0xc0) == 0x80 && (p[3] & 0xc0) == 0x80) {
+    uint32_t cp = ((uint32_t)(b & 0x07) << 18) |
+                  ((uint32_t)(p[1] & 0x3f) << 12) |
+                  ((uint32_t)(p[2] & 0x3f) << 6) | (p[3] & 0x3f);
+    if (cp >= 0x10000 && cp <= 0x10ffff) {
+      memcpy(out, p, 4);
+      *consumed = 4;
+      return 4;
+    }
+  }
+  memcpy(out, "\\ufffd", 6);
+  *consumed = 1;
+  return 6;
+}
+
 static inline bool vt_json_fputs(FILE *stream, const char *s) {
   if (!stream || fputc('"', stream) == EOF) {
     return false;
   }
-  for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+  for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p;) {
     char esc[7];
-    size_t n = vt_json_escape_byte(*p, esc);
+    size_t consumed = 0;
+    size_t n = vt_json_escape_next(p, &consumed, esc);
     if (fwrite(esc, 1, n, stream) != n) {
       return false;
     }
+    p += consumed;
   }
   return fputc('"', stream) != EOF;
 }

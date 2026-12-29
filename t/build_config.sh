@@ -44,10 +44,33 @@ build CODECS=0
 [ -f "$scratch/build/vultitap-pattern" ]
 [ "$(cat "$scratch/build/vultitap-client.libs")" = '' ]
 [ ! -f "$scratch/build/.sdl-config" ]
+[ ! -f "$scratch/build/.vtap-config" ]
 if grep -Ei 'sdl_common|sdl3|zstd' "$BUILD_TEST_LOG"; then
     echo 'Unexpected SDL or Zstd dependency in the default build' >&2
     exit 1
 fi
+
+# Changing standalone VTAP Zstandard flags must rebuild/relink make pack.
+pack_build() {
+    make --no-print-directory -j4 BUILD_DIR="$scratch/build" \
+        CC="$scratch/cc" AR="$scratch/ar" CODECS=0 SDL_CFLAGS= SDL_LIBS= \
+        QLINQ_LIB=/dev/null "$@" pack > "$scratch/output"
+}
+pack_build ZSTD_CFLAGS=-Itest-vtap-1 ZSTD_LDLIBS=-ltest-vtap-1
+grep -q -- '-Itest-vtap-1 .*src/vtap/pack_main.c' "$BUILD_TEST_LOG"
+grep -q -- '-ltest-vtap-1' "$BUILD_TEST_LOG"
+pack_before=$(wc -l < "$BUILD_TEST_LOG")
+pack_build ZSTD_CFLAGS=-Itest-vtap-1 ZSTD_LDLIBS=-ltest-vtap-1
+[ "$pack_before" = "$(wc -l < "$BUILD_TEST_LOG")" ]
+pack_build ZSTD_CFLAGS=-Itest-vtap-2 ZSTD_LDLIBS=-ltest-vtap-1
+[ "$pack_before" -lt "$(wc -l < "$BUILD_TEST_LOG")" ]
+grep -q -- '-Itest-vtap-2 .*src/vtap/pack_main.c' "$BUILD_TEST_LOG"
+pack_before=$(wc -l < "$BUILD_TEST_LOG")
+pack_build ZSTD_CFLAGS=-Itest-vtap-2 ZSTD_LDLIBS=-ltest-vtap-2
+[ "$pack_before" -lt "$(wc -l < "$BUILD_TEST_LOG")" ]
+grep -q -- '-ltest-vtap-2' "$BUILD_TEST_LOG"
+rm -f "$scratch/build/vultitap-pack" "$scratch/build/.vtap-config"
+before=$(wc -l < "$BUILD_TEST_LOG")
 
 # Changing SDL flags must affect only the graphical client.
 build CODECS=0 SDL_CFLAGS=-Itest-sdl SDL_LIBS=-ltest-sdl

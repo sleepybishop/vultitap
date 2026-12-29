@@ -17,4 +17,18 @@ for payload in good + bad:
     assert out.count(b'\n') == 1, out
     record = json.loads(out)
     assert record['samples'] == (json.loads(payload) if payload in good else None)
+
+out = subprocess.check_output([str(exe), 'café', 'cam-😀'], input=b'{"ok":true}')
+record = json.loads(out)
+assert record['track'] == 'café', record
+assert record['stream'] == 'cam-😀', record
+
+out = subprocess.check_output([str(exe), '--catalog', 'café', 'cam-😀'], input=b'')
+cat = json.loads(out)
+assert cat['tracks'][0]['name'] == 'café', cat
+assert cat['tracks'][0]['label'] == 'cam-😀', cat
+
+out = subprocess.check_output([str(exe), b'bad\xffname'], input=b'{"ok":true}')
+record = json.loads(out)
+assert record['track'] == 'bad\ufffdname', record
 print('Telemetry UTF-8 validation and single-line emission passed.')

@@ -69,10 +69,12 @@ static void jb_printf(json_buf *jb, const char *fmt, ...) {
 
 static void jb_string(json_buf *jb, const char *s) {
   jb_append_n(jb, "\"", 1);
-  for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+  for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p;) {
     char esc[7];
-    size_t n = vt_json_escape_byte(*p, esc);
+    size_t consumed = 0;
+    size_t n = vt_json_escape_next(p, &consumed, esc);
     jb_append_n(jb, esc, n);
+    p += consumed;
   }
   jb_append_n(jb, "\"", 1);
 }
