@@ -120,7 +120,7 @@ NETWORK_BENCH = $(BUILD_DIR)/network-bench
 HD_INTERACTIVE_BENCH = $(BUILD_DIR)/hd-interactive-bench
 UHD_PASSTHROUGH_TEST = $(BUILD_DIR)/uhd-passthrough-test
 CLIENT_UI_SOURCES = src/client/prefs.c src/client/ui_state.c
-CLIENT_RUNTIME_SOURCES = src/client/runtime.c src/client/streams.c src/client/ui_state.c
+CLIENT_RUNTIME_SOURCES = src/client/runtime.c src/client/streams.c src/client/ui_state.c src/client/return_store.c
 CLIENT_SOURCES = src/client/main.c src/client/av_sync.c src/client/intent_cli.c src/client/sdl_common.c
 QLINQ_HOST = $(BUILD_DIR)/vultitap-host
 QLINQ_CLIENT = $(BUILD_DIR)/vultitap-client
@@ -236,6 +236,7 @@ SDK_PUBLIC_HEADERS = \
 	apps/checkpoint.h \
 	client/pad_latch.h \
 	client/prefs.h \
+	client/return_store.h \
 	client/runtime.h \
 	client/sdl_common.h \
 	client/ui_state.h \
@@ -365,7 +366,7 @@ ADMIN_CLIENT_SOURCES = src/admin/client.c
 $(ADMIN_CLI): $(call to_objs,src/admin/main.c $(ADMIN_CLIENT_SOURCES) src/admin/push_app.c $(TRANSFER_SOURCES) src/host/provision.c src/fabric/invite.c src/fabric/invite_host.c src/ipc/record.c $(PLATFORM_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(LDLIBS)
 
-LAUNCHER_SOURCES = src/launcher/main.c src/launcher/run_here.c src/launcher/json_read.c src/launcher/hosts.c src/launcher/dispatch.c src/launcher/manage.c
+LAUNCHER_SOURCES = src/launcher/main.c src/launcher/run_here.c src/launcher/json_read.c src/launcher/hosts.c src/launcher/dispatch.c src/launcher/manage.c src/client/return_store.c
 $(LAUNCHER_CLI): $(call to_objs,$(LAUNCHER_SOURCES) $(ADMIN_CLIENT_SOURCES) src/host/provision.c src/fabric/invite.c src/fabric/invite_host.c src/ipc/record.c $(PLATFORM_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(LDLIBS)
 

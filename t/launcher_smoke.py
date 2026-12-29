@@ -360,6 +360,157 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
         )["members"]
         assert not any(m["id"] == alex["id"] for m in members_after), members_after
 
+        # 6. Slice D: opt-in persistent guest Return across client exit/relaunch,
+        #    seat contention, app switch, offline removal, and host reboot.
+        ret_inv = run_json(
+            [
+                launcher_bin,
+                "invite",
+                "living-room",
+                "player",
+                "quad-pad",
+                "--seat",
+                "1",
+                "--nick",
+                "Jordan",
+                "--json",
+            ],
+            env=env,
+        )
+        first_join = run_cmd(
+            [
+                launcher_bin,
+                "open",
+                ret_inv["token"],
+                "--remember",
+                "Living Room",
+                "--",
+                "--seat",
+                "1",
+                "--mute",
+                "--frames",
+                "12",
+            ],
+            env=env,
+        )
+        assert "Presented 12 frames" in first_join.stdout, first_join.stdout
+        ret_file = cfg_dir / "returns" / "living-room.vtr"
+        assert ret_file.exists() and (ret_file.stat().st_mode & 0o777) == 0o600
+        hosts_with_ret = run_json([launcher_bin, "hosts", "--json"], env=env)["hosts"]
+        assert hosts_with_ret[0]["has_profile"] and hosts_with_ret[0]["has_return"], hosts_with_ret
+        assert hosts_with_ret[0]["last_app"] == "quad-pad", hosts_with_ret
+
+        # Locate Jordan's single roster entry.
+        members_before = run_json(
+            [launcher_bin, "members", "living-room", "--json"], env=env
+        )["members"]
+        jordans = [m for m in members_before if m["name"] == "Jordan"]
+        assert len(jordans) == 1, members_before
+        jordan_id = jordans[0]["id"]
+
+        # Return in a brand-new process without any new invite: reuses SAME member_id!
+        rejoined = run_cmd(
+            [
+                launcher_bin,
+                "return",
+                "living-room",
+                "--",
+                "--seat",
+                "1",
+                "--mute",
+                "--frames",
+                "12",
+            ],
+            env=env,
+        )
+        assert "Presented 12 frames" in rejoined.stdout, rejoined.stdout
+        members_after_ret = run_json(
+            [launcher_bin, "members", "living-room", "--json"], env=env
+        )["members"]
+        jordans_after = [m for m in members_after_ret if m["name"] == "Jordan"]
+        assert len(jordans_after) == 1 and jordans_after[0]["id"] == jordan_id, members_after_ret
+
+        # Remove Jordan while offline: next return MUST fail (exit 3), clear
+        # returns/living-room.vtr, and preserve the operator profile!
+        run_json(
+            [launcher_bin, "remove-member", "living-room", str(jordan_id), "--json"],
+            env=env,
+        )
+        removed_ret = run_cmd(
+            [
+                launcher_bin,
+                "return",
+                "living-room",
+                "--",
+                "--seat",
+                "1",
+                "--mute",
+                "--frames",
+                "12",
+            ],
+            env=env,
+            expect_ok=False,
+        )
+        assert removed_ret.returncode == 3, (removed_ret.returncode, removed_ret.stderr)
+        assert not ret_file.exists()
+        hosts_post_rm = run_json([launcher_bin, "hosts", "--offline", "--json"], env=env)["hosts"]
+        assert len(hosts_post_rm) == 1 and hosts_post_rm[0]["has_profile"]
+        assert not hosts_post_rm[0]["has_return"]
+
+        # Watcher return survives exit/relaunch, then ends cleanly across host reboot
+        # while operator pairing survives.
+        w_inv = run_json(
+            [
+                launcher_bin,
+                "invite",
+                "living-room",
+                "watch",
+                "quad-pad",
+                "--nick",
+                "Sam",
+                "--json",
+            ],
+            env=env,
+        )
+        w1 = run_cmd(
+            [
+                launcher_bin,
+                "open",
+                w_inv["token"],
+                "--remember",
+                "Living Room",
+                "--",
+                "--observe",
+                "--frames",
+                "2",
+            ],
+            env=env,
+        )
+        assert '"event":"frame"' in w1.stdout, w1.stdout
+        w2 = run_cmd(
+            [launcher_bin, "return", "living-room", "--", "--observe", "--frames", "2"],
+            env=env,
+        )
+        assert '"event":"frame"' in w2.stdout, w2.stdout
+        sams = [
+            m
+            for m in run_json([launcher_bin, "members", "living-room", "--json"], env=env)["members"]
+            if m["name"] == "Sam"
+        ]
+        assert len(sams) == 1 and not sams[0]["player"], sams
+
+        # Reboot host: operator pairing survives, guest return is rejected & cleared!
+        stop_host(host, admin_bin, state_dir, env)
+        host = start_host(host_bin, admin_bin, state_dir, port, env)
+        run_json([launcher_bin, "status", "living-room", "--json"], env=env)
+        reboot_ret = run_cmd(
+            [launcher_bin, "return", "living-room", "--", "--observe", "--frames", "2"],
+            env=env,
+            expect_ok=False,
+        )
+        assert reboot_ret.returncode == 3, (reboot_ret.returncode, reboot_ret.stderr)
+        assert not ret_file.exists()
+
         # Operator cannot shut down host, but can stop-app cleanly.
         run_json(
             [launcher_bin, "shutdown", "living-room", "--json"],
@@ -380,7 +531,8 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
         print(
             "Launcher smoke passed: pair once across reboot, run-on approval/reuse/"
             "displacement/error handling, self-join via --invite-fd, single-entry "
-            "profile dispatch with unspent-invite preservation, and member/invite controls."
+            "profile dispatch with unspent-invite preservation, guest Return across "
+            "relaunch/removal/reboot, and member/invite controls."
         )
     finally:
         stop_host(host, admin_bin, state_dir, env)

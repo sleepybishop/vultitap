@@ -1,0 +1,36 @@
+#ifndef VULTITAP_CLIENT_RETURN_STORE_H
+#define VULTITAP_CLIENT_RETURN_STORE_H
+
+#include "fabric/invite_token.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+enum { VT_RETURN_VIEW_SIZE = 64 };
+
+/* opt-in live-session return record; excludes VT1 tokens, seat leases,
+ * held input, captured media, and operator profiles */
+typedef struct {
+  char address[VT_INVITE_ADDRESS_SIZE];
+  char tls_name[VT_INVITE_NAME_SIZE];
+  char app_id[VT_INVITE_APP_SIZE];
+  char app_profile[VT_INVITE_PROFILE_SIZE];
+  char view[VT_RETURN_VIEW_SIZE];
+  uint16_t port;
+  uint64_t participant;
+  bool player;
+  uint8_t credential[VT_INVITE_KEY_SIZE];
+  uint8_t trust[VT_INVITE_TRUST_SIZE];
+  size_t trust_size;
+} vt_return_record;
+
+void vt_return_record_cleanse(vt_return_record *record);
+bool vt_return_record_valid(const vt_return_record *record);
+
+bool vt_return_record_save(const char *path, const vt_return_record *record);
+bool vt_return_record_load(const char *path, vt_return_record *record);
+bool vt_return_record_read_fd(int fd, vt_return_record *record);
+bool vt_return_record_write_fd(int fd, const vt_return_record *record);
+
+#endif

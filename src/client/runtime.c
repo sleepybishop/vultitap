@@ -123,6 +123,8 @@ struct vt_client_priv {
   bool occupied_notified;
   bool record_cb_failed;
   bool disconnecting;
+  bool have_return;
+  vt_return_record return_rec;
   uint64_t keyframe_gap_sequence;
   uint64_t last_keyframe_sequence;
 
@@ -812,6 +814,8 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   p->occupied_notified = false;
   p->record_cb_failed = false;
   p->disconnecting = false;
+  p->have_return = false;
+  vt_return_record_cleanse(&p->return_rec);
   p->have_audio_sample = false;
   p->audio_reorder_count = 0;
   p->last_app_id[0] = '\0';
@@ -827,6 +831,7 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   rt->have_latency = false;
   rt->have_roster = rt->have_state = rt->have_video = false;
   rt->ready = rt->joined = rt->reconnecting = false;
+  rt->returning = rt->return_rejected = false;
   rt->have_welcome = rt->want_any_seat = false;
   rt->compact_video = rt->protected_audio = false;
   rt->codec_mode = VT_VIDEO_RAW;
@@ -880,18 +885,20 @@ fail:
   return false;
 }
 
-bool vt_client_connect_config(vt_client_runtime *rt,
+static bool connect_config_ex(vt_client_runtime *rt,
                               const qlinq_endpoint_config_t *config,
                               const char *target_app, bool invited,
-                              uint32_t seat, bool want_any_seat, char *err,
-                              size_t err_cap) {
+                              uint32_t seat, bool want_any_seat,
+                              uint64_t forced_id, char *err, size_t err_cap) {
   if (!rt || !config) {
     return false;
   }
   if (rt->context) {
     vt_client_disconnect(rt);
   }
-  if (!random_id(&rt->id)) {
+  if (forced_id) {
+    rt->id = forced_id;
+  } else if (!random_id(&rt->id)) {
     if (err && err_cap) {
       snprintf(err, err_cap, "Could not generate participant identifier.");
     }
@@ -907,6 +914,8 @@ bool vt_client_connect_config(vt_client_runtime *rt,
   }
   bool streams_only = rt->priv->streams && !rt->priv->allow_play;
   rt->invited = invited;
+  rt->returning = forced_id != 0;
+  rt->return_rejected = false;
   rt->can_play = !streams_only && !invited;
   rt->have_welcome = false;
   rt->priv->hello_dirty = false;
@@ -929,6 +938,15 @@ bool vt_client_connect_config(vt_client_runtime *rt,
   }
   notify_dirty(rt);
   return true;
+}
+
+bool vt_client_connect_config(vt_client_runtime *rt,
+                              const qlinq_endpoint_config_t *config,
+                              const char *target_app, bool invited,
+                              uint32_t seat, bool want_any_seat, char *err,
+                              size_t err_cap) {
+  return connect_config_ex(rt, config, target_app, invited, seat, want_any_seat,
+                           0, err, err_cap);
 }
 
 bool vt_client_connect_invite(vt_client_runtime *rt, const vt_invite *invite,
@@ -975,10 +993,97 @@ bool vt_client_connect_invite(vt_client_runtime *rt, const vt_invite *invite,
   }
   uint32_t seat = rt->observe ? 0 : (rt->seat ? rt->seat : invite->seat_hint);
   bool want_any = !rt->observe && seat == 0;
-  bool ok = vt_client_connect_config(rt, &config, invite->app_id, true, seat,
-                                     want_any, err, err_cap);
+  bool ok = connect_config_ex(rt, &config, invite->app_id, true, seat, want_any,
+                              0, err, err_cap);
+  if (ok) {
+    vt_return_record *rec = &rt->priv->return_rec;
+    vt_return_record_cleanse(rec);
+    snprintf(rec->address, sizeof(rec->address), "%s", invite->address);
+    snprintf(rec->tls_name, sizeof(rec->tls_name), "%s", invite->tls_name);
+    snprintf(rec->app_id, sizeof(rec->app_id), "%s", invite->app_id);
+    snprintf(rec->app_profile, sizeof(rec->app_profile), "%s",
+             invite->app_profile);
+    rec->port = invite->port;
+    rec->participant = rt->id;
+    memcpy(rec->credential, authorization + VT_INVITE_KEY_SIZE,
+           VT_INVITE_KEY_SIZE);
+    memcpy(rec->trust, invite->trust, invite->trust_size);
+    rec->trust_size = invite->trust_size;
+    rt->priv->have_return = true;
+  }
   vt_secure_zero(authorization, sizeof(authorization));
   return ok;
+}
+
+bool vt_client_connect_return(vt_client_runtime *rt,
+                              const vt_return_record *record, char *err,
+                              size_t err_cap) {
+  if (!rt || !record || !vt_return_record_valid(record)) {
+    if (err && err_cap) {
+      snprintf(err, err_cap, "Invalid saved return record.");
+    }
+    return false;
+  }
+  /* zero first 32 bytes (no VT1 invite), bound resume credential in 32..63 */
+  uint8_t authorization[VT_INVITE_AUTH_SIZE] = {0};
+  memcpy(authorization + VT_INVITE_KEY_SIZE, record->credential,
+         VT_INVITE_KEY_SIZE);
+  const char *bind = rt->bind_address[0] ? rt->bind_address
+                     : vt_net_same_address_family(record->address, "::1")
+                         ? "::"
+                         : "0.0.0.0";
+  qlinq_endpoint_config_t config = {
+      .bind_addresses = {bind},
+      .bind_address_count = 1,
+      .remote_addresses = {record->address},
+      .remote_address_count = 1,
+      .port = record->port,
+      .reconnect_enabled = true,
+      .idle_timeout_ms = 5000,
+      .security =
+          {
+              .trust_store_pem = {record->trust, record->trust_size},
+              .tls_server_name = record->tls_name,
+              .verify_peer = true,
+              .shared_secret = authorization,
+              .shared_secret_size = sizeof(authorization),
+          },
+  };
+  if (rt->multicast) {
+    config.group_delivery.enabled = true;
+    if (rt->multicast_interface[0]) {
+      config.group_delivery.interface_address = rt->multicast_interface;
+    }
+  }
+  /* returning never switches the host app; follow the live session instead */
+  uint32_t seat = rt->observe ? 0 : rt->seat;
+  bool want_any = !rt->observe && seat == 0;
+  bool ok = connect_config_ex(rt, &config, "", true, seat, want_any,
+                              record->participant, err, err_cap);
+  if (ok) {
+    rt->priv->return_rec = *record;
+    rt->priv->have_return = true;
+  }
+  vt_secure_zero(authorization, sizeof(authorization));
+  return ok;
+}
+
+bool vt_client_export_return(const vt_client_runtime *rt,
+                             vt_return_record *out) {
+  if (!rt || !out || !rt->priv || !rt->priv->have_return || !rt->have_welcome) {
+    return false;
+  }
+  *out = rt->priv->return_rec;
+  out->participant = rt->id;
+  out->player = rt->can_play;
+  if (rt->have_state && rt->state.app_id[0]) {
+    snprintf(out->app_id, sizeof(out->app_id), "%s", rt->state.app_id);
+  }
+  if (rt->have_state && rt->state.manifest.profile[0]) {
+    snprintf(out->app_profile, sizeof(out->app_profile), "%s",
+             rt->state.manifest.profile);
+  }
+  return vt_return_record_valid(out);
 }
 
 bool vt_client_set_intents(vt_client_runtime *rt,
@@ -2753,6 +2858,19 @@ static bool receive(vt_client_runtime *rt, const qlinq_event_t *event) {
         qlinq_endpoint_get_client_close(rt->endpoint, &close_info, close_reason,
                                         sizeof(close_reason))) {
       reason = close_reason[0] ? close_reason : close_info.reason;
+    }
+    bool was_ready = rt->joined || close_info.was_ready;
+    bool auth_rejected =
+        event->type == QLINQ_EVENT_PEER_REJECTED ||
+        (!was_ready &&
+         ((reason && strstr(reason, "authentication failed")) ||
+          (event->message && strstr(event->message, "authentication failed"))));
+    if (rt->returning &&
+        (auth_rejected ||
+         (close_info.application_error &&
+          close_info.error_code == VT_NET_ERR_MEMBERSHIP_REMOVED) ||
+         (reason && !strcmp(reason, "membership removed")))) {
+      rt->return_rejected = true;
     }
     char friendly[160], safe_msg[160] = {0};
     vt_friendly_disconnect_error(

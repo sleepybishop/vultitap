@@ -409,3 +409,91 @@ bool vt_dispatch_spawn(const char *exec_path, const char *canonical_token,
   }
   return true;
 }
+
+bool vt_dispatch_spawn_return(const char *exec_path,
+                              const vt_return_record *record, int extra_argc,
+                              char *const extra_argv[], bool wait_exit,
+                              int *exit_code_out, char *err, size_t err_cap) {
+  if (!exec_path || !*exec_path || !record || !vt_return_record_valid(record)) {
+    set_err(err, err_cap, "invalid return dispatch arguments");
+    return false;
+  }
+  int pfd[2];
+  if (pipe(pfd) != 0) {
+    set_err(err, err_cap, "could not create return pipe");
+    return false;
+  }
+  (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+  bool write_ok = vt_return_record_write_fd(pfd[1], record);
+  close(pfd[1]);
+  if (!write_ok) {
+    close(pfd[0]);
+    set_err(err, err_cap, "could not write return record to pipe");
+    return false;
+  }
+  int flags = fcntl(pfd[0], F_GETFD);
+  if (flags >= 0) {
+    (void)fcntl(pfd[0], F_SETFD, flags & ~FD_CLOEXEC);
+  }
+
+  char fd_str[16];
+  snprintf(fd_str, sizeof(fd_str), "%d", pfd[0]);
+  size_t total_args = 3 + (extra_argc > 0 ? (size_t)extra_argc : 0);
+  char **argv = calloc(total_args + 1, sizeof(*argv));
+  if (!argv) {
+    close(pfd[0]);
+    set_err(err, err_cap, "out of memory");
+    return false;
+  }
+  argv[0] = (char *)exec_path;
+  argv[1] = "--return-fd";
+  argv[2] = fd_str;
+  for (int i = 0; i < extra_argc; i++) {
+    argv[3 + i] = extra_argv[i];
+  }
+  argv[total_args] = NULL;
+
+  posix_spawnattr_t attr;
+  int rc = -1;
+  pid_t pid = -1;
+  if (posix_spawnattr_init(&attr) == 0) {
+    sigset_t empty;
+    sigemptyset(&empty);
+    short sflags = POSIX_SPAWN_SETSIGMASK;
+    if (!wait_exit) {
+      sflags |= POSIX_SPAWN_SETPGROUP;
+      (void)posix_spawnattr_setpgroup(&attr, 0);
+    }
+    if (posix_spawnattr_setflags(&attr, sflags) == 0 &&
+        posix_spawnattr_setsigmask(&attr, &empty) == 0) {
+      rc = posix_spawnp(&pid, exec_path, NULL, &attr, argv, environ);
+    }
+    posix_spawnattr_destroy(&attr);
+  }
+  free(argv);
+  close(pfd[0]);
+  if (rc != 0 || pid <= 0) {
+    if (err && err_cap) {
+      snprintf(err, err_cap, "could not launch %s: %s", exec_path,
+               strerror(rc > 0 ? rc : errno));
+    }
+    return false;
+  }
+  if (wait_exit) {
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (exit_code_out) {
+      if (WIFEXITED(status)) {
+        *exit_code_out = WEXITSTATUS(status);
+      } else if (WIFSIGNALED(status)) {
+        *exit_code_out = 128 + WTERMSIG(status);
+      } else {
+        *exit_code_out = 1;
+      }
+    }
+  } else if (exit_code_out) {
+    *exit_code_out = 0;
+  }
+  return true;
+}

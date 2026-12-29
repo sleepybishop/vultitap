@@ -1,6 +1,7 @@
 #ifndef VULTITAP_LAUNCHER_DISPATCH_H
 #define VULTITAP_LAUNCHER_DISPATCH_H
 
+#include "client/return_store.h"
 #include "fabric/invite_token.h"
 
 #include <stdbool.h>
@@ -46,5 +47,12 @@ bool vt_dispatch_load_invite(const char *token_or_path, int fd,
 bool vt_dispatch_spawn(const char *exec_path, const char *canonical_token,
                        int extra_argc, char *const extra_argv[], bool wait_exit,
                        int *exit_code_out, char *err, size_t err_cap);
+
+/* spawn the chosen client handler and deliver a saved vt_return_record
+ * privately over an inherited pipe via --return-fd */
+bool vt_dispatch_spawn_return(const char *exec_path,
+                              const vt_return_record *record, int extra_argc,
+                              char *const extra_argv[], bool wait_exit,
+                              int *exit_code_out, char *err, size_t err_cap);
 
 #endif

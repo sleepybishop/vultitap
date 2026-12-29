@@ -199,6 +199,15 @@ bool vt_hosts_load(const char *store_dir, vt_host_store *store, char *err,
           cur->profile_file[0]) {
         cur->has_profile = true;
       }
+    } else if (!strcmp(key, "return_file")) {
+      if (copy_str(cur->return_file, sizeof(cur->return_file), val) &&
+          cur->return_file[0]) {
+        cur->has_return = true;
+      }
+    } else if (!strcmp(key, "last_app")) {
+      (void)copy_str(cur->last_app, sizeof(cur->last_app), val);
+    } else if (!strcmp(key, "last_profile")) {
+      (void)copy_str(cur->last_profile, sizeof(cur->last_profile), val);
     }
   }
   fclose(f);
@@ -266,6 +275,19 @@ bool vt_hosts_save(const vt_host_store *store, char *err, size_t err_cap) {
         ok = false;
       }
       if (ok && fprintf(f, "profile_file = %s\n", h->profile_file) < 0) {
+        ok = false;
+      }
+    }
+    if (ok && h->has_return && h->return_file[0]) {
+      if (fprintf(f, "return_file = %s\n", h->return_file) < 0) {
+        ok = false;
+      }
+      if (ok && h->last_app[0] &&
+          fprintf(f, "last_app = %s\n", h->last_app) < 0) {
+        ok = false;
+      }
+      if (ok && h->last_profile[0] &&
+          fprintf(f, "last_profile = %s\n", h->last_profile) < 0) {
         ok = false;
       }
     }
@@ -475,6 +497,94 @@ bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
   return true;
 }
 
+bool vt_hosts_return_path(const vt_host_store *store, const vt_known_host *host,
+                          char *out, size_t cap) {
+  if (!store || !host || !host->has_return || !host->return_file[0] || !out ||
+      !cap) {
+    return false;
+  }
+  if (strchr(host->return_file, '/') || strstr(host->return_file, "..")) {
+    return false;
+  }
+  int n =
+      snprintf(out, cap, "%s/returns/%s", store->store_dir, host->return_file);
+  return n > 0 && (size_t)n < cap;
+}
+
+bool vt_hosts_prepare_return_path(vt_host_store *store, const char *label,
+                                  char slug_out[VT_HOST_SLUG_MAX],
+                                  char path_out[640], char *err,
+                                  size_t err_cap) {
+  if (!store || !label || !*label || !slug_out || !path_out) {
+    set_err(err, err_cap, "invalid return path arguments");
+    return false;
+  }
+  char returns_dir[600];
+  int dn = snprintf(returns_dir, sizeof(returns_dir), "%s/returns",
+                    store->store_dir);
+  if (dn <= 0 || (size_t)dn >= sizeof(returns_dir) ||
+      !mkdir_p(store->store_dir, 0700) || !mkdir_p(returns_dir, 0700)) {
+    set_err(err, err_cap, "could not create launcher returns directory");
+    return false;
+  }
+  vt_known_host *existing = vt_hosts_find(store, label);
+  if (existing) {
+    (void)copy_str(slug_out, VT_HOST_SLUG_MAX, existing->slug);
+  } else {
+    make_slug(label, slug_out);
+  }
+  int pn = snprintf(path_out, 640, "%s/%s.vtr", returns_dir, slug_out);
+  if (pn <= 0 || (size_t)pn >= 640) {
+    set_err(err, err_cap, "return record path too long");
+    return false;
+  }
+  return true;
+}
+
+bool vt_hosts_record_return(vt_host_store *store, const char *slug,
+                            const char *label, const char *address,
+                            uint16_t port, const char *tls_name,
+                            const char *last_app, const char *last_profile,
+                            const char *return_file, char *err,
+                            size_t err_cap) {
+  if (!store || !slug || !*slug || !return_file || !*return_file) {
+    set_err(err, err_cap, "invalid guest return metadata");
+    return false;
+  }
+  vt_known_host *h = vt_hosts_find(store, slug);
+  if (!h && label && *label) {
+    h = vt_hosts_find(store, label);
+  }
+  if (!h) {
+    if (store->count >= VT_LAUNCHER_MAX_HOSTS) {
+      set_err(err, err_cap, "known host list is full");
+      return false;
+    }
+    h = &store->entries[store->count++];
+    memset(h, 0, sizeof(*h));
+    (void)copy_str(h->slug, sizeof(h->slug), slug);
+    (void)copy_str(h->name, sizeof(h->name), label && *label ? label : slug);
+  }
+  if (!h->address[0] && address && *address) {
+    (void)copy_str(h->address, sizeof(h->address), address);
+  }
+  if (!h->port && port) {
+    h->port = port;
+  }
+  if (!h->tls_name[0] && tls_name && *tls_name) {
+    (void)copy_str(h->tls_name, sizeof(h->tls_name), tls_name);
+  }
+  h->has_return = true;
+  (void)copy_str(h->return_file, sizeof(h->return_file), return_file);
+  if (last_app) {
+    (void)copy_str(h->last_app, sizeof(h->last_app), last_app);
+  }
+  if (last_profile) {
+    (void)copy_str(h->last_profile, sizeof(h->last_profile), last_profile);
+  }
+  return vt_hosts_save(store, err, err_cap);
+}
+
 bool vt_hosts_forget_profile(vt_host_store *store, const char *query, char *err,
                              size_t err_cap) {
   vt_known_host *h = vt_hosts_find(store, query);
@@ -491,12 +601,43 @@ bool vt_hosts_forget_profile(vt_host_store *store, const char *query, char *err,
     h->profile_file[0] = '\0';
     h->role[0] = '\0';
   }
-  /* remove entry if no other record types remain */
-  size_t idx = (size_t)(h - store->entries);
-  if (idx + 1 < store->count) {
-    memmove(&store->entries[idx], &store->entries[idx + 1],
-            (store->count - idx - 1) * sizeof(*h));
+  /* keep the host entry if a guest return record still exists */
+  if (!h->has_return) {
+    size_t idx = (size_t)(h - store->entries);
+    if (idx + 1 < store->count) {
+      memmove(&store->entries[idx], &store->entries[idx + 1],
+              (store->count - idx - 1) * sizeof(*h));
+    }
+    store->count--;
   }
-  store->count--;
+  return vt_hosts_save(store, err, err_cap);
+}
+
+bool vt_hosts_forget_return(vt_host_store *store, const char *query, char *err,
+                            size_t err_cap) {
+  vt_known_host *h = vt_hosts_find(store, query);
+  if (!h || !h->has_return) {
+    set_err(err, err_cap, "no saved guest return for host");
+    return false;
+  }
+  if (h->return_file[0]) {
+    char path[700];
+    if (vt_hosts_return_path(store, h, path, sizeof(path))) {
+      unlink(path);
+    }
+  }
+  h->has_return = false;
+  h->return_file[0] = '\0';
+  h->last_app[0] = '\0';
+  h->last_profile[0] = '\0';
+  /* keep the host entry if a management profile still exists */
+  if (!h->has_profile) {
+    size_t idx = (size_t)(h - store->entries);
+    if (idx + 1 < store->count) {
+      memmove(&store->entries[idx], &store->entries[idx + 1],
+              (store->count - idx - 1) * sizeof(*h));
+    }
+    store->count--;
+  }
   return vt_hosts_save(store, err, err_cap);
 }

@@ -77,6 +77,9 @@ typedef struct {
   vt_toast_queue toasts;
 
   const char *sample_file;
+  const char *remember_path;
+  const char *return_file;
+  bool remember_saved;
   uint64_t sample_interval, next_sample, played_generation;
   bool discover, discovery_failed;
   bool local_observer, data_dashboard, ready_signaled;
@@ -1964,6 +1967,24 @@ static bool present(client *viewer) {
   return true;
 }
 
+static void maybe_save_return(client *viewer, bool allow_without_state) {
+  if (!viewer->remember_path || viewer->remember_saved ||
+      !viewer->rt->have_welcome ||
+      (!allow_without_state && !viewer->rt->have_state)) {
+    return;
+  }
+  vt_return_record rec;
+  if (vt_client_export_return(viewer->rt, &rec)) {
+    if (vt_return_record_save(viewer->remember_path, &rec)) {
+      viewer->remember_saved = true;
+    } else {
+      fprintf(stderr, "Could not save return record to %s.\n",
+              viewer->remember_path);
+    }
+    vt_return_record_cleanse(&rec);
+  }
+}
+
 static bool run(client *viewer, uint64_t frame_limit) {
   vt_client_runtime *rt = viewer->rt;
   uint64_t stall_ns = UINT64_C(10000000000);
@@ -2040,6 +2061,7 @@ static bool run(client *viewer, uint64_t frame_limit) {
       }
       return false;
     }
+    maybe_save_return(viewer, false);
     if (viewer->return_to_launch) {
       continue;
     }
@@ -2309,17 +2331,23 @@ int main(int argc, char **argv) {
     return run_waiting_screen();
   }
   vt_invite invite = {0};
+  vt_return_record ret_rec = {0};
   int options = 1;
   bool from_file = argc > 1 && !strcmp(argv[1], "--invite-file");
   bool from_fd = argc > 1 && !strcmp(argv[1], "--invite-fd");
-  bool launch_screen =
-      argc == 1 || (argv[1][0] == '-' && !from_file && !from_fd);
+  bool from_return_file = argc > 1 && !strcmp(argv[1], "--return-file");
+  bool from_return_fd = argc > 1 && !strcmp(argv[1], "--return-fd");
+  bool using_return = from_return_file || from_return_fd;
+  bool launch_screen = argc == 1 || (argv[1][0] == '-' && !from_file &&
+                                     !from_fd && !using_return);
   bool from_token = !launch_screen && argc > 1 && !strncmp(argv[1], "VT1-", 4);
   bool from_bare_file = !launch_screen && !from_file && !from_fd &&
-                        !from_token &&
+                        !using_return && !from_token &&
                         (argc == 2 || (argc > 2 && argv[2][0] == '-')) &&
                         looks_like_vti_path(argv[1]);
-  bool invited = from_file || from_fd || from_token || from_bare_file;
+  bool invited =
+      from_file || from_fd || from_token || from_bare_file || using_return;
+  const char *return_file_path = NULL;
   const char *bind_address = getenv("VULTITAP_BIND_ADDRESS");
   if (bind_address && *bind_address && !vt_net_valid_ip_address(bind_address)) {
     fprintf(stderr, "Invalid VULTITAP_BIND_ADDRESS: %s\n", bind_address);
@@ -2328,6 +2356,28 @@ int main(int argc, char **argv) {
   const char *remote_addr = NULL;
   if (launch_screen) {
     options = 1;
+  } else if (using_return) {
+    bool parsed = false;
+    if (from_return_file) {
+      return_file_path = argc > 2 ? argv[2] : NULL;
+      parsed =
+          return_file_path && vt_return_record_load(return_file_path, &ret_rec);
+    } else {
+      int rfd = -1;
+      if (argc > 2 && parse_fd_arg(argv[2], &rfd)) {
+        parsed = vt_return_record_read_fd(rfd, &ret_rec);
+        if (rfd > 2) {
+          close(rfd);
+        }
+      }
+    }
+    if (!parsed) {
+      vt_return_record_cleanse(&ret_rec);
+      fputs("Invalid saved return record.\n", stderr);
+      return EXIT_FAILURE;
+    }
+    options = 3;
+    remote_addr = ret_rec.address;
   } else if (invited) {
     bool parsed = false;
     if (from_file) {
@@ -2390,6 +2440,7 @@ int main(int argc, char **argv) {
   unsigned long sample_hz = 0;
   unsigned long playout_ms = 0;
   const char *sample_file = NULL;
+  const char *remember_path = NULL;
   const char *cli_name = NULL;
   for (int i = options; i < argc; i++) {
     if (!strcmp(argv[i], "--observe")) {
@@ -2443,6 +2494,8 @@ int main(int argc, char **argv) {
       }
     } else if (!strcmp(argv[i], "--sample-file") && i + 1 < argc) {
       sample_file = argv[++i];
+    } else if (!strcmp(argv[i], "--remember") && i + 1 < argc) {
+      remember_path = argv[++i];
     } else if (!strcmp(argv[i], "--sample-hz") && i + 1 < argc) {
       sample_hz = number(argv[++i]);
       if (!sample_hz || sample_hz > 60) {
@@ -2599,16 +2652,19 @@ int main(int argc, char **argv) {
   viewer->discovery_limit = discover ? frame_limit : 0;
   viewer->observe_limit = (!discover && observe) ? frame_limit : 0;
   viewer->rt = vt_client_create(&rt_cfg);
-  if (invited && !launch_screen && viewer->rt) {
+  if (invited && !using_return && !launch_screen && viewer->rt) {
     char err[160] = {0};
     if (!invite_compatible(viewer, &invite, err, sizeof(err))) {
       fprintf(stderr, "%s\n", err);
       vt_secure_zero(&invite, sizeof(invite));
+      vt_return_record_cleanse(&ret_rec);
       vt_client_destroy(viewer->rt);
       free(viewer);
       return EXIT_FAILURE;
     }
   }
+  viewer->remember_path = local_observer ? NULL : remember_path;
+  viewer->return_file = return_file_path;
   viewer->pixel_art = pixel_art;
   viewer->abs_pointer = abs_pointer;
   if (playout_ms && !observe) {
@@ -2674,12 +2730,15 @@ int main(int argc, char **argv) {
   }
   if (ok && !launch_screen) {
     char err[160] = {0};
-    ok = vt_client_connect_invite(viewer->rt, &invite, err, sizeof(err));
+    ok = using_return
+             ? vt_client_connect_return(viewer->rt, &ret_rec, err, sizeof(err))
+             : vt_client_connect_invite(viewer->rt, &invite, err, sizeof(err));
     if (!ok && err[0]) {
       fprintf(stderr, "%s\n", err);
     }
   }
   vt_secure_zero(&invite, sizeof(invite));
+  vt_return_record_cleanse(&ret_rec);
   const char *trace = getenv("VULTITAP_TRACE_FILE");
   if (ok && trace && *trace) {
     int trace_fd = open(trace, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -2696,6 +2755,14 @@ int main(int argc, char **argv) {
   }
   if (ok) {
     ok = run(viewer, frame_limit);
+    maybe_save_return(viewer, true);
+  }
+  bool return_rejected =
+      using_return && viewer->rt && viewer->rt->return_rejected;
+  if (return_rejected && viewer->return_file) {
+    unlink(viewer->return_file);
+    fputs("Saved return record is no longer valid and has been cleared.\n",
+          stderr);
   }
   if (!ok) {
     const char *detail = observe ? "" : SDL_GetError();
@@ -2718,14 +2785,19 @@ int main(int argc, char **argv) {
   }
   dialog_state_release(viewer->dialog, true);
   free(viewer);
+  if (return_rejected) {
+    return 3;
+  }
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 
 usage:
   vt_secure_zero(&invite, sizeof(invite));
+  vt_return_record_cleanse(&ret_rec);
   fprintf(
       stderr,
       "usage: %s [VT1-... | <file.vti> | --invite-file <path> | --invite-fd "
-      "<fd>] [--name "
+      "<fd> | --return-file <path> | --return-fd <fd>] [--remember <path>] "
+      "[--name "
       "<nick>] [--seat 1..4] [--mute] [--follow] [--multicast] "
       "[--multicast-interface <ip>] [--pixel-art] [--playout-ms N] "
       "[--frames N]\n"

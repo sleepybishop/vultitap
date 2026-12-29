@@ -2,6 +2,7 @@
 #define VULTITAP_CLIENT_RUNTIME_H
 
 #include "client/pad_latch.h"
+#include "client/return_store.h"
 #include "client/ui_state.h"
 #include "fabric/frame_worker.h"
 #include "fabric/invite_token.h"
@@ -139,6 +140,7 @@ typedef struct {
 
   bool observe, prefer_yuv420p, raw_encoded_video, follow, mute, multicast;
   bool invited, joined, ready, reconnecting;
+  bool returning, return_rejected;
   bool can_play, have_welcome, want_any_seat;
   bool have_state, have_roster, have_video, have_latency;
   bool compact_video, protected_audio;
@@ -172,6 +174,11 @@ void vt_client_destroy(vt_client_runtime *rt);
 
 bool vt_client_connect_invite(vt_client_runtime *rt, const vt_invite *invite,
                               char *err, size_t err_cap);
+bool vt_client_connect_return(vt_client_runtime *rt,
+                              const vt_return_record *record, char *err,
+                              size_t err_cap);
+bool vt_client_export_return(const vt_client_runtime *rt,
+                             vt_return_record *out);
 bool vt_client_connect_config(vt_client_runtime *rt,
                               const qlinq_endpoint_config_t *config,
                               const char *target_app, bool invited,

@@ -26,8 +26,10 @@ static void usage(FILE *out) {
         "local device:\n"
         "  run <shortcut.ini> [options]        run a trusted local app on this "
         "device\n"
-        "  open <VT1|file.vti|--invite-fd N> [--client <name|path>] [--detach] "
-        "[-- args...]\n"
+        "  open <VT1|file.vti|--invite-fd N> [--remember <host>] [--client "
+        "<name|path>] [--detach] [-- args...]\n"
+        "  return <host> [--client <name|path>] [--detach] [-- args...]\n"
+        "  forget-return <host> [--json]\n"
         "\n"
         "paired hosts:\n"
         "  pair <VTA1|file.vtp> [--name <name>] [--json]\n"
@@ -252,8 +254,9 @@ static int cmd_open(const char *config_dir, int argc, char *argv[]) {
   const char *source = NULL;
   int invite_fd = -1;
   const char *client_override = NULL;
+  const char *remember_name = NULL;
   bool detach = false;
-  char *extra_argv[64];
+  char *extra_argv[66];
   int extra_argc = 0;
 
   for (int i = 0; i < argc; i++) {
@@ -272,6 +275,8 @@ static int cmd_open(const char *config_dir, int argc, char *argv[]) {
       invite_fd = (int)fd;
     } else if (!strcmp(a, "--invite-file") && i + 1 < argc) {
       source = argv[++i];
+    } else if (!strcmp(a, "--remember") && i + 1 < argc) {
+      remember_name = argv[++i];
     } else if (!strcmp(a, "--client") && i + 1 < argc) {
       client_override = argv[++i];
     } else if (!strcmp(a, "--detach")) {
@@ -287,14 +292,20 @@ static int cmd_open(const char *config_dir, int argc, char *argv[]) {
     return EXIT_FAILURE;
   }
 
-  char store_dir[512] = {0};
-  (void)vt_hosts_resolve_dir(config_dir, store_dir, sizeof(store_dir));
+  vt_host_store store;
+  char err[512] = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err))) {
+    if (invite_fd > 2) {
+      close(invite_fd);
+    }
+    fprintf(stderr, "%s\n", err);
+    return EXIT_FAILURE;
+  }
   vt_handler_registry reg;
-  vt_handlers_load(store_dir, &reg);
+  vt_handlers_load(store.store_dir, &reg);
 
   vt_invite invite = {0};
   char canonical[VT_INVITE_TEXT_SIZE] = {0};
-  char err[512] = {0};
   bool loaded = vt_dispatch_load_invite(source, invite_fd, &invite, canonical,
                                         err, sizeof(err));
   if (invite_fd > 2) {
@@ -315,6 +326,22 @@ static int cmd_open(const char *config_dir, int argc, char *argv[]) {
     fprintf(stderr, "%s\n", err);
     return EXIT_FAILURE;
   }
+
+  char rem_slug[VT_HOST_SLUG_MAX] = {0};
+  char rem_path[640] = {0};
+  char rem_file[128] = {0};
+  if (remember_name && *remember_name) {
+    if (!vt_hosts_prepare_return_path(&store, remember_name, rem_slug, rem_path,
+                                      err, sizeof(err))) {
+      OPENSSL_cleanse(&invite, sizeof(invite));
+      OPENSSL_cleanse(canonical, sizeof(canonical));
+      fprintf(stderr, "%s\n", err);
+      return EXIT_FAILURE;
+    }
+    snprintf(rem_file, sizeof(rem_file), "%s.vtr", rem_slug);
+    extra_argv[extra_argc++] = "--remember";
+    extra_argv[extra_argc++] = rem_path;
+  }
   OPENSSL_cleanse(&invite, sizeof(invite));
 
   int exit_code = 0;
@@ -325,7 +352,127 @@ static int cmd_open(const char *config_dir, int argc, char *argv[]) {
     fprintf(stderr, "%s\n", err);
     return EXIT_FAILURE;
   }
+  if (remember_name && *remember_name && !detach) {
+    vt_return_record saved;
+    if (vt_return_record_load(rem_path, &saved)) {
+      (void)vt_hosts_record_return(&store, rem_slug, remember_name,
+                                   saved.address, saved.port, saved.tls_name,
+                                   saved.app_id, saved.app_profile, rem_file,
+                                   err, sizeof(err));
+      vt_return_record_cleanse(&saved);
+    }
+  }
   return exit_code;
+}
+
+static int cmd_return(const char *config_dir, int argc, char *argv[]) {
+  const char *host_query = NULL;
+  const char *client_override = NULL;
+  bool detach = false;
+  char *extra_argv[64];
+  int extra_argc = 0;
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--")) {
+      for (int j = i + 1; j < argc && extra_argc < 64; j++) {
+        extra_argv[extra_argc++] = argv[j];
+      }
+      break;
+    } else if (!strcmp(argv[i], "--client") && i + 1 < argc) {
+      client_override = argv[++i];
+    } else if (!strcmp(argv[i], "--detach")) {
+      detach = true;
+    } else if (!host_query && argv[i][0] != '-') {
+      host_query = argv[i];
+    } else if (extra_argc < 64) {
+      extra_argv[extra_argc++] = argv[i];
+    }
+  }
+  if (!host_query) {
+    usage(stderr);
+    return EXIT_FAILURE;
+  }
+  vt_host_store store;
+  char err[512] = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err))) {
+    fprintf(stderr, "%s\n", err);
+    return EXIT_FAILURE;
+  }
+  const vt_known_host *host = vt_hosts_find_const(&store, host_query);
+  char ret_path[700];
+  if (!host || !host->has_return ||
+      !vt_hosts_return_path(&store, host, ret_path, sizeof(ret_path))) {
+    fprintf(stderr, "No saved guest return record for '%s'.\n", host_query);
+    return EXIT_FAILURE;
+  }
+  vt_return_record rec;
+  if (!vt_return_record_load(ret_path, &rec)) {
+    fprintf(stderr, "Saved return record for '%s' is unreadable.\n",
+            host_query);
+    return EXIT_FAILURE;
+  }
+
+  /* verify compatible client BEFORE connecting; if missing, keep saved return
+   */
+  vt_handler_registry reg;
+  vt_handlers_load(store.store_dir, &reg);
+  const char *profile =
+      rec.app_profile[0] ? rec.app_profile : host->last_profile;
+  char exec_path[512];
+  char handler_name[VT_HANDLER_NAME_MAX];
+  if (!vt_handlers_select(&reg, profile, client_override, exec_path,
+                          sizeof(exec_path), handler_name, sizeof(handler_name),
+                          err, sizeof(err))) {
+    vt_return_record_cleanse(&rec);
+    fprintf(stderr, "%s\n", err);
+    return EXIT_FAILURE;
+  }
+
+  int exit_code = 0;
+  bool ok = vt_dispatch_spawn_return(exec_path, &rec, extra_argc, extra_argv,
+                                     !detach, &exit_code, err, sizeof(err));
+  vt_return_record_cleanse(&rec);
+  if (!ok) {
+    fprintf(stderr, "%s\n", err);
+    return EXIT_FAILURE;
+  }
+  /* exit code 3 means the host explicitly rejected or removed the membership */
+  if (!detach && exit_code == 3) {
+    (void)vt_hosts_forget_return(&store, host_query, err, sizeof(err));
+    fputs("Session ended or access removed; cleared saved return record.\n",
+          stderr);
+  }
+  return exit_code;
+}
+
+static int cmd_forget_return(const char *config_dir, int argc, char *argv[]) {
+  const char *host = NULL;
+  bool json_out = false;
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--json")) {
+      json_out = true;
+    } else if (argv[i][0] != '-' && !host) {
+      host = argv[i];
+    } else {
+      return report_err(json_out,
+                        "usage: vultitap forget-return <host> [--json]", false);
+    }
+  }
+  if (!host) {
+    return report_err(json_out, "usage: vultitap forget-return <host> [--json]",
+                      false);
+  }
+  vt_host_store store;
+  char err[512] = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
+      !vt_hosts_forget_return(&store, host, err, sizeof(err))) {
+    return report_err(json_out, err, false);
+  }
+  if (json_out) {
+    puts("{\"ok\":true}");
+  } else {
+    printf("Forgot saved guest return for '%s'\n", host);
+  }
+  return EXIT_SUCCESS;
 }
 
 static int cmd_pair(const char *config_dir, int argc, char *argv[]) {
@@ -438,9 +585,14 @@ static int cmd_hosts(const char *config_dir, int argc, char *argv[]) {
       fputs(",\"address\":", stdout);
       vt_json_fputs(stdout, h->address);
       fprintf(stdout,
-              ",\"port\":%u,\"has_profile\":%s,\"role\":", (unsigned)h->port,
-              h->has_profile ? "true" : "false");
+              ",\"port\":%u,\"has_profile\":%s,\"has_return\":%s,\"role\":",
+              (unsigned)h->port, h->has_profile ? "true" : "false",
+              h->has_return ? "true" : "false");
       vt_json_fputs(stdout, role);
+      fputs(",\"last_app\":", stdout);
+      vt_json_fputs(stdout, h->last_app);
+      fputs(",\"last_profile\":", stdout);
+      vt_json_fputs(stdout, h->last_profile);
       fprintf(stdout,
               ",\"online\":%s,\"idle\":%s,\"app\":", online ? "true" : "false",
               idle ? "true" : "false");
@@ -920,6 +1072,12 @@ int main(int argc, char *argv[]) {
   }
   if (!strcmp(cmd, "open")) {
     return cmd_open(config_dir, sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "return")) {
+    return cmd_return(config_dir, sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "forget-return")) {
+    return cmd_forget_return(config_dir, sub_argc, sub_argv);
   }
   if (!strcmp(cmd, "pair")) {
     return cmd_pair(config_dir, sub_argc, sub_argv);

@@ -21,10 +21,15 @@ typedef struct {
   char address[VT_INVITE_ADDRESS_SIZE];
   char tls_name[VT_INVITE_NAME_SIZE];
   uint16_t port;
-  /* management credential kept separate from future guest return / contacts */
+  /* management credential kept separate from guest return / contacts */
   bool has_profile;
   char role[16]; /* "owner" or "operator" */
   char profile_file[128];
+  /* opt-in guest return record for one live host session */
+  bool has_return;
+  char return_file[128];
+  char last_app[VT_INVITE_APP_SIZE];
+  char last_profile[VT_INVITE_PROFILE_SIZE];
 } vt_known_host;
 
 typedef struct {
@@ -65,8 +70,31 @@ bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
                    size_t status_cap, char *recovery_out, size_t recovery_cap,
                    char *err, size_t err_cap);
 
-/* remove a host's management profile without affecting other record types */
+/* build full filesystem path to a host's saved guest return record */
+bool vt_hosts_return_path(const vt_host_store *store, const vt_known_host *host,
+                          char *out, size_t cap);
+
+/* prepare a safe private return file path for a host label (creating
+ * <store_dir>/returns with 0700) */
+bool vt_hosts_prepare_return_path(vt_host_store *store, const char *label,
+                                  char slug_out[VT_HOST_SLUG_MAX],
+                                  char path_out[640], char *err,
+                                  size_t err_cap);
+
+/* record a saved guest return file in hosts.ini without altering any
+ * management profile */
+bool vt_hosts_record_return(vt_host_store *store, const char *slug,
+                            const char *label, const char *address,
+                            uint16_t port, const char *tls_name,
+                            const char *last_app, const char *last_profile,
+                            const char *return_file, char *err, size_t err_cap);
+
+/* remove a host's management profile without affecting guest return records */
 bool vt_hosts_forget_profile(vt_host_store *store, const char *query, char *err,
                              size_t err_cap);
+
+/* remove a host's guest return record without affecting management profiles */
+bool vt_hosts_forget_return(vt_host_store *store, const char *query, char *err,
+                            size_t err_cap);
 
 #endif
