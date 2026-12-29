@@ -558,6 +558,100 @@ static void test_manifest_and_paths(void) {
                         "abi_min = 2\n";
   CHECK(
       !vt_vtap_parse_manifest(bad_abi, strlen(bad_abi), &m, err, sizeof(err)));
+
+  const char *ape_any = "[bundle]\nformat = 1\nid = ape-app\nipc = 2\n"
+                        "[target]\nos = any\narch = any\nabi = ape\n"
+                        "abi_min = 1.0\n";
+  CHECK(vt_vtap_parse_manifest(ape_any, strlen(ape_any), &m, err, sizeof(err)));
+  CHECK(strcmp(m.target.os, "any") == 0 && strcmp(m.target.arch, "any") == 0 &&
+        strcmp(m.target.abi, "ape") == 0);
+  const char *ape_bad_os = "[bundle]\nformat = 1\nid = ape-app\nipc = 2\n"
+                           "[target]\nos = plan9\narch = any\nabi = ape\n"
+                           "abi_min = 1.0\n";
+  CHECK(!vt_vtap_parse_manifest(ape_bad_os, strlen(ape_bad_os), &m, err,
+                                sizeof(err)));
+  const char *ape_bad_arch = "[bundle]\nformat = 1\nid = ape-app\nipc = 2\n"
+                             "[target]\nos = any\narch = riscv64\nabi = ape\n"
+                             "abi_min = 1.0\n";
+  CHECK(!vt_vtap_parse_manifest(ape_bad_arch, strlen(ape_bad_arch), &m, err,
+                                sizeof(err)));
+}
+
+static void test_ape_bundles(const char *tmp) {
+  char src[512], p[600], out[600], err[256];
+  uint8_t ape_mz[128], ape_jart[128], elf[256];
+  memset(ape_mz, '\n', sizeof(ape_mz));
+  memcpy(ape_mz, "MZqFpD='\n'\nexit 0\n", 18);
+  memset(ape_jart, '\n', sizeof(ape_jart));
+  memcpy(ape_jart, "jartsr='\n'\nexit 0\n", 18);
+  make_elf64(elf, 62);
+
+  CHECK(vt_vtap_is_ape_header(ape_mz, sizeof(ape_mz)));
+  CHECK(vt_vtap_is_ape_header(ape_jart, sizeof(ape_jart)));
+  CHECK(!vt_vtap_is_ape_header(elf, sizeof(elf)));
+  CHECK(!vt_vtap_is_ape_header((const uint8_t *)"#!/bin/sh", 9));
+
+  const char *ape_any_manifest = "[bundle]\nformat = 1\nid = ape-any\n"
+                                 "version = 1.0.0\nipc = 2\n[target]\n"
+                                 "os = any\narch = any\nabi = ape\n"
+                                 "abi_min = 1.0\n";
+  snprintf(src, sizeof(src), "%s/ape-any", tmp);
+  snprintf(p, sizeof(p), "%s/manifest.ini", src);
+  write_text(p, ape_any_manifest);
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_bytes(p, ape_mz, sizeof(ape_mz));
+  snprintf(out, sizeof(out), "%s/ape-any.vtap", tmp);
+  vt_vtap_inventory inv = {0};
+  CHECK(vt_vtap_pack_dir(src, out, &inv, err, sizeof(err)));
+  CHECK(vt_vtap_target_host_supports(&inv.manifest.target, err, sizeof(err)));
+  vt_vtap_inventory_free(&inv);
+
+  const char *ape_jart_manifest = "[bundle]\nformat = 1\nid = ape-jart\n"
+                                  "ipc = 2\n[target]\nos = linux\n"
+                                  "arch = x86_64\nabi = ape\nabi_min = 1.0\n";
+  snprintf(src, sizeof(src), "%s/ape-jart", tmp);
+  snprintf(p, sizeof(p), "%s/manifest.ini", src);
+  write_text(p, ape_jart_manifest);
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_bytes(p, ape_jart, sizeof(ape_jart));
+  snprintf(out, sizeof(out), "%s/ape-jart.vtap", tmp);
+  CHECK(vt_vtap_pack_dir(src, out, &inv, err, sizeof(err)));
+#if defined(__linux__) && defined(__x86_64__)
+  CHECK(vt_vtap_target_host_supports(&inv.manifest.target, err, sizeof(err)));
+#elif defined(__linux__) && defined(__aarch64__)
+  CHECK(!vt_vtap_target_host_supports(&inv.manifest.target, err, sizeof(err)));
+#endif
+  vt_vtap_target wrong_os = inv.manifest.target;
+  snprintf(wrong_os.os, sizeof(wrong_os.os), "macos");
+#if defined(__linux__)
+  CHECK(!vt_vtap_target_host_supports(&wrong_os, err, sizeof(err)));
+#endif
+  vt_vtap_inventory_free(&inv);
+
+  /* reject ELF or shell script declared as APE */
+  snprintf(src, sizeof(src), "%s/ape-elf", tmp);
+  snprintf(p, sizeof(p), "%s/manifest.ini", src);
+  write_text(p, ape_any_manifest);
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_bytes(p, elf, sizeof(elf));
+  snprintf(out, sizeof(out), "%s/ape-bad.vtap", tmp);
+  CHECK(!vt_vtap_pack_dir(src, out, NULL, err, sizeof(err)));
+
+  snprintf(src, sizeof(src), "%s/ape-script", tmp);
+  snprintf(p, sizeof(p), "%s/manifest.ini", src);
+  write_text(p, ape_any_manifest);
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_text(p, "#!/bin/sh\necho hi                                         "
+                "                              \n");
+  CHECK(!vt_vtap_pack_dir(src, out, NULL, err, sizeof(err)));
+
+  /* reject APE binary declared as native ELF glibc */
+  snprintf(src, sizeof(src), "%s/elf-with-ape", tmp);
+  snprintf(p, sizeof(p), "%s/manifest.ini", src);
+  write_text(p, valid_manifest_x86);
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_bytes(p, ape_mz, sizeof(ape_mz));
+  CHECK(!vt_vtap_pack_dir(src, out, NULL, err, sizeof(err)));
 }
 
 int main(void) {
@@ -568,6 +662,7 @@ int main(void) {
   CHECK(tmp != NULL);
 
   test_pack_reproducible_and_inspect(tmp);
+  test_ape_bundles(tmp);
   test_pack_rejections(tmp);
   test_reader_malformed(tmp);
 

@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -974,6 +975,107 @@ static void check_helper_utils(void) {
   CHECK(access(out, R_OK) == 0);
 }
 
+static void write_ape_stub(const char *path, const char *magic,
+                           const char *real_helper) {
+  FILE *fp = fopen(path, "wb");
+  CHECK(fp != NULL);
+  CHECK(fprintf(fp, "%s\n'\nexec '%s' \"$@\"\n", magic, real_helper) > 0);
+  /* pad to at least 64 bytes like a real APE header */
+  CHECK(fputs("# --------------------------------------------------------\n",
+              fp) >= 0);
+  CHECK(fclose(fp) == 0);
+  CHECK(chmod(path, 0555) == 0);
+}
+
+static void check_ape_launch(void) {
+  char directory[] = "/tmp/vultitap-ape.XXXXXX";
+  CHECK(mkdtemp(directory));
+  char helper[PATH_MAX];
+  vt_test_app_helper(helper);
+
+  char mz_path[512], jart_path[512], plain_path[512], loader_path[512];
+  snprintf(mz_path, sizeof(mz_path), "%s/app-mz.com", directory);
+  snprintf(jart_path, sizeof(jart_path), "%s/app-jart.com", directory);
+  snprintf(plain_path, sizeof(plain_path), "%s/plain-script", directory);
+  snprintf(loader_path, sizeof(loader_path), "%s/ape-loader", directory);
+
+  write_ape_stub(mz_path, "MZqFpD='", helper);
+  write_ape_stub(jart_path, "jartsr='", helper);
+
+  /* a plain text file without shebang or APE magic must still fail ENOEXEC */
+  FILE *fp = fopen(plain_path, "wb");
+  CHECK(fp != NULL);
+  CHECK(fprintf(fp, "exec '%s'\n", helper) > 0);
+  CHECK(fclose(fp) == 0);
+  CHECK(chmod(plain_path, 0555) == 0);
+
+  /* custom loader simulates /usr/bin/ape handling an APE binary directly */
+  fp = fopen(loader_path, "wb");
+  CHECK(fp != NULL);
+  CHECK(fputs("#!/bin/sh\nexec /bin/sh \"$1\"\n", fp) >= 0);
+  CHECK(fclose(fp) == 0);
+  CHECK(chmod(loader_path, 0755) == 0);
+
+  vt_catalog_entry entries[3] = {
+      {"ape-mz",
+       &vt_uds_ops,
+       {.width = 256, .height = 224, .helper_path = mz_path}},
+      {"ape-jart",
+       &vt_uds_ops,
+       {.width = 256, .height = 224, .helper_path = jart_path}},
+      {"not-ape",
+       &vt_uds_ops,
+       {.width = 256, .height = 224, .helper_path = plain_path}},
+  };
+  vt_session *session = vt_session_create(entries, 3);
+  CHECK(session);
+
+  /* exercise default ENOEXEC -> /bin/sh polyglot launch for both APE magics */
+  unsetenv("VULTITAP_APE_LOADER");
+  const char *ape_ids[2] = {"ape-mz", "ape-jart"};
+  for (size_t i = 0; i < 2; i++) {
+    CHECK(vt_session_select(session, ape_ids[i]) == VT_SELECT_OK);
+    uint64_t next = 0, generation = 0;
+    const vt_video *frame = NULL;
+    uint64_t deadline = vt_ipc_now() + UINT64_C(2000000000);
+    while (!frame && vt_ipc_now() < deadline) {
+      CHECK(vt_session_step(session, vt_ipc_now(), &next) == 0);
+      frame = vt_session_take_video(session, &generation);
+      if (!frame) {
+        poll(NULL, 0, 2);
+      }
+    }
+    CHECK(frame && frame->width == 256 && frame->height == 224);
+  }
+
+  /* exercise explicit VULTITAP_APE_LOADER override */
+  CHECK(setenv("VULTITAP_APE_LOADER", loader_path, 1) == 0);
+  CHECK(vt_session_select(session, "ape-mz") == VT_SELECT_OK);
+  uint64_t next = 0, generation = 0;
+  const vt_video *frame = NULL;
+  uint64_t deadline = vt_ipc_now() + UINT64_C(2000000000);
+  while (!frame && vt_ipc_now() < deadline) {
+    CHECK(vt_session_step(session, vt_ipc_now(), &next) == 0);
+    frame = vt_session_take_video(session, &generation);
+    if (!frame) {
+      poll(NULL, 0, 2);
+    }
+  }
+  CHECK(frame && frame->width == 256 && frame->height == 224);
+  unsetenv("VULTITAP_APE_LOADER");
+
+  /* non-APE ENOEXEC script must not fall back to /bin/sh */
+  CHECK(vt_session_select(session, "not-ape") == VT_SELECT_FAILED);
+  vt_session_destroy(session);
+  CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+
+  CHECK(unlink(mz_path) == 0);
+  CHECK(unlink(jart_path) == 0);
+  CHECK(unlink(plain_path) == 0);
+  CHECK(unlink(loader_path) == 0);
+  CHECK(rmdir(directory) == 0);
+}
+
 int main(int argc, char **argv) {
   if (argc == 1) {
     fake_peer(argv[0]);
@@ -999,6 +1101,7 @@ int main(int argc, char **argv) {
   }
   check_stalled_reader();
   check_helper_lifecycle();
+  check_ape_launch();
   puts("UDS replay, inbound media, backpressure and helper recovery passed.");
   return 0;
 }

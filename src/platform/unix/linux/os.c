@@ -13,17 +13,33 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __COSMOPOLITAN__
+#include <cosmo.h>
+#endif
 
 bool vt_executable_path(char *buf, size_t cap) {
   if (!buf || cap < 2) {
     return false;
   }
+#ifdef __COSMOPOLITAN__
+  const char *exe = GetProgramExecutableName();
+  if (!exe || !*exe) {
+    return false;
+  }
+  size_t length = strlen(exe);
+  if (length >= cap) {
+    return false;
+  }
+  memcpy(buf, exe, length + 1);
+  return true;
+#else
   ssize_t length = readlink("/proc/self/exe", buf, cap - 1);
   if (length <= 0 || (size_t)length >= cap) {
     return false;
   }
   buf[length] = '\0';
   return true;
+#endif
 }
 
 bool vt_wake_open(vt_wake *wake) {

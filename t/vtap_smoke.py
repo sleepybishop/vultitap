@@ -372,6 +372,7 @@ def main():
             assert st1["app"] == "quad-pad" and st1["generation"] == gen0
             assert st1["role"] == "operator"
             assert st1["target"]["artifact_formats"] == ["raw", "vtap-v1"], st1
+            assert st1["target"]["ape"] is True, st1
             st_owner = admin_json(admin_bin, ["--socket", sock, "status"])
             assert st_owner["role"] == "owner"
 
@@ -441,6 +442,62 @@ def main():
                 admin_bin, ["--profile", prof, "invite", "watch", "bundle-fx"]
             )
             observe_telemetry(client_bin, inv3["token"], "lib-v1", "asset-v1", 3)
+
+            # Also verify an APE-targeted .vtap bundle (os=any, arch=any, abi=ape)
+            # packs, deploys, and runs via the helper adapter's APE launcher.
+            ape_src = os.path.join(tmp, "ape-bundle-src")
+            os.makedirs(os.path.join(ape_src, "bin"), exist_ok=True)
+            v1_real_bin = os.path.join(
+                state_dir, "artifacts", "bundles", v1_sha, "bin", "app"
+            )
+            with open(os.path.join(ape_src, "bin", "app"), "w") as f:
+                f.write(
+                    "MZqFpD='\n'\n"
+                    f"exec '{v1_real_bin}' \"$@\"\n"
+                    "# --------------------------------------------------------\n"
+                )
+            with open(os.path.join(ape_src, "manifest.ini"), "w") as f:
+                f.write(
+                    "[bundle]\n"
+                    "format = 1\n"
+                    "id = bundle-ape\n"
+                    "version = 1.0.0\n"
+                    "ipc = 2\n\n"
+                    "[target]\n"
+                    "os = any\n"
+                    "arch = any\n"
+                    "abi = ape\n"
+                    "abi_min = 1.0\n"
+                )
+            ape_vtap = os.path.join(tmp, "bundle-ape.vtap")
+            ape_res = run_cmd([pack_bin, "create", ape_src, ape_vtap])
+            ape_meta = dict(
+                line.split(" = ", 1)
+                for line in ape_res.stdout.splitlines()
+                if " = " in line
+            )
+            ape_sha = ape_meta["artifact_sha256"].strip()
+            ape_bytes = int(ape_meta["artifact_bytes"].strip())
+            with open(os.path.join(state_dir, "approved.ini"), "a") as f:
+                f.write(
+                    "\n[app.bundle-ape]\n"
+                    "type = helper\n"
+                    "artifact_format = vtap-v1\n"
+                    f"artifact_sha256 = {ape_sha}\n"
+                    f"artifact_bytes = {ape_bytes}\n"
+                    "profile = telemetry-v1\n"
+                )
+            admin_json(admin_bin, ["--profile", prof, "push-app", "bundle-ape", ape_vtap])
+            admin_json(admin_bin, ["--profile", prof, "deploy-app", "bundle-ape"])
+            admin_json(admin_bin, ["--profile", prof, "select", "bundle-ape", "none"])
+            wait_selected(admin_bin, prof, "bundle-ape", ape_sha)
+            inv_ape = admin_json(
+                admin_bin, ["--profile", prof, "invite", "watch", "bundle-ape"]
+            )
+            observe_telemetry(client_bin, inv_ape["token"], "lib-v1", "asset-v1", 1)
+            admin_json(admin_bin, ["--profile", prof, "select", "bundle-fx", "none"])
+            wait_selected(admin_bin, prof, "bundle-fx", v1_sha)
+            admin_json(admin_bin, ["--socket", sock, "remove-app", "bundle-ape"])
 
             # Collect unreferenced artifacts: v2 stays in previous catalog slot
             # until overwritten; trigger another catalog update (or stop + reload)

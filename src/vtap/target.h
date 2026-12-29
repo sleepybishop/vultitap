@@ -15,6 +15,9 @@ typedef struct {
   unsigned abi_patch;
 } vt_vtap_target;
 
+/* check whether bytes start with a Cosmopolitan APE polyglot header */
+bool vt_vtap_is_ape_header(const uint8_t *header, size_t header_len);
+
 /* validate target fields and parse abi_min version */
 bool vt_vtap_target_validate(vt_vtap_target *target, char *err, size_t err_cap);
 

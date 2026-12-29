@@ -67,22 +67,85 @@ static void close_fd(int fd) {
   }
 }
 
-static void build_child_env(char *out[], size_t cap) {
+static bool is_ape_executable(const char *path) {
+  if (!path || !*path) {
+    return false;
+  }
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return false;
+  }
+  uint8_t magic[8];
+  ssize_t n = read(fd, magic, sizeof(magic));
+  close(fd);
+  return n == (ssize_t)sizeof(magic) && (memcmp(magic, "MZqFpD='", 8) == 0 ||
+                                         memcmp(magic, "jartsr='", 8) == 0);
+}
+
+static const char *find_ape_loader(bool explicit_only) {
+  const char *env = getenv("VULTITAP_APE_LOADER");
+  if (env && *env) {
+    return access(env, X_OK) == 0 ? env : NULL;
+  }
+  if (explicit_only) {
+    return NULL;
+  }
+  static const char *const loaders[] = {"/usr/bin/ape", "/usr/local/bin/ape"};
+  for (size_t i = 0; i < sizeof(loaders) / sizeof(*loaders); i++) {
+    if (access(loaders[i], X_OK) == 0) {
+      return loaders[i];
+    }
+  }
+  return NULL;
+}
+
+static void build_child_env(char *out[], size_t cap, bool ape) {
   /* keep child environment minimal while preserving sanitizer/loader hints */
   static const char *const keep[] = {
       "ASAN_OPTIONS=",    "UBSAN_OPTIONS=",     "LSAN_OPTIONS=",
       "LD_LIBRARY_PATH=", "DYLD_LIBRARY_PATH=", "TMPDIR=",
   };
+  static const char *const keep_ape[] = {
+      "PATH=",
+      "HOME=",
+  };
   size_t count = 0;
+  bool have_path = false;
+  bool have_tmpdir = false;
   if (environ) {
     for (char **p = environ; *p && count + 1 < cap; p++) {
+      bool match = false;
       for (size_t i = 0; i < sizeof(keep) / sizeof(*keep); i++) {
         if (!strncmp(*p, keep[i], strlen(keep[i]))) {
-          out[count++] = *p;
+          match = true;
           break;
         }
       }
+      if (!match && ape) {
+        for (size_t i = 0; i < sizeof(keep_ape) / sizeof(*keep_ape); i++) {
+          if (!strncmp(*p, keep_ape[i], strlen(keep_ape[i]))) {
+            match = true;
+            break;
+          }
+        }
+      }
+      if (match) {
+        if (!strncmp(*p, "PATH=", 5)) {
+          have_path = true;
+        } else if (!strncmp(*p, "TMPDIR=", 7)) {
+          have_tmpdir = true;
+        }
+        out[count++] = *p;
+      }
     }
+  }
+  /* APE shell bootstrap needs PATH and a writable TMPDIR to unpack its loader
+   */
+  if (ape && !have_path && count + 1 < cap) {
+    out[count++] = "PATH=/usr/local/bin:/usr/bin:/bin";
+  }
+  if (ape && !have_tmpdir && count + 1 < cap) {
+    out[count++] = "TMPDIR=/tmp";
   }
   out[count] = NULL;
 }
@@ -168,10 +231,12 @@ static pid_t launch(const char *path, int fd[2], int *err_fd) {
   sigset_t empty_mask, default_sigs;
   sigemptyset(&empty_mask);
   sigfillset(&default_sigs);
+  bool ape = is_ape_executable(path);
   char *const argv[] = {(char *)path, NULL};
-  char *environment[16];
-  build_child_env(environment, sizeof(environment) / sizeof(*environment));
-  if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP |
+  char *environment[20];
+  build_child_env(environment, sizeof(environment) / sizeof(*environment), ape);
+  bool prepared =
+      posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP |
                                           POSIX_SPAWN_SETSIGMASK |
                                           POSIX_SPAWN_SETSIGDEF) == 0 &&
       posix_spawnattr_setpgroup(&attr, 0) == 0 &&
@@ -187,8 +252,28 @@ static pid_t launch(const char *path, int fd[2], int *err_fd) {
                                        VT_IPC_CONTROL_FD) == 0 &&
       posix_spawn_file_actions_adddup2(&actions, child_media,
                                        VT_IPC_MEDIA_FD) == 0 &&
-      vt_spawn_configure_close(&attr, &actions, VT_IPC_MEDIA_FD + 1) &&
-      posix_spawn(&pid, path, &actions, &attr, argv, environment) == 0) {
+      vt_spawn_configure_close(&attr, &actions, VT_IPC_MEDIA_FD + 1);
+  int spawn_rc = ENOEXEC;
+  if (prepared) {
+    const char *explicit_loader = ape ? find_ape_loader(true) : NULL;
+    if (explicit_loader) {
+      char *const ape_argv[] = {(char *)explicit_loader, (char *)path, NULL};
+      spawn_rc = posix_spawn(&pid, explicit_loader, &actions, &attr, ape_argv,
+                             environment);
+    } else {
+      spawn_rc = posix_spawn(&pid, path, &actions, &attr, argv, environment);
+      /* fall back to system APE loader or POSIX shell when binfmt_misc is
+       * absent */
+      if (spawn_rc == ENOEXEC && ape) {
+        const char *loader = find_ape_loader(false);
+        const char *interp = loader ? loader : "/bin/sh";
+        char *const fallback_argv[] = {(char *)interp, (char *)path, NULL};
+        spawn_rc = posix_spawn(&pid, interp, &actions, &attr, fallback_argv,
+                               environment);
+      }
+    }
+  }
+  if (prepared && spawn_rc == 0) {
     fd[0] = control[0];
     fd[1] = media[0];
     *err_fd = err_pipe[0];

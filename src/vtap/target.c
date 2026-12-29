@@ -72,10 +72,32 @@ static uint64_t read_le64(const uint8_t *b) {
   return (uint64_t)read_le32(b) | ((uint64_t)read_le32(b + 4) << 32);
 }
 
+bool vt_vtap_is_ape_header(const uint8_t *header, size_t header_len) {
+  return header && header_len >= 8 &&
+         (memcmp(header, "MZqFpD='", 8) == 0 ||
+          memcmp(header, "jartsr='", 8) == 0);
+}
+
 bool vt_vtap_target_validate(vt_vtap_target *target, char *err,
                              size_t err_cap) {
   if (!target) {
     return fail(err, err_cap, "missing target");
+  }
+  if (strcmp(target->abi, "ape") == 0) {
+    if (strcmp(target->os, "any") != 0 && strcmp(target->os, "linux") != 0 &&
+        strcmp(target->os, "macos") != 0) {
+      return fail(err, err_cap, "unsupported target os");
+    }
+    if (strcmp(target->arch, "any") != 0 &&
+        strcmp(target->arch, "x86_64") != 0 &&
+        strcmp(target->arch, "aarch64") != 0) {
+      return fail(err, err_cap, "unsupported target arch");
+    }
+    if (!parse_version(target->abi_min, &target->abi_major, &target->abi_minor,
+                       &target->abi_patch)) {
+      return fail(err, err_cap, "invalid target abi_min");
+    }
+    return true;
   }
   if (strcmp(target->os, "linux") != 0) {
     return fail(err, err_cap, "unsupported target os");
@@ -100,6 +122,15 @@ bool vt_vtap_target_check_executable(const vt_vtap_target *target,
                                      size_t err_cap) {
   if (!target || !header) {
     return fail(err, err_cap, "missing executable header");
+  }
+  if (strcmp(target->abi, "ape") == 0) {
+    if (header_len < 8 || file_size < 64) {
+      return fail(err, err_cap, "bin/app is too small to be an APE executable");
+    }
+    if (!vt_vtap_is_ape_header(header, header_len)) {
+      return fail(err, err_cap, "bin/app is not a Cosmopolitan APE executable");
+    }
+    return true;
   }
   if (strcmp(target->os, "linux") != 0) {
     return fail(err, err_cap, "unsupported target os");
@@ -147,19 +178,42 @@ bool vt_vtap_target_host_supports(const vt_vtap_target *target, char *err,
   if (!target) {
     return fail(err, err_cap, "missing target");
   }
+#if defined(__linux__)
+  const char *host_os = "linux";
+#elif defined(__APPLE__)
+  const char *host_os = "macos";
+#else
+  const char *host_os = "";
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+  const char *host_arch = "x86_64";
+#elif defined(__aarch64__) || defined(__arm64__)
+  const char *host_arch = "aarch64";
+#else
+  const char *host_arch = "";
+#endif
+  if (strcmp(target->abi, "ape") == 0) {
+    if (!*host_os) {
+      return fail(err, err_cap, "host OS does not support APE bundles");
+    }
+    if (strcmp(target->os, "any") != 0 && strcmp(target->os, host_os) != 0) {
+      return fail(err, err_cap, "bundle target os does not match host");
+    }
+    if (!*host_arch) {
+      return fail(err, err_cap, "host architecture does not support APE");
+    }
+    if (strcmp(target->arch, "any") != 0 &&
+        strcmp(target->arch, host_arch) != 0) {
+      return fail(err, err_cap, "bundle architecture does not match host");
+    }
+    return true;
+  }
 #if !defined(__linux__)
   return fail(err, err_cap, "host OS does not support linux bundles");
 #else
   if (strcmp(target->os, "linux") != 0) {
     return fail(err, err_cap, "bundle target os does not match host");
   }
-#if defined(__x86_64__)
-  const char *host_arch = "x86_64";
-#elif defined(__aarch64__)
-  const char *host_arch = "aarch64";
-#else
-  const char *host_arch = "";
-#endif
   if (!*host_arch || strcmp(target->arch, host_arch) != 0) {
     return fail(err, err_cap, "bundle architecture does not match host");
   }

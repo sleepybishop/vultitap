@@ -303,8 +303,11 @@ static void append_host_target(json_buf *jb) {
   jb_string(jb, abi);
   jb_append(jb, ",\"abi_version\":");
   jb_string(jb, abi_version ? abi_version : "");
-  jb_printf(jb, ",\"ipc_version\":%u,\"artifact_formats\":[\"%s\"%s]}",
-            (unsigned)VT_IPC_VERSION, "raw",
+  bool ape = (strcmp(os, "linux") == 0 || strcmp(os, "macos") == 0) &&
+             (strcmp(arch, "x86_64") == 0 || strcmp(arch, "aarch64") == 0);
+  jb_printf(jb,
+            ",\"ape\":%s,\"ipc_version\":%u,\"artifact_formats\":[\"%s\"%s]}",
+            ape ? "true" : "false", (unsigned)VT_IPC_VERSION, "raw",
             vt_vtap_store_supported() ? ",\"vtap-v1\"" : "");
 }
 
