@@ -208,6 +208,11 @@ bool vt_hosts_load(const char *store_dir, vt_host_store *store, char *err,
       (void)copy_str(cur->last_app, sizeof(cur->last_app), val);
     } else if (!strcmp(key, "last_profile")) {
       (void)copy_str(cur->last_profile, sizeof(cur->last_profile), val);
+    } else if (!strcmp(key, "contact_file")) {
+      if (copy_str(cur->contact_file, sizeof(cur->contact_file), val) &&
+          cur->contact_file[0]) {
+        cur->has_contact = true;
+      }
     }
   }
   fclose(f);
@@ -288,6 +293,11 @@ bool vt_hosts_save(const vt_host_store *store, char *err, size_t err_cap) {
       }
       if (ok && h->last_profile[0] &&
           fprintf(f, "last_profile = %s\n", h->last_profile) < 0) {
+        ok = false;
+      }
+    }
+    if (ok && h->has_contact && h->contact_file[0]) {
+      if (fprintf(f, "contact_file = %s\n", h->contact_file) < 0) {
         ok = false;
       }
     }
@@ -601,8 +611,8 @@ bool vt_hosts_forget_profile(vt_host_store *store, const char *query, char *err,
     h->profile_file[0] = '\0';
     h->role[0] = '\0';
   }
-  /* keep the host entry if a guest return record still exists */
-  if (!h->has_return) {
+  /* keep the host entry if a guest return or contact record still exists */
+  if (!h->has_return && !h->has_contact) {
     size_t idx = (size_t)(h - store->entries);
     if (idx + 1 < store->count) {
       memmove(&store->entries[idx], &store->entries[idx + 1],
@@ -630,8 +640,141 @@ bool vt_hosts_forget_return(vt_host_store *store, const char *query, char *err,
   h->return_file[0] = '\0';
   h->last_app[0] = '\0';
   h->last_profile[0] = '\0';
-  /* keep the host entry if a management profile still exists */
-  if (!h->has_profile) {
+  /* keep the host entry if a management profile or contact still exists */
+  if (!h->has_profile && !h->has_contact) {
+    size_t idx = (size_t)(h - store->entries);
+    if (idx + 1 < store->count) {
+      memmove(&store->entries[idx], &store->entries[idx + 1],
+              (store->count - idx - 1) * sizeof(*h));
+    }
+    store->count--;
+  }
+  return vt_hosts_save(store, err, err_cap);
+}
+
+bool vt_hosts_contact_path(const vt_host_store *store,
+                           const vt_known_host *host, char *out, size_t cap) {
+  if (!store || !host || !host->has_contact || !host->contact_file[0] || !out ||
+      !cap) {
+    return false;
+  }
+  if (strchr(host->contact_file, '/') || strstr(host->contact_file, "..")) {
+    return false;
+  }
+  int n = snprintf(out, cap, "%s/contacts/%s", store->store_dir,
+                   host->contact_file);
+  return n > 0 && (size_t)n < cap;
+}
+
+bool vt_hosts_save_contact(vt_host_store *store, const char *token_or_path,
+                           const char *friendly_name, vt_known_host *host_out,
+                           char *err, size_t err_cap) {
+  if (!store || !token_or_path || !*token_or_path) {
+    set_err(err, err_cap, "invalid contact arguments");
+    return false;
+  }
+  vt_host_contact c;
+  bool ok = strncmp(token_or_path, "VTC1-", 5) == 0
+                ? vt_contact_decode(token_or_path, &c)
+                : vt_contact_read(token_or_path, &c);
+  if (!ok) {
+    set_err(err, err_cap, "invalid VTC1 host contact token or file");
+    return false;
+  }
+  char canonical[VT_INVITE_TEXT_SIZE];
+  if (!vt_contact_encode(&c, canonical)) {
+    set_err(err, err_cap, "could not encode host contact");
+    return false;
+  }
+  char contacts_dir[600];
+  int dn = snprintf(contacts_dir, sizeof(contacts_dir), "%s/contacts",
+                    store->store_dir);
+  if (dn <= 0 || (size_t)dn >= sizeof(contacts_dir) ||
+      !mkdir_p(store->store_dir, 0700) || !mkdir_p(contacts_dir, 0700)) {
+    set_err(err, err_cap, "could not create launcher contacts directory");
+    return false;
+  }
+  const char *label = friendly_name && *friendly_name
+                          ? friendly_name
+                          : (c.tls_name[0] ? c.tls_name : c.address);
+  vt_known_host *h = vt_hosts_find(store, label);
+  char slug[VT_HOST_SLUG_MAX];
+  if (h) {
+    (void)copy_str(slug, sizeof(slug), h->slug);
+  } else if (!choose_unique_slug(store, label, slug)) {
+    set_err(err, err_cap, "could not choose unique host slug");
+    return false;
+  }
+  char cfile[128];
+  char cpath[700];
+  snprintf(cfile, sizeof(cfile), "%s.vtc", slug);
+  int pn = snprintf(cpath, sizeof(cpath), "%s/%s", contacts_dir, cfile);
+  if (pn <= 0 || (size_t)pn >= sizeof(cpath) ||
+      !vt_contact_write_file(cpath, canonical)) {
+    set_err(err, err_cap, "could not save contact file");
+    return false;
+  }
+  if (!h) {
+    if (store->count >= VT_LAUNCHER_MAX_HOSTS) {
+      set_err(err, err_cap, "known host list is full");
+      return false;
+    }
+    h = &store->entries[store->count++];
+    memset(h, 0, sizeof(*h));
+    (void)copy_str(h->slug, sizeof(h->slug), slug);
+    (void)copy_str(h->name, sizeof(h->name), label);
+  }
+  if (!h->address[0]) {
+    (void)copy_str(h->address, sizeof(h->address), c.address);
+  }
+  if (!h->port) {
+    h->port = c.port;
+  }
+  if (!h->tls_name[0]) {
+    (void)copy_str(h->tls_name, sizeof(h->tls_name), c.tls_name);
+  }
+  h->has_contact = true;
+  (void)copy_str(h->contact_file, sizeof(h->contact_file), cfile);
+  if (!vt_hosts_save(store, err, err_cap)) {
+    return false;
+  }
+  if (host_out) {
+    *host_out = *h;
+  }
+  return true;
+}
+
+bool vt_hosts_load_contact(const vt_host_store *store,
+                           const vt_known_host *host, vt_host_contact *contact,
+                           char *err, size_t err_cap) {
+  char path[700];
+  if (!vt_hosts_contact_path(store, host, path, sizeof(path))) {
+    set_err(err, err_cap, "host has no saved contact");
+    return false;
+  }
+  if (!vt_contact_read(path, contact)) {
+    set_err(err, err_cap, "could not read saved host contact");
+    return false;
+  }
+  return true;
+}
+
+bool vt_hosts_forget_contact(vt_host_store *store, const char *query, char *err,
+                             size_t err_cap) {
+  vt_known_host *h = vt_hosts_find(store, query);
+  if (!h || !h->has_contact) {
+    set_err(err, err_cap, "no saved host contact");
+    return false;
+  }
+  if (h->contact_file[0]) {
+    char path[700];
+    if (vt_hosts_contact_path(store, h, path, sizeof(path))) {
+      unlink(path);
+    }
+  }
+  h->has_contact = false;
+  h->contact_file[0] = '\0';
+  if (!h->has_profile && !h->has_return) {
     size_t idx = (size_t)(h - store->entries);
     if (idx + 1 < store->count) {
       memmove(&store->entries[idx], &store->entries[idx + 1],

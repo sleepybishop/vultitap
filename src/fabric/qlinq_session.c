@@ -7,6 +7,7 @@
 #include "platform/base.h"
 
 #include <inttypes.h>
+#include <openssl/crypto.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -192,6 +193,19 @@ struct vt_net_host {
   uint64_t rate_window_start_ns, rate_frames, rate_bytes;
   double measured_fps, measured_bps;
   FILE *trace;
+
+  /* isolated pre-admission join-request listener (separate from session) */
+  qlinq_context_t *context;
+  char bind_address[64];
+  char cert_file[512];
+  char key_file[512];
+  qlinq_endpoint_t *join_listener;
+  qlinq_stream_t *join_req_stream;
+  qlinq_stream_t *join_resp_stream;
+  uint16_t join_port;
+  uint64_t join_sequence;
+  size_t join_peer_count;
+  vt_join_queue join_queue;
 };
 
 static bool encode_video(void *opaque, const void *input, void *output);
@@ -397,6 +411,20 @@ static vt_net_host *open_host(qlinq_context_t *context,
                "%s", transport.group_delivery.interface_address);
     }
   }
+  host->context = context;
+  vt_join_queue_init(&host->join_queue);
+  if (config->bind_address_count && config->bind_addresses[0]) {
+    snprintf(host->bind_address, sizeof(host->bind_address), "%s",
+             config->bind_addresses[0]);
+  }
+  if (config->security.certificate_file) {
+    snprintf(host->cert_file, sizeof(host->cert_file), "%s",
+             config->security.certificate_file);
+  }
+  if (config->security.private_key_file) {
+    snprintf(host->key_file, sizeof(host->key_file), "%s",
+             config->security.private_key_file);
+  }
   host->listener = invites ? qlinq_listen_with_admission(context, &transport,
                                                          admit_member, host)
                            : qlinq_listen(context, &transport);
@@ -528,6 +556,7 @@ int vt_net_host_transfer_wake_fd(const vt_net_host *host) {
 
 void vt_net_host_close(vt_net_host *host) {
   if (host) {
+    (void)vt_net_host_set_join_requests(host, false, 0);
     vt_transfer_close(host->transfer);
     if (host->listener) {
       if (host->outputs) {
@@ -1802,7 +1831,307 @@ static void handle_admin_request(vt_net_host *host,
   flush_admin_replies(host, vt_ipc_now());
 }
 
+static bool admit_join_requester(void *context, uint32_t peer_id,
+                                 qlinq_bytes_t credential) {
+  (void)peer_id;
+  vt_net_host *host = context;
+  if (!host || host->shutdown_peer || !host->join_queue.enabled ||
+      host->join_peer_count >= VT_JOIN_REQ_CAPACITY) {
+    return false;
+  }
+  return credential.data && credential.size == VT_JOIN_AUTH_SIZE &&
+         memcmp(credential.data, "VTJR", VT_JOIN_AUTH_SIZE) == 0;
+}
+
+static void send_join_reply(vt_net_host *host, uint32_t peer_id,
+                            vt_join_status status, bool granted_player,
+                            uint32_t req_id,
+                            const uint8_t nonce[VT_JOIN_NONCE_SIZE],
+                            const char *code, const char *token) {
+  if (!host || !host->join_resp_stream || !peer_id) {
+    return;
+  }
+  uint8_t buf[64 + VT_INVITE_TEXT_SIZE];
+  size_t len = vt_join_encode_response(buf, sizeof(buf), status, granted_player,
+                                       req_id, nonce, code, token);
+  if (!len) {
+    return;
+  }
+  qlinq_record_t rec = {
+      .sequence = ++host->join_sequence,
+      .group_id = req_id,
+      .data = buf,
+      .size = len,
+      .priority = 128,
+  };
+  (void)qlinq_stream_send_peer(host->join_resp_stream, peer_id, &rec);
+  OPENSSL_cleanse(buf, len);
+}
+
+static void flush_join_notifications(vt_net_host *host, uint64_t now_ns) {
+  if (!host || !host->join_resp_stream) {
+    return;
+  }
+  vt_join_queue_expire(&host->join_queue, host->invites, now_ns);
+  for (size_t i = 0; i < VT_JOIN_REQ_CAPACITY; i++) {
+    vt_join_request_entry *e = &host->join_queue.entries[i];
+    if (!e->id || !e->notify_pending || !e->peer_id) {
+      continue;
+    }
+    uint8_t buf[64 + VT_INVITE_TEXT_SIZE];
+    const char *tok =
+        e->state == VT_JOIN_STATUS_APPROVED ? e->approval_token : NULL;
+    size_t len =
+        vt_join_encode_response(buf, sizeof(buf), e->state, e->granted_player,
+                                e->id, e->nonce, e->code, tok);
+    if (!len) {
+      e->notify_pending = false;
+      continue;
+    }
+    qlinq_record_t rec = {
+        .sequence = ++host->join_sequence,
+        .group_id = e->id,
+        .data = buf,
+        .size = len,
+        .priority = 128,
+    };
+    qlinq_send_result_t res =
+        qlinq_stream_send_peer(host->join_resp_stream, e->peer_id, &rec);
+    OPENSSL_cleanse(buf, len);
+    if (res == QLINQ_SEND_SENT || res == QLINQ_SEND_BUFFERED) {
+      e->notify_pending = false;
+      if (e->state == VT_JOIN_STATUS_APPROVED) {
+        /* token delivered once to the approved requester; cleanse copy */
+        OPENSSL_cleanse(e->approval_token, sizeof(e->approval_token));
+      } else if (e->state == VT_JOIN_STATUS_DECLINED ||
+                 e->state == VT_JOIN_STATUS_EXPIRED) {
+        OPENSSL_cleanse(e, sizeof(*e));
+      }
+    }
+  }
+}
+
+static void sync_join_generation(vt_net_host *host, uint64_t generation,
+                                 uint64_t now_ns) {
+  if (!host || host->join_queue.generation == generation) {
+    return;
+  }
+  for (size_t i = 0; i < VT_JOIN_REQ_CAPACITY; i++) {
+    const vt_join_request_entry *e = &host->join_queue.entries[i];
+    if (e->id && e->state == VT_JOIN_STATUS_PENDING && e->peer_id) {
+      send_join_reply(host, e->peer_id, VT_JOIN_STATUS_EXPIRED, false, e->id,
+                      e->nonce, e->code, NULL);
+    }
+  }
+  vt_join_queue_set_generation(&host->join_queue, generation, host->invites,
+                               now_ns);
+}
+
+static void handle_join_event(vt_net_host *host, const qlinq_event_t *event) {
+  uint64_t now = vt_ipc_now();
+  if (event->type == QLINQ_EVENT_PEER_READY) {
+    host->join_peer_count++;
+  } else if (event->type == QLINQ_EVENT_PEER_DISCONNECTED) {
+    if (host->join_peer_count > 0) {
+      host->join_peer_count--;
+    }
+    vt_join_queue_peer_left(&host->join_queue, event->peer_id);
+  } else if (event->type == QLINQ_EVENT_SUBSCRIBER_JOINED &&
+             event->stream == host->join_resp_stream) {
+    flush_join_notifications(host, now);
+  } else if (event->type == QLINQ_EVENT_RECORD &&
+             event->stream == host->join_req_stream && event->record.data) {
+    uint8_t op = 0;
+    uint8_t nonce[VT_JOIN_NONCE_SIZE];
+    bool want_player = false;
+    char name[VT_INVITE_NICK_SIZE];
+    if (!vt_join_decode_request(event->record.data, event->record.size, &op,
+                                nonce, &want_player, name)) {
+      return;
+    }
+    uint64_t gen = vt_session_status(host->session).generation;
+    sync_join_generation(host, gen, now);
+    vt_join_queue_expire(&host->join_queue, host->invites, now);
+    if (op == VT_JOIN_OP_SUBMIT) {
+      vt_join_request_entry *entry = NULL;
+      vt_join_status st =
+          vt_join_queue_submit(&host->join_queue, event->peer_id, nonce,
+                               want_player, name, now, &entry);
+      if (entry) {
+        flush_join_notifications(host, now);
+      } else {
+        send_join_reply(host, event->peer_id, st, false, 0, nonce, NULL, NULL);
+      }
+    } else if (op == VT_JOIN_OP_CANCEL) {
+      (void)vt_join_queue_cancel(&host->join_queue, nonce, host->invites, now);
+      send_join_reply(host, event->peer_id, VT_JOIN_STATUS_CANCELLED, false, 0,
+                      nonce, NULL, NULL);
+    }
+  }
+}
+
+bool vt_net_host_set_join_requests(vt_net_host *host, bool enabled,
+                                   uint16_t port) {
+  if (!host) {
+    return false;
+  }
+  uint64_t now = vt_ipc_now();
+  if (!enabled) {
+    vt_join_queue_clear(&host->join_queue, host->invites, now);
+    host->join_queue.enabled = false;
+    if (host->join_listener) {
+      qlinq_endpoint_close(host->join_listener);
+      host->join_listener = NULL;
+      host->join_req_stream = NULL;
+      host->join_resp_stream = NULL;
+      host->join_port = 0;
+      host->join_peer_count = 0;
+    }
+    return true;
+  }
+  if (!host->context || !host->invites || !host->cert_file[0] ||
+      !host->key_file[0]) {
+    return false;
+  }
+  if (host->join_listener) {
+    if (!port || port == host->join_port) {
+      host->join_queue.enabled = true;
+      return true;
+    }
+    (void)vt_net_host_set_join_requests(host, false, 0);
+  }
+  uint16_t try_ports[2] = {port, 0};
+  size_t tries = port ? 1 : 2;
+  if (!port) {
+    uint16_t main_port = vt_net_host_local_port(host);
+    try_ports[0] =
+        (main_port > 0 && main_port < 65535) ? (uint16_t)(main_port + 1) : 0;
+    try_ports[1] = 0;
+  }
+  const char *bind = host->bind_address[0] ? host->bind_address : "127.0.0.1";
+  for (size_t i = 0; i < tries; i++) {
+    qlinq_endpoint_config_t jcfg = {
+        .bind_addresses = {bind},
+        .bind_address_count = 1,
+        .port = try_ports[i],
+        .idle_timeout_ms = 10000,
+        .security =
+            {
+                .certificate_file = host->cert_file,
+                .private_key_file = host->key_file,
+                .allow_insecure_peer = true,
+            },
+    };
+    host->join_listener = qlinq_listen_with_admission(
+        host->context, &jcfg, admit_join_requester, host);
+    if (host->join_listener) {
+      break;
+    }
+  }
+  if (!host->join_listener) {
+    return false;
+  }
+  host->join_req_stream =
+      qlinq_subscribe(host->join_listener, &vt_net_join_request_stream);
+  host->join_resp_stream =
+      qlinq_publish(host->join_listener, &vt_net_join_response_stream);
+  if (!host->join_req_stream || !host->join_resp_stream) {
+    qlinq_endpoint_close(host->join_listener);
+    host->join_listener = NULL;
+    host->join_req_stream = NULL;
+    host->join_resp_stream = NULL;
+    return false;
+  }
+  qlinq_path_info_t path = {0};
+  host->join_port = qlinq_endpoint_get_path(host->join_listener, 0, &path)
+                        ? path.local_port
+                        : 0;
+  host->join_peer_count = 0;
+  host->join_queue.enabled = true;
+  host->join_queue.generation = vt_session_status(host->session).generation;
+  return host->join_port > 0;
+}
+
+bool vt_net_host_join_requests_enabled(const vt_net_host *host,
+                                       uint16_t *join_port_out) {
+  if (join_port_out) {
+    *join_port_out = host && host->join_listener ? host->join_port : 0;
+  }
+  return host && host->join_listener && host->join_queue.enabled;
+}
+
+size_t vt_net_host_list_join_requests(vt_net_host *host,
+                                      vt_join_request_entry *out, size_t cap) {
+  if (!host || !host->join_queue.enabled) {
+    return 0;
+  }
+  uint64_t now = vt_ipc_now();
+  sync_join_generation(host, vt_session_status(host->session).generation, now);
+  flush_join_notifications(host, now);
+  size_t count = 0;
+  for (size_t i = 0; i < VT_JOIN_REQ_CAPACITY && count < cap; i++) {
+    const vt_join_request_entry *e = &host->join_queue.entries[i];
+    if (e->id && e->state == VT_JOIN_STATUS_PENDING) {
+      vt_join_request_entry pub = {
+          .id = e->id,
+          .want_player = e->want_player,
+          .state = e->state,
+          .generation = e->generation,
+          .created_ns = e->created_ns,
+          .expires_ns = e->expires_ns,
+      };
+      snprintf(pub.code, sizeof(pub.code), "%s", e->code);
+      snprintf(pub.name, sizeof(pub.name), "%s", e->name);
+      out[count++] = pub;
+    }
+  }
+  return count;
+}
+
+bool vt_net_host_approve_join_request(vt_net_host *host, uint32_t req_id,
+                                      bool grant_player, char *err,
+                                      size_t err_cap) {
+  if (!host || !host->join_queue.enabled || !host->invites) {
+    if (err && err_cap) {
+      snprintf(err, err_cap, "join requests are not enabled");
+    }
+    return false;
+  }
+  uint64_t now = vt_ipc_now();
+  vt_session_view view = vt_session_status(host->session);
+  sync_join_generation(host, view.generation, now);
+  if (!vt_join_queue_approve(&host->join_queue, req_id, grant_player,
+                             view.app_id ? view.app_id : "", host->invites, now,
+                             err, err_cap)) {
+    return false;
+  }
+  flush_join_notifications(host, now);
+  return true;
+}
+
+bool vt_net_host_decline_join_request(vt_net_host *host, uint32_t req_id,
+                                      char *err, size_t err_cap) {
+  if (!host || !host->join_queue.enabled) {
+    if (err && err_cap) {
+      snprintf(err, err_cap, "join requests are not enabled");
+    }
+    return false;
+  }
+  if (!vt_join_queue_decline(&host->join_queue, req_id, err, err_cap)) {
+    return false;
+  }
+  flush_join_notifications(host, vt_ipc_now());
+  return true;
+}
+
 void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event) {
+  if (host->join_listener && event->endpoint == host->join_listener) {
+    if (!host->shutdown_peer &&
+        (event->peer_id || event->type == QLINQ_EVENT_STREAM_WRITABLE)) {
+      handle_join_event(host, event);
+    }
+    return;
+  }
   if (host->shutdown_peer || event->endpoint != host->listener ||
       (!event->peer_id && event->type != QLINQ_EVENT_STREAM_WRITABLE)) {
     return;
@@ -3232,6 +3561,11 @@ static bool publish_opus(void *context, uint64_t first_sample,
 int vt_net_host_publish(vt_net_host *host) {
   close_displaced_peers(host);
   vt_session_view view = vt_session_status(host->session);
+  if (host->join_listener) {
+    uint64_t now = vt_ipc_now();
+    sync_join_generation(host, view.generation, now);
+    flush_join_notifications(host, now);
+  }
   if (!publish_control(host, view)) {
     return -1;
   }

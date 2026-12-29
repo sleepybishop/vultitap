@@ -2,6 +2,7 @@
 #define VULTITAP_LAUNCHER_HOSTS_H
 
 #include "fabric/invite_token.h"
+#include "fabric/join_requests.h"
 #include "host/provision.h"
 
 #include <stdbool.h>
@@ -30,6 +31,9 @@ typedef struct {
   char return_file[128];
   char last_app[VT_INVITE_APP_SIZE];
   char last_profile[VT_INVITE_PROFILE_SIZE];
+  /* public verified host contact (VTC1-; zero credentials) */
+  bool has_contact;
+  char contact_file[128];
 } vt_known_host;
 
 typedef struct {
@@ -96,5 +100,17 @@ bool vt_hosts_forget_profile(vt_host_store *store, const char *query, char *err,
 /* remove a host's guest return record without affecting management profiles */
 bool vt_hosts_forget_return(vt_host_store *store, const char *query, char *err,
                             size_t err_cap);
+
+/* public verified host contact (VTC1-) storage */
+bool vt_hosts_contact_path(const vt_host_store *store,
+                           const vt_known_host *host, char *out, size_t cap);
+bool vt_hosts_save_contact(vt_host_store *store, const char *token_or_path,
+                           const char *friendly_name, vt_known_host *host_out,
+                           char *err, size_t err_cap);
+bool vt_hosts_load_contact(const vt_host_store *store,
+                           const vt_known_host *host, vt_host_contact *contact,
+                           char *err, size_t err_cap);
+bool vt_hosts_forget_contact(vt_host_store *store, const char *query, char *err,
+                             size_t err_cap);
 
 #endif

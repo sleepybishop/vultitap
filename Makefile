@@ -130,7 +130,7 @@ TRANSFER_SOURCES = src/fabric/transfer.c
 # Both endpoints share the network protocol and codecs. Only hosts run apps,
 # manage membership and accept transfers.
 QLINQ_COMMON_SOURCES = $(COMPACT_SOURCE) src/fabric/qlinq_protocol.c src/fabric/invite.c src/fabric/frame_worker.c src/media/codecs.c
-QLINQ_HOST_SOURCES = $(QLINQ_COMMON_SOURCES) $(TRANSFER_SOURCES) src/fabric/outputs.c src/fabric/qlinq_session.c src/fabric/invite_host.c src/host/provision.c
+QLINQ_HOST_SOURCES = $(QLINQ_COMMON_SOURCES) $(TRANSFER_SOURCES) src/fabric/outputs.c src/fabric/qlinq_session.c src/fabric/invite_host.c src/fabric/join_requests.c src/host/provision.c
 QLINQ_HEADERS = $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/repair_policy.h $(QLINQ_DIR)/src/common/qlinq_scheduler.h
 HOST_PROVISION_SOURCES = src/host/display.c src/host/control.c src/host/app_upload.c
 
@@ -288,7 +288,7 @@ $(CLIENT_SDK_LIB): $(CLIENT_SDK_OBJS) $(CLIENT_SDK_LIBS)
 	$(AR) rcs $@.tmp $(filter %.o,$^)
 	@mv -f $@.tmp $@
 
-.PHONY: host qlinq launcher check-qlinq check-network check-network-codecs check-provision check-run-here check-launcher
+.PHONY: host qlinq launcher check-qlinq check-network check-network-codecs check-provision check-run-here check-launcher check-join-requests
 host: $(QLINQ_HOST)
 launcher: $(LAUNCHER_CLI)
 qlinq: $(QLINQ_HOST) $(ADMIN_CLI) $(LAUNCHER_CLI) $(QLINQ_LOOPBACK) $(TEST_APP_HELPER)
@@ -366,7 +366,7 @@ ADMIN_CLIENT_SOURCES = src/admin/client.c
 $(ADMIN_CLI): $(call to_objs,src/admin/main.c $(ADMIN_CLIENT_SOURCES) src/admin/push_app.c $(TRANSFER_SOURCES) src/host/provision.c src/fabric/invite.c src/fabric/invite_host.c src/ipc/record.c $(PLATFORM_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(LDLIBS)
 
-LAUNCHER_SOURCES = src/launcher/main.c src/launcher/run_here.c src/launcher/json_read.c src/launcher/hosts.c src/launcher/dispatch.c src/launcher/manage.c src/client/return_store.c
+LAUNCHER_SOURCES = src/launcher/main.c src/launcher/run_here.c src/launcher/json_read.c src/launcher/hosts.c src/launcher/dispatch.c src/launcher/manage.c src/launcher/join_client.c src/fabric/join_requests.c src/client/return_store.c
 $(LAUNCHER_CLI): $(call to_objs,$(LAUNCHER_SOURCES) $(ADMIN_CLIENT_SOURCES) src/host/provision.c src/fabric/invite.c src/fabric/invite_host.c src/ipc/record.c $(PLATFORM_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(LDLIBS)
 
@@ -431,7 +431,10 @@ check-run-here: $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(TEST_APP_HELPER)
 check-launcher: $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
 	python3 -B t/launcher_smoke.py $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
 
-check-provision: check-shutdown check-transfer check-run-here check-launcher $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
+check-join-requests: $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
+	python3 -B t/join_request_smoke.py $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
+
+check-provision: check-shutdown check-transfer check-run-here check-launcher check-join-requests $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
 	python3 -B t/provision_smoke.py $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
 
 INVITE_PROBE = $(BUILD_DIR)/invite-probe

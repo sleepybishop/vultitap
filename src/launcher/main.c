@@ -5,6 +5,7 @@
 #include "fabric/invite.h"
 #include "launcher/dispatch.h"
 #include "launcher/hosts.h"
+#include "launcher/join_client.h"
 #include "launcher/json_read.h"
 #include "launcher/manage.h"
 #include "launcher/run_here.h"
@@ -30,6 +31,10 @@ static void usage(FILE *out) {
         "<name|path>] [--detach] [-- args...]\n"
         "  return <host> [--client <name|path>] [--detach] [-- args...]\n"
         "  forget-return <host> [--json]\n"
+        "  contact-add <VTC1|file.vtc> [--name <name>] [--json]\n"
+        "  forget-contact <host> [--json]\n"
+        "  request-join <host|VTC1|file.vtc> [--play|--watch] [--name <nick>] "
+        "[--timeout <sec>] [--remember] [--client <name|path>] [-- args...]\n"
         "\n"
         "paired hosts:\n"
         "  pair <VTA1|file.vtp> [--name <name>] [--json]\n"
@@ -51,7 +56,11 @@ static void usage(FILE *out) {
         "  revoke-invite <host> <id> [--json]\n"
         "  members <host> [--json]\n"
         "  release-seat <host> <member-id> [--json]\n"
-        "  remove-member <host> <member-id> [--json]\n",
+        "  remove-member <host> <member-id> [--json]\n"
+        "  contact <host> [--out <file.vtc>] [--json]\n"
+        "  join-requests <host> [on [port] | off] [--json]\n"
+        "  approve <host> <req-id> [watch|player] [--json]\n"
+        "  decline <host> <req-id> [--json]\n",
         out);
 }
 
@@ -585,9 +594,11 @@ static int cmd_hosts(const char *config_dir, int argc, char *argv[]) {
       fputs(",\"address\":", stdout);
       vt_json_fputs(stdout, h->address);
       fprintf(stdout,
-              ",\"port\":%u,\"has_profile\":%s,\"has_return\":%s,\"role\":",
+              ",\"port\":%u,\"has_profile\":%s,\"has_return\":%s,"
+              "\"has_contact\":%s,\"role\":",
               (unsigned)h->port, h->has_profile ? "true" : "false",
-              h->has_return ? "true" : "false");
+              h->has_return ? "true" : "false",
+              h->has_contact ? "true" : "false");
       vt_json_fputs(stdout, role);
       fputs(",\"last_app\":", stdout);
       vt_json_fputs(stdout, h->last_app);
@@ -1052,6 +1063,392 @@ static int cmd_observer(const char *config_dir, int argc, char *argv[]) {
   return vt_admin_reply_ok(reply) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
+static int cmd_contact(const char *config_dir, int argc, char *argv[]) {
+  const char *host = NULL;
+  const char *out_file = NULL;
+  bool json_out = false;
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--out") && i + 1 < argc) {
+      out_file = argv[++i];
+    } else if (!strcmp(argv[i], "--json")) {
+      json_out = true;
+    } else if (argv[i][0] != '-' && !host) {
+      host = argv[i];
+    } else {
+      return report_err(
+          json_out,
+          "usage: vultitap contact <host> [--out <file.vtc>] [--json]", false);
+    }
+  }
+  if (!host) {
+    return report_err(
+        json_out, "usage: vultitap contact <host> [--out <file.vtc>] [--json]",
+        false);
+  }
+  vt_host_store store;
+  char err[512] = {0};
+  char reply[VT_ADMIN_REPLY_MAX] = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
+      !vt_manage_exec(&store, host, "contact", VT_ADMIN_DEFAULT_TIMEOUT_MS,
+                      reply, sizeof(reply), err, sizeof(err))) {
+    return report_err(json_out, err, false);
+  }
+  if (!vt_admin_reply_ok(reply)) {
+    if (json_out) {
+      printf("%s\n", reply);
+      return EXIT_FAILURE;
+    }
+    char msg[256];
+    (void)vt_json_get_string(reply, "error", msg, sizeof(msg));
+    return report_err(false, msg[0] ? msg : reply, false);
+  }
+  if (out_file) {
+    char tok[VT_INVITE_TEXT_SIZE];
+    if (!vt_json_get_string(reply, "contact", tok, sizeof(tok)) ||
+        !vt_contact_write_file(out_file, tok)) {
+      return report_err(json_out, "could not write contact file", false);
+    }
+  }
+  if (json_out) {
+    printf("%s\n", reply);
+  } else if (out_file) {
+    printf("Saved host contact to %s\n", out_file);
+  } else {
+    char tok[VT_INVITE_TEXT_SIZE];
+    if (vt_json_get_string(reply, "contact", tok, sizeof(tok))) {
+      printf("%s\n", tok);
+    }
+  }
+  return EXIT_SUCCESS;
+}
+
+static int cmd_contact_add(const char *config_dir, int argc, char *argv[]) {
+  const char *source = NULL;
+  const char *name = NULL;
+  bool json_out = false;
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--name") && i + 1 < argc) {
+      name = argv[++i];
+    } else if (!strcmp(argv[i], "--json")) {
+      json_out = true;
+    } else if (argv[i][0] != '-' && !source) {
+      source = argv[i];
+    } else {
+      return report_err(json_out,
+                        "usage: vultitap contact-add <VTC1|file.vtc> [--name "
+                        "<name>] [--json]",
+                        false);
+    }
+  }
+  if (!source) {
+    return report_err(
+        json_out,
+        "usage: vultitap contact-add <VTC1|file.vtc> [--name <name>] [--json]",
+        false);
+  }
+  vt_host_store store;
+  char err[512] = {0};
+  vt_known_host h = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
+      !vt_hosts_save_contact(&store, source, name, &h, err, sizeof(err))) {
+    return report_err(json_out, err, false);
+  }
+  if (json_out) {
+    fputs("{\"ok\":true,\"slug\":", stdout);
+    vt_json_fputs(stdout, h.slug);
+    fputs(",\"name\":", stdout);
+    vt_json_fputs(stdout, h.name);
+    fputs(",\"address\":", stdout);
+    vt_json_fputs(stdout, h.address);
+    fprintf(stdout, ",\"port\":%u}\n", (unsigned)h.port);
+  } else {
+    printf("Saved contact %s (%s)\n", h.name, h.slug);
+  }
+  return EXIT_SUCCESS;
+}
+
+static int cmd_forget_contact(const char *config_dir, int argc, char *argv[]) {
+  const char *host = NULL;
+  bool json_out = false;
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--json")) {
+      json_out = true;
+    } else if (argv[i][0] != '-' && !host) {
+      host = argv[i];
+    } else {
+      return report_err(
+          json_out, "usage: vultitap forget-contact <host> [--json]", false);
+    }
+  }
+  if (!host) {
+    return report_err(json_out,
+                      "usage: vultitap forget-contact <host> [--json]", false);
+  }
+  vt_host_store store;
+  char err[512] = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
+      !vt_hosts_forget_contact(&store, host, err, sizeof(err))) {
+    return report_err(json_out, err, false);
+  }
+  if (json_out) {
+    puts("{\"ok\":true}");
+  } else {
+    printf("Forgot contact for '%s'\n", host);
+  }
+  return EXIT_SUCCESS;
+}
+
+static int cmd_join_requests(const char *config_dir, int argc, char *argv[]) {
+  const char *host = NULL;
+  const char *toggle = NULL;
+  const char *port_str = NULL;
+  bool json_out = false;
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--json")) {
+      json_out = true;
+    } else if (argv[i][0] != '-') {
+      if (!host) {
+        host = argv[i];
+      } else if (!toggle) {
+        toggle = argv[i];
+      } else if (!port_str) {
+        port_str = argv[i];
+      } else {
+        return report_err(
+            json_out,
+            "usage: vultitap join-requests <host> [on [port] | off] [--json]",
+            false);
+      }
+    } else {
+      return report_err(
+          json_out,
+          "usage: vultitap join-requests <host> [on [port] | off] [--json]",
+          false);
+    }
+  }
+  if (!host) {
+    return report_err(
+        json_out,
+        "usage: vultitap join-requests <host> [on [port] | off] [--json]",
+        false);
+  }
+  char cmd[256];
+  char *a[3] = {"join-requests", (char *)toggle, (char *)port_str};
+  int ac = toggle ? (port_str ? 3 : 2) : 1;
+  if (!vt_admin_join_args(ac, a, 0, cmd, sizeof(cmd))) {
+    return report_err(json_out, "command too long", false);
+  }
+  vt_host_store store;
+  char err[512] = {0};
+  char reply[VT_ADMIN_REPLY_MAX] = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
+      !vt_manage_exec(&store, host, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
+                      sizeof(reply), err, sizeof(err))) {
+    return report_err(json_out, err, false);
+  }
+  printf("%s\n", reply);
+  return vt_admin_reply_ok(reply) ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+static int cmd_approve(const char *config_dir, int argc, char *argv[]) {
+  const char *host = NULL;
+  const char *req_id = NULL;
+  const char *role = "watch";
+  bool json_out = false;
+  int pos = 0;
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--json")) {
+      json_out = true;
+    } else if (argv[i][0] != '-') {
+      if (pos == 0) {
+        host = argv[i];
+      } else if (pos == 1) {
+        req_id = argv[i];
+      } else if (pos == 2) {
+        role = argv[i];
+      } else {
+        return report_err(
+            json_out,
+            "usage: vultitap approve <host> <req-id> [watch|player] [--json]",
+            false);
+      }
+      pos++;
+    } else {
+      return report_err(
+          json_out,
+          "usage: vultitap approve <host> <req-id> [watch|player] [--json]",
+          false);
+    }
+  }
+  if (!host || !req_id) {
+    return report_err(
+        json_out,
+        "usage: vultitap approve <host> <req-id> [watch|player] [--json]",
+        false);
+  }
+  char cmd[256];
+  char *a[3] = {"join-approve", (char *)req_id, (char *)role};
+  if (!vt_admin_join_args(3, a, 0, cmd, sizeof(cmd))) {
+    return report_err(json_out, "command too long", false);
+  }
+  vt_host_store store;
+  char err[512] = {0};
+  char reply[VT_ADMIN_REPLY_MAX] = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
+      !vt_manage_exec(&store, host, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
+                      sizeof(reply), err, sizeof(err))) {
+    return report_err(json_out, err, false);
+  }
+  printf("%s\n", reply);
+  return vt_admin_reply_ok(reply) ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+static void on_join_pending(void *ctx, uint32_t req_id,
+                            const char code[VT_JOIN_CODE_SIZE]) {
+  (void)ctx;
+  fprintf(stderr, "Waiting for approval (request #%" PRIu32 ", code %s)...\n",
+          req_id, code);
+  fflush(stderr);
+}
+
+static int cmd_request_join(const char *config_dir, int argc, char *argv[]) {
+  const char *target = NULL;
+  const char *nick = "Guest";
+  const char *client_override = NULL;
+  bool want_player = false;
+  bool remember = false;
+  bool detach = false;
+  uint32_t timeout_s = 60;
+  char *extra_argv[66];
+  int extra_argc = 0;
+
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--")) {
+      for (int j = i + 1; j < argc && extra_argc < 64; j++) {
+        extra_argv[extra_argc++] = argv[j];
+      }
+      break;
+    } else if (!strcmp(argv[i], "--play")) {
+      want_player = true;
+    } else if (!strcmp(argv[i], "--watch")) {
+      want_player = false;
+    } else if (!strcmp(argv[i], "--name") && i + 1 < argc) {
+      nick = argv[++i];
+    } else if (!strcmp(argv[i], "--timeout") && i + 1 < argc) {
+      if (!parse_u32_range(argv[++i], 1, 300, &timeout_s)) {
+        fputs("invalid --timeout (expected 1..300)\n", stderr);
+        return EXIT_FAILURE;
+      }
+    } else if (!strcmp(argv[i], "--client") && i + 1 < argc) {
+      client_override = argv[++i];
+    } else if (!strcmp(argv[i], "--remember")) {
+      remember = true;
+    } else if (!strcmp(argv[i], "--detach")) {
+      detach = true;
+    } else if (!target && argv[i][0] != '-') {
+      target = argv[i];
+    } else if (extra_argc < 64) {
+      extra_argv[extra_argc++] = argv[i];
+    }
+  }
+  if (!target) {
+    usage(stderr);
+    return EXIT_FAILURE;
+  }
+
+  vt_host_store store;
+  char err[512] = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err))) {
+    fprintf(stderr, "%s\n", err);
+    return EXIT_FAILURE;
+  }
+  vt_host_contact contact = {0};
+  const char *label = target;
+  const vt_known_host *known = vt_hosts_find_const(&store, target);
+  if (known && known->has_contact) {
+    if (!vt_hosts_load_contact(&store, known, &contact, err, sizeof(err))) {
+      fprintf(stderr, "%s\n", err);
+      return EXIT_FAILURE;
+    }
+    label = known->name[0] ? known->name : known->slug;
+  } else if (strncmp(target, "VTC1-", 5) == 0) {
+    if (!vt_contact_decode(target, &contact)) {
+      fputs("invalid VTC1 host contact\n", stderr);
+      return EXIT_FAILURE;
+    }
+    label = contact.tls_name[0] ? contact.tls_name : contact.address;
+  } else if (!vt_contact_read(target, &contact)) {
+    fprintf(stderr, "no saved host contact or readable .vtc file for '%s'\n",
+            target);
+    return EXIT_FAILURE;
+  } else {
+    label = contact.tls_name[0] ? contact.tls_name : contact.address;
+  }
+
+  vt_join_client_result res = {0};
+  if (!vt_join_client_request(&contact, nick, want_player,
+                              (uint64_t)timeout_s * 1000ULL, on_join_pending,
+                              NULL, &res, err, sizeof(err))) {
+    OPENSSL_cleanse(&res, sizeof(res));
+    fprintf(stderr, "%s\n", err[0] ? err : "join request failed");
+    return EXIT_FAILURE;
+  }
+
+  vt_invite invite = {0};
+  if (!vt_invite_decode(res.token, &invite)) {
+    OPENSSL_cleanse(&res, sizeof(res));
+    fputs("host returned an invalid approval token\n", stderr);
+    return EXIT_FAILURE;
+  }
+  vt_handler_registry reg;
+  vt_handlers_load(store.store_dir, &reg);
+  char exec_path[512];
+  char handler_name[VT_HANDLER_NAME_MAX];
+  if (!vt_handlers_select(&reg, invite.app_profile, client_override, exec_path,
+                          sizeof(exec_path), handler_name, sizeof(handler_name),
+                          err, sizeof(err))) {
+    OPENSSL_cleanse(&invite, sizeof(invite));
+    OPENSSL_cleanse(&res, sizeof(res));
+    fprintf(stderr, "%s\n", err);
+    return EXIT_FAILURE;
+  }
+  OPENSSL_cleanse(&invite, sizeof(invite));
+
+  char rem_slug[VT_HOST_SLUG_MAX] = {0};
+  char rem_path[640] = {0};
+  char rem_file[128] = {0};
+  if (remember) {
+    if (!vt_hosts_prepare_return_path(&store, label, rem_slug, rem_path, err,
+                                      sizeof(err))) {
+      OPENSSL_cleanse(&res, sizeof(res));
+      fprintf(stderr, "%s\n", err);
+      return EXIT_FAILURE;
+    }
+    snprintf(rem_file, sizeof(rem_file), "%s.vtr", rem_slug);
+    extra_argv[extra_argc++] = "--remember";
+    extra_argv[extra_argc++] = rem_path;
+  }
+
+  int exit_code = 0;
+  bool ok = vt_dispatch_spawn(exec_path, res.token, extra_argc, extra_argv,
+                              !detach, &exit_code, err, sizeof(err));
+  OPENSSL_cleanse(&res, sizeof(res));
+  if (!ok) {
+    fprintf(stderr, "%s\n", err);
+    return EXIT_FAILURE;
+  }
+  if (remember && !detach) {
+    vt_return_record saved;
+    if (vt_return_record_load(rem_path, &saved)) {
+      (void)vt_hosts_record_return(
+          &store, rem_slug, label, saved.address, saved.port, saved.tls_name,
+          saved.app_id, saved.app_profile, rem_file, err, sizeof(err));
+      vt_return_record_cleanse(&saved);
+    }
+  }
+  return exit_code;
+}
+
 int main(int argc, char *argv[]) {
   const char *config_dir = NULL;
   int idx = 1;
@@ -1078,6 +1475,27 @@ int main(int argc, char *argv[]) {
   }
   if (!strcmp(cmd, "forget-return")) {
     return cmd_forget_return(config_dir, sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "contact")) {
+    return cmd_contact(config_dir, sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "contact-add")) {
+    return cmd_contact_add(config_dir, sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "forget-contact")) {
+    return cmd_forget_contact(config_dir, sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "join-requests")) {
+    return cmd_join_requests(config_dir, sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "approve")) {
+    return cmd_approve(config_dir, sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "decline")) {
+    return cmd_host_id_action(config_dir, "join-decline", sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "request-join")) {
+    return cmd_request_join(config_dir, sub_argc, sub_argv);
   }
   if (!strcmp(cmd, "pair")) {
     return cmd_pair(config_dir, sub_argc, sub_argv);

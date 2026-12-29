@@ -363,8 +363,13 @@ static void handle_status(vt_control_env *env, bool owner, char *reply,
   if (env->network) {
     vt_net_host_info info;
     vt_net_host_get_info(env->network, &info);
-    jb_printf(&jb, ",\"online_count\":%zu,\"video_fps\":%.1f",
-              info.online_count, info.video_fps);
+    uint16_t join_port = 0;
+    bool join_on = vt_net_host_join_requests_enabled(env->network, &join_port);
+    jb_printf(&jb,
+              ",\"online_count\":%zu,\"video_fps\":%.1f,"
+              "\"join_requests\":%s,\"join_port\":%u",
+              info.online_count, info.video_fps, join_on ? "true" : "false",
+              (unsigned)join_port);
   }
   jb_append(&jb, "}");
   jb_finish(&jb);
@@ -844,7 +849,9 @@ static void execute(vt_control_env *env, const char *command, char *reply,
         "remove-member",    "release-seat",
         "video-fps",        "stats",
         "operators",        "list-approved",
-        "nickname",         "release-member-seat"};
+        "nickname",         "release-member-seat",
+        "contact",          "join-requests",
+        "join-approve",     "join-decline"};
     bool permitted = false;
     for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++)
       if (!strcmp(cmd, allowed[i]))
@@ -1500,6 +1507,127 @@ static void execute(vt_control_env *env, const char *command, char *reply,
     } else {
       vt_net_host_set_video_fps(env->network, (unsigned)fps);
       reply_ok_msg(reply, reply_cap, "video-fps updated");
+    }
+  } else if (!strcmp(cmd, "contact")) {
+    if (!env->invites || !env->invites->profile.port || !env->network) {
+      reply_error(reply, reply_cap, "network listener not active");
+      return;
+    }
+    uint16_t join_port = 0;
+    bool join_on = vt_net_host_join_requests_enabled(env->network, &join_port);
+    vt_host_contact c = {
+        .port = env->invites->profile.port,
+        .join_port = join_port,
+        .trust_size = env->invites->profile.trust_size,
+    };
+    snprintf(c.address, sizeof(c.address), "%s", env->invites->profile.address);
+    snprintf(c.tls_name, sizeof(c.tls_name), "%s",
+             env->invites->profile.tls_name);
+    memcpy(c.trust, env->invites->profile.trust, c.trust_size);
+    char token[VT_INVITE_TEXT_SIZE];
+    if (!vt_contact_encode(&c, token)) {
+      reply_error(reply, reply_cap, "could not encode host contact");
+      return;
+    }
+    json_buf jb = {.buf = reply, .cap = reply_cap};
+    jb_printf(&jb,
+              "{\"ok\":true,\"join_requests\":%s,\"join_port\":%u,\"contact\":",
+              join_on ? "true" : "false", (unsigned)join_port);
+    jb_string(&jb, token);
+    jb_append(&jb, "}");
+    jb_finish(&jb);
+  } else if (!strcmp(cmd, "join-requests")) {
+    if (!env->network) {
+      reply_error(reply, reply_cap, "network not active");
+      return;
+    }
+    if (argc >= 2 && (!strcmp(argv[1], "on") || !strcmp(argv[1], "off"))) {
+      bool enable = !strcmp(argv[1], "on");
+      uint32_t jport = 0;
+      if (enable && argc >= 3) {
+        if (!parse_u32_arg(argv[2], &jport) || jport > 65535) {
+          reply_error(reply, reply_cap, "invalid join request port");
+          return;
+        }
+      }
+      if (!vt_net_host_set_join_requests(env->network, enable,
+                                         (uint16_t)jport)) {
+        reply_error(reply, reply_cap,
+                    "could not configure join request listener");
+        return;
+      }
+      uint16_t bound = 0;
+      bool active = vt_net_host_join_requests_enabled(env->network, &bound);
+      json_buf jb = {.buf = reply, .cap = reply_cap};
+      jb_printf(&jb, "{\"ok\":true,\"join_requests\":%s,\"join_port\":%u}",
+                active ? "true" : "false", (unsigned)bound);
+      jb_finish(&jb);
+      return;
+    }
+    uint16_t bound = 0;
+    bool active = vt_net_host_join_requests_enabled(env->network, &bound);
+    vt_join_request_entry list[VT_JOIN_REQ_CAPACITY];
+    size_t count = vt_net_host_list_join_requests(env->network, list,
+                                                  VT_JOIN_REQ_CAPACITY);
+    uint64_t now = vt_ipc_now();
+    json_buf jb = {.buf = reply, .cap = reply_cap};
+    jb_printf(&jb,
+              "{\"ok\":true,\"join_requests\":%s,\"join_port\":%u,"
+              "\"requests\":[",
+              active ? "true" : "false", (unsigned)bound);
+    for (size_t i = 0; i < count; i++) {
+      if (i) {
+        jb_append(&jb, ",");
+      }
+      uint64_t ttl_s = list[i].expires_ns > now
+                           ? (list[i].expires_ns - now) / UINT64_C(1000000000)
+                           : 0;
+      jb_printf(&jb,
+                "{\"id\":%" PRIu32 ",\"want_player\":%s,\"code\":", list[i].id,
+                list[i].want_player ? "true" : "false");
+      jb_string(&jb, list[i].code);
+      jb_append(&jb, ",\"name\":");
+      jb_string(&jb, list[i].name);
+      jb_printf(&jb, ",\"generation\":%" PRIu64 ",\"ttl_s\":%" PRIu64 "}",
+                list[i].generation, ttl_s);
+    }
+    jb_append(&jb, "]}");
+    jb_finish(&jb);
+  } else if (!strcmp(cmd, "join-approve") && (argc == 2 || argc == 3)) {
+    uint32_t req_id = 0;
+    bool grant_player = false;
+    if (argc == 3) {
+      if (!strcmp(argv[2], "player")) {
+        grant_player = true;
+      } else if (strcmp(argv[2], "watch") != 0) {
+        reply_error(reply, reply_cap, "role must be watch or player");
+        return;
+      }
+    }
+    if (!env->network || !parse_u32_arg(argv[1], &req_id) || !req_id) {
+      reply_error(reply, reply_cap, "usage: join-approve <id> [watch|player]");
+      return;
+    }
+    if (!vt_net_host_approve_join_request(env->network, req_id, grant_player,
+                                          err, sizeof(err))) {
+      reply_error(reply, reply_cap, err[0] ? err : "could not approve request");
+    } else {
+      json_buf jb = {.buf = reply, .cap = reply_cap};
+      jb_printf(&jb, "{\"ok\":true,\"id\":%" PRIu32 ",\"player\":%s}", req_id,
+                grant_player ? "true" : "false");
+      jb_finish(&jb);
+    }
+  } else if (!strcmp(cmd, "join-decline") && argc == 2) {
+    uint32_t req_id = 0;
+    if (!env->network || !parse_u32_arg(argv[1], &req_id) || !req_id) {
+      reply_error(reply, reply_cap, "usage: join-decline <id>");
+      return;
+    }
+    if (!vt_net_host_decline_join_request(env->network, req_id, err,
+                                          sizeof(err))) {
+      reply_error(reply, reply_cap, err[0] ? err : "could not decline request");
+    } else {
+      reply_ok_msg(reply, reply_cap, "request declined");
     }
   } else if (!strcmp(cmd, "stats")) {
     if (argc > 2) {

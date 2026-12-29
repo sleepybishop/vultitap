@@ -1,6 +1,7 @@
 #ifndef VULTITAP_QLINQ_SESSION_H
 #define VULTITAP_QLINQ_SESSION_H
 
+#include "fabric/join_requests.h"
 #include "fabric/outputs.h"
 #include "fabric/qlinq_protocol.h"
 #include "host/provision.h"
@@ -66,5 +67,17 @@ void vt_net_host_set_video_fps(vt_net_host *, unsigned fps);
 void vt_net_host_set_adapt(vt_net_host *, bool enabled);
 void vt_net_host_checkpoint_loaded(vt_net_host *, uint64_t floor_ns);
 bool vt_net_host_video_pending(vt_net_host *);
+
+/* isolated pre-admission join-request endpoint (off by default) */
+bool vt_net_host_set_join_requests(vt_net_host *, bool enabled, uint16_t port);
+bool vt_net_host_join_requests_enabled(const vt_net_host *,
+                                       uint16_t *join_port_out);
+size_t vt_net_host_list_join_requests(vt_net_host *, vt_join_request_entry *out,
+                                      size_t cap);
+bool vt_net_host_approve_join_request(vt_net_host *, uint32_t req_id,
+                                      bool grant_player, char *err,
+                                      size_t err_cap);
+bool vt_net_host_decline_join_request(vt_net_host *, uint32_t req_id, char *err,
+                                      size_t err_cap);
 
 #endif
