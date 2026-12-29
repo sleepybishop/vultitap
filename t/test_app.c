@@ -1250,7 +1250,8 @@ static bool test_app_input_data(vt_app *app, const char *name, uint64_t binding,
   (void)binding;
   if (!app || app->kind != TEST_KIND_PATTERN || !name ||
       strcmp(name, "assist/hold") != 0 || !data || !size ||
-      size >= sizeof(app->u.pattern.declared_val)) {
+      size >= sizeof(app->u.pattern.declared_val) ||
+      (size == 6 && memcmp(data, "REJECT", 6) == 0)) {
     return false;
   }
   memcpy(app->u.pattern.declared_val, data, size);

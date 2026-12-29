@@ -417,6 +417,51 @@ static void check_lost_tap(loopback *test, vt_grant grant) {
     pump(test);
   }
   CHECK(viewer->right_pixel == 0);
+
+  /* a newer datagram state refresh arriving ahead of delayed reliable edges
+   * must not advance the reliable router sequence floor and drop a short tap */
+  vt_input refresh_pad = {.seat = 1,
+                          .endpoint = 1,
+                          .device = VT_DEVICE_GAMEPAD,
+                          .sequence = 10,
+                          .state.pad_buttons = 0};
+  send_pad(test, player, grant, refresh_pad);
+  while (viewer->echo != refresh_pad.sequence) {
+    CHECK(vt_ipc_now() < deadline);
+    CHECK(vt_session_step(test->session, test->next_tick, &test->next_tick) ==
+          0);
+    pump(test);
+  }
+  input.sequence = 3;
+  input.state.pad_buttons = right;
+  CHECK(vt_net_send_input(player->events, &grant, &input) == QLINQ_SEND_SENT);
+  while (viewer->echo != input.sequence) {
+    CHECK(vt_ipc_now() < deadline);
+    CHECK(vt_session_step(test->session, test->next_tick, &test->next_tick) ==
+          0);
+    pump(test);
+  }
+  CHECK(viewer->right_pixel == 0x07e0);
+  input.sequence = 4;
+  input.state.pad_buttons = 0;
+  CHECK(vt_net_send_input(player->events, &grant, &input) == QLINQ_SEND_SENT);
+  while (viewer->echo != input.sequence) {
+    CHECK(vt_ipc_now() < deadline);
+    CHECK(vt_session_step(test->session, test->next_tick, &test->next_tick) ==
+          0);
+    pump(test);
+  }
+  CHECK(viewer->right_pixel == 0);
+  /* stale datagram below reliable floor must be rejected */
+  refresh_pad.sequence = 3;
+  refresh_pad.state.pad_buttons = right;
+  send_pad(test, player, grant, refresh_pad);
+  for (int i = 0; i < 6; i++) {
+    CHECK(vt_session_step(test->session, test->next_tick, &test->next_tick) ==
+          0);
+    pump(test);
+  }
+  CHECK(viewer->right_pixel == 0);
   puts("Reliable gamepad edge transitions arrived without tap-latching.");
 }
 
@@ -436,7 +481,7 @@ static void check_player_outage(loopback *test) {
   vt_input right = {.seat = 1,
                     .endpoint = 1,
                     .device = VT_DEVICE_GAMEPAD,
-                    .sequence = 4,
+                    .sequence = 11,
                     .state.pad_buttons = 1u << 9};
   vt_input second_pad = {.seat = 2,
                          .endpoint = 2,

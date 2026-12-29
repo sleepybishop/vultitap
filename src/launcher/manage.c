@@ -234,19 +234,29 @@ bool vt_manage_run_on(const vt_host_store *store, const char *host_query,
     if (observer_override && *observer_override) {
       if (!strcmp(observer_override, "none")) {
         if (result->observer[0]) {
-          char tmp_err[128];
-          (void)vt_admin_exec_profile(&prof, "observer-stop",
-                                      VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
-                                      sizeof(reply), tmp_err, sizeof(tmp_err));
+          if (!vt_admin_exec_profile(&prof, "observer-stop",
+                                     VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
+                                     sizeof(reply), err, err_cap) ||
+              !vt_admin_reply_ok(reply)) {
+            if (!err[0]) {
+              extract_host_error(reply, "could not stop observer", err,
+                                 err_cap);
+            }
+            goto done;
+          }
         }
       } else if (strcmp(result->observer, observer_override) != 0) {
         char ocmd[256];
         char *oa[2] = {"observer-attach", (char *)observer_override};
-        if (vt_admin_join_args(2, oa, 0, ocmd, sizeof(ocmd))) {
-          char tmp_err[128];
-          (void)vt_admin_exec_profile(&prof, ocmd, VT_ADMIN_DEFAULT_TIMEOUT_MS,
-                                      reply, sizeof(reply), tmp_err,
-                                      sizeof(tmp_err));
+        if (!vt_admin_join_args(2, oa, 0, ocmd, sizeof(ocmd)) ||
+            !vt_admin_exec_profile(&prof, ocmd, VT_ADMIN_DEFAULT_TIMEOUT_MS,
+                                   reply, sizeof(reply), err, err_cap) ||
+            !vt_admin_reply_ok(reply)) {
+          if (!err[0]) {
+            extract_host_error(reply, "could not attach observer", err,
+                               err_cap);
+          }
+          goto done;
         }
       }
     }

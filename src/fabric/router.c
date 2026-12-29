@@ -58,6 +58,7 @@ bool vt_router_release(vt_router *router, uint64_t owner,
   for (size_t index = 0; index < router->manifest.endpoint_count; index++) {
     if (router->manifest.endpoints[index].seat == grant->seat) {
       router->sequences[index] = 0;
+      router->datagram_sequences[index] = 0;
     }
   }
   return true;
@@ -74,6 +75,26 @@ bool vt_router_input(vt_router *router, uint64_t owner, const vt_grant *grant,
         endpoint->seat == input->seat && endpoint->device == input->device &&
         input->sequence > router->sequences[index]) {
       router->sequences[index] = input->sequence;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool vt_router_input_datagram(vt_router *router, uint64_t owner,
+                              const vt_grant *grant, const vt_input *input) {
+  if (input->seat != grant->seat || !authorized_seat(router, owner, grant)) {
+    return false;
+  }
+  for (size_t index = 0; index < router->manifest.endpoint_count; index++) {
+    const vt_endpoint *endpoint = &router->manifest.endpoints[index];
+    if (endpoint->endpoint == input->endpoint &&
+        endpoint->seat == input->seat && endpoint->device == input->device &&
+        input->sequence > router->sequences[index] &&
+        input->sequence > router->datagram_sequences[index]) {
+      /* track datagram refreshes separately so they cannot shadow delayed
+       * reliable edges in router->sequences[index] */
+      router->datagram_sequences[index] = input->sequence;
       return true;
     }
   }
@@ -275,15 +296,22 @@ bool vt_router_revoke_input(vt_router *router, uint64_t binding,
   return true;
 }
 
-bool vt_router_input_data(vt_router *router, uint64_t owner,
-                          const vt_binding_grant *grant, uint64_t sequence,
-                          size_t size, uint64_t now_ns,
-                          vt_input_offer *offer_out) {
+bool vt_router_validate_input_data(const vt_router *router, uint64_t owner,
+                                   const vt_binding_grant *grant,
+                                   uint64_t sequence, size_t size,
+                                   vt_input_offer *offer_out) {
   if (!router || !owner || !grant || !router->generation || !grant->lease ||
-      grant->generation != router->generation || !sequence || !size) {
+      grant->generation != router->generation || !sequence || !size ||
+      router->input_slot_count > VT_CATALOG_INPUTS) {
     return false;
   }
-  vt_input_slot *slot = find_input_slot(router, grant->binding);
+  const vt_input_slot *slot = NULL;
+  for (size_t i = 0; i < router->input_slot_count; i++) {
+    if (router->input_slots[i].offer.binding == grant->binding) {
+      slot = &router->input_slots[i];
+      break;
+    }
+  }
   if (!slot || slot->owner != owner || slot->lease != grant->lease ||
       sequence <= slot->sequence) {
     return false;
@@ -293,12 +321,41 @@ bool vt_router_input_data(vt_router *router, uint64_t owner,
   if (size > max_bytes) {
     return false;
   }
-  slot->sequence = sequence;
-  slot->updated_ns = now_ns;
-  slot->has_data = true;
   if (offer_out) {
     *offer_out = slot->offer;
   }
+  return true;
+}
+
+void vt_router_commit_input_data(vt_router *router, uint64_t owner,
+                                 const vt_binding_grant *grant,
+                                 uint64_t sequence, uint64_t now_ns,
+                                 bool accepted) {
+  if (!router || !owner || !grant || !router->generation || !grant->lease ||
+      grant->generation != router->generation || !sequence) {
+    return;
+  }
+  vt_input_slot *slot = find_input_slot(router, grant->binding);
+  if (!slot || slot->owner != owner || slot->lease != grant->lease ||
+      sequence <= slot->sequence) {
+    return;
+  }
+  slot->sequence = sequence;
+  if (accepted) {
+    slot->updated_ns = now_ns;
+    slot->has_data = true;
+  }
+}
+
+bool vt_router_input_data(vt_router *router, uint64_t owner,
+                          const vt_binding_grant *grant, uint64_t sequence,
+                          size_t size, uint64_t now_ns,
+                          vt_input_offer *offer_out) {
+  if (!vt_router_validate_input_data(router, owner, grant, sequence, size,
+                                     offer_out)) {
+    return false;
+  }
+  vt_router_commit_input_data(router, owner, grant, sequence, now_ns, true);
   return true;
 }
 

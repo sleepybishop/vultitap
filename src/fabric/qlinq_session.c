@@ -12,7 +12,17 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { PEER_MAP_SIZE = 2048 };
+enum {
+  PEER_MAP_SIZE = 2048,
+  PEER_PRIVATE_QUEUE = 24,
+  PEER_PRIVATE_REQ_LIMIT = 16,
+};
+
+typedef struct {
+  uint64_t generation;
+  uint8_t *bytes;
+  size_t size;
+} peer_private_msg;
 /* coalesce requests from all viewers at the encoder; 50 ms still allows a
  * second recovery attempt inside the 100 ms deadline without IDR storms */
 static const uint64_t keyframe_interval_ns = UINT64_C(50000000);
@@ -49,6 +59,8 @@ typedef struct {
   char nickname[VT_INVITE_NICK_SIZE];
   vt_net_decision decision;
   uint16_t announced_codec_kind;
+  peer_private_msg private_q[PEER_PRIVATE_QUEUE];
+  size_t private_head, private_count;
 } participant;
 
 typedef struct {
@@ -532,6 +544,19 @@ int vt_net_host_transfer_wake_fd(const vt_net_host *host) {
   return host && host->transfer ? vt_transfer_wake_fd(host->transfer) : -1;
 }
 
+static void clear_peer_private_q(participant *peer) {
+  if (!peer) {
+    return;
+  }
+  for (size_t i = 0; i < peer->private_count; i++) {
+    size_t idx = (peer->private_head + i) % PEER_PRIVATE_QUEUE;
+    free(peer->private_q[idx].bytes);
+    peer->private_q[idx] = (peer_private_msg){0};
+  }
+  peer->private_head = 0;
+  peer->private_count = 0;
+}
+
 void vt_net_host_close(vt_net_host *host) {
   if (host) {
     (void)vt_net_host_set_join_requests(host, false, 0);
@@ -542,6 +567,7 @@ void vt_net_host_close(vt_net_host *host) {
       }
       for (size_t i = 0; i < host->peer_count; i++) {
         vt_session_disconnect(host->session, host->peers[i].peer_id);
+        clear_peer_private_q(&host->peers[i]);
         if (host->invites) {
           vt_invites_detach(host->invites, host->peers[i].peer_id);
         }
@@ -683,6 +709,7 @@ static void remove_peer(vt_net_host *host, participant *peer) {
   if (!peer || !peer->peer_id) {
     return;
   }
+  clear_peer_private_q(peer);
   size_t slot = (size_t)(peer - host->peers);
   peer_map_remove(host, peer->peer_id);
   size_t last = --host->peer_count;
@@ -1132,12 +1159,61 @@ static size_t seat_index(vt_session_view view, uint32_t seat) {
   return VT_MAX_ENDPOINTS;
 }
 
+static bool send_to_peer(participant *peer, snapshot_delivery *delivery,
+                         uint64_t generation, const uint8_t *bytes,
+                         size_t length);
+
+static void flush_peer_private(participant *peer) {
+  if (!peer || !peer->state.stream) {
+    return;
+  }
+  while (peer->private_count && peer->state.stream) {
+    peer_private_msg *msg = &peer->private_q[peer->private_head];
+    if (!send_to_peer(peer, &peer->state, msg->generation, msg->bytes,
+                      msg->size)) {
+      break;
+    }
+    free(msg->bytes);
+    *msg = (peer_private_msg){0};
+    peer->private_head = (peer->private_head + 1) % PEER_PRIVATE_QUEUE;
+    peer->private_count--;
+  }
+}
+
+static bool enqueue_peer_private(participant *peer, uint64_t generation,
+                                 const uint8_t *wire, size_t wire_len,
+                                 bool is_revocation) {
+  if (!peer || !wire || !wire_len) {
+    return false;
+  }
+  size_t limit = is_revocation ? PEER_PRIVATE_QUEUE : PEER_PRIVATE_REQ_LIMIT;
+  if (peer->private_count >= limit) {
+    return false;
+  }
+  uint8_t *copy = malloc(wire_len);
+  if (!copy) {
+    return false;
+  }
+  memcpy(copy, wire, wire_len);
+  size_t idx =
+      (peer->private_head + peer->private_count++) % PEER_PRIVATE_QUEUE;
+  peer->private_q[idx] = (peer_private_msg){
+      .generation = generation,
+      .bytes = copy,
+      .size = wire_len,
+  };
+  if (peer->state.stream && !peer->state.retry_at) {
+    flush_peer_private(peer);
+  }
+  return true;
+}
+
 static void send_input_grant_notice(vt_net_host *host, uint32_t peer_id,
                                     uint64_t request_id,
                                     vt_input_grant_status status,
                                     const vt_binding_grant *grant) {
   participant *peer = find_peer(host, peer_id);
-  if (!peer || !peer->participant || !host->state || !peer->state.stream) {
+  if (!peer || !peer->participant || !host->state) {
     return;
   }
   uint8_t wire[INPUT_GRANT_RESP_SIZE];
@@ -1146,17 +1222,8 @@ static void send_input_grant_notice(vt_net_host *host, uint32_t peer_id,
   if (!wire_len) {
     return;
   }
-  qlinq_record_t rec = {
-      .sequence = peer->state.sequence + 1,
-      .group_id = grant->generation,
-      .data = wire,
-      .size = wire_len,
-      .priority = VT_NET_PRIO_HIGH,
-  };
-  qlinq_send_result_t res = qlinq_stream_send_peer(host->state, peer_id, &rec);
-  if (res == QLINQ_SEND_SENT || res == QLINQ_SEND_BUFFERED) {
-    peer->state.sequence = rec.sequence;
-  }
+  (void)enqueue_peer_private(peer, grant->generation, wire, wire_len,
+                             status == VT_INPUT_GRANT_REVOKED);
 }
 
 static void on_input_grant_revoked(void *context, uint64_t owner,
@@ -1325,13 +1392,13 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
   }
 
   if (kind == REFRESH) {
-    if (event->stream == host->pad && event->record.size == REFRESH_SIZE &&
-        !seat_has_pad(view, grant.seat)) {
+    if (event->stream == host->pad && event->record.size == REFRESH_SIZE) {
       uint64_t sequence = vt_get64(bytes + 24);
       if (sequence > lease->refresh_sequence) {
         lease->refresh_sequence = sequence;
         lease->refreshed_at = now_ns;
-        if (lease->neutralized && lease->desktop_state) {
+        if (!seat_has_pad(view, grant.seat) && lease->neutralized &&
+            lease->desktop_state) {
           lease->desktop_resume_after = sequence;
         }
         lease->neutralized = false;
@@ -1376,8 +1443,12 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
                         input.sequence <= lease->desktop_floor))) {
     return;
   }
-  if (vt_session_input(host->session, event->peer_id, &grant, &input) &&
-      state_input) {
+  bool applied =
+      event->stream == host->pad
+          ? vt_session_input_datagram(host->session, event->peer_id, &grant,
+                                      &input)
+          : vt_session_input(host->session, event->peer_id, &grant, &input);
+  if (applied && state_input) {
     lease->refreshed_at = now_ns;
     lease->neutralized = false;
   }
@@ -1685,7 +1756,9 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
     if (vt_net_decode_app_message_req(&event->record, &msg_pid, &msg_id,
                                       &msg_gen, &msg_req, &msg_req_len)) {
       participant *peer = find_peer(host, event->peer_id);
-      if (!peer || (peer->participant && peer->participant != msg_pid)) {
+      if (!peer || (peer->participant && peer->participant != msg_pid) ||
+          !peer->state.stream ||
+          peer->private_count >= PEER_PRIVATE_REQ_LIMIT) {
         return;
       }
       if (host->invites && !vt_invites_bind_participant(
@@ -1716,19 +1789,9 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
       uint8_t wire[APP_MESSAGE_RESP_HEADER + VT_APP_MSG_MAX];
       size_t wire_len = vt_net_encode_app_message_resp(
           wire, sizeof(wire), msg_pid, msg_id, ok, resp, resp_len);
-      if (wire_len && host->state && peer->state.stream) {
-        qlinq_record_t rec = {
-            .sequence = peer->state.sequence + 1,
-            .group_id = view.generation,
-            .data = wire,
-            .size = wire_len,
-            .priority = VT_NET_PRIO_HIGH,
-        };
-        qlinq_send_result_t res =
-            qlinq_stream_send_peer(host->state, event->peer_id, &rec);
-        if (res == QLINQ_SEND_SENT || res == QLINQ_SEND_BUFFERED) {
-          peer->state.sequence = rec.sequence;
-        }
+      if (wire_len && host->state) {
+        (void)enqueue_peer_private(peer, view.generation, wire, wire_len,
+                                   false);
       }
       return;
     }
@@ -1740,7 +1803,9 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
     if (vt_net_decode_input_claim(&event->record, &claim_pid, &claim_rid,
                                   &claim_op, &bgrant)) {
       participant *peer = find_peer(host, event->peer_id);
-      if (!peer || (peer->participant && peer->participant != claim_pid)) {
+      if (!peer || (peer->participant && peer->participant != claim_pid) ||
+          !peer->state.stream ||
+          peer->private_count >= PEER_PRIVATE_REQ_LIMIT) {
         return;
       }
       if (host->invites && !vt_invites_bind_participant(
@@ -2409,8 +2474,15 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event) {
       vt_outputs_net_subscriber(host->outputs, event->stream, event->peer_id,
                                 joined);
     }
-  } else if (host->outputs && event->type == QLINQ_EVENT_STREAM_WRITABLE) {
-    vt_outputs_net_writable(host->outputs, event->stream);
+  } else if (event->type == QLINQ_EVENT_STREAM_WRITABLE) {
+    if (event->stream == host->state) {
+      for (size_t i = 0; i < host->peer_count; i++) {
+        host->peers[i].state.retry_at = 0;
+        flush_peer_private(&host->peers[i]);
+      }
+    } else if (host->outputs) {
+      vt_outputs_net_writable(host->outputs, event->stream);
+    }
   } else if (event->type == QLINQ_EVENT_RECORD) {
     if (host->admin_request && event->stream == host->admin_request) {
       handle_admin_request(host, event);
@@ -2473,7 +2545,7 @@ static bool send_to_peer(participant *peer, snapshot_delivery *delivery,
   };
   qlinq_send_result_t result =
       qlinq_stream_send_peer(delivery->stream, peer->peer_id, &record);
-  if (result == QLINQ_SEND_SENT) {
+  if (result == QLINQ_SEND_SENT || result == QLINQ_SEND_BUFFERED) {
     delivery->sequence = record.sequence;
     delivery->retry_at = delivery->delay_ns = 0;
     return true;
@@ -2901,6 +2973,7 @@ static bool publish_control(vt_net_host *host, vt_session_view view) {
     if (peer->pending && send_decision(peer, view.generation)) {
       peer->pending = false;
     }
+    flush_peer_private(peer);
   }
   host->roster_pending = false;
   poll_transfer(host);

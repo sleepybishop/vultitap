@@ -499,6 +499,75 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
         ]
         assert len(sams) == 1 and not sams[0]["player"], sams
 
+        # Attaching a nonexistent observer to an already-running app must fail.
+        run_json(
+            [
+                launcher_bin,
+                "run-on",
+                "living-room",
+                "quad-pad",
+                "--observer",
+                "no-such-observer",
+                "--json",
+            ],
+            env=env,
+            expect_ok=False,
+        )
+
+        # Detached guest open --remember must index the return record immediately.
+        d_inv = run_json(
+            [
+                launcher_bin,
+                "invite",
+                "living-room",
+                "watch",
+                "quad-pad",
+                "--nick",
+                "DetachedGuest",
+                "--json",
+            ],
+            env=env,
+        )
+        run_cmd(
+            [
+                launcher_bin,
+                "open",
+                d_inv["token"],
+                "--remember",
+                "Detached Room",
+                "--detach",
+                "--",
+                "--observe",
+                "--frames",
+                "4",
+            ],
+            env=env,
+        )
+        det_file = cfg_dir / "returns" / "detached-room.vtr"
+        wait_det = time.monotonic() + 8.0
+        while not det_file.exists() and time.monotonic() < wait_det:
+            time.sleep(0.05)
+        assert det_file.exists(), "detached --remember did not write .vtr"
+        det_hosts = run_json([launcher_bin, "hosts", "--offline", "--json"], env=env)["hosts"]
+        assert any(
+            h["slug"] == "detached-room" and h["has_return"] for h in det_hosts
+        ), det_hosts
+        time.sleep(0.2)
+        d_ret = run_cmd(
+            [
+                launcher_bin,
+                "return",
+                "detached-room",
+                "--",
+                "--observe",
+                "--frames",
+                "2",
+            ],
+            env=env,
+        )
+        assert '"event":"frame"' in d_ret.stdout, d_ret.stdout
+        run_json([launcher_bin, "forget-return", "detached-room", "--json"], env=env)
+
         # Reboot host: operator pairing survives, guest return is rejected & cleared!
         stop_host(host, admin_bin, state_dir, env)
         host = start_host(host_bin, admin_bin, state_dir, port, env)

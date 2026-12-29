@@ -1189,16 +1189,21 @@ static void check_declared_inputs(void) {
   reply[rlen] = '\0';
   CHECK(!strcmp((const char *)reply, "UP|1|0"));
 
+  /* app-rejected held update must not refresh the held expiry deadline */
+  CHECK(!vt_session_input_data(session, 101, &grant1, 2,
+                               (const uint8_t *)"REJECT", 6,
+                               now + 90000000ULL));
+
   /* held-control expiry resets app state via UDS and invalidates old lease */
   expired_cb_count = 0;
-  uint64_t wake = vt_session_expire_input_grants(session, now + 50000000ULL,
+  uint64_t wake = vt_session_expire_input_grants(session, now + 95000000ULL,
                                                  on_test_input_expired, NULL);
   CHECK(expired_cb_count == 0 && wake == now + 130000000ULL);
   wake = vt_session_expire_input_grants(session, now + 130000000ULL,
                                         on_test_input_expired, NULL);
   CHECK(expired_cb_count == 1 && expired_cb_owner == 101 &&
         expired_cb_binding == binding && wake == UINT64_MAX);
-  CHECK(!vt_session_input_data(session, 101, &grant1, 2,
+  CHECK(!vt_session_input_data(session, 101, &grant1, 3,
                                (const uint8_t *)"STALE", 5,
                                now + 135000000ULL));
 

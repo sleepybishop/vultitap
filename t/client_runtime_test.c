@@ -2344,6 +2344,28 @@ static void test_app_messages_over_qlinq(const char *cert, const char *key) {
   assert(watcher.last_id == wrid && !watcher.last_ok &&
          !strcmp(watcher.last_reply, "player authorization required"));
 
+  /* burst of large app messages must deliver every reply without drops */
+  uint8_t burst_req[4096];
+  memcpy(burst_req, "echo ", 5);
+  memset(burst_req + 5, 'Z', sizeof(burst_req) - 5);
+  unsigned before_burst = player.count;
+  uint64_t last_burst_id = 0;
+  for (unsigned i = 0; i < 12; i++) {
+    burst_req[5] = (uint8_t)('A' + i);
+    uint64_t bid = vt_client_send_app_message(player.client.rt, burst_req,
+                                              sizeof(burst_req));
+    assert(bid != 0);
+    last_burst_id = bid;
+  }
+  end = vt_ipc_now() + UINT64_C(6000000000);
+  while (player.count < before_burst + 12) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 2);
+  }
+  assert(player.last_id == last_burst_id && player.last_ok &&
+         player.last_reply[0] == 'L');
+  assert(watcher.count == 1);
+
   vt_client_destroy(player.client.rt);
   vt_client_destroy(watcher.client.rt);
   vt_net_host_close(host);

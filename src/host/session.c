@@ -1007,6 +1007,21 @@ bool vt_session_input(vt_session *session, uint64_t owner,
   return vt_session_inputs(session, owner, grant, input, 1);
 }
 
+bool vt_session_input_datagram(vt_session *session, uint64_t owner,
+                               const vt_grant *grant, const vt_input *input) {
+  if (!vt_router_input_datagram(&session->router, owner, grant, input)) {
+    return false;
+  }
+  if (session->runner) {
+    return vt_app_runner_inputs(session->runner, input, 1);
+  }
+  if (!session->entry->ops->input(session->app, input)) {
+    fail_app(session);
+    return false;
+  }
+  return true;
+}
+
 static bool bind_media(vt_session *session, vt_media_endpoint endpoint,
                        uint64_t lease) {
   bool ok =
@@ -1135,17 +1150,21 @@ bool vt_session_input_data(vt_session *session, uint64_t owner,
     return false;
   }
   vt_input_offer offer = {0};
-  if (!vt_router_input_data(&session->router, owner, grant, sequence, size,
-                            now_ns, &offer)) {
+  if (!vt_router_validate_input_data(&session->router, owner, grant, sequence,
+                                     size, &offer)) {
     return false;
   }
-  if (session->runner) {
-    return vt_app_runner_input_data(session->runner, offer.name, offer.binding,
-                                    sequence, data, size);
-  }
-  return session->entry && session->entry->ops->input_data &&
-         session->entry->ops->input_data(session->app, offer.name,
-                                         offer.binding, sequence, data, size);
+  bool accepted =
+      session->runner
+          ? vt_app_runner_input_data(session->runner, offer.name, offer.binding,
+                                     sequence, data, size)
+          : (session->entry && session->entry->ops->input_data &&
+             session->entry->ops->input_data(session->app, offer.name,
+                                             offer.binding, sequence, data,
+                                             size));
+  vt_router_commit_input_data(&session->router, owner, grant, sequence, now_ns,
+                              accepted);
+  return accepted;
 }
 
 bool vt_session_find_input(const vt_session *session, uint64_t binding,
