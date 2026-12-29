@@ -415,7 +415,6 @@ static void run_e2e_bench(const char *scene_helper, const char *cert,
         client.tap_total < MAX_TAPS) {
       unsigned bit = tap_idx % TAP_BITS;
       uint16_t mask = (uint16_t)(1u << bit);
-      vt_client_latch_pad_bits(client.rt, mask);
       vt_client_set_pad_held(client.rt, mask);
       client.tap_pressed_ns[bit] = now;
       client.tap_total++;

@@ -227,9 +227,7 @@ static void test_runtime_and_reports(const char *cert, const char *key) {
   while (vt_ipc_now() < deadline) {
     pump_all(hctx, host, session, all, 3);
     if (p1.rt->grant.lease && p2.rt->grant.lease && !tapped) {
-      vt_client_latch_pad_bits(p1.rt, 1u);
       vt_client_set_pad_held(p1.rt, 1u);
-      vt_client_latch_pad_bits(p2.rt, 2u);
       vt_client_set_pad_held(p2.rt, 2u);
       tapped = true;
     }
@@ -566,7 +564,6 @@ static void test_four_players(const char *cert, const char *key) {
     if (all_seated && !tapped) {
       for (size_t i = 0; i < 4; i++) {
         uint16_t mask = (uint16_t)(1u << i);
-        vt_client_latch_pad_bits(players[i].rt, mask);
         vt_client_set_pad_held(players[i].rt, mask);
       }
       tapped = true;
@@ -1402,12 +1399,44 @@ static void test_dual_screen_touch_mic(const char *cert, const char *key) {
   }
   assert(dropped_release && probe.top_px[0] == 0x05a5);
 
-  /* short stylus tap within one step is latched, delivered, then released */
+  /* short stylus tap within one step delivers both press and release edges
+   * reliably in order without client-side tap-latching */
   vt_client_set_touch(probe.client.rt, 16383, -16383, true);
   vt_client_set_touch(probe.client.rt, 16383, -16383, false);
-  WAIT_DUAL(probe.bot_px[0] == 0xffff && probe.bot_px[1] >= 189 &&
-            probe.bot_px[1] <= 193 && probe.bot_px[2] >= 46 &&
-            probe.bot_px[2] <= 50);
+  bool saw_tap_press = false, saw_tap_release = false;
+  uint64_t tap_end = vt_ipc_now() + UINT64_C(4000000000);
+  while (!saw_tap_release) {
+    assert(vt_ipc_now() < tap_end);
+    uint64_t now = vt_ipc_now();
+    uint64_t next_wake = 0;
+    vt_net_host_expire_inputs(host, now);
+    vt_session_step(session, now, &next_wake);
+    assert(qlinq_service(hctx, 1) >= QLINQ_STATUS_OK);
+    qlinq_event_t ev;
+    while (qlinq_next_event(hctx, &ev)) {
+      if (ev.type == QLINQ_EVENT_RECORD && ev.record.data &&
+          ev.record.size == VT_NET_INPUT_SIZE) {
+        vt_input dec;
+        if (vt_ipc_decode_input((const uint8_t *)ev.record.data + 24, &dec) &&
+            dec.device == VT_DEVICE_TOUCH) {
+          if (!saw_tap_press) {
+            if (dec.state.touch.pressed && dec.state.touch.x == 16383 &&
+                dec.state.touch.y == -16383) {
+              saw_tap_press = true;
+            }
+          } else if (!dec.state.touch.pressed) {
+            saw_tap_release = true;
+          }
+        }
+      }
+      vt_net_host_event(host, &ev);
+      qlinq_event_release(&ev);
+    }
+    assert(vt_net_host_publish(host) == 0);
+    assert(vt_client_step(probe.client.rt, 1));
+    assert(vt_client_step(general.rt, 1));
+  }
+  assert(saw_tap_press && saw_tap_release);
   WAIT_DUAL(probe.bot_px[0] == 0);
 
   /* upstream microphone audio round-trip */
@@ -1976,7 +2005,7 @@ static void run_data_contracts_case(const char *cert, const char *key,
   assert(vt_client_set_intents(healthy.client.rt, NULL, 0));
   assert(!vt_client_can_present(healthy.client.rt));
   vt_client_set_pad_held(healthy.client.rt, 0x000f);
-  vt_client_latch_pad_bits(healthy.client.rt, 0x00f0);
+  vt_client_set_pad_held(healthy.client.rt, 0x00f0);
   {
     uint64_t end = vt_ipc_now() + UINT64_C(8000000000);
     while (healthy.client.rt->grant.lease != 0 || plain.last_pad != 0) {

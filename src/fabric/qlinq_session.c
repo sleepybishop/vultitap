@@ -1290,7 +1290,9 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
   }
   bool state_input =
       input.device == VT_DEVICE_GAMEPAD || input.device == VT_DEVICE_TOUCH;
-  if ((event->stream == host->pad) != state_input ||
+  if ((!state_input && event->stream != host->events) ||
+      (state_input && event->stream != host->pad &&
+       event->stream != host->events) ||
       (!state_input && (lease->neutralized || lease->desktop_resume_after ||
                         input.sequence <= lease->desktop_floor))) {
     return;

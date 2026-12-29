@@ -234,7 +234,6 @@ SDK_DIR ?= $(BUILD_DIR)/sdk
 SDK_PUBLIC_HEADERS = \
 	apps/app.h \
 	apps/checkpoint.h \
-	client/pad_latch.h \
 	client/prefs.h \
 	client/return_store.h \
 	client/runtime.h \

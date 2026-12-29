@@ -176,21 +176,6 @@ uint16_t vt_sdl_pad_poll_held(SDL_Gamepad *pad, const vt_client_prefs *prefs) {
   return held;
 }
 
-void vt_sdl_pad_latch_press(vt_client_runtime *rt, const vt_client_prefs *prefs,
-                            SDL_Scancode key, SDL_GamepadButton button) {
-  for (size_t i = 0; i < VT_PAD_BUTTON_COUNT; i++) {
-    bool key_match =
-        key != SDL_SCANCODE_UNKNOWN && (uint16_t)key == prefs->pad_keys[i];
-    bool btn_match = button != SDL_GAMEPAD_BUTTON_INVALID &&
-                     prefs->pad_buttons[i] >= 0 &&
-                     (int)button == (int)prefs->pad_buttons[i];
-    if (key_match || btn_match) {
-      vt_client_latch_pad_bits(rt, (uint16_t)(1u << i));
-      break;
-    }
-  }
-}
-
 bool vt_sdl_apply_texture_scale(SDL_Texture *texture, SDL_Renderer *renderer,
                                 bool pixel_art) {
   SDL_ScaleMode mode = SDL_SCALEMODE_NEAREST;

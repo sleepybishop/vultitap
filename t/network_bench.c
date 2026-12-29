@@ -580,7 +580,6 @@ static bool run_scenario(const char *cert, const char *key,
     if (t >= next_p1_tap && t + UINT64_C(130000000) < end_ns) {
       unsigned bit = p1_tap_idx % TAP_BITS;
       uint16_t mask = (uint16_t)(1u << bit);
-      vt_client_latch_pad_bits(clients[0].rt, mask);
       vt_client_set_pad_held(clients[0].rt, mask);
       clients[0].tap_pressed_ns[bit] = t;
       clients[0].tap_total++;
@@ -594,7 +593,6 @@ static bool run_scenario(const char *cert, const char *key,
     }
     if (t >= next_p2_tap) {
       uint16_t mask = (uint16_t)(1u << (p2_tap_idx % 4));
-      vt_client_latch_pad_bits(clients[1].rt, mask);
       vt_client_set_pad_held(clients[1].rt, mask);
       p2_release_at = t + UINT64_C(40000000);
       next_p2_tap = t + UINT64_C(120000000);

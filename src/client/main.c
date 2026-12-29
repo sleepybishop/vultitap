@@ -612,14 +612,6 @@ static uint16_t poll_pad_held(const client *viewer) {
   return vt_sdl_pad_poll_held(viewer->pad, &viewer->prefs);
 }
 
-static void latch_pad_press(client *viewer, SDL_Scancode key,
-                            SDL_GamepadButton button) {
-  if (gameplay_paused(viewer)) {
-    return;
-  }
-  vt_sdl_pad_latch_press(viewer->rt, &viewer->prefs, key, button);
-}
-
 static int32_t pointer_delta(float delta) {
   /* SDL reports floating point motion; clamp before converting to wire type */
   return (int32_t)SDL_clamp(delta, -32767.0f, 32767.0f);
@@ -1243,7 +1235,12 @@ static bool local_events(client *viewer, bool *quit) {
           }
           break;
         }
-        latch_pad_press(viewer, SDL_SCANCODE_UNKNOWN, btn);
+        vt_client_set_pad_held(rt, poll_pad_held(viewer));
+      }
+      break;
+    case SDL_EVENT_GAMEPAD_BUTTON_UP:
+      if (viewer->pad && SDL_GetGamepadID(viewer->pad) == event.gbutton.which) {
+        vt_client_set_pad_held(rt, poll_pad_held(viewer));
       }
       break;
     case SDL_EVENT_TEXT_INPUT:
@@ -1370,8 +1367,8 @@ static bool local_events(client *viewer, bool *quit) {
         }
         break;
       }
-      if (event.key.down && !event.key.repeat) {
-        latch_pad_press(viewer, sc, SDL_GAMEPAD_BUTTON_INVALID);
+      if (!event.key.repeat) {
+        vt_client_set_pad_held(rt, poll_pad_held(viewer));
       }
       if (!event.key.repeat && (unsigned)sc <= UINT8_MAX) {
         vt_client_queue_key(rt, (uint8_t)sc, event.key.down);

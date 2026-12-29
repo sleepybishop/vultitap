@@ -36,8 +36,6 @@ bool vt_sdl_audio_push(vt_sdl_audio *audio, const vt_audio *block,
 
 SDL_Gamepad *vt_sdl_pad_open_first(void);
 uint16_t vt_sdl_pad_poll_held(SDL_Gamepad *pad, const vt_client_prefs *prefs);
-void vt_sdl_pad_latch_press(vt_client_runtime *rt, const vt_client_prefs *prefs,
-                            SDL_Scancode key, SDL_GamepadButton button);
 
 bool vt_sdl_apply_texture_scale(SDL_Texture *texture, SDL_Renderer *renderer,
                                 bool pixel_art);

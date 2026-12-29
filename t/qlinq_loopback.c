@@ -1,6 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "client/pad_latch.h"
 #include "fabric/qlinq_session.h"
 #include "ipc/adapter.h"
 #include "ipc/wire.h"
@@ -391,32 +390,15 @@ static void wait_media(loopback *test, uint64_t echo, uint16_t pixel) {
 static void check_lost_tap(loopback *test, vt_grant grant) {
   client *player = &test->clients[0], *viewer = &test->clients[1];
   const uint16_t right = 1u << 9;
-  vt_pad_latch latch = {.pressed = right};
   uint64_t now = vt_ipc_now();
   vt_input input = {.seat = 1,
                     .endpoint = 1,
                     .device = VT_DEVICE_GAMEPAD,
                     .sequence = 1,
-                    .state.pad_buttons = vt_pad_latch_mask(&latch, 0, now)};
-  CHECK(input.state.pad_buttons == right);
-  test->drop_player = true;
-  send_pad(test, player, grant, input);
-  vt_pad_latch_sent(&latch, right, now, true);
-  uint64_t next = now + 2 * VT_NET_INPUT_INTERVAL_NS;
-  do {
-    CHECK(vt_session_step(test->session, test->next_tick, &test->next_tick) ==
-          0);
-    pump(test);
-    CHECK(viewer->echo != input.sequence);
-  } while (vt_ipc_now() < next);
-
-  test->drop_player = false;
-  now = vt_ipc_now();
-  input.sequence++;
-  input.state.pad_buttons = vt_pad_latch_mask(&latch, 0, now);
-  CHECK(input.state.pad_buttons == right);
-  send_pad(test, player, grant, input);
-  vt_pad_latch_sent(&latch, 0, now, true);
+                    .state.pad_buttons = right};
+  /* pad transitions travel on reliable input/events so a brief tap does not
+   * need client-side duration stretching to survive a dropped datagram */
+  CHECK(vt_net_send_input(player->events, &grant, &input) == QLINQ_SEND_SENT);
   uint64_t deadline = now + UINT64_C(1000000000);
   while (viewer->echo != input.sequence) {
     CHECK(vt_ipc_now() < deadline);
@@ -426,10 +408,8 @@ static void check_lost_tap(loopback *test, vt_grant grant) {
   }
   CHECK(viewer->right_pixel == 0x07e0);
   input.sequence++;
-  input.state.pad_buttons =
-      vt_pad_latch_mask(&latch, 0, now + VT_NET_INPUT_INTERVAL_NS);
-  CHECK(!input.state.pad_buttons);
-  send_pad(test, player, grant, input);
+  input.state.pad_buttons = 0;
+  CHECK(vt_net_send_input(player->events, &grant, &input) == QLINQ_SEND_SENT);
   while (viewer->echo != input.sequence) {
     CHECK(vt_ipc_now() < deadline);
     CHECK(vt_session_step(test->session, test->next_tick, &test->next_tick) ==
@@ -437,7 +417,7 @@ static void check_lost_tap(loopback *test, vt_grant grant) {
     pump(test);
   }
   CHECK(viewer->right_pixel == 0);
-  puts("A short tap survived loss of its first pressed datagram.");
+  puts("Reliable gamepad edge transitions arrived without tap-latching.");
 }
 
 static void check_player_outage(loopback *test) {

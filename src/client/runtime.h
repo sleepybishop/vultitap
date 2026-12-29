@@ -1,7 +1,6 @@
 #ifndef VULTITAP_CLIENT_RUNTIME_H
 #define VULTITAP_CLIENT_RUNTIME_H
 
-#include "client/pad_latch.h"
 #include "client/return_store.h"
 #include "client/ui_state.h"
 #include "fabric/frame_worker.h"
@@ -206,7 +205,6 @@ void vt_client_release_seat(vt_client_runtime *rt);
 void vt_client_suspend_seat(vt_client_runtime *rt);
 
 void vt_client_set_pad_held(vt_client_runtime *rt, uint16_t held_mask);
-void vt_client_latch_pad_bits(vt_client_runtime *rt, uint16_t pressed_bits);
 void vt_client_queue_key(vt_client_runtime *rt, uint8_t scancode, bool down);
 void vt_client_queue_pointer(vt_client_runtime *rt, int32_t dx, int32_t dy,
                              uint16_t buttons);
