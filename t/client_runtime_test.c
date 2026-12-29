@@ -732,6 +732,7 @@ static void test_stream_discovery(const char *cert, const char *key) {
                            .aggregation = "combined",
                            .all = true};
   vt_stream_intent wants[] = {aft, grid, data};
+  vt_data_schema sample_schema = {.schema = "samples-v1"};
   discovery_probe probe[3] = {0};
   test_client *clients[3];
   for (size_t i = 0; i < 3; i++) {
@@ -749,6 +750,8 @@ static void test_stream_discovery(const char *cert, const char *key) {
         .queued_records = i == 1,
         .intent_count = 1,
         .intents = &wants[i],
+        .data_schemas = i == 2 ? &sample_schema : NULL,
+        .data_schema_count = i == 2 ? 1 : 0,
         .callbacks = {.opaque = &probe[i],
                       .on_discovery = selected,
                       .on_stream_video = camera_frame,
@@ -903,10 +906,13 @@ static void test_catalog_recovery(const char *cert, const char *key) {
   assert(state && catalog && sensor);
   vt_stream_intent intent = {
       .type = QLINQ_CONTENT_DATA, .purpose = "telemetry", .all = true};
+  vt_data_schema sample_schema = {.schema = "samples-v1"};
   discovery_probe p = {.logger = true};
   vt_client_config c = {.observe = true,
                         .intent_count = 1,
                         .intents = &intent,
+                        .data_schemas = &sample_schema,
+                        .data_schema_count = 1,
                         .callbacks = {.opaque = &p,
                                       .on_discovery = selected,
                                       .on_stream_gap = local_gap,
@@ -1846,6 +1852,7 @@ static void run_data_contracts_case(const char *cert, const char *key,
   vt_data_schema optin_all[] = {
       {.schema = "events-v1"},
       {.schema = "events-v1", .codec = "cbor"},
+      {.schema = "samples-v1"},
   };
   vt_stream_intent healthy_intents[] = {
       {.type = QLINQ_CONTENT_DATA, .stream = "events/main"},
@@ -1862,7 +1869,7 @@ static void run_data_contracts_case(const char *cert, const char *key,
       .intents = healthy_intents,
       .intent_count = 4,
       .data_schemas = optin_all,
-      .data_schema_count = 2,
+      .data_schema_count = 3,
       .callbacks = {.opaque = &healthy,
                     .on_discovery = on_contracts_discovery,
                     .on_stream_record = on_contracts_record,
@@ -1930,12 +1937,32 @@ static void run_data_contracts_case(const char *cert, const char *key,
   assert(!stalled.event_order_error && stalled.gap_count == 0);
   assert(plain.event_count == 0 && plain.cbor_count == 0);
 
-  /* switching plain client to data/all skips unsupported schemas and gets
-   * samples-v1 only */
+  /* switching plain client to data/all without any data_schemas opt-in finds
+   * no eligible DATA tracks (zero implicit schemas) */
   vt_stream_intent plain_all[] = {
       {.type = QLINQ_CONTENT_DATA, .all = true},
   };
   assert(vt_client_set_intents(plain.client.rt, plain_all, 1));
+  WAIT_CONTRACT(plain.sel_status[0] == VT_DISCOVERY_UNAVAILABLE &&
+                    plain.sel_count[0] == 0,
+                all_clients, 3);
+  assert(plain.event_count == 0 && plain.cbor_count == 0 &&
+         plain.summary_count == 0);
+
+  /* opt plain client into samples-v1 so it can observe healthy's pad reset */
+  vt_client_destroy(plain.client.rt);
+  plain = (contracts_probe){0};
+  vt_data_schema optin_samples[] = {{.schema = "samples-v1"}};
+  plain_cfg.intents = plain_all;
+  plain_cfg.intent_count = 1;
+  plain_cfg.data_schemas = optin_samples;
+  plain_cfg.data_schema_count = 1;
+  assert(vt_invites_create(&invites, "contracts", false, 0, "Plain",
+                           UINT64_C(60000000000), vt_ipc_now(), token, NULL));
+  assert(vt_invite_decode(token, &invite));
+  plain.client.rt = vt_client_create(&plain_cfg);
+  assert(plain.client.rt &&
+         vt_client_connect_invite(plain.client.rt, &invite, err, sizeof(err)));
   WAIT_CONTRACT(plain.sel_status[0] == VT_DISCOVERY_READY &&
                     plain.sel_count[0] == 1 && plain.summary_count >= 2,
                 all_clients, 3);

@@ -658,7 +658,7 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
                 f"[observer.cam-viewer]\nexecutable = {client_bin}\n"
                 "args = --local-observer --intent type=video,purpose=camera,facing=front\n"
                 f"[observer.telemetry-dash]\nexecutable = {client_bin}\n"
-                "args = --local-observer --intent type=data,purpose=telemetry,aggregation=combined\n"
+                "args = --local-observer --data-schema samples-v1 --intent type=data,purpose=telemetry,aggregation=combined\n"
                 f"[app.quad-pad]\ntype = helper\nexecutable = {pattern_bin}\n"
                 "profile = av-v1\nconfig.layout = quad-pad\n"
                 f"[app.sensors]\ntype = helper\nexecutable = {stream_helper}\n"
@@ -897,6 +897,8 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
                     client_bin,
                     tel_inv["token"],
                     "--observe",
+                    "--data-schema",
+                    "samples-v1",
                     "--intent",
                     "type=data,purpose=telemetry,aggregation=combined",
                     "--frames",

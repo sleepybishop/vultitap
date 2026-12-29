@@ -201,9 +201,6 @@ static bool supported(const vt_client_streams *s, const vt_client_runtime *rt,
     return !strcmp(o->schema, "audio-v1") &&
            (!strcmp(o->codec, "pcm16") || !strcmp(o->codec, "opus"));
   case QLINQ_CONTENT_DATA:
-    if (!strcmp(o->schema, "samples-v1") && !o->codec[0]) {
-      return true;
-    }
     for (size_t i = 0; i < s->data_schema_count; i++) {
       if (!strcmp(o->schema, s->data_schemas[i].schema) &&
           !strcmp(o->codec, s->data_schemas[i].codec)) {

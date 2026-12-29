@@ -375,7 +375,8 @@ def run_test(host_binary, client_binary, probe, test_app=None, zstd="0"):
             selected = admin("select", "sensors")
             assert selected["generation"] == 2, selected
             telemetry = run([client_binary, str(issue("sensors.vti", app="sensors")),
-                             "--observe", "--intent", "type=data,purpose=telemetry,aggregation=combined",
+                             "--observe", "--data-schema", "samples-v1",
+                             "--intent", "type=data,purpose=telemetry,aggregation=combined",
                              "--frames", "3"], env)
             assert telemetry.returncode == 0, telemetry.stdout + telemetry.stderr
             events = [json.loads(line) for line in telemetry.stdout.splitlines()]
@@ -390,7 +391,8 @@ def run_test(host_binary, client_binary, probe, test_app=None, zstd="0"):
             assert admin("stats", "audio/main")["streams"] == []
             for record in records:
                 assert record["generation"] == 2 and record["stream"] == "telemetry/samples"
-                assert record["samples"]["speed_mm_s"] > 0 and record["samples"]["battery_mv"] > 0
+                payload = json.loads(record["data"])
+                assert payload["speed_mm_s"] > 0 and payload["battery_mv"] > 0
             print("Telemetry-only observer received speed and battery samples.")
             panel = run([client_binary, str(issue("rear.vti", app="sensors")),
                          "--intent", "type=video,purpose=camera,facing=aft,prefer=zstd|rgb565",

@@ -239,189 +239,38 @@ bool vt_cli_discovery(vt_discovery_status status,
   return true;
 }
 
-/* minimal strict UTF-8 JSON validator for embedding samples-v1 payloads */
-typedef struct {
-  const uint8_t *s;
-  size_t pos, len, depth;
-} json_cursor;
-
-static void skip_ws(json_cursor *c) {
-  while (c->pos < c->len && (c->s[c->pos] == ' ' || c->s[c->pos] == '\t' ||
-                             c->s[c->pos] == '\r' || c->s[c->pos] == '\n')) {
-    c->pos++;
-  }
-}
-
-static bool parse_json_string(json_cursor *c) {
-  if (c->pos >= c->len || c->s[c->pos++] != '"') {
+static bool write_json_bytes(const uint8_t *data, size_t size) {
+  if (putchar('"') == EOF) {
     return false;
   }
-  while (c->pos < c->len) {
-    uint8_t ch = c->s[c->pos++];
-    if (ch == '"') {
-      return true;
+  size_t i = 0;
+  while (i < size) {
+    if (!data[i]) {
+      if (fputs("\\u0000", stdout) == EOF) {
+        return false;
+      }
+      i++;
+      continue;
     }
-    if (ch < 0x20) {
+    size_t consumed = 0;
+    char esc[7];
+    uint8_t chunk[8] = {0};
+    size_t avail = size - i;
+    if (avail > 4) {
+      avail = 4;
+    }
+    size_t copy = 0;
+    while (copy < avail && data[i + copy]) {
+      chunk[copy] = data[i + copy];
+      copy++;
+    }
+    size_t n = vt_json_escape_next(chunk, &consumed, esc);
+    if (!n || !consumed || fwrite(esc, 1, n, stdout) != n) {
       return false;
     }
-    if (ch == '\\') {
-      if (c->pos >= c->len) {
-        return false;
-      }
-      uint8_t esc = c->s[c->pos++];
-      if (esc == 'u') {
-        if (c->len - c->pos < 4) {
-          return false;
-        }
-        for (int i = 0; i < 4; i++) {
-          if (!isxdigit(c->s[c->pos++])) {
-            return false;
-          }
-        }
-      } else if (!esc || !strchr("\"\\/bfnrt", esc)) {
-        return false;
-      }
-    }
+    i += consumed;
   }
-  return false;
-}
-
-static bool parse_json_value(json_cursor *c);
-
-static bool parse_json_number(json_cursor *c) {
-  if (c->pos < c->len && c->s[c->pos] == '-') {
-    c->pos++;
-  }
-  if (c->pos >= c->len) {
-    return false;
-  }
-  if (c->s[c->pos] == '0') {
-    c->pos++;
-  } else if (isdigit(c->s[c->pos])) {
-    while (c->pos < c->len && isdigit(c->s[c->pos])) {
-      c->pos++;
-    }
-  } else {
-    return false;
-  }
-  if (c->pos < c->len && c->s[c->pos] == '.') {
-    c->pos++;
-    if (c->pos >= c->len || !isdigit(c->s[c->pos])) {
-      return false;
-    }
-    while (c->pos < c->len && isdigit(c->s[c->pos])) {
-      c->pos++;
-    }
-  }
-  if (c->pos < c->len && (c->s[c->pos] == 'e' || c->s[c->pos] == 'E')) {
-    c->pos++;
-    if (c->pos < c->len && (c->s[c->pos] == '+' || c->s[c->pos] == '-')) {
-      c->pos++;
-    }
-    if (c->pos >= c->len || !isdigit(c->s[c->pos])) {
-      return false;
-    }
-    while (c->pos < c->len && isdigit(c->s[c->pos])) {
-      c->pos++;
-    }
-  }
-  return true;
-}
-
-static bool parse_json_value(json_cursor *c) {
-  skip_ws(c);
-  if (c->pos >= c->len || c->depth > 32) {
-    return false;
-  }
-  uint8_t ch = c->s[c->pos];
-  if (ch == '"') {
-    return parse_json_string(c);
-  }
-  if (ch == '{') {
-    c->pos++;
-    c->depth++;
-    skip_ws(c);
-    if (c->pos < c->len && c->s[c->pos] == '}') {
-      c->pos++;
-      c->depth--;
-      return true;
-    }
-    for (;;) {
-      skip_ws(c);
-      if (!parse_json_string(c)) {
-        return false;
-      }
-      skip_ws(c);
-      if (c->pos >= c->len || c->s[c->pos++] != ':' || !parse_json_value(c)) {
-        return false;
-      }
-      skip_ws(c);
-      if (c->pos >= c->len) {
-        return false;
-      }
-      if (c->s[c->pos] == '}') {
-        c->pos++;
-        c->depth--;
-        return true;
-      }
-      if (c->s[c->pos++] != ',') {
-        return false;
-      }
-    }
-  }
-  if (ch == '[') {
-    c->pos++;
-    c->depth++;
-    skip_ws(c);
-    if (c->pos < c->len && c->s[c->pos] == ']') {
-      c->pos++;
-      c->depth--;
-      return true;
-    }
-    for (;;) {
-      if (!parse_json_value(c)) {
-        return false;
-      }
-      skip_ws(c);
-      if (c->pos >= c->len) {
-        return false;
-      }
-      if (c->s[c->pos] == ']') {
-        c->pos++;
-        c->depth--;
-        return true;
-      }
-      if (c->s[c->pos++] != ',') {
-        return false;
-      }
-    }
-  }
-  if (c->len - c->pos >= 4 && !memcmp(c->s + c->pos, "true", 4)) {
-    c->pos += 4;
-    return true;
-  }
-  if (c->len - c->pos >= 5 && !memcmp(c->s + c->pos, "false", 5)) {
-    c->pos += 5;
-    return true;
-  }
-  if (c->len - c->pos >= 4 && !memcmp(c->s + c->pos, "null", 4)) {
-    c->pos += 4;
-    return true;
-  }
-  return parse_json_number(c);
-}
-
-static bool valid_json_embed(const uint8_t *data, size_t size) {
-  if (!data || !size || !vt_utf8_text_valid(data, size)) {
-    return false;
-  }
-  json_cursor c = {.s = data, .len = size};
-  skip_ws(&c);
-  if (c.pos == c.len || c.s[c.pos] != '{' || !parse_json_value(&c)) {
-    return false;
-  }
-  skip_ws(&c);
-  return c.pos == c.len;
+  return putchar('"') != EOF;
 }
 
 bool vt_cli_record(uint64_t generation, const vt_stream_offer *offer,
@@ -432,21 +281,8 @@ bool vt_cli_record(uint64_t generation, const vt_stream_offer *offer,
              ",\"sequence\":%" PRIu64 ",\"pts_us\":%" PRIu64
              ",\"event\":\"record\",\"bytes\":%zu",
              generation, offer->binding, sequence, pts_ns / 1000, size) >= 0;
-  if (ok && !strcmp(offer->schema, "samples-v1")) {
-    ok = fputs(",\"samples\":", stdout) != EOF;
-    if (ok && valid_json_embed(data, size)) {
-      /* validated literal line breaks occur only in JSON whitespace */
-      size_t start = 0;
-      for (size_t i = 0; ok && i < size; ++i) {
-        if (data[i] == '\r' || data[i] == '\n') {
-          ok = fwrite(data + start, 1, i - start, stdout) == i - start;
-          start = i + 1;
-        }
-      }
-      ok = ok && fwrite(data + start, 1, size - start, stdout) == size - start;
-    } else if (ok) {
-      ok = fputs("null", stdout) != EOF;
-    }
+  if (ok && data && size) {
+    ok = fputs(",\"data\":", stdout) != EOF && write_json_bytes(data, size);
   }
   return ok && write_json_kv("schema", offer->schema) &&
          write_json_kv("stream", offer->stream) &&

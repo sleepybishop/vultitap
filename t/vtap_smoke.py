@@ -152,6 +152,8 @@ def observe_telemetry(client_bin, invite_token, expect_lib, expect_asset,
             client_bin,
             invite_token,
             "--observe",
+            "--data-schema",
+            "samples-v1",
             "--intent",
             "type=data,purpose=telemetry,select=one",
         ],
@@ -174,7 +176,11 @@ def observe_telemetry(client_bin, invite_token, expect_lib, expect_asset,
             except json.JSONDecodeError:
                 continue
             if ev.get("event") == "record":
-                payload = ev.get("samples")
+                raw = ev.get("data")
+                try:
+                    payload = json.loads(raw) if isinstance(raw, str) else None
+                except json.JSONDecodeError:
+                    payload = None
                 if isinstance(payload, dict) and payload.get("lib") == expect_lib:
                     found = payload
                     break
