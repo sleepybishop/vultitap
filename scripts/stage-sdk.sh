@@ -34,7 +34,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-mkdir -p "$stage/bin" "$stage/include/vultitap" "$stage/lib/pkgconfig" "$stage/share"
+mkdir -p "$stage/bin" "$stage/include/vultitap" "$stage/lib/pkgconfig"
 while [ "$1" != -- ]; do
     cp "$1" "$stage/include/"
     shift
@@ -76,7 +76,6 @@ Version: 1
 Cflags: -I\${includedir}/vultitap -I\${includedir}
 Libs: -L\${libdir} $client_libs
 EOF
-cp src/client/sdl_common.c "$stage/share/"
 if [ "$pack" = 1 ]; then cp "$build/vultitap-pack" "$stage/bin/"; fi
 touch "$stage/$marker"
 check_destination

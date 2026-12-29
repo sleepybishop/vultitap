@@ -116,6 +116,9 @@ stage_sdk
 [ -f "$scratch/old/keep" ]
 [ -f "$stage.tmp/keep" ]
 [ -f "$stage/include/vultitap/client/runtime.h" ]
+[ ! -e "$stage/include/vultitap/client/prefs.h" ]
+[ ! -e "$stage/include/vultitap/client/sdl_common.h" ]
+[ ! -e "$stage/share/sdl_common.c" ]
 [ -f "$stage/lib/pkgconfig/vultitap-app.pc" ]
 [ -f "$stage/lib/pkgconfig/vultitap-client.pc" ]
 grep -q 'prefix=\${pcfiledir}/\.\./\.\.' "$stage/lib/pkgconfig/vultitap-app.pc"

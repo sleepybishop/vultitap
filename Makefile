@@ -121,7 +121,7 @@ HD_INTERACTIVE_BENCH = $(BUILD_DIR)/hd-interactive-bench
 UHD_PASSTHROUGH_TEST = $(BUILD_DIR)/uhd-passthrough-test
 CLIENT_UI_SOURCES = src/client/prefs.c src/client/ui_state.c
 CLIENT_RUNTIME_SOURCES = src/client/runtime.c src/client/streams.c src/client/ui_state.c src/client/return_store.c
-CLIENT_SOURCES = src/client/main.c src/client/av_sync.c src/client/intent_cli.c src/client/sdl_common.c
+CLIENT_SOURCES = src/client/main.c src/client/av_sync.c src/client/intent_cli.c src/client/prefs.c src/client/sdl_common.c
 QLINQ_HOST = $(BUILD_DIR)/vultitap-host
 QLINQ_CLIENT = $(BUILD_DIR)/vultitap-client
 ADMIN_CLI = $(BUILD_DIR)/vultitap-admin
@@ -227,17 +227,15 @@ $(IPC_TEST): $(call to_objs,t/ipc.c $(TEST_APP_SOURCE) $(COMPACT_SOURCE) src/ipc
 APP_SDK_LIB = $(BUILD_DIR)/libvultitap-app.a
 CLIENT_SDK_LIB = $(BUILD_DIR)/libvultitap-client.a
 APP_SDK_OBJS = $(call to_objs,$(HELPER_SDK_SOURCES))
-CLIENT_SDK_SRCS = $(CLIENT_RUNTIME_SOURCES) src/client/prefs.c $(QLINQ_COMMON_SOURCES) $(RECORD_SOURCES) $(PLATFORM_BASE)
+CLIENT_SDK_SRCS = $(CLIENT_RUNTIME_SOURCES) $(QLINQ_COMMON_SOURCES) $(RECORD_SOURCES) $(PLATFORM_BASE)
 CLIENT_SDK_OBJS = $(call to_objs,$(CLIENT_SDK_SRCS))
 
 SDK_DIR ?= $(BUILD_DIR)/sdk
 SDK_PUBLIC_HEADERS = \
 	apps/app.h \
 	apps/checkpoint.h \
-	client/prefs.h \
 	client/return_store.h \
 	client/runtime.h \
-	client/sdl_common.h \
 	client/ui_state.h \
 	fabric/discovery.h \
 	fabric/frame_worker.h \
