@@ -120,8 +120,8 @@ NETWORK_BENCH = $(BUILD_DIR)/network-bench
 HD_INTERACTIVE_BENCH = $(BUILD_DIR)/hd-interactive-bench
 UHD_PASSTHROUGH_TEST = $(BUILD_DIR)/uhd-passthrough-test
 CLIENT_UI_SOURCES = src/client/prefs.c src/client/ui_state.c
-CLIENT_RUNTIME_SOURCES = src/client/runtime.c src/client/streams.c src/client/ui_state.c src/client/return_store.c src/client/launch_args.c
-CLIENT_SOURCES = src/client/main.c src/client/av_sync.c src/client/intent_cli.c src/client/prefs.c src/client/sdl_common.c
+CLIENT_RUNTIME_SOURCES = src/client/runtime.c src/client/streams.c src/client/ui_state.c src/client/return_store.c src/client/launch_args.c src/client/intent_cli.c
+CLIENT_SOURCES = src/client/main.c src/client/av_sync.c src/client/prefs.c src/client/sdl_common.c
 QLINQ_HOST = $(BUILD_DIR)/vultitap-host
 QLINQ_CLIENT = $(BUILD_DIR)/vultitap-client
 ADMIN_CLI = $(BUILD_DIR)/vultitap-admin
@@ -234,6 +234,7 @@ SDK_DIR ?= $(BUILD_DIR)/sdk
 SDK_PUBLIC_HEADERS = \
 	apps/app.h \
 	apps/checkpoint.h \
+	client/intent_cli.h \
 	client/launch_args.h \
 	client/return_store.h \
 	client/runtime.h \

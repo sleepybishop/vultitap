@@ -118,6 +118,49 @@ bool vt_cli_parse_data_schema(const char *spec, vt_data_schema *out) {
   return true;
 }
 
+static int hex_nibble(char c) {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
+  }
+  if (c >= 'a' && c <= 'f') {
+    return 10 + (c - 'a');
+  }
+  if (c >= 'A' && c <= 'F') {
+    return 10 + (c - 'A');
+  }
+  return -1;
+}
+
+bool vt_cli_parse_input_data(const char *spec, char name_out[64],
+                             uint8_t *bytes_out, size_t bytes_cap,
+                             size_t *len_out) {
+  if (!spec || !name_out || !bytes_out || !bytes_cap || !len_out) {
+    return false;
+  }
+  const char *eq = strchr(spec, '=');
+  if (!eq || eq == spec || (size_t)(eq - spec) >= 64) {
+    return false;
+  }
+  const char *hex = eq + 1;
+  size_t hlen = strlen(hex);
+  if (!hlen || (hlen & 1u) != 0 || hlen / 2 > bytes_cap) {
+    return false;
+  }
+  for (size_t i = 0; i < hlen / 2; i++) {
+    int hi = hex_nibble(hex[i * 2]);
+    int lo = hex_nibble(hex[i * 2 + 1]);
+    if (hi < 0 || lo < 0) {
+      return false;
+    }
+    bytes_out[i] = (uint8_t)((hi << 4) | lo);
+  }
+  size_t nlen = (size_t)(eq - spec);
+  memcpy(name_out, spec, nlen);
+  name_out[nlen] = '\0';
+  *len_out = hlen / 2;
+  return true;
+}
+
 static const char *status_name(vt_discovery_status status) {
   switch (status) {
   case VT_DISCOVERY_PENDING:
@@ -378,4 +421,44 @@ bool vt_cli_frame(uint64_t generation, const vt_stream_offer *offer,
             write_json_kv("stream", offer->stream) &&
             write_json_kv("track", offer->name) && puts("}") != EOF;
   return ok;
+}
+
+bool vt_cli_message_reply(uint64_t generation, uint64_t request_id, bool ok,
+                          const uint8_t *reply, size_t size) {
+  bool wrote =
+      printf("{\"v\":1,\"generation\":%" PRIu64 ",\"request_id\":%" PRIu64
+             ",\"event\":\"message_reply\",\"ok\":%s,\"bytes\":%zu",
+             generation, request_id, ok ? "true" : "false", size) >= 0;
+  if (wrote && reply && size) {
+    wrote =
+        fputs(",\"reply\":", stdout) != EOF && write_json_bytes(reply, size);
+  }
+  return wrote && puts("}") != EOF;
+}
+
+static const char *grant_status_name(vt_input_grant_status status) {
+  switch (status) {
+  case VT_INPUT_GRANT_GRANTED:
+    return "granted";
+  case VT_INPUT_GRANT_RELEASED:
+    return "released";
+  case VT_INPUT_GRANT_REJECTED:
+    return "rejected";
+  case VT_INPUT_GRANT_REVOKED:
+    return "revoked";
+  default:
+    return "unknown";
+  }
+}
+
+bool vt_cli_input_grant(uint64_t generation, uint64_t request_id,
+                        vt_input_grant_status status,
+                        const vt_binding_grant *grant) {
+  uint64_t binding = grant ? grant->binding : 0;
+  uint64_t lease = grant ? grant->lease : 0;
+  return printf("{\"v\":1,\"generation\":%" PRIu64 ",\"request_id\":%" PRIu64
+                ",\"event\":\"input_grant\",\"status\":\"%s\","
+                "\"binding\":%" PRIu64 ",\"lease\":%" PRIu64 "}\n",
+                generation, request_id, grant_status_name(status), binding,
+                lease) >= 0;
 }
