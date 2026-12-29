@@ -67,6 +67,7 @@ enum { VIDEO_RECORD_MAX = VT_IPC_HEADER + VT_NET_VIDEO_PAYLOAD_MAX };
 typedef struct {
   uint64_t generation, queued_ns, capture_floor;
   bool raw, compact, predictive;
+  vt_video_codec codec_mode;
   unsigned fps, bitrate_kbps;
   vt_video video;
   uint16_t *pixels;
@@ -145,6 +146,7 @@ struct vt_net_host {
   unsigned app_target_bitrate_kbps;
   vt_predictive *predictive_encoder;
   vt_video_codec codec_mode;
+  bool codecs_explicit_off;
   vt_opus *opus_encoder;
   atomic_bool force_key;
   uint64_t predictive_generation, predictive_sequence,
@@ -249,7 +251,9 @@ static vt_net_host *open_host(qlinq_context_t *context,
       host->codec_mode = VT_VIDEO_H264_444;
     } else if (!strcmp(setting, "1")) {
       host->codec_mode = VT_VIDEO_H264;
-    } else if (strcmp(setting, "0") != 0) {
+    } else if (!strcmp(setting, "0")) {
+      host->codecs_explicit_off = true;
+    } else {
       fputs("VULTITAP_CODECS must be 0, 1, 444, or zmbv.\n", stderr);
       free(host);
       return NULL;
@@ -1015,6 +1019,23 @@ static void build_roster(const vt_net_host *host, vt_net_roster *roster,
   }
 }
 
+static vt_video_codec active_video_codec(const vt_net_host *host,
+                                         const vt_manifest *m) {
+  if (!host) {
+    return VT_VIDEO_RAW;
+  }
+  if (host->codec_mode != VT_VIDEO_RAW) {
+    return host->codec_mode;
+  }
+  if (m && m->width && m->height && !m->encoded_video &&
+      !host->codecs_explicit_off && m->width > VT_VIDEO_PIXELS / m->height &&
+      vt_predictive_available(VT_VIDEO_H264) &&
+      vt_predictive_dimensions_supported(VT_VIDEO_H264, m->width, m->height)) {
+    return VT_VIDEO_H264;
+  }
+  return VT_VIDEO_RAW;
+}
+
 void vt_net_host_get_info(const vt_net_host *host, vt_net_host_info *info) {
   *info = (vt_net_host_info){0};
   if (!host) {
@@ -1023,21 +1044,21 @@ void vt_net_host_get_info(const vt_net_host *host, vt_net_host_info *info) {
   const char *codec = "Raw";
   const vt_manifest *active_m =
       host->session ? vt_session_status(host->session).manifest : NULL;
+  vt_video_codec mode = active_video_codec(host, active_m);
   if (active_m && active_m->encoded_video) {
     codec = active_m->encoded_format == VT_PIXFMT_HEVC ? "HEVC" : "H.264";
-  } else if (host->codec_mode == VT_VIDEO_ZMBV) {
+  } else if (mode == VT_VIDEO_ZMBV) {
     codec = "ZMBV";
-  } else if (host->codec_mode == VT_VIDEO_H264_444) {
+  } else if (mode == VT_VIDEO_H264_444) {
     codec = "H.264 4:4:4";
-  } else if (host->codec_mode == VT_VIDEO_H264) {
+  } else if (mode == VT_VIDEO_H264) {
     codec = "H.264";
   } else if (has_subscribers(host->compact_video)) {
     codec = "Zstd";
   }
   snprintf(info->codec, sizeof(info->codec), "%s", codec);
   info->video_fps_cap = host->video_fps;
-  if (host->codec_mode == VT_VIDEO_H264 ||
-      host->codec_mode == VT_VIDEO_H264_444) {
+  if (mode == VT_VIDEO_H264 || mode == VT_VIDEO_H264_444) {
     info->h264_bitrate_kbps = host->h264_bitrate_kbps;
   }
   info->adapt_enabled = host->adapt_enabled;
@@ -2124,7 +2145,7 @@ static qlinq_stream_t *ensure_passthrough_video(vt_net_host *host, bool hevc) {
   if (!host || !host->listener) {
     return NULL;
   }
-  if (!hevc && host->predictive && host->codec_mode == VT_VIDEO_H264) {
+  if (!hevc && host->predictive && host->codec_mode != VT_VIDEO_ZMBV) {
     return host->predictive;
   }
   qlinq_stream_t **slot =
@@ -2148,6 +2169,33 @@ static qlinq_stream_t *ensure_passthrough_video(vt_net_host *host, bool hevc) {
   return *slot;
 }
 
+static qlinq_stream_t *ensure_predictive_h264(vt_net_host *host) {
+  if (!host || !host->listener) {
+    return NULL;
+  }
+  if (!host->predictive) {
+    if (host->passthrough_h264) {
+      host->predictive = host->passthrough_h264;
+    } else {
+      qlinq_stream_config_t pred = vt_net_h264_stream;
+      if (host->video_repair_policy.present) {
+        pred.repair_policy = host->video_repair_policy;
+      }
+      pred.repair_policy.present |= QLINQ_REPAIR_REACTIVE;
+      pred.repair_policy.reactive_repair = true;
+      host->predictive = qlinq_publish(host->listener, &pred);
+    }
+  }
+#ifdef VT_WITH_CODECS
+  if (host->predictive && !host->opus) {
+    host->opus = qlinq_publish(host->listener,
+                               host->audio_fec ? &vt_net_protected_audio_stream
+                                               : &vt_net_opus_stream);
+  }
+#endif
+  return host->predictive;
+}
+
 /* publish only encodings that can produce records for this app */
 static bool reset_catalog(vt_net_host *host, vt_session_view view) {
   vt_stream_catalog base = {.generation = view.generation, .revision = 1};
@@ -2161,21 +2209,36 @@ static bool reset_catalog(vt_net_host *host, vt_session_view view) {
                         hevc ? "hevc" : "h264");
       }
     } else {
+      bool added_video = false;
       if (m->width <= VT_VIDEO_PIXELS / m->height) {
         add_media_offer(&base, m, &vt_net_video_stream, "rgb565");
         if (host->compact_video) {
           add_media_offer(&base, m, &vt_net_compact_video_stream, "zstd");
         }
+        added_video = true;
       }
-      if (host->predictive && vt_predictive_dimensions_supported(
-                                  host->codec_mode, m->width, m->height)) {
-        if (host->codec_mode == VT_VIDEO_ZMBV) {
-          add_media_offer(&base, m, &vt_net_zmbv_stream, "zmbv");
-        } else {
-          add_media_offer(&base, m, &vt_net_h264_stream,
-                          host->codec_mode == VT_VIDEO_H264_444 ? "h264-444"
-                                                                : "h264");
+      vt_video_codec mode = active_video_codec(host, m);
+      if (mode != VT_VIDEO_RAW &&
+          vt_predictive_dimensions_supported(mode, m->width, m->height)) {
+        if (!host->predictive && mode == VT_VIDEO_H264) {
+          (void)ensure_predictive_h264(host);
         }
+        if (host->predictive) {
+          if (mode == VT_VIDEO_ZMBV) {
+            add_media_offer(&base, m, &vt_net_zmbv_stream, "zmbv");
+          } else {
+            add_media_offer(&base, m, &vt_net_h264_stream,
+                            mode == VT_VIDEO_H264_444 ? "h264-444" : "h264");
+          }
+          added_video = true;
+        }
+      }
+      if (!added_video) {
+        fprintf(stderr,
+                "app %ux%u exceeds raw video limit and H.264 encoding is "
+                "unavailable%s; no video track published\n",
+                m->width, m->height,
+                host->codecs_explicit_off ? " (VULTITAP_CODECS=0)" : "");
       }
     }
   }
@@ -2200,12 +2263,17 @@ static uint16_t desired_codec_announcement(vt_net_host *host,
     }
     return 0;
   }
-  if (!host->predictive) {
+  vt_video_codec mode = active_video_codec(host, view.manifest);
+  if (mode == VT_VIDEO_RAW) {
     return 0;
   }
-  return host->codec_mode == VT_VIDEO_ZMBV       ? CODEC_MEDIA_ZMBV
-         : host->codec_mode == VT_VIDEO_H264_444 ? CODEC_MEDIA_444
-                                                 : CODEC_MEDIA;
+  if (!host->predictive &&
+      (mode != VT_VIDEO_H264 || !ensure_predictive_h264(host))) {
+    return 0;
+  }
+  return mode == VT_VIDEO_ZMBV       ? CODEC_MEDIA_ZMBV
+         : mode == VT_VIDEO_H264_444 ? CODEC_MEDIA_444
+                                     : CODEC_MEDIA;
 }
 
 static bool send_announcements(vt_net_host *host, participant *peer,
@@ -2417,7 +2485,7 @@ static bool encode_predictive(vt_net_host *host, const video_job *job,
                     keyframe_interval_ns) &&
                atomic_exchange(&host->force_key, false);
   size_t length = vt_predictive_encode(
-      &host->predictive_encoder, host->codec_mode, video, job->fps,
+      &host->predictive_encoder, job->codec_mode, video, job->fps,
       job->bitrate_kbps, force, frame->predictive + metadata + 1,
       sizeof(frame->predictive) - metadata - 1, &key);
   if (!length) {
@@ -2436,8 +2504,8 @@ static bool encode_predictive(vt_net_host *host, const video_job *job,
   frame->predictive_sequence = ++host->predictive_sequence;
   uint8_t *bytes = frame->predictive;
   write_media_header(bytes,
-                     host->codec_mode == VT_VIDEO_ZMBV ? VT_NET_ZMBV_KIND
-                                                       : VT_NET_H264_KIND,
+                     job->codec_mode == VT_VIDEO_ZMBV ? VT_NET_ZMBV_KIND
+                                                      : VT_NET_H264_KIND,
                      frame->predictive_size, job->generation);
   uint8_t *fields = bytes + VT_IPC_HEADER;
   vt_put32(fields, video->width);
@@ -2713,13 +2781,23 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
   } else if (video->pitch_bytes != 2 * video->width || !video->pixels) {
     return false;
   }
+  const vt_manifest *manifest = vt_session_status(host->session).manifest;
+  vt_video_codec mode = active_video_codec(host, manifest);
+  if (mode == VT_VIDEO_RAW && !host->codecs_explicit_off &&
+      (is_yuv || video->width > VT_VIDEO_PIXELS / video->height) &&
+      vt_predictive_available(VT_VIDEO_H264) &&
+      vt_predictive_dimensions_supported(VT_VIDEO_H264, video->width,
+                                         video->height)) {
+    mode = VT_VIDEO_H264;
+    (void)ensure_predictive_h264(host);
+  }
   bool fits_raw = !is_yuv && video->width <= VT_VIDEO_PIXELS / video->height;
   bool compact = fits_raw && has_subscribers(host->compact_video);
   bool raw = fits_raw && has_subscribers(host->video);
-  bool predictive = has_subscribers(host->predictive) &&
-                    (!is_yuv || host->codec_mode != VT_VIDEO_ZMBV) &&
-                    vt_predictive_dimensions_supported(
-                        host->codec_mode, video->width, video->height);
+  bool predictive =
+      mode != VT_VIDEO_RAW && has_subscribers(host->predictive) &&
+      (!is_yuv || mode != VT_VIDEO_ZMBV) &&
+      vt_predictive_dimensions_supported(mode, video->width, video->height);
   if (!raw && !compact && !predictive) {
     return true;
   }
@@ -2784,7 +2862,7 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
   job->raw = raw;
   job->compact = compact;
   job->predictive = predictive;
-  const vt_manifest *manifest = vt_session_status(host->session).manifest;
+  job->codec_mode = mode;
   job->fps =
       manifest && manifest->ticks_per_second ? manifest->ticks_per_second : 60;
   if (host->video_fps && host->video_fps < job->fps) {
