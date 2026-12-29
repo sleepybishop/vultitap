@@ -35,13 +35,13 @@ build() {
 make --no-print-directory -j4 BUILD_DIR="$scratch/build" \
     CC="$scratch/cc" AR="$scratch/ar" CODECS=0 SDL_CFLAGS= SDL_LIBS= \
     QLINQ_LIB=/dev/null > "$scratch/output"
-[ -f "$scratch/build/vultitap-pattern" ]
+[ -f "$scratch/build/vultitap-test-app" ]
 [ -f "$scratch/build/session-switch" ]
 build CODECS=0
 before=$(wc -l < "$BUILD_TEST_LOG")
 build CODECS=0
 [ "$before" = "$(wc -l < "$BUILD_TEST_LOG")" ]
-[ -f "$scratch/build/vultitap-pattern" ]
+[ -f "$scratch/build/vultitap-test-app" ]
 [ "$(cat "$scratch/build/vultitap-client.libs")" = '' ]
 [ ! -f "$scratch/build/.sdl-config" ]
 [ ! -f "$scratch/build/.vtap-config" ]

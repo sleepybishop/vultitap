@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 from select import select as wait_readable
+import shlex
 import signal
 import subprocess
 import sys
@@ -33,8 +34,8 @@ def eventually(predicate, message):
     raise AssertionError(message)
 
 
-def main(host, admin, client, stream_helper, pattern):
-    stream_helper, pattern = Path(stream_helper), Path(pattern)
+def main(host, admin, client, test_app):
+    test_app = Path(test_app).resolve()
     with tempfile.TemporaryDirectory(prefix="vt-push-") as tmp:
         env = dict(os.environ, SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy",
                    XDG_CONFIG_HOME=tmp)
@@ -44,14 +45,16 @@ def main(host, admin, client, stream_helper, pattern):
         profile = ["--profile", str(root / "field.profile")]
         approval = state / "approved.ini"
         store = state / "artifacts"
-        staged = store / "staged" / digest(stream_helper)
-        installed = store / "installed" / digest(stream_helper)
+        staged = store / "staged" / digest(test_app)
+        installed = store / "installed" / digest(test_app)
         source = root / "sender only"
-        source.write_bytes(stream_helper.read_bytes())
+        source.write_bytes(test_app.read_bytes())
+        v2 = root / "survey-v2"
+        v2.write_text(f"#!/bin/sh\nexec {shlex.quote(str(test_app))} \"$@\"\n")
         # Several credit windows, with a short final record.
         large = root / "large"
         large.write_bytes(b"vt" * (1024 * 1024) + b"!")
-        base = (f"[app.quad-pad]\ntype = helper\nexecutable = {pattern}\n"
+        base = (f"[app.quad-pad]\ntype = helper\nexecutable = {test_app}\n"
                 "config.layout = quad-pad\n")
         allowed = base + definition("survey", source) + definition("large", large)
 
@@ -127,8 +130,8 @@ def main(host, admin, client, stream_helper, pattern):
             assert not remote("list")["apps"]
             for bad in (allowed + "executable = /ignored\n",
                         allowed.replace("artifact_bytes = ", "artifact_bytes = -"),
-                        allowed.replace(digest(stream_helper), "abcd"),
-                        allowed.replace(digest(stream_helper), ""),
+                        allowed.replace(digest(source), "abcd"),
+                        allowed.replace(digest(source), ""),
                         allowed.replace(str(source.stat().st_size) + "\n", "536870913\n")):
                 approval.write_text(bad)
                 remote("list-approved", ok=False)
@@ -228,11 +231,11 @@ def main(host, admin, client, stream_helper, pattern):
             active = status("survey")
 
             # Pin the old revision while another build of the same ID arrives.
-            approval.write_text(base + definition("survey", pattern) +
+            approval.write_text(base + definition("survey", v2) +
                                 "width = 256\nheight = 224\n")
             assert active["running_artifact_sha256"] == digest(source)
             assert not row("list-approved")["active"] and row("list")["active"]
-            push("survey", pattern, "committed")
+            push("survey", v2, "committed")
             rev = remote("deploy-app", "survey")["catalog_revision"]
             assert remote("deploy-app", "survey")["catalog_revision"] == rev
             assert not row("list")["active"]
@@ -243,11 +246,11 @@ def main(host, admin, client, stream_helper, pattern):
             remote("select", "quad-pad")
             status("quad-pad")
             remote("select", "survey")
-            assert status("survey")["running_artifact_sha256"] == digest(pattern)
+            assert status("survey")["running_artifact_sha256"] == digest(v2)
             assert row("list")["active"]
             owner("catalog-rollback")
             assert not row("list")["active"]
-            assert status("survey")["running_artifact_sha256"] == digest(pattern)
+            assert status("survey")["running_artifact_sha256"] == digest(v2)
             assert digest(source) in (state / "catalog.ini").read_text()
             assert str(state) not in (state / "catalog.ini").read_text()
             # Changing only the approved profile is a real deployment.
@@ -290,14 +293,14 @@ def main(host, admin, client, stream_helper, pattern):
             broken_approval = approval.read_text()
             approval.write_text("[app.survey]\nartifact_bytes = -1\n")
             owner("artifact-gc", ok=False)
-            assert (store / "installed" / digest(pattern)).exists()
+            assert (store / "installed" / digest(v2)).exists()
             approval.write_text(broken_approval)
             gc = owner("artifact-gc")
             assert gc["removed"] == 2 and gc["kept"] == 2 and gc["skipped"] == 0, gc
             assert gc["reclaimed_bytes"] == (large.stat().st_size +
-                                             Path(pattern).stat().st_size), gc
+                                             v2.stat().st_size), gc
             assert not (store / "staged" / digest(large)).exists()
-            assert not (store / "installed" / digest(pattern)).exists()
+            assert not (store / "installed" / digest(v2)).exists()
             assert (store / "installed" / digest(source)).exists()
             assert (store / "installed" / digest(broken)).exists()
 
@@ -352,10 +355,10 @@ def main(host, admin, client, stream_helper, pattern):
         proc = start_host(host, ["--service", "--state-dir", str(state)], env)
         try:
             assert not (state / "artifacts" / "partial" / orphan.name).exists()
-            assert status("survey")["running_artifact_sha256"] == digest(stream_helper)
+            assert status("survey")["running_artifact_sha256"] == digest(test_app)
             remote("select", "quad-pad")
             status("quad-pad")
-            damaged = state / "artifacts" / "installed" / digest(stream_helper)
+            damaged = state / "artifacts" / "installed" / digest(test_app)
             # Both admin transports wait for an explicit cold preflight.
             for select in (remote, owner):
                 damaged.chmod(0o700)
@@ -376,13 +379,13 @@ def main(host, admin, client, stream_helper, pattern):
         # After repair, the first cold selection must finish verification
         # and launch the restored bytes without requiring a new deployment.
         damaged.unlink()
-        damaged.write_bytes(stream_helper.read_bytes())
+        damaged.write_bytes(test_app.read_bytes())
         damaged.chmod(0o500)
         proc = start_host(host, ["--state-dir", str(state)], env)
         try:
             assert owner("status")["app"] == "quad-pad"
             owner("select", "survey")
-            assert status("survey")["running_artifact_sha256"] == digest(stream_helper)
+            assert status("survey")["running_artifact_sha256"] == digest(test_app)
         finally:
             stop_host(proc, admin, state / "control.sock")
     print("Verified helper transfer, seated playback, deployment retries, rollback and relocation passed.")

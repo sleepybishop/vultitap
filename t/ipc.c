@@ -6,8 +6,8 @@
 #include "ipc/codec.h"
 #include "ipc/helper.h"
 #include "ipc/wire.h"
-#include "pattern.h"
 #include "platform/platform.h"
+#include "test_app.h"
 #include "test_catalog.h"
 
 #include <errno.h>
@@ -214,10 +214,10 @@ static void compare_output(vt_session *native, vt_session *child,
 static void check_replay(vt_config config) {
   char helper[PATH_MAX];
   vt_config uds_config = config;
-  uds_config.helper_path = vt_test_pattern_helper(helper);
+  uds_config.helper_path = vt_test_app_helper(helper);
   CHECK(uds_config.helper_path != NULL);
   vt_catalog_entry entries[] = {
-      {"pattern", &vt_pattern_ops, config},
+      {"pattern", &vt_test_app_ops, config},
       {"pattern-uds", &vt_uds_ops, uds_config},
   };
   vt_session *native = vt_session_create(entries, 2);
@@ -353,9 +353,7 @@ static void check_stalled_reader(void) {
   const vt_catalog_entry entry = {
       "pattern-uds",
       &vt_uds_ops,
-      {.width = 640,
-       .height = 360,
-       .helper_path = vt_test_pattern_helper(helper)},
+      {.width = 640, .height = 360, .helper_path = vt_test_app_helper(helper)},
   };
   vt_session *session = vt_session_create(&entry, 1);
   CHECK(session && vt_session_select(session, entry.id) == VT_SELECT_OK);
@@ -640,9 +638,7 @@ static void check_helper_lifecycle(void) {
   entries[peer_count + 1] = (vt_catalog_entry){
       "bad-open",
       &vt_uds_ops,
-      {.width = 320,
-       .height = 224,
-       .helper_path = vt_test_pattern_helper(helper)},
+      {.width = 320, .height = 224, .helper_path = vt_test_app_helper(helper)},
   };
   vt_session *session = vt_session_create(entries, peer_count + 2);
   CHECK(session);

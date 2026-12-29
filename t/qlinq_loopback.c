@@ -5,7 +5,7 @@
 #include "ipc/adapter.h"
 #include "ipc/wire.h"
 #include "media/compact.h"
-#include "pattern.h"
+#include "test_app.h"
 #include "test_catalog.h"
 
 #include <arpa/inet.h>
@@ -778,13 +778,13 @@ int main(int argc, char **argv) {
        &vt_uds_ops,
        {.width = 256,
         .height = 224,
-        .helper_path = vt_test_pattern_helper(helper),
+        .helper_path = vt_test_app_helper(helper),
         .manual_clock = true}},
       {"broken-helper",
        &vt_uds_ops,
        {.width = 256, .height = 224, .helper_path = argv[3]}},
       {"keyboard-pointer",
-       &vt_pattern_ops,
+       &vt_test_app_ops,
        {.width = 256,
         .height = 224,
         .config_text = "layout=keyboard-pointer\n"}},

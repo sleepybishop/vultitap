@@ -1,8 +1,8 @@
 #include "host/session.h"
 #include "ipc/adapter.h"
 #include "ipc/codec.h"
-#include "pattern.h"
 #include "platform/platform.h"
+#include "test_app.h"
 #include "test_catalog.h"
 
 #include <poll.h>
@@ -114,7 +114,7 @@ static const vt_app_ops_v1 hires_ops = {
 static int record_open(const vt_config *config, const vt_outputs *outputs,
                        vt_app **app) {
   old_outputs = *outputs;
-  return vt_pattern_ops.open(config, outputs, app);
+  return vt_test_app_ops.open(config, outputs, app);
 }
 
 static int record_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
@@ -122,7 +122,7 @@ static int record_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
     fail_next_step = false;
     return -1;
   }
-  return vt_pattern_ops.step(app, now_ns, next_wake_ns);
+  return vt_test_app_ops.step(app, now_ns, next_wake_ns);
 }
 
 static vt_outputs headless_outputs;
@@ -193,7 +193,7 @@ static int bad_describe(vt_app *app, vt_manifest *manifest) {
   if (describe_failure_mode == 1) {
     return -1;
   }
-  if (vt_pattern_ops.describe(app, manifest) != 0) {
+  if (vt_test_app_ops.describe(app, manifest) != 0) {
     return -1;
   }
   if (describe_failure_mode == 3) {
@@ -216,14 +216,14 @@ static int bad_describe(vt_app *app, vt_manifest *manifest) {
 
 static void bad_describe_close(vt_app *app) {
   bad_describe_closed = true;
-  vt_pattern_ops.close(app);
+  vt_test_app_ops.close(app);
 }
 
 static bool record_input(vt_app *app, const vt_input *input) {
   if (input->seat == 1 && input->device == VT_DEVICE_GAMEPAD) {
     old_button_held = input->state.pad_buttons != 0;
   }
-  return vt_pattern_ops.input(app, input);
+  return vt_test_app_ops.input(app, input);
 }
 
 static int record_reset(vt_app *app, uint32_t seat) {
@@ -231,13 +231,13 @@ static int record_reset(vt_app *app, uint32_t seat) {
     reset_held_button = true;
     old_button_held = false;
   }
-  return vt_pattern_ops.reset_seat(app, seat);
+  return vt_test_app_ops.reset_seat(app, seat);
 }
 
 static void record_close(vt_app *app) {
   CHECK(reset_held_button && !old_button_held);
   old_app_closed = true;
-  vt_pattern_ops.close(app);
+  vt_test_app_ops.close(app);
 }
 
 static void submit_late_output(void) {
@@ -268,14 +268,14 @@ static void check_view(vt_session *session, const char *app_id,
 }
 
 int main(void) {
-  vt_app_ops_v1 tracked = vt_pattern_ops;
+  vt_app_ops_v1 tracked = vt_test_app_ops;
   tracked.open = record_open;
   tracked.input = record_input;
   tracked.reset_seat = record_reset;
   tracked.step = record_step;
   tracked.close = record_close;
 
-  vt_app_ops_v1 broken_describe = vt_pattern_ops;
+  vt_app_ops_v1 broken_describe = vt_test_app_ops;
   broken_describe.describe = bad_describe;
   broken_describe.close = bad_describe_close;
 
@@ -285,12 +285,12 @@ int main(void) {
   vt_catalog_entry catalog[] = {
       vt_test_catalog[0],
       {"keyboard-pointer",
-       &vt_pattern_ops,
+       &vt_test_app_ops,
        {.width = 256,
         .height = 224,
         .config_text = "layout=keyboard-pointer\n"}},
-      {"invalid", &vt_pattern_ops, {.width = 0, .height = 224}},
-      {"failed-open", &vt_pattern_ops, {.width = 320, .height = 224}},
+      {"invalid", &vt_test_app_ops, {.width = 0, .height = 224}},
+      {"failed-open", &vt_test_app_ops, {.width = 320, .height = 224}},
       {"failed-describe", &broken_describe, {.width = 256, .height = 224}},
       {"headless", &headless_ops, {.width = 0, .height = 0}},
   };

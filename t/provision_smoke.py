@@ -82,7 +82,7 @@ def stop_host(proc, admin_bin, sock):
 
 def check_local_service(host_bin, admin_bin, client_bin, root, env):
     """The local socket must be usable even without a configured listener."""
-    pattern_bin = str(Path(host_bin).resolve().with_name("vultitap-pattern"))
+    pattern_bin = str(Path(host_bin).resolve().with_name("vultitap-test-app"))
     state = root / "local-only"
     sock = state / "control.sock"
     base = ["--service", "--state-dir", str(state)]
@@ -260,7 +260,7 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
 
 
 def check_catalog_recovery(host_bin, admin_bin, helper, root, env):
-    pattern_bin = str(Path(host_bin).resolve().with_name("vultitap-pattern"))
+    pattern_bin = str(Path(host_bin).resolve().with_name("vultitap-test-app"))
     state = root / "before"
     installed = root / "installed"
     installed.symlink_to(helper)
@@ -423,7 +423,7 @@ def check_exclusive_display_handoff(host_bin, admin_bin, root, env):
             local + ["deploy-observer", "obs-b", str(mock_disp), "args=obs-b"],
             excl_env,
         )
-        pattern_bin = str(Path(host_bin).resolve().with_name("vultitap-pattern"))
+        pattern_bin = str(Path(host_bin).resolve().with_name("vultitap-test-app"))
         run_admin(
             admin_bin,
             local + ["deploy-app", "app-a", f"helper:{pattern_bin}", "config.layout=quad-pad", "observer=obs-a"],
@@ -644,7 +644,7 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
             run_admin(admin_bin, ["--profile", str(admin2_profile), "status"], env, expect_ok=False)
 
             # 4. The owner approves complete definitions. Remote deploy uses only IDs.
-            pattern_bin = str(Path(host_bin).resolve().with_name("vultitap-pattern"))
+            pattern_bin = str(Path(host_bin).resolve().with_name("vultitap-test-app"))
             approved = state_dir / "approved.ini"
             run_admin(admin_bin, remote + ["deploy-app", "quad-pad"], env, expect_ok=False)
             approved.write_text(
@@ -657,7 +657,7 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
                 f"[app.quad-pad]\ntype = helper\nexecutable = {pattern_bin}\n"
                 "profile = av-v1\nconfig.layout = quad-pad\n"
                 f"[app.sensors]\ntype = helper\nexecutable = {stream_helper}\n"
-                "profile = telemetry-v1\nconfig.mode = both\n"
+                "profile = telemetry-v1\nconfig.kind = streams\nconfig.mode = both\n"
             )
             choices = run_admin(admin_bin, remote + ["list-approved"], env)
             assert {a["id"] for a in choices["apps"]} == {"quad-pad", "sensors"}

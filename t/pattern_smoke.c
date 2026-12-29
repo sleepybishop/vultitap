@@ -1,4 +1,4 @@
-#include "pattern.h"
+#include "test_app.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -135,30 +135,30 @@ static void capture_audio(void *context, uint64_t generation,
 
 static void pad_input(vt_app *app, uint32_t seat, uint32_t endpoint,
                       uint64_t sequence, uint16_t buttons) {
-  vt_pattern_ops.input(app, &(vt_input){
-                                .seat = seat,
-                                .endpoint = endpoint,
-                                .device = VT_DEVICE_GAMEPAD,
-                                .sequence = sequence,
-                                .state.pad_buttons = buttons,
-                            });
+  vt_test_app_ops.input(app, &(vt_input){
+                                 .seat = seat,
+                                 .endpoint = endpoint,
+                                 .device = VT_DEVICE_GAMEPAD,
+                                 .sequence = sequence,
+                                 .state.pad_buttons = buttons,
+                             });
 }
 
 static void keyboard_input(vt_app *app, bool pressed, uint64_t sequence) {
-  vt_pattern_ops.input(app, &(vt_input){
-                                .seat = 1,
-                                .endpoint = 1,
-                                .device = VT_DEVICE_KEYBOARD,
-                                .sequence = sequence,
-                                .state.key = {.code = 1, .pressed = pressed},
-                            });
+  vt_test_app_ops.input(app, &(vt_input){
+                                 .seat = 1,
+                                 .endpoint = 1,
+                                 .device = VT_DEVICE_KEYBOARD,
+                                 .sequence = sequence,
+                                 .state.key = {.code = 1, .pressed = pressed},
+                             });
 }
 
 static void check_pattern(vt_config config, uint64_t start_ns,
                           pattern_checksums *checksums) {
   pattern_capture capture = {.config = config, .checksums = checksums};
   const vt_outputs outputs = {&capture, capture_video, capture_audio, 1, NULL};
-  const vt_app_ops_v1 *ops = &vt_pattern_ops;
+  const vt_app_ops_v1 *ops = &vt_test_app_ops;
   vt_app *app;
   vt_manifest manifest;
   uint64_t next_wake_ns;
@@ -271,14 +271,14 @@ static void check_replay(vt_config config) {
 static void check_invalid_and_clamp(void) {
   const vt_outputs empty = {0};
   vt_app *app = (vt_app *)&empty;
-  CHECK(vt_pattern_ops.open(&(vt_config){.width = 320, .height = 224}, &empty,
-                            &app) != 0);
+  CHECK(vt_test_app_ops.open(&(vt_config){.width = 320, .height = 224}, &empty,
+                             &app) != 0);
   CHECK(app == NULL);
   app = (vt_app *)&empty;
-  CHECK(vt_pattern_ops.open(&(vt_config){.width = 256,
-                                         .height = 224,
-                                         .config_text = "layout=bogus\n"},
-                            &empty, &app) != 0);
+  CHECK(vt_test_app_ops.open(&(vt_config){.width = 256,
+                                          .height = 224,
+                                          .config_text = "layout=bogus\n"},
+                             &empty, &app) != 0);
   CHECK(app == NULL);
 
   pattern_checksums checksums;
@@ -288,17 +288,17 @@ static void check_invalid_and_clamp(void) {
   const vt_outputs outputs = {&capture, capture_video, capture_audio, 1, NULL};
   uint64_t next_wake_ns;
 
-  CHECK(vt_pattern_ops.open(&config, &outputs, &app) == 0);
-  vt_pattern_ops.input(app, &(vt_input){
-                                .seat = 1,
-                                .endpoint = 2,
-                                .device = VT_DEVICE_POINTER,
-                                .sequence = 1,
-                                .state.pointer = {INT32_MIN, INT32_MIN, 0},
-                            });
-  CHECK(vt_pattern_ops.step(app, 0, &next_wake_ns) == 0);
+  CHECK(vt_test_app_ops.open(&config, &outputs, &app) == 0);
+  vt_test_app_ops.input(app, &(vt_input){
+                                 .seat = 1,
+                                 .endpoint = 2,
+                                 .device = VT_DEVICE_POINTER,
+                                 .sequence = 1,
+                                 .state.pointer = {INT32_MIN, INT32_MIN, 0},
+                             });
+  CHECK(vt_test_app_ops.step(app, 0, &next_wake_ns) == 0);
   CHECK(capture.seat_one_pixel == 0xffe0);
-  vt_pattern_ops.close(app);
+  vt_test_app_ops.close(app);
 }
 
 static void check_stalled_fps(void) {
@@ -309,11 +309,11 @@ static void check_stalled_fps(void) {
   vt_app *app;
   uint64_t next;
 
-  CHECK(vt_pattern_ops.open(&config, &outputs, &app) == 0);
-  CHECK(vt_pattern_ops.step(app, 0, &next) == 0);
-  CHECK(vt_pattern_ops.step(app, 1000000000, &next) == 0);
+  CHECK(vt_test_app_ops.open(&config, &outputs, &app) == 0);
+  CHECK(vt_test_app_ops.step(app, 0, &next) == 0);
+  CHECK(vt_test_app_ops.step(app, 1000000000, &next) == 0);
   CHECK(capture.fps_digit[0] == 0 && capture.fps_digit[1] == 4); /* 1.0 FPS */
-  vt_pattern_ops.close(app);
+  vt_test_app_ops.close(app);
 }
 
 int main(void) {

@@ -189,20 +189,19 @@ def check_network_reconnect(client_binary, invite, healthy_invite, port, env, di
             relay.join()
 
 
-def run_test(host_binary, client_binary, probe, stream_helper=None, zstd="0"):
+def run_test(host_binary, client_binary, probe, test_app=None, zstd="0"):
     video_track = "video/compact" if zstd == "1" else "video/main"
     with tempfile.TemporaryDirectory(prefix="vultitap-vt1-") as directory:
         path = Path(directory)
-        if stream_helper is None:
-            stream_helper = str(Path(host_binary).resolve().parent / "stream-fixture")
-        stream_helper = os.path.abspath(stream_helper)
-        pattern_helper = pattern_binary(host_binary)
+        if test_app is None:
+            test_app = pattern_binary(host_binary)
+        test_app = os.path.abspath(test_app)
         catalog_path = path / "catalog.ini"
         catalog_path.write_text(
-            f"[app.quad-pad]\ntype = helper\nexecutable = {pattern_helper}\n"
+            f"[app.quad-pad]\ntype = helper\nexecutable = {test_app}\n"
             "config.layout = quad-pad\n\n"
-            f"[app.sensors]\ntype = helper\nexecutable = {stream_helper}\n"
-            "profile = telemetry-v1\n"
+            f"[app.sensors]\ntype = helper\nexecutable = {test_app}\n"
+            "profile = telemetry-v1\nconfig.kind = streams\n"
         )
         cert, key = loopback_identity(path)
         port = pick_port()

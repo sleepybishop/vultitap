@@ -5,7 +5,7 @@
 #include "ipc/codec.h"
 #include "ipc/wire.h"
 #include "media/compact.h"
-#include "pattern.h"
+#include "test_app.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -215,10 +215,10 @@ static harness *open_harness(const char *cert, const char *key,
       .config_text = "layout=dual-pad\n",
       .manual_clock = true,
   };
-  h->catalog[0] = (vt_catalog_entry){"dual-pad", &vt_pattern_ops, config};
+  h->catalog[0] = (vt_catalog_entry){"dual-pad", &vt_test_app_ops, config};
   config.config_text = "layout=keyboard-pointer\n";
   h->catalog[1] =
-      (vt_catalog_entry){"keyboard-pointer", &vt_pattern_ops, config};
+      (vt_catalog_entry){"keyboard-pointer", &vt_test_app_ops, config};
   h->session = vt_session_create(h->catalog, 2);
   CHECK(h->session != NULL);
   CHECK(vt_session_select(h->session, "dual-pad") == VT_SELECT_OK);

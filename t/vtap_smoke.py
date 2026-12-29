@@ -287,7 +287,7 @@ def main():
         sock = os.path.join(state_dir, "control.sock")
 
         pattern_bin = os.path.join(
-            os.path.dirname(os.path.abspath(vtap_host)), "vultitap-pattern"
+            os.path.dirname(os.path.abspath(vtap_host)), "vultitap-test-app"
         )
         host = start_host(vtap_host, state_dir, port, run_cwd)
         try:

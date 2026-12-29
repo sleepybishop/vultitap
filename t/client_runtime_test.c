@@ -1,7 +1,6 @@
 #define _GNU_SOURCE
 
 #include "client/runtime.h"
-#include "dual_screen_fixture.h"
 #include "fabric/invite.h"
 #include "fabric/qlinq_session.h"
 #include "host/session.h"
@@ -9,9 +8,8 @@
 #include "ipc/codec.h"
 #include "ipc/helper.h"
 #include "media/compact.h"
-#include "pattern.h"
 #include "platform/platform.h"
-#include "stream_fixture.h"
+#include "test_app.h"
 #include "test_catalog.h"
 
 #include <arpa/inet.h>
@@ -655,8 +653,8 @@ static bool camera_frame(void *ctx, const vt_stream_offer *o,
   assert(!p->logger && seq && frame->index == seq && frame->pts_ns);
   assert(p->status == VT_DISCOVERY_READY && p->selected);
   assert(!strcmp(o->purpose, "camera") &&
-         frame->width == VT_STREAM_FIXTURE_WIDTH &&
-         frame->height == VT_STREAM_FIXTURE_HEIGHT);
+         frame->width == VT_TEST_STREAMS_WIDTH &&
+         frame->height == VT_TEST_STREAMS_HEIGHT);
   if (!strcmp(o->facing, "aft")) {
     assert(frame->pixels[0] == 0xf800);
     p->aft++;
@@ -700,10 +698,11 @@ static size_t compact_tracks(vt_net_host *host) {
 static void test_stream_discovery(const char *cert, const char *key) {
   vt_stream_source *source = vt_stream_source_create();
   assert(source);
-  vt_catalog_entry apps[] = {{.id = "sensors",
-                              .ops = &vt_stream_fixture_ops,
-                              .config = {.streams = source}},
-                             vt_test_catalog[0]};
+  vt_catalog_entry apps[] = {
+      {.id = "sensors",
+       .ops = &vt_test_app_ops,
+       .config = {.streams = source, .config_text = "kind=streams\n"}},
+      vt_test_catalog[0]};
   vt_session *session = vt_session_create(apps, 2);
   assert(session && vt_session_select(session, "sensors") == VT_SELECT_OK);
   uint16_t port = pick_udp_port();
@@ -1188,7 +1187,7 @@ static int slow_dual_open(const vt_config *config, const vt_outputs *outputs,
     assert(vt_ipc_now() < deadline);
     usleep(1000);
   }
-  return vt_dual_fixture_ops.open(config, outputs, app);
+  return vt_test_app_ops.open(config, outputs, app);
 }
 
 static bool stalled_display(vt_net_host *host, vt_client_runtime *rt) {
@@ -1213,14 +1212,15 @@ static void test_dual_screen_touch_mic(const char *cert, const char *key) {
   assert(setenv("VULTITAP_VIDEO_PARITY", "25", 1) == 0);
   vt_stream_source *source = vt_stream_source_create();
   assert(source);
-  vt_dual_fixture_config fixture = {0};
-  vt_app_ops_v1 ops = vt_dual_fixture_ops;
+  vt_test_dual_config fixture = {0};
+  vt_app_ops_v1 ops = vt_test_app_ops;
   ops.open = slow_dual_open;
-  vt_catalog_entry apps[] = {
-      {.id = "dual-display",
-       .ops = &ops,
-       .config = {.streams = source, .options = &fixture}},
-      vt_test_catalog[0]};
+  vt_catalog_entry apps[] = {{.id = "dual-display",
+                              .ops = &ops,
+                              .config = {.streams = source,
+                                         .options = &fixture,
+                                         .config_text = "kind=dual-screen\n"}},
+                             vt_test_catalog[0]};
   vt_session *session = vt_session_create(apps, 2);
   vt_wake wake;
   assert(session && vt_wake_open(&wake));

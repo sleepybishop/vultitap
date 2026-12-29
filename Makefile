@@ -101,8 +101,8 @@ SDL_CFLAGS ?= $(shell pkg-config --cflags sdl3 2>/dev/null)
 SDL_LIBS ?= $(shell pkg-config --libs sdl3 2>/dev/null)
 
 PATTERN_SMOKE = $(BUILD_DIR)/pattern-smoke
-PATTERN_SOURCE = t/pattern.c
-PATTERN_HELPER = $(BUILD_DIR)/vultitap-pattern
+TEST_APP_SOURCE = t/test_app.c
+TEST_APP_HELPER = $(BUILD_DIR)/vultitap-test-app
 RECORD_SOURCES = src/ipc/record.c src/ipc/codec.c src/fabric/discovery.c
 IPC_SOURCES = $(RECORD_SOURCES) src/ipc/wire.c src/fabric/stream_source.c $(PLATFORM_SOURCES)
 HELPER_SDK_SOURCES = src/ipc/helper.c src/apps/checkpoint.c $(IPC_SOURCES)
@@ -188,7 +188,7 @@ $(BUILD_DIR)/sdl/%.o: %.c Makefile $(CONFIG_STAMP) $(SDL_STAMP) $(QLINQ_HEADERS)
 	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(SDL_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
 
 .PHONY: all check clean indent sdk
-all: $(PATTERN_HELPER) $(PATTERN_SMOKE) $(SESSION_TEST) $(IPC_TEST)
+all: $(TEST_APP_HELPER) $(PATTERN_SMOKE) $(SESSION_TEST) $(IPC_TEST)
 
 check: all $(APP_RUNNER_TEST) $(AV_SYNC_TEST) check-output-pacing
 	$(APP_RUNNER_TEST)
@@ -205,11 +205,11 @@ FORMAT_SOURCES = $(shell find src t -type f \( -name '*.c' -o -name '*.h' \) | s
 indent:
 	clang-format -style=LLVM -i $(FORMAT_SOURCES)
 
-$(PATTERN_SMOKE): $(call to_objs,$(PATTERN_SOURCE) t/pattern_smoke.c) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
+$(PATTERN_SMOKE): $(call to_objs,$(TEST_APP_SOURCE) t/pattern_smoke.c $(COMPACT_SOURCE) $(IPC_SOURCES)) | $(BUILD_DIR)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(COMPACT_LIBS) $(LDLIBS)
 
-$(PATTERN_HELPER): $(call to_objs,t/pattern_main.c $(PATTERN_SOURCE) $(HELPER_SDK_SOURCES)) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
+$(TEST_APP_HELPER): $(call to_objs,t/test_app_main.c $(TEST_APP_SOURCE) $(COMPACT_SOURCE) $(HELPER_SDK_SOURCES)) | $(BUILD_DIR)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(COMPACT_LIBS) $(LDLIBS)
 
 $(APP_RUNNER_TEST): $(call to_objs,t/app_runner_test.c src/host/app_runner.c src/ipc/record.c $(PLATFORM_SOURCES)) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
@@ -217,11 +217,11 @@ $(APP_RUNNER_TEST): $(call to_objs,t/app_runner_test.c src/host/app_runner.c src
 $(AV_SYNC_TEST): $(call to_objs,t/av_sync_test.c src/client/av_sync.c) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-$(SESSION_TEST): $(call to_objs,t/session_switch.c $(PATTERN_SOURCE) $(SESSION_SOURCES)) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(VTAP_HOST_LDLIBS) $(CRYPTO_LDLIBS) $(LDLIBS)
+$(SESSION_TEST): $(call to_objs,t/session_switch.c $(TEST_APP_SOURCE) $(COMPACT_SOURCE) $(SESSION_SOURCES)) | $(BUILD_DIR)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CRYPTO_LDLIBS) $(LDLIBS)
 
-$(IPC_TEST): $(call to_objs,t/ipc.c $(PATTERN_SOURCE) src/ipc/helper.c $(SESSION_SOURCES)) | $(BUILD_DIR) $(PATTERN_HELPER)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(VTAP_HOST_LDLIBS) $(CRYPTO_LDLIBS) $(LDLIBS)
+$(IPC_TEST): $(call to_objs,t/ipc.c $(TEST_APP_SOURCE) $(COMPACT_SOURCE) src/ipc/helper.c $(SESSION_SOURCES)) | $(BUILD_DIR) $(TEST_APP_HELPER)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CRYPTO_LDLIBS) $(LDLIBS)
 
 APP_SDK_LIB = $(BUILD_DIR)/libvultitap-app.a
 CLIENT_SDK_LIB = $(BUILD_DIR)/libvultitap-client.a
@@ -288,19 +288,11 @@ $(CLIENT_SDK_LIB): $(CLIENT_SDK_OBJS) $(CLIENT_SDK_LIBS)
 
 .PHONY: host qlinq check-qlinq check-network check-network-codecs check-provision
 host: $(QLINQ_HOST)
-qlinq: $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_LOOPBACK) $(PATTERN_HELPER)
+qlinq: $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_LOOPBACK) $(TEST_APP_HELPER)
 
 .PHONY: portable
 portable: override CODEC_TARGET = portable
-portable: $(QLINQ_HOST) $(ADMIN_CLI) $(PATTERN_HELPER)
-
-# External apps can run the same smoke tests with their own UDS helper.
-STREAM_HELPER ?= $(BUILD_DIR)/stream-fixture
-$(BUILD_DIR)/stream-fixture: $(call to_objs,t/stream_fixture_main.c t/stream_fixture.c $(COMPACT_SOURCE)) $(APP_SDK_LIB) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(COMPACT_LIBS) $(LDLIBS)
-
-$(BUILD_DIR)/obj/t/stream_fixture_main.o $(BUILD_DIR)/obj/t/stream_fixture.o $(BUILD_DIR)/obj/t/client_runtime_test.o: t/stream_fixture.h
-$(BUILD_DIR)/obj/t/dual_screen_fixture.o $(BUILD_DIR)/obj/t/client_runtime_test.o: t/dual_screen_fixture.h
+portable: $(QLINQ_HOST) $(ADMIN_CLI) $(TEST_APP_HELPER)
 
 OUTPUT_PACING_WIRE = $(BUILD_DIR)/output-pacing-wire.o
 $(OUTPUT_PACING_WIRE): src/ipc/record.c src/ipc/record.h src/apps/app.h $(CONFIG_STAMP) | $(BUILD_DIR)
@@ -317,7 +309,7 @@ check-output-pacing: $(OUTPUT_PACING_TEST)
 $(DISCOVERY_TEST): $(call to_objs,t/discovery.c src/fabric/discovery.c) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-check-qlinq: qlinq $(BUILD_DIR)/client-recovery-test $(DISCOVERY_TEST) $(IPC_TEST) $(CLIENT_UI_TEST) $(CLIENT_RUNTIME_TEST) $(PATTERN_HELPER)
+check-qlinq: qlinq $(BUILD_DIR)/client-recovery-test $(DISCOVERY_TEST) $(IPC_TEST) $(CLIENT_UI_TEST) $(CLIENT_RUNTIME_TEST) $(TEST_APP_HELPER)
 	python3 -B t/host_startup.py $(QLINQ_HOST) $(ADMIN_CLI)
 	$(DISCOVERY_TEST)
 	$(CLIENT_UI_TEST)
@@ -342,13 +334,13 @@ check-uhd: $(UHD_PASSTHROUGH_TEST)
 $(CLIENT_UI_TEST): $(call to_objs,t/client_ui_test.c $(CLIENT_UI_SOURCES) $(PLATFORM_BASE)) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-$(CLIENT_RUNTIME_TEST): $(call to_objs,t/stream_fixture.c src/ipc/helper.c t/dual_screen_fixture.c t/client_runtime_test.c $(PATTERN_SOURCE) $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
+$(CLIENT_RUNTIME_TEST): $(call to_objs,src/ipc/helper.c t/client_runtime_test.c $(TEST_APP_SOURCE) $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(BUILD_DIR)/client-recovery-test: $(call to_objs,t/client_recovery.c) $(CLIENT_SDK_LIB) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
-$(NETWORK_BENCH): $(call to_objs,t/network_bench.c $(PATTERN_SOURCE) $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
+$(NETWORK_BENCH): $(call to_objs,t/network_bench.c $(TEST_APP_SOURCE) $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(HD_INTERACTIVE_BENCH): $(call to_objs,t/hd_interactive_bench.c $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
@@ -363,7 +355,7 @@ $(QLINQ_HOST): $(call to_objs,src/host/main.c src/host/cli.c $(HOST_PROVISION_SO
 $(ADMIN_CLI): $(call to_objs,src/admin/main.c src/admin/push_app.c $(TRANSFER_SOURCES) src/host/provision.c src/fabric/invite.c src/fabric/invite_host.c src/ipc/record.c $(PLATFORM_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(LDLIBS)
 
-$(QLINQ_LOOPBACK): $(call to_objs,t/qlinq_loopback.c $(PATTERN_SOURCE) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR) $(IPC_TEST) $(PATTERN_HELPER)
+$(QLINQ_LOOPBACK): $(call to_objs,t/qlinq_loopback.c $(TEST_APP_SOURCE) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR) $(IPC_TEST) $(TEST_APP_HELPER)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 .PHONY: client
@@ -376,10 +368,10 @@ $(QLINQ_CLIENT): $(call to_objs,$(CLIENT_SOURCES)) $(CLIENT_SDK_LIB) $(QLINQ_LIB
 check-client-deps: $(QLINQ_CLIENT) $(CLIENT_SDK_LIB)
 	sh t/client_deps.sh "$(NM)" $(QLINQ_CLIENT) $(CLIENT_SDK_LIB)
 
-check-client: check-client-deps $(QLINQ_HOST) $(PATTERN_HELPER) $(ADMIN_CLI)
+check-client: check-client-deps $(QLINQ_HOST) $(TEST_APP_HELPER) $(ADMIN_CLI)
 	python3 -B t/client_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT)
 
-check-client-codecs: $(QLINQ_CLIENT) $(QLINQ_HOST) $(PATTERN_HELPER) $(ADMIN_CLI)
+check-client-codecs: $(QLINQ_CLIENT) $(QLINQ_HOST) $(TEST_APP_HELPER) $(ADMIN_CLI)
 	python3 -B t/client_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) --codecs
 
 TRANSFER_TEST = $(BUILD_DIR)/transfer-protocol-test
@@ -406,38 +398,38 @@ check-transfer-protocol: $(TRANSFER_TEST) $(SENDER_TEST)
 	$(TRANSFER_TEST)
 	$(SENDER_TEST)
 
-check-transfer: check-transfer-protocol check-artifact-store $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(STREAM_HELPER) $(PATTERN_HELPER)
-	python3 -B t/transfer_smoke.py $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(STREAM_HELPER) $(PATTERN_HELPER)
+check-transfer: check-transfer-protocol check-artifact-store $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
+	python3 -B t/transfer_smoke.py $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
 
 SHUTDOWN_DRAIN_TEST = $(BUILD_DIR)/shutdown-drain-test
 $(SHUTDOWN_DRAIN_TEST): $(call to_objs,t/shutdown_drain_test.c $(filter-out src/fabric/qlinq_session.c,$(QLINQ_HOST_SOURCES)) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 .PHONY: check-shutdown
-check-shutdown: $(QLINQ_HOST) $(ADMIN_CLI) $(PATTERN_HELPER) $(SHUTDOWN_DRAIN_TEST)
+check-shutdown: $(QLINQ_HOST) $(ADMIN_CLI) $(TEST_APP_HELPER) $(SHUTDOWN_DRAIN_TEST)
 	$(SHUTDOWN_DRAIN_TEST)
 	python3 -B t/shutdown_smoke.py $(QLINQ_HOST) $(ADMIN_CLI)
 
-check-provision: check-shutdown check-transfer $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(STREAM_HELPER) $(PATTERN_HELPER)
-	python3 -B t/provision_smoke.py $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(STREAM_HELPER)
+check-provision: check-shutdown check-transfer $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
+	python3 -B t/provision_smoke.py $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
 
 INVITE_PROBE = $(BUILD_DIR)/invite-probe
 MULTICAST_TEST = $(BUILD_DIR)/multicast-test
 
 .PHONY: check-invite check-multicast check-multicast-client
-check-invite: $(QLINQ_CLIENT) $(QLINQ_HOST) $(STREAM_HELPER) $(INVITE_PROBE) $(PATTERN_HELPER) $(ADMIN_CLI)
-	python3 -B t/invite_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) $(INVITE_PROBE) $(STREAM_HELPER) $(ZSTD)
+check-invite: $(QLINQ_CLIENT) $(QLINQ_HOST) $(INVITE_PROBE) $(TEST_APP_HELPER) $(ADMIN_CLI)
+	python3 -B t/invite_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) $(INVITE_PROBE) $(TEST_APP_HELPER) $(ZSTD)
 
-check-multicast: $(MULTICAST_TEST) $(QLINQ_HOST) $(PATTERN_HELPER) $(ADMIN_CLI)
+check-multicast: $(MULTICAST_TEST) $(QLINQ_HOST) $(TEST_APP_HELPER) $(ADMIN_CLI)
 	python3 -B t/multicast_test.py $(MULTICAST_TEST) $(QLINQ_HOST)
 
-check-multicast-client: $(QLINQ_HOST) $(QLINQ_CLIENT) $(PATTERN_HELPER) $(ADMIN_CLI)
+check-multicast-client: $(QLINQ_HOST) $(QLINQ_CLIENT) $(TEST_APP_HELPER) $(ADMIN_CLI)
 	python3 -B t/multicast_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT)
 
 $(INVITE_PROBE): $(call to_objs,t/invite_probe.c $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
-$(MULTICAST_TEST): $(call to_objs,t/multicast_test.c $(PATTERN_SOURCE) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
+$(MULTICAST_TEST): $(call to_objs,t/multicast_test.c $(TEST_APP_SOURCE) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 .PHONY: pack check-vtap
@@ -454,7 +446,7 @@ check-vtap: $(VTAP_PACK) $(VTAP_TEST)
 	$(VTAP_PACK) --help >/dev/null
 
 .PHONY: check-vtap-smoke
-check-vtap-smoke: $(VTAP_PACK) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(PATTERN_HELPER) $(APP_SDK_LIB)
+check-vtap-smoke: $(VTAP_PACK) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER) $(APP_SDK_LIB)
 	$(MAKE) BUILD_DIR=$(BUILD_DIR)/vtap-lean VTAP=0 $(BUILD_DIR)/vtap-lean/vultitap-host
 	python3 -B t/vtap_smoke.py $(QLINQ_HOST) $(BUILD_DIR)/vtap-lean/vultitap-host $(ADMIN_CLI) $(QLINQ_CLIENT) $(VTAP_PACK) $(APP_SDK_LIB)
 

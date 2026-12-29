@@ -6,7 +6,7 @@
 #include "host/session.h"
 #include "ipc/codec.h"
 #include "media/compact.h"
-#include "pattern.h"
+#include "test_app.h"
 #include "test_catalog.h"
 
 #include <arpa/inet.h>
@@ -479,7 +479,7 @@ static bool run_scenario(const char *cert, const char *key,
   /* exercise full-sized raw frames on clean links; under impairment keep the
    * raw payload close to the compressed test card's wire size */
   static const vt_catalog_entry small_card = {
-      "dual-pad", &vt_pattern_ops, {.width = 64, .height = 56}};
+      "dual-pad", &vt_test_app_ops, {.width = 64, .height = 56}};
   bool small = !h264 && !vt_compact_available() && !spec->full_size_raw;
   vt_session *session =
       small ? vt_session_create(&small_card, 1)

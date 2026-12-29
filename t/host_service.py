@@ -25,7 +25,7 @@ def loopback_identity(path):
 
 
 def pattern_binary(host_binary):
-    return str(Path(host_binary).resolve().with_name("vultitap-pattern"))
+    return str(Path(host_binary).resolve().with_name("vultitap-test-app"))
 
 
 def write_pattern_catalog(path, host_binary, *extra_ids, name="pattern-catalog.ini"):
