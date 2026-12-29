@@ -25,7 +25,7 @@ typedef struct {
   char app_id[64];
   uint64_t generation;
   const char *result;
-  const char *error;
+  char error[160];
 } vt_selection_status;
 
 typedef enum {

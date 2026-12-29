@@ -10,7 +10,8 @@ typedef struct vt_app vt_app;
 enum {
   VT_APP_VERSION = 1,
   VT_MAX_ENDPOINTS = 4,
-  VT_VIDEO_PIXELS = 524288,
+  /* fits raw RGB565 plus maximum video framing inside 1 MiB FEC objects */
+  VT_VIDEO_PIXELS = 524238,
   VT_AUDIO_FRAMES = 2048,
   VT_PROFILE_MAX = 64,
   VT_NOTICE_MAX = 256,

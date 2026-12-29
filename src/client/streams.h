@@ -6,7 +6,7 @@
 typedef struct vt_client_streams vt_client_streams;
 vt_client_streams *vt_streams_create(const vt_client_config *);
 void vt_streams_destroy(vt_client_streams *);
-void vt_streams_reset(vt_client_streams *);
+void vt_streams_reset(vt_client_streams *, vt_client_runtime *);
 void vt_streams_ready(vt_client_streams *, vt_client_runtime *,
                       uint32_t peer_id, bool reserve_audio);
 void vt_streams_sync(vt_client_streams *, vt_client_runtime *, bool announced);
@@ -16,6 +16,11 @@ size_t vt_streams_health(vt_client_streams *, vt_client_display_health *,
                          size_t, uint64_t now);
 void vt_streams_health_reset_window(vt_client_streams *);
 bool vt_streams_playable(const vt_client_streams *);
+qlinq_stream_t *vt_streams_find_handle(const vt_client_streams *,
+                                       const qlinq_stream_config_t *);
+bool vt_streams_uses_handle(const vt_client_streams *, const qlinq_stream_t *);
+bool vt_client_audio_matches(const vt_client_runtime *,
+                             const vt_stream_offer *);
 /* a transport callback may record pressure, but cannot close a stream */
 typedef enum {
   VT_DEFER_NORMAL,
@@ -29,4 +34,6 @@ bool vt_streams_receive(vt_client_streams *, vt_client_runtime *,
                         const qlinq_event_t *, uint8_t *scratch);
 void vt_client_note_stream_video(vt_client_runtime *, uint64_t sequence,
                                  size_t payload_bytes);
+void vt_client_note_keyframe_state(vt_client_runtime *, uint64_t sequence,
+                                   bool is_key, bool need_key);
 #endif

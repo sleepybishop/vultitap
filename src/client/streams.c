@@ -9,7 +9,8 @@ typedef struct {
   qlinq_stream_t *handle;
   uint64_t pending_overrun;
   bool failed;
-  uint64_t last_sequence, last_arrival_ns, started_ns, max_gap_ns;
+  uint64_t last_sequence, last_keyframe_sequence, last_decoded_sequence;
+  uint64_t last_arrival_ns, started_ns, max_gap_ns;
   uint64_t skew_seq, skew_ns;
   vt_predictive *decoder;
 } subscription;
@@ -77,18 +78,18 @@ vt_client_streams *vt_streams_create(const vt_client_config *config) {
   return s;
 }
 
-static void release(subscription *sub) {
-  if (sub->handle)
+static void release(subscription *sub, const vt_client_runtime *rt) {
+  if (sub->handle && (!rt || sub->handle != rt->audio_stream))
     qlinq_stream_close(sub->handle);
   vt_predictive_close(&sub->decoder);
   *sub = (subscription){0};
 }
 
-void vt_streams_reset(vt_client_streams *s) {
+void vt_streams_reset(vt_client_streams *s, vt_client_runtime *rt) {
   if (!s)
     return;
   for (size_t i = 0; i < s->catalog.count; i++)
-    release(&s->subscriptions[i]);
+    release(&s->subscriptions[i], rt);
   if (s->watch)
     qlinq_stream_close(s->watch);
   s->watch = NULL;
@@ -102,8 +103,32 @@ void vt_streams_reset(vt_client_streams *s) {
 }
 
 void vt_streams_destroy(vt_client_streams *s) {
-  vt_streams_reset(s);
+  vt_streams_reset(s, NULL);
   free(s);
+}
+
+qlinq_stream_t *vt_streams_find_handle(const vt_client_streams *s,
+                                       const qlinq_stream_config_t *cfg) {
+  if (!s || !cfg)
+    return NULL;
+  for (size_t i = 0; i < s->catalog.count; i++) {
+    const vt_stream_offer *o = &s->catalog.tracks[i];
+    if (s->subscriptions[i].handle && o->type == cfg->content_type &&
+        o->delivery == cfg->delivery && !strcmp(o->name, cfg->name))
+      return s->subscriptions[i].handle;
+  }
+  return NULL;
+}
+
+bool vt_streams_uses_handle(const vt_client_streams *s,
+                            const qlinq_stream_t *handle) {
+  if (!s || !handle)
+    return false;
+  for (size_t i = 0; i < s->catalog.count; i++) {
+    if (s->subscriptions[i].handle == handle)
+      return true;
+  }
+  return false;
 }
 
 static vt_video_codec predictive(const char *codec) {
@@ -192,7 +217,7 @@ static void report(vt_client_streams *s, vt_client_runtime *rt,
   }
   if (!ready) {
     for (size_t i = 0; i < s->catalog.count; i++)
-      release(&s->subscriptions[i]);
+      release(&s->subscriptions[i], rt);
     for (size_t i = 0; i < s->count; i++)
       s->selections[i] = (vt_stream_selection){.status = status};
     rt->have_video = false;
@@ -243,7 +268,7 @@ static void resolve(vt_client_streams *s, vt_client_runtime *rt) {
   bool video = false;
   for (size_t i = 0; i < c->count; i++) {
     if (!wanted[i] && !s->subscriptions[i].failed)
-      release(&s->subscriptions[i]);
+      release(&s->subscriptions[i], rt);
     else if (c->tracks[i].type == QLINQ_CONTENT_VIDEO &&
              s->subscriptions[i].last_sequence)
       video = true;
@@ -255,8 +280,19 @@ static void resolve(vt_client_streams *s, vt_client_runtime *rt) {
     if (!wanted[i] || sub->handle)
       continue;
     const vt_stream_offer *o = &c->tracks[i];
+    if (rt->audio_stream && vt_client_audio_matches(rt, o)) {
+      sub->handle = rt->audio_stream;
+      continue;
+    }
     qlinq_stream_config_t cfg = {
         .name = o->name, .content_type = o->type, .delivery = o->delivery};
+    if (o->type == QLINQ_CONTENT_VIDEO &&
+        predictive(o->codec) != VT_VIDEO_RAW) {
+      cfg.repair_policy = (qlinq_repair_policy_t){
+          .present = QLINQ_REPAIR_REACTIVE,
+          .reactive_repair = true,
+      };
+    }
     sub->handle = qlinq_subscribe(rt->endpoint, &cfg);
     if (!sub->handle) {
       report(s, rt, VT_DISCOVERY_ERROR);
@@ -379,7 +415,7 @@ static void snapshot(vt_client_streams *s, vt_client_runtime *rt,
   s->max_binding = highest;
   for (size_t j = 0; j < old->count; j++)
     if (!retained[j])
-      release(&s->subscriptions[j]);
+      release(&s->subscriptions[j], rt);
   memcpy(s->subscriptions, keep, sizeof(keep));
   s->catalog = next;
   memcpy(s->snapshot, record->data, record->size);
@@ -415,19 +451,51 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
                          &rt->state, sample.data, sample.size, &frame,
                          &sample.data, &sample.size, &sample.keyframe))
       return true;
-    if (sample.sequence != sub->last_sequence + 1)
-      vt_predictive_close(&sub->decoder);
-    if (!sample.keyframe && !sub->decoder)
+    if (sample.sequence <= sub->last_sequence &&
+        (!sample.keyframe || sample.sequence <= sub->last_keyframe_sequence ||
+         sample.sequence <= sub->last_decoded_sequence))
       return true;
+    bool seq_gap =
+        sub->last_sequence && sample.sequence > sub->last_sequence + 1;
+    if (sample.sequence > sub->last_sequence)
+      sub->last_sequence = sample.sequence;
+    if (sample.keyframe) {
+      sub->last_keyframe_sequence = sample.sequence;
+      if (legacy(o))
+        vt_client_note_keyframe_state(rt, sample.sequence, true, false);
+    } else if (seq_gap && legacy(o)) {
+      vt_client_note_keyframe_state(rt, sample.sequence, false, true);
+    }
+    if (sub->last_decoded_sequence &&
+        sample.sequence <= sub->last_decoded_sequence)
+      return true;
+    if (sub->last_decoded_sequence &&
+        sample.sequence != sub->last_decoded_sequence + 1) {
+      vt_predictive_close(&sub->decoder);
+      sub->last_decoded_sequence = 0;
+    }
+    if (!sample.keyframe && !sub->decoder) {
+      if (legacy(o))
+        vt_client_note_keyframe_state(rt, sample.sequence, false, true);
+      return true;
+    }
     if (!vt_predictive_decode(&sub->decoder, mode, o->width, o->height,
                               sample.data, sample.size, s->pixels)) {
       vt_predictive_close(&sub->decoder);
+      sub->last_decoded_sequence = 0;
+      if (legacy(o))
+        vt_client_note_keyframe_state(rt, sample.sequence, false, true);
       return true;
     }
+    sub->last_decoded_sequence = sample.sequence;
   } else if (legacy(o)) {
+    if (sample.sequence <= sub->last_sequence)
+      return true;
     if (!vt_net_decode_video(&rt->state, event, scratch, s->pixels, &frame))
       return true;
   } else {
+    if (sample.sequence <= sub->last_sequence)
+      return true;
     size_t size = (size_t)o->width * o->height * 2;
     if (!strcmp(o->codec, "zstd")) {
       if (!vt_compact_decode(scratch, size, sample.data, sample.size))
@@ -443,7 +511,8 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
   if (sub->last_arrival_ns && arrived - sub->last_arrival_ns > sub->max_gap_ns)
     sub->max_gap_ns = arrived - sub->last_arrival_ns;
   sub->last_arrival_ns = arrived;
-  sub->last_sequence = sample.sequence;
+  if (sample.sequence > sub->last_sequence)
+    sub->last_sequence = sample.sequence;
   if (sample.sequence) {
     for (size_t j = 0; j < s->catalog.count; j++) {
       subscription *other = &s->subscriptions[j];
@@ -477,7 +546,7 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
 static void overrun(vt_client_streams *s, vt_client_runtime *rt, size_t index,
                     uint64_t sequence) {
   subscription *sub = &s->subscriptions[index];
-  release(sub);
+  release(sub, rt);
   sub->failed = true;
   bool kept[VT_CATALOG_TRACKS] = {0};
   for (size_t i = 0; i < s->count; i++) {
@@ -500,7 +569,7 @@ static void overrun(vt_client_streams *s, vt_client_runtime *rt, size_t index,
   bool video = false;
   for (size_t i = 0; i < s->catalog.count; i++) {
     if (!kept[i] && !s->subscriptions[i].failed) {
-      release(&s->subscriptions[i]);
+      release(&s->subscriptions[i], rt);
     } else if (kept[i] && s->catalog.tracks[i].type == QLINQ_CONTENT_VIDEO &&
                s->subscriptions[i].last_sequence) {
       video = true;
@@ -597,10 +666,10 @@ bool vt_streams_receive(vt_client_streams *s, vt_client_runtime *rt,
       overrun(s, rt, i, sample.sequence);
       break;
     }
-    if (sample.sequence <= sub->last_sequence)
-      return true;
     if (o->type == QLINQ_CONTENT_VIDEO)
       return video(s, rt, i, event, sample, scratch);
+    if (sample.sequence <= sub->last_sequence)
+      return true;
     if (o->queue_mode == VT_STREAM_QUEUE_ORDERED && sub->last_sequence &&
         sample.sequence > sub->last_sequence + 1 &&
         rt->callbacks.on_stream_gap) {

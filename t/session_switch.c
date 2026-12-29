@@ -453,6 +453,17 @@ int main(void) {
         !strcmp(vt_session_status(session).app_id, "dual-pad") &&
         vt_session_status(session).generation == gen_before &&
         vt_session_status(session).leases[0] == held.lease);
+  /* selection error strings are owned by the session, not caller stack */
+  char temp_err[64];
+  snprintf(temp_err, sizeof(temp_err), "temporary artifact error");
+  vt_session_selection_rejected(session, "offline-helper", VT_SELECT_INVALID,
+                                temp_err);
+  memset(temp_err, 'X', sizeof(temp_err) - 1);
+  CHECK(!strcmp(vt_session_selection_status(session).error,
+                "temporary artifact error"));
+  /* advertised max video pixels fits inside 1 MiB FEC object with framing */
+  CHECK(1024u * 512u > VT_VIDEO_PIXELS);
+  CHECK(1024u * 511u <= VT_VIDEO_PIXELS);
   vt_session_destroy(session);
   puts("Native session switch passed with held input, stale output and failed "
        "startup.");

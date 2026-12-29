@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t stop_requested;
@@ -529,9 +530,17 @@ int main(int argc, char *argv[]) {
     }
     char saved[600];
     snprintf(saved, sizeof(saved), "%s/host.conf", opts.state_dir);
-    if (access(saved, R_OK) == 0 &&
-        !vt_provision_load_profile(saved, &host.profile, err, sizeof(err))) {
-      fprintf(stderr, "%s\n", err);
+    struct stat saved_st;
+    if (lstat(saved, &saved_st) == 0) {
+      if (!S_ISREG(saved_st.st_mode) ||
+          !vt_provision_load_profile(saved, &host.profile, err, sizeof(err))) {
+        fprintf(stderr, "%s\n",
+                err[0] ? err : "could not read existing host.conf");
+        close(state_lock);
+        return EXIT_FAILURE;
+      }
+    } else if (errno != ENOENT) {
+      fprintf(stderr, "could not inspect %s: %s\n", saved, strerror(errno));
       close(state_lock);
       return EXIT_FAILURE;
     }

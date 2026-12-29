@@ -1237,8 +1237,31 @@ static bool dir_is_owner_only(const char *dir) {
          (st.st_mode & 0077) == 0;
 }
 
+static bool socket_path_replaceable(const char *socket_path) {
+  struct stat st;
+  if (lstat(socket_path, &st) != 0) {
+    return errno == ENOENT;
+  }
+  if (!S_ISSOCK(st.st_mode)) {
+    return false;
+  }
+  int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (probe < 0) {
+    return false;
+  }
+  (void)fcntl(probe, F_SETFL, O_NONBLOCK);
+  (void)fcntl(probe, F_SETFD, FD_CLOEXEC);
+  struct sockaddr_un addr = {.sun_family = AF_UNIX};
+  snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", socket_path);
+  bool active = connect(probe, (struct sockaddr *)&addr, sizeof(addr)) == 0 ||
+                errno == EAGAIN || errno == EINPROGRESS;
+  close(probe);
+  return !active;
+}
+
 vt_control_server *vt_control_server_open(const char *socket_path) {
-  if (!socket_path || !*socket_path || strlen(socket_path) >= 104) {
+  if (!socket_path || !*socket_path || strlen(socket_path) >= 104 ||
+      !socket_path_replaceable(socket_path)) {
     return NULL;
   }
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);

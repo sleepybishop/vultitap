@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+_Static_assert(VT_SAMPLE_HEADER + 2u * VT_VIDEO_PIXELS <=
+                   QLINQ_MAX_FEC_OBJECT_BYTES,
+               "max VTS1 raw video frame must fit QLINQ FEC object limit");
+
 typedef struct {
   vt_stream_sample_buf items[VT_STREAM_ORDERED_QUEUE];
   size_t head;

@@ -73,6 +73,9 @@ const qlinq_stream_config_t vt_net_zmbv_stream = {
                       .reactive_repair = true,
                       .max_initial_extra_percent = VIDEO_PARITY_PERCENT},
 };
+_Static_assert(VT_IPC_HEADER + VT_NET_VIDEO_PAYLOAD_MAX <=
+                   QLINQ_MAX_FEC_OBJECT_BYTES,
+               "max raw video frame must fit QLINQ FEC object limit");
 const qlinq_stream_config_t vt_net_opus_stream = {
     .name = "audio/opus",
     .content_type = QLINQ_CONTENT_AUDIO,

@@ -61,4 +61,43 @@ if [ "$switch_out" != "$switch_expected" ]; then
     printf 'Unexpected switch host output:\n%s\n' "$switch_out" >&2
     exit 1
 fi
+
+# Host startup must refuse to overwrite a regular file at --control-socket
+# or replace an unreadable/non-regular host.conf.
+tmp=$(mktemp -d)
+trap 'chmod -R u+rwx "$tmp" 2>/dev/null || true; rm -rf -- "$tmp"' EXIT
+
+printf 'keep-socket-file' > "$tmp/not-a-socket"
+if "$host" --service --state-dir "$tmp/s1" --control-socket "$tmp/not-a-socket" \
+    --port 0 </dev/null >/dev/null 2>&1; then
+    printf 'The host overwrote an existing file at --control-socket.\n' >&2
+    exit 1
+fi
+if [ ! -f "$tmp/not-a-socket" ] || [ "$(cat "$tmp/not-a-socket")" != 'keep-socket-file' ]; then
+    printf 'The host modified the conflicting file at --control-socket.\n' >&2
+    exit 1
+fi
+
+mkdir -p "$tmp/s2"
+printf 'device_id = deadbeefdeadbeefdeadbeefdeadbeef\n' > "$tmp/s2/host.conf"
+if [ "$(id -u)" -ne 0 ]; then
+    chmod 000 "$tmp/s2/host.conf"
+    if "$host" --service --state-dir "$tmp/s2" --port 0 </dev/null >/dev/null 2>&1; then
+        printf 'The host started despite an unreadable host.conf.\n' >&2
+        exit 1
+    fi
+    chmod 600 "$tmp/s2/host.conf"
+    if [ "$(cat "$tmp/s2/host.conf")" != 'device_id = deadbeefdeadbeefdeadbeefdeadbeef' ]; then
+        printf 'The host overwrote an unreadable host.conf.\n' >&2
+        exit 1
+    fi
+fi
+
+mkdir -p "$tmp/s3/host.conf"
+if "$host" --service --state-dir "$tmp/s3" --port 0 </dev/null >/dev/null 2>&1; then
+    printf 'The host started despite a directory at host.conf.\n' >&2
+    exit 1
+fi
+[ -d "$tmp/s3/host.conf" ]
+
 printf 'Local host CLI passed.\n'

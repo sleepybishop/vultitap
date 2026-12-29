@@ -533,7 +533,8 @@ static void selection_result(vt_session *session, vt_select_result result) {
                                "artifact verification in progress"},
   };
   session->selection.result = status[result].result;
-  session->selection.error = status[result].error;
+  vt_str_copy(session->selection.error, sizeof(session->selection.error),
+              status[result].error);
 }
 
 /* a rejected request has no generation; keep paths and malformed IDs out of
@@ -552,15 +553,18 @@ void vt_session_selection_rejected(vt_session *session, const char *id,
     return;
   selection_begin(session, id);
   selection_result(session, result);
-  if (error)
-    session->selection.error = error;
+  if (error) {
+    /* copy into session storage so callers may pass temporary buffers */
+    snprintf(session->selection.error, sizeof(session->selection.error), "%s",
+             error);
+  }
 }
 
 vt_selection_status vt_session_selection_status(const vt_session *session) {
   vt_selection_status status = session->selection;
   if (!status.result) {
     status.result = "none";
-    status.error = "";
+    status.error[0] = '\0';
   }
   return status;
 }

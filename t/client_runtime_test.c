@@ -1940,6 +1940,34 @@ static void run_data_contracts_case(const char *cert, const char *key,
                 all_clients, 3);
   assert(plain.event_count == 0 && plain.cbor_count == 0);
 
+  /* clearing intents must immediately neutralize held input and block new
+   * controller changes before the async seat release completes */
+  vt_client_set_pad_held(healthy.client.rt, 0x0001);
+  WAIT_CONTRACT(healthy.last_pad == 0x0001 && plain.last_pad == 0x0001,
+                all_clients, 3);
+  assert(vt_client_set_intents(healthy.client.rt, NULL, 0));
+  assert(!vt_client_can_present(healthy.client.rt));
+  vt_client_set_pad_held(healthy.client.rt, 0x000f);
+  vt_client_latch_pad_bits(healthy.client.rt, 0x00f0);
+  {
+    uint64_t end = vt_ipc_now() + UINT64_C(8000000000);
+    while (healthy.client.rt->grant.lease != 0 || plain.last_pad != 0) {
+      assert(vt_ipc_now() < end);
+      pump_all(hctx, host, session, all_clients, 3);
+      assert(plain.last_pad == 0x0001 || plain.last_pad == 0);
+    }
+  }
+  /* restore intents so subsequent checks observe healthy player again */
+  vt_client_set_pad_held(healthy.client.rt, 0);
+  healthy.first_event_seq = healthy.last_event_seq = 0;
+  healthy.heartbeat_seq = 0;
+  assert(vt_client_set_intents(healthy.client.rt, healthy_intents, 4));
+  WAIT_CONTRACT(healthy.client.rt->grant.seat == 1 &&
+                    healthy.client.rt->grant.lease != 0 &&
+                    healthy.sel_status[0] == VT_DISCOVERY_READY &&
+                    healthy.heartbeat_seq != 0,
+                all_clients, 3);
+
   uint64_t previous_heartbeat = healthy.heartbeat_seq;
   vt_client_set_pad_held(healthy.client.rt, 2);
   WAIT_CONTRACT(healthy.last_pad == 2 &&
@@ -2022,8 +2050,130 @@ static void run_data_contracts_case(const char *cert, const char *key,
   vt_stream_source_destroy(source);
 }
 
+typedef struct {
+  test_client client;
+  unsigned video_frames;
+  unsigned audio_records;
+} shared_audio_probe;
+
+static bool on_shared_video(void *opaque, const vt_stream_offer *offer,
+                            const vt_video *frame, uint64_t sequence) {
+  (void)offer;
+  (void)frame;
+  (void)sequence;
+  shared_audio_probe *p = opaque;
+  p->video_frames++;
+  return true;
+}
+
+static void on_shared_record(void *opaque, const vt_stream_offer *offer,
+                             uint64_t sequence, uint64_t pts_ns,
+                             const uint8_t *data, size_t size) {
+  (void)sequence;
+  (void)pts_ns;
+  (void)data;
+  (void)size;
+  shared_audio_probe *p = opaque;
+  if (offer->type == QLINQ_CONTENT_AUDIO) {
+    p->audio_records++;
+  }
+}
+
+static bool on_shared_audio_block(void *opaque, const vt_audio *block,
+                                  uint32_t sample_rate, bool opus,
+                                  bool protected_audio, bool concealed,
+                                  uint64_t missing_samples, size_t wire_bytes) {
+  (void)block;
+  (void)sample_rate;
+  (void)opus;
+  (void)protected_audio;
+  (void)concealed;
+  (void)missing_samples;
+  (void)wire_bytes;
+  shared_audio_probe *p = opaque;
+  p->client.audio_blocks++;
+  return true;
+}
+
+static void test_shared_audio_discovery(const char *cert, const char *key) {
+  vt_session *session = vt_session_create(vt_builtin_catalog, 1);
+  assert(session && vt_session_select(session, "dual-pad") == VT_SELECT_OK);
+  uint16_t port = pick_udp_port();
+  vt_invites invites;
+  assert(vt_invites_init(&invites, "127.0.0.1", port, "127.0.0.1", cert));
+  qlinq_context_t *hctx = qlinq_context_create(NULL);
+  assert(hctx);
+  qlinq_endpoint_config_t host_cfg = {
+      .bind_addresses = {"127.0.0.1"},
+      .bind_address_count = 1,
+      .port = port,
+      .initial_rtt_ms = 1,
+      .security = {.certificate_file = cert,
+                   .private_key_file = key,
+                   .allow_insecure_peer = true}};
+  vt_net_host *host =
+      vt_net_host_open_invites(hctx, &host_cfg, session, &invites);
+  assert(host);
+
+  char token[VT_INVITE_TEXT_SIZE], err[160];
+  vt_invite invite = {0};
+  assert(vt_invites_create(&invites, "dual-pad", true, 1, "AudioPlayer",
+                           UINT64_C(60000000000), vt_ipc_now(), token, NULL));
+  assert(vt_invite_decode(token, &invite));
+
+  /* explicit display + sound intents with allow_play=true and mute=false must
+   * share the audio subscription instead of failing on duplicate subscribe */
+  vt_stream_intent intents[2] = {
+      {.type = QLINQ_CONTENT_VIDEO, .purpose = "display"},
+      {.type = QLINQ_CONTENT_AUDIO, .purpose = "sound"},
+  };
+  shared_audio_probe probe = {0};
+  vt_client_config cfg = {
+      .discover = true,
+      .allow_play = true,
+      .follow = true,
+      .mute = false,
+      .seat = 1,
+      .intents = intents,
+      .intent_count = 2,
+      .callbacks = {.opaque = &probe,
+                    .on_stream_video = on_shared_video,
+                    .on_stream_record = on_shared_record,
+                    .on_audio_block = on_shared_audio_block},
+  };
+  probe.client.rt = vt_client_create(&cfg);
+  assert(probe.client.rt &&
+         vt_client_connect_invite(probe.client.rt, &invite, err, sizeof(err)));
+  vt_client_set_focused(probe.client.rt, true);
+  test_client *clients[1] = {&probe.client};
+
+  uint64_t end = vt_ipc_now() + UINT64_C(5000000000);
+  while (!(probe.video_frames >= 2 && probe.client.audio_blocks >= 2 &&
+           probe.audio_records >= 2 && probe.client.rt->grant.seat == 1)) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 1);
+  }
+
+  /* clearing intents drops playback audio cleanly without double-close */
+  assert(vt_client_set_intents(probe.client.rt, NULL, 0));
+  assert(!probe.client.rt->audio_stream);
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  while (probe.client.rt->grant.lease != 0) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 1);
+  }
+
+  vt_client_destroy(probe.client.rt);
+  vt_net_host_close(host);
+  qlinq_context_destroy(hctx);
+  vt_invites_clear(&invites);
+  vt_session_destroy(session);
+  puts("Shared audio discovery and automatic playback passed.");
+}
+
 static void test_data_contracts(const char *cert, const char *key,
                                 const char *self_exe) {
+  test_shared_audio_discovery(cert, key);
   run_data_contracts_case(cert, key, false, self_exe);
   run_data_contracts_case(cert, key, true, self_exe);
   puts("DATA contracts (schema opt-in, ordered delivery, overrun isolation "
