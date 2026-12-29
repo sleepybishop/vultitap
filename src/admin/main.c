@@ -262,6 +262,11 @@ static int run_qlinq_admin(const vt_admin_profile *profile,
 done:
   if (!got_reply) {
     fputs("admin request failed or timed out\n", stderr);
+  } else if (rc == EXIT_SUCCESS && !strcmp(command, "shutdown") &&
+             qlinq_endpoint_shutdown(ep, "shutdown reply received") ==
+                 QLINQ_STATUS_OK) {
+    /* a delayed ACK can outlive this process; tell the host it can exit */
+    (void)qlinq_endpoint_pump_tx(ep);
   }
   qlinq_endpoint_close(ep);
   qlinq_context_destroy(ctx);

@@ -48,6 +48,10 @@ void vt_net_host_get_info(const vt_net_host *, vt_net_host_info *);
 uint16_t vt_net_host_local_port(const vt_net_host *);
 bool vt_net_host_get_delivery_stats(const vt_net_host *,
                                     vt_net_delivery_stats *);
+/* start from the accepted shutdown callback; poll between QLINQ service
+ * calls for up to one second while the requester's reply drains */
+void vt_net_host_begin_shutdown(vt_net_host *);
+bool vt_net_host_shutdown_pending(vt_net_host *);
 void vt_net_host_close(vt_net_host *);
 void vt_net_host_event(vt_net_host *, const qlinq_event_t *);
 /* apply due seat deadlines and return the next monotonic wake time */

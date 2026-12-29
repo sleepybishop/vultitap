@@ -116,6 +116,8 @@ struct vt_net_host {
   vt_net_admin_handler admin_handler;
   void *admin_context;
   uint64_t admin_sequence;
+  uint32_t admin_request_peer, shutdown_peer;
+  uint64_t shutdown_deadline;
   admin_pending_reply admin_replies[ADMIN_REPLY_SLOTS];
   vt_outputs_net *outputs;
   qlinq_stream_t *state, *request, *pad, *events, *microphone, *video,
@@ -195,6 +197,9 @@ static bool has_subscribers(qlinq_stream_t *stream);
 static bool admit_member(void *context, uint32_t peer_id,
                          qlinq_bytes_t credential) {
   vt_net_host *host = context;
+  if (host->shutdown_peer) {
+    return false;
+  }
   uint64_t now = vt_ipc_now();
   if (host->operators &&
       vt_operators_is_auth(credential.data, credential.size)) {
@@ -1657,7 +1662,8 @@ static void flush_admin_replies(vt_net_host *host, uint64_t now_ns) {
   }
   for (size_t i = 0; i < ADMIN_REPLY_SLOTS; i++) {
     admin_pending_reply *slot = &host->admin_replies[i];
-    if (!slot->peer_id || !slot->bytes || slot->retry_at > now_ns) {
+    if ((host->shutdown_peer && slot->peer_id != host->shutdown_peer) ||
+        !slot->peer_id || !slot->bytes || slot->retry_at > now_ns) {
       continue;
     }
     qlinq_record_t rec = {
@@ -1677,6 +1683,37 @@ static void flush_admin_replies(vt_net_host *host, uint64_t now_ns) {
     free(slot->bytes);
     *slot = (admin_pending_reply){0};
   }
+}
+
+/* called by the accepted shutdown callback while its remote request is active;
+ * local control and signals have no requester and need no drain */
+void vt_net_host_begin_shutdown(vt_net_host *host) {
+  if (host && host->admin_request_peer && !host->shutdown_peer) {
+    host->shutdown_peer = host->admin_request_peer;
+    host->shutdown_deadline = vt_ipc_now() + UINT64_C(1000000000);
+  }
+}
+
+bool vt_net_host_shutdown_pending(vt_net_host *host) {
+  if (!host || !host->shutdown_peer) {
+    return false;
+  }
+  uint64_t now = vt_ipc_now();
+  qlinq_peer_info_t info;
+  if (now >= host->shutdown_deadline ||
+      !qlinq_endpoint_get_peer(host->listener, host->shutdown_peer, &info) ||
+      info.closing) {
+    return false;
+  }
+  for (size_t i = 0; i < ADMIN_REPLY_SLOTS; i++) {
+    const admin_pending_reply *slot = &host->admin_replies[i];
+    if (slot->peer_id == host->shutdown_peer && slot->bytes) {
+      flush_admin_replies(host, now);
+      /* even a successful retry needs a service turn to transmit */
+      return true;
+    }
+  }
+  return info.track_retained_bytes != 0;
 }
 
 static void handle_admin_request(vt_net_host *host,
@@ -1705,8 +1742,10 @@ static void handle_admin_request(vt_net_host *host,
   cmd[cmd_len] = '\0';
   char reply[16384];
   reply[0] = '\0';
+  host->admin_request_peer = event->peer_id;
   host->admin_handler(host->admin_context, op->id, op->name, cmd, reply,
                       sizeof(reply));
+  host->admin_request_peer = 0;
   free(cmd);
   size_t rlen = strlen(reply);
   uint8_t *out = malloc(8 + rlen);
@@ -1742,7 +1781,7 @@ static void handle_admin_request(vt_net_host *host,
 }
 
 void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event) {
-  if (event->endpoint != host->listener ||
+  if (host->shutdown_peer || event->endpoint != host->listener ||
       (!event->peer_id && event->type != QLINQ_EVENT_STREAM_WRITABLE)) {
     return;
   }

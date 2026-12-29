@@ -16,9 +16,11 @@
 #include <unistd.h>
 
 static volatile sig_atomic_t stop_requested;
+static volatile sig_atomic_t signal_stop;
 
 static void handle_signal(int signal_number) {
   (void)signal_number;
+  signal_stop = 1;
   stop_requested = 1;
 }
 
@@ -110,7 +112,8 @@ static void on_select_started(void *context, const char *app_id,
 }
 
 static void on_control_shutdown(void *context) {
-  (void)context;
+  vt_host_runtime *host = context;
+  vt_net_host_begin_shutdown(host->network);
   stop_requested = 1;
 }
 
@@ -313,6 +316,9 @@ static int run(vt_host_runtime *host) {
       while (qlinq_next_event(host->context, &event)) {
         vt_net_host_event(host->network, &event);
         qlinq_event_release(&event);
+      }
+      if (stop_requested) {
+        return EXIT_SUCCESS;
       }
       if (app_idx >= 0 && (fds[app_idx].revents & POLLIN)) {
         vt_wake_drain(host->app_wake.read_fd);
@@ -665,6 +671,17 @@ int main(int argc, char *argv[]) {
   }
   printf("ready (port=%u)\n", (unsigned)config.port);
   status = run(&host);
+  /* let QLINQ deliver the final reply without dispatching more commands */
+  while (status == EXIT_SUCCESS && !signal_stop &&
+         vt_net_host_shutdown_pending(host.network)) {
+    if (qlinq_service(host.context, 5) < QLINQ_STATUS_OK) {
+      break;
+    }
+    qlinq_event_t event;
+    while (qlinq_next_event(host.context, &event)) {
+      qlinq_event_release(&event);
+    }
+  }
 done:
   vt_control_server_close(host.control_server);
   vt_display_destroy(host.display, host.network);

@@ -133,7 +133,7 @@ QLINQ_HOST_SOURCES = $(QLINQ_COMMON_SOURCES) $(TRANSFER_SOURCES) src/fabric/outp
 QLINQ_HEADERS = $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/repair_policy.h $(QLINQ_DIR)/src/common/qlinq_scheduler.h
 HOST_PROVISION_SOURCES = src/host/display.c src/host/control.c src/host/app_upload.c
 
-CODEC_SENSITIVE = src/fabric/qlinq_session.c src/media/codecs.c src/client/runtime.c t/client_recovery.c
+CODEC_SENSITIVE = src/fabric/qlinq_session.c src/media/codecs.c src/client/runtime.c t/client_recovery.c t/shutdown_drain_test.c
 SDL_SENSITIVE = src/client/sdl_common.c src/client/main.c
 to_objs = $(foreach s,$(1),$(if $(filter $(s),$(SDL_SENSITIVE)),$(BUILD_DIR)/sdl/$(s:.c=.o),$(if $(filter $(s),$(CODEC_SENSITIVE)),$(BUILD_DIR)/codec/$(s:.c=.o),$(BUILD_DIR)/obj/$(s:.c=.o))))
 
@@ -409,7 +409,16 @@ check-transfer-protocol: $(TRANSFER_TEST) $(SENDER_TEST)
 check-transfer: check-transfer-protocol check-artifact-store $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(STREAM_HELPER) $(PATTERN_HELPER)
 	python3 -B t/transfer_smoke.py $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(STREAM_HELPER) $(PATTERN_HELPER)
 
-check-provision: check-transfer $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(STREAM_HELPER) $(PATTERN_HELPER)
+SHUTDOWN_DRAIN_TEST = $(BUILD_DIR)/shutdown-drain-test
+$(SHUTDOWN_DRAIN_TEST): $(call to_objs,t/shutdown_drain_test.c $(filter-out src/fabric/qlinq_session.c,$(QLINQ_HOST_SOURCES)) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+
+.PHONY: check-shutdown
+check-shutdown: $(QLINQ_HOST) $(ADMIN_CLI) $(SHUTDOWN_DRAIN_TEST)
+	$(SHUTDOWN_DRAIN_TEST)
+	python3 -B t/shutdown_smoke.py $(QLINQ_HOST) $(ADMIN_CLI)
+
+check-provision: check-shutdown check-transfer $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(STREAM_HELPER) $(PATTERN_HELPER)
 	python3 -B t/provision_smoke.py $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(STREAM_HELPER)
 
 INVITE_PROBE = $(BUILD_DIR)/invite-probe
