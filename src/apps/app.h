@@ -188,6 +188,8 @@ typedef struct {
   bool (*restore)(vt_app *, const void *, size_t length);
   /* optional live reconfiguration (key=value or app-specific directive) */
   bool (*reconfigure)(vt_app *, const char *config_text);
+  /* optional readable fd that wakes the host runner before next_wake_ns */
+  int (*wait_fd)(vt_app *);
 } vt_app_ops_v1;
 
 #endif

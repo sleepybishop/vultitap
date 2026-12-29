@@ -1,6 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 #include "host/app_runner.h"
+#include "ipc/wire.h"
+#include "platform/platform.h"
 #include <assert.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -63,6 +67,121 @@ static bool media(vt_app *a, uint64_t lease, const vt_media_input *input) {
 
 static void close_app(vt_app *a) { (void)a; }
 
+typedef struct {
+  int fds[2];
+  vt_outputs outputs;
+  uint64_t frame_index;
+  uint64_t last_seq;
+} fd_app;
+
+static fd_app fd_inst;
+
+static int fd_open(const vt_config *c, const vt_outputs *o, vt_app **a) {
+  (void)c;
+  fd_inst = (fd_app){.fds = {-1, -1}, .outputs = *o};
+  assert(pipe(fd_inst.fds) == 0);
+  int fl = fcntl(fd_inst.fds[0], F_GETFL, 0);
+  assert(fl >= 0 && fcntl(fd_inst.fds[0], F_SETFL, fl | O_NONBLOCK) == 0);
+  *a = (vt_app *)&fd_inst;
+  return 0;
+}
+
+static int fd_describe(vt_app *a, vt_manifest *m) {
+  (void)a;
+  *m = (vt_manifest){
+      .width = 4,
+      .height = 4,
+      .ticks_per_second = 60,
+      .endpoint_count = 1,
+      .endpoints = {{1, 1, VT_DEVICE_GAMEPAD}},
+  };
+  return 0;
+}
+
+static bool fd_input(vt_app *a, const vt_input *in) {
+  fd_app *app = (fd_app *)a;
+  app->last_seq = in->sequence;
+  return true;
+}
+
+static int fd_step(vt_app *a, uint64_t now, uint64_t *next) {
+  fd_app *app = (fd_app *)a;
+  uint8_t byte;
+  while (read(app->fds[0], &byte, 1) == 1) {
+    uint16_t pixels[16] = {0};
+    vt_video frame = {
+        .pixels = pixels,
+        .width = 4,
+        .height = 4,
+        .pitch_bytes = 8,
+        .index = ++app->frame_index,
+        .pts_ns = now,
+        .echo_count = app->last_seq ? 1 : 0,
+        .echoes = {{1, app->last_seq}},
+    };
+    app->outputs.video(app->outputs.context, app->outputs.generation, &frame);
+  }
+  /* long watchdog proves wakeup comes from wait_fd rather than timer */
+  *next = now + 5000000000ULL;
+  return 0;
+}
+
+static int fd_wait_fd(vt_app *a) { return ((fd_app *)a)->fds[0]; }
+
+static void fd_close(vt_app *a) {
+  fd_app *app = (fd_app *)a;
+  if (app->fds[0] >= 0) {
+    close(app->fds[0]);
+  }
+  if (app->fds[1] >= 0) {
+    close(app->fds[1]);
+  }
+}
+
+static void check_wait_fd_wakeup(void) {
+  const vt_app_ops_v1 ops = {.version = VT_APP_VERSION,
+                             .open = fd_open,
+                             .describe = fd_describe,
+                             .input = fd_input,
+                             .step = fd_step,
+                             .reset_seat = reset,
+                             .close = fd_close,
+                             .wait_fd = fd_wait_fd};
+  const vt_catalog_entry entry = {.ops = &ops};
+  vt_wake host_wake = {-1, -1};
+  assert(vt_wake_open(&host_wake));
+  vt_manifest manifest;
+  vt_app_runner *runner =
+      vt_app_runner_open(&entry, 1, host_wake.write_fd, NULL, &manifest);
+  assert(runner);
+  /* let the initial step settle into poll() */
+  poll(NULL, 0, 10);
+  vt_input in = {.seat = 1,
+                 .endpoint = 1,
+                 .device = VT_DEVICE_GAMEPAD,
+                 .sequence = 7,
+                 .state.pad_buttons = 1};
+  assert(vt_app_runner_inputs(runner, &in, 1));
+  poll(NULL, 0, 10);
+  /* trigger wait_fd via pipe write and expect immediate wakeup (<200ms) */
+  uint64_t t0 = vt_ipc_now();
+  uint8_t b = 1;
+  assert(write(fd_inst.fds[1], &b, 1) == 1);
+  struct pollfd pfd = {host_wake.read_fd, POLLIN, 0};
+  assert(poll(&pfd, 1, 200) == 1);
+  vt_wake_drain(host_wake.read_fd);
+  const vt_video *frame = vt_app_runner_take_video(runner);
+  uint64_t elapsed_ms = (vt_ipc_now() - t0) / 1000000ULL;
+  assert(frame && frame->index == 1 && frame->echo_count == 1 &&
+         frame->echoes[0].sequence == 7);
+  assert(elapsed_ms < 200);
+  /* closing while blocked in poll() must wake immediately */
+  t0 = vt_ipc_now();
+  vt_app_runner_close(runner);
+  assert((vt_ipc_now() - t0) / 1000000ULL < 200);
+  vt_wake_close(&host_wake);
+}
+
 int main(void) {
   alarm(10); /* bound failure if delivery ever becomes synchronous */
   const vt_app_ops_v1 ops = {.version = VT_APP_VERSION,
@@ -104,7 +223,8 @@ int main(void) {
   assert(received == 4321);
   pthread_mutex_unlock(&lock);
   vt_app_runner_close(runner);
+  check_wait_fd_wakeup();
   alarm(0);
-  puts("Slow app microphone delivery is copied, bounded and asynchronous.");
+  puts("Slow app microphone delivery and wait_fd wakeup work as expected.");
   return 0;
 }

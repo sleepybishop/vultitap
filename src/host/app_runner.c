@@ -5,6 +5,8 @@
 #include "platform/platform.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -66,6 +68,7 @@ struct vt_app_runner {
   pthread_t thread;
   pthread_mutex_t lock;
   vt_cond *wake;
+  vt_wake thread_wake;
   int fd;
   uint64_t generation;
   bool opened, initialized, stopping, failed;
@@ -98,6 +101,13 @@ struct vt_app_runner {
 };
 
 static void notify(const vt_app_runner *runner) { vt_wake_signal(runner->fd); }
+
+static void wake_app(vt_app_runner *runner) {
+  vt_cond_broadcast(runner->wake);
+  if (runner->thread_wake.write_fd >= 0) {
+    vt_wake_signal(runner->thread_wake.write_fd);
+  }
+}
 
 static void output_video(void *context, uint64_t generation,
                          const vt_video *frame) {
@@ -369,18 +379,41 @@ static void *run_app(void *opaque) {
   runner->initialized = true;
   vt_cond_broadcast(runner->wake);
   uint64_t deadline = 0;
+  bool fd_ready = false;
   while (ok && !runner->stopping) {
     uint64_t now = vt_ipc_now();
-    if (!runner->reset_count && !runner->input_count && !runner->control &&
-        !runner->checkpoint && !runner->media_count &&
+    int app_fd = ops->wait_fd ? ops->wait_fd(runner->app) : -1;
+    if (!fd_ready && !runner->reset_count && !runner->input_count &&
+        !runner->control && !runner->checkpoint && !runner->media_count &&
         !runner->mic_bind_pending && now < deadline) {
-      if (deadline == UINT64_MAX) {
+      if (app_fd >= 0 && runner->thread_wake.read_fd >= 0) {
+        vt_wake_drain(runner->thread_wake.read_fd);
+        pthread_mutex_unlock(&runner->lock);
+        int timeout_ms = -1;
+        if (deadline != UINT64_MAX) {
+          uint64_t rem_ns = deadline - now;
+          uint64_t rem_ms = (rem_ns + 999999ULL) / 1000000ULL;
+          timeout_ms = rem_ms > (uint64_t)INT_MAX ? INT_MAX : (int)rem_ms;
+        }
+        struct pollfd pfds[2] = {
+            {runner->thread_wake.read_fd, POLLIN, 0},
+            {app_fd, POLLIN, 0},
+        };
+        int ready = poll(pfds, 2, timeout_ms);
+        pthread_mutex_lock(&runner->lock);
+        if (ready > 0 &&
+            (pfds[1].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
+          fd_ready = true;
+        }
+      } else if (deadline == UINT64_MAX) {
         vt_cond_wait(runner->wake, &runner->lock);
       } else {
         vt_cond_timedwait_monotonic(runner->wake, &runner->lock, deadline, now);
       }
       continue;
     }
+    bool woke_fd = fd_ready;
+    fd_ready = false;
     size_t reset_count = runner->reset_count, input_count = runner->input_count;
     uint32_t resets[VT_MAX_ENDPOINTS];
     vt_input inputs[INPUT_SLOTS];
@@ -394,6 +427,7 @@ static void *run_app(void *opaque) {
       ok = ops->bind_media(runner->app, VT_MEDIA_MICROPHONE, lease) == 0;
       pthread_mutex_lock(&runner->lock);
     }
+    bool media_sent = false;
     size_t queued_count = runner->media_count;
     while (ok && queued_count-- && runner->media_count &&
            !runner->mic_bind_pending) {
@@ -407,6 +441,7 @@ static void *run_app(void *opaque) {
                          .input = &input};
       runner->media_head = (index + 1) % MIC_SLOTS;
       runner->media_count--;
+      media_sent = true;
       pthread_mutex_unlock(&runner->lock);
       run_control(runner, &queued);
       pthread_mutex_lock(&runner->lock);
@@ -444,9 +479,9 @@ static void *run_app(void *opaque) {
       pthread_mutex_unlock(&runner->lock);
     }
     now = vt_ipc_now();
-    bool step =
-        ok && (now >= deadline || (deadline == UINT64_MAX &&
-                                   (input_count || reset_count || call)));
+    bool step = ok && (woke_fd || now >= deadline ||
+                       ((app_fd >= 0 || deadline == UINT64_MAX) &&
+                        (input_count || reset_count || call || media_sent)));
     uint64_t step_ns = 0, late = 0;
     if (step) {
       late = deadline && now >= deadline ? now - deadline : 0;
@@ -497,6 +532,7 @@ vt_app_runner *vt_app_runner_open_ex(const vt_catalog_entry *entry,
   runner->validate = validate;
   runner->generation = generation;
   runner->fd = wake_fd;
+  runner->thread_wake.read_fd = runner->thread_wake.write_fd = -1;
   if (pthread_mutex_init(&runner->lock, NULL) != 0) {
     free(runner);
     return NULL;
@@ -507,7 +543,14 @@ vt_app_runner *vt_app_runner_open_ex(const vt_catalog_entry *entry,
     free(runner);
     return NULL;
   }
+  if (entry->ops->wait_fd && !vt_wake_open(&runner->thread_wake)) {
+    vt_cond_destroy(runner->wake);
+    pthread_mutex_destroy(&runner->lock);
+    free(runner);
+    return NULL;
+  }
   if (pthread_create(&runner->thread, NULL, run_app, runner) != 0) {
+    vt_wake_close(&runner->thread_wake);
     vt_cond_destroy(runner->wake);
     pthread_mutex_destroy(&runner->lock);
     free(runner);
@@ -558,7 +601,7 @@ void vt_app_runner_close_notices(vt_app_runner *runner,
   }
   pthread_mutex_lock(&runner->lock);
   runner->stopping = true;
-  vt_cond_broadcast(runner->wake);
+  wake_app(runner);
   pthread_mutex_unlock(&runner->lock);
   pthread_join(runner->thread, NULL);
   if (receive) {
@@ -567,6 +610,7 @@ void vt_app_runner_close_notices(vt_app_runner *runner,
     while (vt_app_runner_take_notice(runner, &level, message, sizeof(message)))
       receive(context, level, message);
   }
+  vt_wake_close(&runner->thread_wake);
   vt_cond_destroy(runner->wake);
   pthread_mutex_destroy(&runner->lock);
   free(runner->video[0].pixels);
@@ -599,7 +643,7 @@ bool vt_app_runner_inputs(vt_app_runner *runner, const vt_input *inputs,
     runner->stats.input_dropped += count;
     add_reset(runner, inputs[0].seat);
   }
-  vt_cond_broadcast(runner->wake);
+  wake_app(runner);
   pthread_mutex_unlock(&runner->lock);
   return accepted;
 }
@@ -609,7 +653,7 @@ bool vt_app_runner_reset(vt_app_runner *runner, uint32_t seat) {
   bool up = !runner->failed;
   if (up) {
     add_reset(runner, seat);
-    vt_cond_broadcast(runner->wake);
+    wake_app(runner);
   }
   pthread_mutex_unlock(&runner->lock);
   return up;
@@ -622,7 +666,7 @@ static bool call_app(vt_app_runner *runner, app_call *call) {
   }
   if (!runner->failed && !runner->stopping) {
     runner->control = call;
-    vt_cond_broadcast(runner->wake);
+    wake_app(runner);
     while (runner->control == call && !runner->failed && !runner->stopping) {
       vt_cond_wait(runner->wake, &runner->lock);
     }
@@ -671,7 +715,7 @@ bool vt_app_runner_bind_media(vt_app_runner *runner, vt_media_endpoint endpoint,
   runner->mic_lease = lease;
   runner->mic_bind_pending = true;
   bool ok = !runner->failed && !runner->stopping;
-  vt_cond_broadcast(runner->wake);
+  wake_app(runner);
   pthread_mutex_unlock(&runner->lock);
   return ok;
 }
@@ -696,7 +740,7 @@ bool vt_app_runner_media(vt_app_runner *runner, uint64_t lease,
            input->data.audio.frame_count * 2 * sizeof(int16_t));
     runner->media_queue[i].input.data.audio.samples =
         runner->media_queue[i].samples;
-    vt_cond_broadcast(runner->wake);
+    wake_app(runner);
   }
   pthread_mutex_unlock(&runner->lock);
   return ok;
@@ -712,7 +756,7 @@ bool vt_app_runner_checkpoint(vt_app_runner *runner, void **data,
   }
   if (!runner->failed && !runner->stopping) {
     runner->checkpoint = &checkpoint;
-    vt_cond_broadcast(runner->wake);
+    wake_app(runner);
     while (runner->checkpoint == &checkpoint && !runner->failed &&
            !runner->stopping) {
       vt_cond_wait(runner->wake, &runner->lock);

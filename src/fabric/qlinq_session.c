@@ -52,8 +52,7 @@ typedef struct {
   vt_net_quality_report quality;
   char nickname[VT_INVITE_NICK_SIZE];
   vt_net_decision decision;
-  bool announced_h264;
-  bool announced_hevc;
+  uint16_t announced_codec_kind;
 } participant;
 
 typedef struct {
@@ -1833,6 +1832,7 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event) {
     if (event->stream == host->state) {
       peer->state = (snapshot_delivery){.stream = joined ? host->state : NULL};
       peer->next_announcement = 0;
+      peer->announced_codec_kind = 0;
       peer->roster_pending = joined;
       peer->welcome_pending = joined && peer->participant;
     } else {
@@ -2150,13 +2150,26 @@ static bool reset_catalog(vt_net_host *host, vt_session_view view) {
   return vt_outputs_net_reset(host->outputs, &base);
 }
 
+static uint16_t desired_codec_announcement(vt_net_host *host,
+                                           vt_session_view view) {
+  if (view.manifest && view.manifest->encoded_video) {
+    bool hevc = view.manifest->encoded_format == VT_PIXFMT_HEVC;
+    if (ensure_passthrough_video(host, hevc)) {
+      return hevc ? CODEC_MEDIA_HEVC : CODEC_MEDIA;
+    }
+    return 0;
+  }
+  if (!host->predictive) {
+    return 0;
+  }
+  return host->codec_mode == VT_VIDEO_ZMBV       ? CODEC_MEDIA_ZMBV
+         : host->codec_mode == VT_VIDEO_H264_444 ? CODEC_MEDIA_444
+                                                 : CODEC_MEDIA;
+}
+
 static bool send_announcements(vt_net_host *host, participant *peer,
                                uint64_t generation) {
   const uint16_t kinds[] = {
-      !host->predictive                       ? 0
-      : host->codec_mode == VT_VIDEO_ZMBV     ? CODEC_MEDIA_ZMBV
-      : host->codec_mode == VT_VIDEO_H264_444 ? CODEC_MEDIA_444
-                                              : CODEC_MEDIA,
       host->audio_fec ? PROTECTED_AUDIO : 0,
       host->compact_video ? COMPACT_VIDEO : 0,
       host->catalog ? STREAM_CATALOG : 0,
@@ -2170,9 +2183,6 @@ static bool send_announcements(vt_net_host *host, participant *peer,
       vt_put16(bytes + 2, kind);
       if (!send_to_peer(peer, &peer->state, generation, bytes, sizeof(bytes))) {
         return false;
-      }
-      if (kind == CODEC_MEDIA) {
-        peer->announced_h264 = true;
       }
     }
   }
@@ -2228,22 +2238,9 @@ static bool publish_control(vt_net_host *host, vt_session_view view) {
     host->switch_heartbeat = now + UINT64_C(1000000000);
   else if (!view.switching)
     host->switch_heartbeat = 0;
+  uint16_t desired_codec = desired_codec_announcement(host, view);
   for (size_t i = 0; i < host->peer_count; i++) {
     participant *peer = &host->peers[i];
-    if (view.manifest && view.manifest->encoded_video && peer->state.stream &&
-        peer->state.retry_at <= now) {
-      bool hevc = view.manifest->encoded_format == VT_PIXFMT_HEVC;
-      bool *announced = hevc ? &peer->announced_hevc : &peer->announced_h264;
-      if (!*announced && ensure_passthrough_video(host, hevc)) {
-        uint8_t bytes[4];
-        vt_put16(bytes, VERSION);
-        vt_put16(bytes + 2, hevc ? CODEC_MEDIA_HEVC : CODEC_MEDIA);
-        if (send_to_peer(peer, &peer->state, view.generation, bytes,
-                         sizeof(bytes))) {
-          *announced = true;
-        }
-      }
-    }
     if (view.switching)
       peer->catalog.retry_at = peer->catalog.delay_ns = 0;
     if (refresh)
@@ -2260,6 +2257,16 @@ static bool publish_control(vt_net_host *host, vt_session_view view) {
     if (!peer->state.stream || peer->state.retry_at > now ||
         !send_announcements(host, peer, view.generation)) {
       continue;
+    }
+    if (desired_codec && peer->announced_codec_kind != desired_codec) {
+      uint8_t bytes[4];
+      vt_put16(bytes, VERSION);
+      vt_put16(bytes + 2, desired_codec);
+      if (!send_to_peer(peer, &peer->state, view.generation, bytes,
+                        sizeof(bytes))) {
+        continue;
+      }
+      peer->announced_codec_kind = desired_codec;
     }
     if (needs_snapshot(&peer->state, view.generation, view.revision)) {
       if (!state_size) {

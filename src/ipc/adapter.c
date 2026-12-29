@@ -757,14 +757,24 @@ static bool uds_media(vt_app *opaque, uint64_t lease,
   if (app->failed) {
     return false;
   }
+  bool encoded;
   if (input->endpoint == VT_MEDIA_CAMERA) {
-    return vt_ipc_encode_video(vt_ipc_latest(&app->media_tx, 0),
-                               app->outputs.generation, lease,
-                               &input->data.video);
+    encoded =
+        vt_ipc_encode_video(vt_ipc_latest(&app->media_tx, 0),
+                            app->outputs.generation, lease, &input->data.video);
+  } else {
+    encoded =
+        vt_ipc_encode_audio(vt_ipc_latest(&app->media_tx, 1),
+                            app->outputs.generation, lease, &input->data.audio);
   }
-  return vt_ipc_encode_audio(vt_ipc_latest(&app->media_tx, 1),
-                             app->outputs.generation, lease,
-                             &input->data.audio);
+  if (!encoded) {
+    return false;
+  }
+  if (!app->manual_clock && vt_ipc_flush(app->media, &app->media_tx) < 0) {
+    app->failed = true;
+    return false;
+  }
+  return true;
 }
 
 static int uds_step(vt_app *opaque, uint64_t now_ns, uint64_t *next_wake_ns) {
@@ -810,10 +820,20 @@ static int uds_step(vt_app *opaque, uint64_t now_ns, uint64_t *next_wake_ns) {
       return -1;
     }
     *next_wake_ns = vt_get64(app->control_rx.payload + 4);
-  } else {
+  } else if (app->input_tx.length || vt_ipc_pending(&app->media_tx)) {
     *next_wake_ns = now_ns + 2000000;
+  } else {
+    *next_wake_ns = now_ns + 250000000;
   }
   return 0;
+}
+
+static int uds_wait_fd(vt_app *opaque) {
+  uds_app *app = (uds_app *)opaque;
+  if (!app || app->failed || app->manual_clock) {
+    return -1;
+  }
+  return app->media;
 }
 
 static void *uds_snapshot(vt_app *opaque, size_t *length) {
@@ -875,4 +895,5 @@ const vt_app_ops_v1 vt_uds_ops = {
     .snapshot = uds_snapshot,
     .restore = uds_restore,
     .reconfigure = uds_reconfigure,
+    .wait_fd = uds_wait_fd,
 };
