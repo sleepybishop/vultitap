@@ -62,8 +62,8 @@ jobs:
       - name: Test compact video and mixed client and host builds
         run: |
           make BUILD_DIR=build-zstd ZSTD=1 sdk check-qlinq check-invite check-multicast check-network
-          python3 t/client_smoke.py build-zstd/vultitap-host-qlinq build/vultitap-client
-          python3 t/client_smoke.py build/vultitap-host-qlinq build-zstd/vultitap-client
+          python3 t/client_smoke.py build-zstd/vultitap-host build/vultitap-client
+          python3 t/client_smoke.py build/vultitap-host build-zstd/vultitap-client
           rm -rf build-zstd
 
       - name: Test vtap bundles and staged SDK

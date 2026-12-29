@@ -84,7 +84,7 @@ bool vt_vtap_target_validate(vt_vtap_target *target, char *err,
       strcmp(target->arch, "aarch64") != 0) {
     return fail(err, err_cap, "unsupported target arch");
   }
-  if (strcmp(target->abi, "glibc") != 0) {
+  if (strcmp(target->abi, "glibc") != 0 && strcmp(target->abi, "musl") != 0) {
     return fail(err, err_cap, "unsupported target abi");
   }
   if (!parse_version(target->abi_min, &target->abi_major, &target->abi_minor,
@@ -164,7 +164,10 @@ bool vt_vtap_target_host_supports(const vt_vtap_target *target, char *err,
     return fail(err, err_cap, "bundle architecture does not match host");
   }
 #if !defined(__GLIBC__)
-  return fail(err, err_cap, "host libc does not match glibc target");
+  if (strcmp(target->abi, "musl") != 0) {
+    return fail(err, err_cap, "bundle ABI does not match host musl libc");
+  }
+  return true;
 #else
   if (strcmp(target->abi, "glibc") != 0) {
     return fail(err, err_cap, "bundle ABI does not match host");

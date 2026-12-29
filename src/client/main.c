@@ -2048,6 +2048,47 @@ static bool looks_like_vti_path(const char *arg) {
   return access(arg, R_OK) == 0;
 }
 
+static SDL_Texture *load_waiting_logo(SDL_Renderer *renderer) {
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+  if (SDL_GetVersion() < SDL_VERSIONNUM(3, 4, 0)) {
+    return NULL;
+  }
+  const char *base = SDL_GetBasePath();
+  char beside[560] = {0};
+  char shared[560] = {0};
+  if (base && base[0]) {
+    snprintf(beside, sizeof(beside), "%svultitap-logo-net.png", base);
+    snprintf(shared, sizeof(shared),
+             "%s../share/vultitap/vultitap-logo-net.png", base);
+  }
+  const char *paths[] = {
+      getenv("VULTITAP_WAITING_LOGO"),
+      beside[0] ? beside : NULL,
+      shared[0] ? shared : NULL,
+      "logo/vultitap-logo-net.png",
+  };
+  for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+    if (!paths[i] || !paths[i][0] || access(paths[i], R_OK) != 0) {
+      continue;
+    }
+    SDL_Surface *surf = SDL_LoadPNG(paths[i]);
+    if (!surf) {
+      continue;
+    }
+    SDL_Texture *tex = SDL_CreateTextureFromSurface(renderer, surf);
+    SDL_DestroySurface(surf);
+    if (tex) {
+      SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
+      SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+      return tex;
+    }
+  }
+#else
+  (void)renderer;
+#endif
+  return NULL;
+}
+
 static int run_waiting_screen(void) {
   struct sigaction action = {.sa_handler = stop_client};
   if (sigemptyset(&action.sa_mask) != 0 ||
@@ -2055,6 +2096,7 @@ static int run_waiting_screen(void) {
       sigaction(SIGTERM, &action, NULL) != 0) {
     return EXIT_FAILURE;
   }
+  SDL_SetAppMetadata("Vultitap", NULL, "vultitap-client");
   if (!SDL_Init(SDL_INIT_VIDEO)) {
     fprintf(stderr, "Waiting screen video init failed: %s\n", SDL_GetError());
     return EXIT_FAILURE;
@@ -2068,6 +2110,7 @@ static int run_waiting_screen(void) {
     return EXIT_FAILURE;
   }
   SDL_HideCursor();
+  SDL_Texture *logo = load_waiting_logo(renderer);
   bool first_paint = true;
   bool dirty = true;
   while (!stop_requested) {
@@ -2076,19 +2119,61 @@ static int run_waiting_screen(void) {
       if (ev.type == SDL_EVENT_QUIT) {
         stop_requested = 1;
       } else if (ev.type == SDL_EVENT_WINDOW_EXPOSED ||
-                 ev.type == SDL_EVENT_WINDOW_RESIZED) {
+                 ev.type == SDL_EVENT_WINDOW_RESIZED ||
+                 ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+                 ev.type == SDL_EVENT_WINDOW_SHOWN ||
+                 ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
         dirty = true;
       }
     }
     if (dirty) {
-      SDL_SetRenderLogicalPresentation(renderer, 384, 216,
-                                       SDL_LOGICAL_PRESENTATION_LETTERBOX);
-      SDL_SetRenderDrawColor(renderer, 36, 42, 54, 255);
-      SDL_RenderClear(renderer);
-      SDL_SetRenderDrawColor(renderer, 136, 192, 208, 255);
-      SDL_RenderDebugText(renderer, 152, 98, "VULTITAP");
-      SDL_SetRenderDrawColor(renderer, 140, 150, 168, 255);
-      SDL_RenderDebugText(renderer, 138, 118, "Ready for app");
+      if (logo) {
+        int out_w = 0, out_h = 0;
+        float tex_w = 0.0f, tex_h = 0.0f;
+        SDL_SetRenderLogicalPresentation(renderer, 0, 0,
+                                         SDL_LOGICAL_PRESENTATION_DISABLED);
+        SDL_GetCurrentRenderOutputSize(renderer, &out_w, &out_h);
+        if (out_w <= 0 || out_h <= 0) {
+          SDL_GetWindowSizeInPixels(window, &out_w, &out_h);
+        }
+        if (out_w <= 0 || out_h <= 0) {
+          out_w = 1280;
+          out_h = 800;
+        }
+        SDL_GetTextureSize(logo, &tex_w, &tex_h);
+        SDL_SetRenderDrawColor(renderer, 13, 18, 30, 255);
+        SDL_RenderClear(renderer);
+        if (tex_w > 0.0f && tex_h > 0.0f) {
+          float sx = ((float)out_w * 0.84f) / tex_w;
+          float sy = ((float)out_h * 0.68f) / tex_h;
+          float scale = sx < sy ? sx : sy;
+          SDL_FRect dst = {
+              .w = tex_w * scale,
+              .h = tex_h * scale,
+          };
+          dst.x = ((float)out_w - dst.w) * 0.5f;
+          dst.y = ((float)out_h - dst.h) * 0.46f;
+          SDL_RenderTexture(renderer, logo, NULL, &dst);
+          const char *msg = "Ready for app";
+          float text_scale = out_h >= 600 ? 2.0f : 1.0f;
+          SDL_SetRenderScale(renderer, text_scale, text_scale);
+          SDL_SetRenderDrawColor(renderer, 130, 145, 170, 255);
+          float tx =
+              (((float)out_w / text_scale) - (float)(strlen(msg) * 8)) * 0.5f;
+          float ty = (dst.y + dst.h + (float)out_h * 0.05f) / text_scale;
+          SDL_RenderDebugText(renderer, tx, ty, msg);
+          SDL_SetRenderScale(renderer, 1.0f, 1.0f);
+        }
+      } else {
+        SDL_SetRenderLogicalPresentation(renderer, 384, 216,
+                                         SDL_LOGICAL_PRESENTATION_LETTERBOX);
+        SDL_SetRenderDrawColor(renderer, 36, 42, 54, 255);
+        SDL_RenderClear(renderer);
+        SDL_SetRenderDrawColor(renderer, 136, 192, 208, 255);
+        SDL_RenderDebugText(renderer, 152, 98, "VULTITAP");
+        SDL_SetRenderDrawColor(renderer, 140, 150, 168, 255);
+        SDL_RenderDebugText(renderer, 138, 118, "Ready for app");
+      }
       SDL_RenderPresent(renderer);
       dirty = false;
       if (first_paint) {
@@ -2097,6 +2182,9 @@ static int run_waiting_screen(void) {
       }
     }
     SDL_Delay(20);
+  }
+  if (logo) {
+    SDL_DestroyTexture(logo);
   }
   SDL_DestroyRenderer(renderer);
   SDL_DestroyWindow(window);
@@ -2399,6 +2487,9 @@ int main(int argc, char **argv) {
                             (mute ? 0 : SDL_INIT_AUDIO);
   SDL_WindowFlags win_flags =
       local_observer ? SDL_WINDOW_FULLSCREEN : SDL_WINDOW_RESIZABLE;
+  if (!observe) {
+    SDL_SetAppMetadata("Vultitap", NULL, "vultitap-client");
+  }
   bool ok = viewer->rt != NULL && sigemptyset(&action.sa_mask) == 0 &&
             sigaction(SIGINT, &action, NULL) == 0 &&
             sigaction(SIGTERM, &action, NULL) == 0 &&

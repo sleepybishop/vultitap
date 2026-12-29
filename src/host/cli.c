@@ -146,7 +146,7 @@ bool vt_host_cli_parse(int argc, char *argv[], vt_host_cli_options *opts,
     }
   }
   if (help || argument != argc) {
-    fputs("usage: vultitap-host-qlinq [--listen-invites <port> <cert> <key> "
+    fputs("usage: vultitap-host [--listen-invites <port> <cert> <key> "
           "<trust>] [--state-dir <dir>] [--catalog <file>] [--empty-catalog] "
           "[--service] [--port <port>] [--control-socket <path>] "
           "[--local-display|--no-local-display] [--waiting-bin <path>] "

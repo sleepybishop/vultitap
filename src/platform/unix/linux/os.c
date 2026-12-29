@@ -2,8 +2,10 @@
 
 #include "platform/platform.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -77,7 +79,47 @@ ssize_t vt_send_nosigpipe(int fd, const void *buf, size_t len) {
 bool vt_spawn_configure_close(posix_spawnattr_t *attr,
                               posix_spawn_file_actions_t *actions, int min_fd) {
   (void)attr;
+#if defined(__GLIBC__) &&                                                      \
+    (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
   return posix_spawn_file_actions_addclosefrom_np(actions, min_fd) == 0;
+#else
+  DIR *dir = opendir("/proc/self/fd");
+  if (dir) {
+    int dfd = dirfd(dir);
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+      if (ent->d_name[0] < '0' || ent->d_name[0] > '9') {
+        continue;
+      }
+      char *end = NULL;
+      long fd = strtol(ent->d_name, &end, 10);
+      if (!end || *end != '\0' || fd < min_fd || fd > INT_MAX ||
+          (int)fd == dfd) {
+        continue;
+      }
+      int flags = fcntl((int)fd, F_GETFD);
+      if (flags >= 0 && !(flags & FD_CLOEXEC) &&
+          posix_spawn_file_actions_addclose(actions, (int)fd) != 0) {
+        closedir(dir);
+        return false;
+      }
+    }
+    closedir(dir);
+    return true;
+  }
+  long limit = sysconf(_SC_OPEN_MAX);
+  if (limit < 0 || limit > 1024) {
+    limit = 1024;
+  }
+  for (int fd = min_fd; fd < (int)limit; fd++) {
+    int flags = fcntl(fd, F_GETFD);
+    if (flags >= 0 && !(flags & FD_CLOEXEC) &&
+        posix_spawn_file_actions_addclose(actions, fd) != 0) {
+      return false;
+    }
+  }
+  return true;
+#endif
 }
 
 struct vt_cond {

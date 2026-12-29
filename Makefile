@@ -116,7 +116,7 @@ NETWORK_BENCH = $(BUILD_DIR)/network-bench
 CLIENT_UI_SOURCES = src/client/prefs.c src/client/ui_state.c
 CLIENT_RUNTIME_SOURCES = src/client/runtime.c src/client/streams.c src/client/ui_state.c
 CLIENT_SOURCES = src/client/main.c src/client/intent_cli.c src/client/sdl_common.c
-QLINQ_HOST = $(BUILD_DIR)/vultitap-host-qlinq
+QLINQ_HOST = $(BUILD_DIR)/vultitap-host
 QLINQ_CLIENT = $(BUILD_DIR)/vultitap-client
 ADMIN_CLI = $(BUILD_DIR)/vultitap-admin
 TRANSFER_SOURCES = src/fabric/transfer.c
@@ -276,7 +276,8 @@ $(CLIENT_SDK_LIB): $(CLIENT_SDK_OBJS) $(CLIENT_SDK_LIBS)
 	$(AR) rcs $@.tmp $(filter %.o,$^)
 	@mv -f $@.tmp $@
 
-.PHONY: qlinq check-qlinq check-network check-network-codecs check-provision
+.PHONY: host qlinq check-qlinq check-network check-network-codecs check-provision
+host: $(QLINQ_HOST)
 qlinq: $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_LOOPBACK) $(PATTERN_HELPER)
 
 .PHONY: portable
@@ -421,8 +422,8 @@ check-vtap: $(VTAP_PACK) $(VTAP_TEST)
 
 .PHONY: check-vtap-smoke
 check-vtap-smoke: $(VTAP_PACK) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(APP_SDK_LIB)
-	$(MAKE) BUILD_DIR=$(BUILD_DIR)/vtap-lean VTAP=0 $(BUILD_DIR)/vtap-lean/vultitap-host-qlinq
-	python3 -B t/vtap_smoke.py $(QLINQ_HOST) $(BUILD_DIR)/vtap-lean/vultitap-host-qlinq $(ADMIN_CLI) $(QLINQ_CLIENT) $(VTAP_PACK) $(APP_SDK_LIB)
+	$(MAKE) BUILD_DIR=$(BUILD_DIR)/vtap-lean VTAP=0 $(BUILD_DIR)/vtap-lean/vultitap-host
+	python3 -B t/vtap_smoke.py $(QLINQ_HOST) $(BUILD_DIR)/vtap-lean/vultitap-host $(ADMIN_CLI) $(QLINQ_CLIENT) $(VTAP_PACK) $(APP_SDK_LIB)
 
 .PHONY: check-build-config
 check-build-config:

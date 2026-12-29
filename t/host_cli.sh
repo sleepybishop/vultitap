@@ -29,7 +29,7 @@ fi
 
 help_out=$("$host" --help)
 case "$help_out" in
-'usage: vultitap-host-qlinq ['*'--select <id>]') ;;
+'usage: vultitap-host ['*'--select <id>]') ;;
 *)
     printf 'Unexpected --help output: %s\n' "$help_out" >&2
     exit 1

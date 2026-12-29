@@ -313,6 +313,18 @@ static void test_pack_reproducible_and_inspect(const char *tmp) {
   vt_vtap_target wrong_arch = ok_t;
   snprintf(wrong_arch.arch, sizeof(wrong_arch.arch), "aarch64");
   CHECK(!vt_vtap_target_host_supports(&wrong_arch, err, sizeof(err)));
+  vt_vtap_target musl_t = ok_t;
+  snprintf(musl_t.abi, sizeof(musl_t.abi), "musl");
+  snprintf(musl_t.abi_min, sizeof(musl_t.abi_min), "1.2");
+  CHECK(vt_vtap_target_validate(&musl_t, err, sizeof(err)));
+  CHECK(!vt_vtap_target_host_supports(&musl_t, err, sizeof(err)));
+#elif defined(__linux__) && defined(__aarch64__)
+  vt_vtap_target musl_ok = inv1.manifest.target;
+  snprintf(musl_ok.arch, sizeof(musl_ok.arch), "aarch64");
+  snprintf(musl_ok.abi, sizeof(musl_ok.abi), "musl");
+  snprintf(musl_ok.abi_min, sizeof(musl_ok.abi_min), "1.2");
+  CHECK(vt_vtap_target_validate(&musl_ok, err, sizeof(err)));
+  CHECK(vt_vtap_target_host_supports(&musl_ok, err, sizeof(err)));
 #endif
 
   vt_vtap_inventory_free(&inv1);
