@@ -501,6 +501,96 @@ invalid:
   report(s, rt, VT_DISCOVERY_ERROR);
 }
 
+static bool ensure_video_buf(vt_client_streams *s, bool use_yuv, uint32_t w,
+                             uint32_t h) {
+  size_t pixels = (size_t)w * h;
+  if (use_yuv) {
+    size_t need_yuv = pixels + 2 * (size_t)(w / 2) * (h / 2);
+    if (need_yuv > s->yuv_cap) {
+      uint8_t *grown = realloc(s->yuv, need_yuv);
+      if (!grown) {
+        return false;
+      }
+      s->yuv = grown;
+      s->yuv_cap = need_yuv;
+    }
+    return true;
+  }
+  if (pixels > s->pixels_cap) {
+    uint16_t *grown = realloc(s->pixels, pixels * sizeof(*grown));
+    if (!grown) {
+      return false;
+    }
+    s->pixels = grown;
+    s->pixels_cap = pixels;
+  }
+  return true;
+}
+
+/* returns 1 on decoded frame ready, 0 to skip sample, -1 on OOM */
+static int decode_predictive_sample(vt_client_streams *s, vt_client_runtime *rt,
+                                    const vt_stream_offer *o, subscription *sub,
+                                    vt_video_codec mode, bool use_yuv,
+                                    vt_stream_sample sample, vt_video *frame) {
+  if (legacy(o) &&
+      !vt_net_predictive_payload(&rt->state, sample.data, sample.size, frame,
+                                 &sample.data, &sample.size, &sample.keyframe))
+    return 0;
+  uint32_t fw = frame->width, fh = frame->height;
+  if (!ensure_video_buf(s, use_yuv, fw, fh))
+    return -1;
+  if (sample.sequence <= sub->last_sequence &&
+      (!sample.keyframe || sample.sequence <= sub->last_keyframe_sequence ||
+       sample.sequence <= sub->last_decoded_sequence))
+    return 0;
+  bool seq_gap = sub->last_sequence && sample.sequence > sub->last_sequence + 1;
+  if (sample.sequence > sub->last_sequence)
+    sub->last_sequence = sample.sequence;
+  if (sample.keyframe) {
+    sub->last_keyframe_sequence = sample.sequence;
+    if (legacy(o))
+      vt_client_note_keyframe_state(rt, sample.sequence, true, false);
+  } else if (seq_gap && legacy(o)) {
+    vt_client_note_keyframe_state(rt, sample.sequence, false, true);
+  }
+  if (sub->last_decoded_sequence &&
+      sample.sequence <= sub->last_decoded_sequence)
+    return 0;
+  if ((sub->last_decoded_sequence &&
+       sample.sequence != sub->last_decoded_sequence + 1) ||
+      sub->decoder_w != fw || sub->decoder_h != fh) {
+    vt_predictive_close(&sub->decoder);
+    sub->decoder_w = fw;
+    sub->decoder_h = fh;
+    sub->last_decoded_sequence = 0;
+  }
+  if (!sample.keyframe && !sub->decoder) {
+    if (legacy(o))
+      vt_client_note_keyframe_state(rt, sample.sequence, false, true);
+    return 0;
+  }
+  vt_decode_result dres =
+      use_yuv ? vt_predictive_decode_yuv_ex(&sub->decoder, mode, fw, fh,
+                                            sample.data, sample.size, s->yuv,
+                                            s->yuv_cap)
+              : vt_predictive_decode_ex(&sub->decoder, mode, fw, fh,
+                                        sample.data, sample.size, s->pixels);
+  if (dres == VT_DECODE_BUFFERED) {
+    sub->last_decoded_sequence = sample.sequence;
+    return 0;
+  }
+  if (dres != VT_DECODE_OK) {
+    vt_predictive_close(&sub->decoder);
+    sub->decoder_w = sub->decoder_h = 0;
+    sub->last_decoded_sequence = 0;
+    if (legacy(o))
+      vt_client_note_keyframe_state(rt, sample.sequence, false, true);
+    return 0;
+  }
+  sub->last_decoded_sequence = sample.sequence;
+  return 1;
+}
+
 /* explicit video intents may select several feeds, each with own decoder */
 static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
                   const qlinq_event_t *event, vt_stream_sample sample,
@@ -510,113 +600,23 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
   vt_video_codec mode = predictive(o->codec);
   bool use_yuv =
       rt->prefer_yuv420p && (mode == VT_VIDEO_H264 || mode == VT_VIDEO_HEVC);
-  size_t need_pixels = (size_t)o->width * o->height;
-  if (use_yuv) {
-    size_t y_size = need_pixels;
-    size_t uv_size = (size_t)(o->width / 2) * (o->height / 2);
-    size_t need_yuv = y_size + 2 * uv_size;
-    if (need_yuv > s->yuv_cap) {
-      uint8_t *grown = realloc(s->yuv, need_yuv);
-      if (!grown)
-        return false;
-      s->yuv = grown;
-      s->yuv_cap = need_yuv;
-    }
-  } else if (need_pixels > s->pixels_cap) {
-    uint16_t *grown = realloc(s->pixels, need_pixels * sizeof(*grown));
-    if (!grown)
-      return false;
-    s->pixels = grown;
-    s->pixels_cap = need_pixels;
-  }
+  if (!ensure_video_buf(s, use_yuv, o->width, o->height))
+    return false;
   vt_video frame = {.width = o->width,
                     .height = o->height,
                     .pitch_bytes = o->width * 2,
                     .index = sample.sequence,
                     .pts_ns = sample.pts_ns};
   if (mode != VT_VIDEO_RAW) {
-    if (legacy(o) && !vt_net_predictive_payload(
-                         &rt->state, sample.data, sample.size, &frame,
-                         &sample.data, &sample.size, &sample.keyframe))
-      return true;
-    uint32_t fw = frame.width, fh = frame.height;
-    size_t f_pixels = (size_t)fw * fh;
-    if (use_yuv) {
-      size_t f_yuv = f_pixels + 2 * (size_t)(fw / 2) * (fh / 2);
-      if (f_yuv > s->yuv_cap) {
-        uint8_t *grown = realloc(s->yuv, f_yuv);
-        if (!grown)
-          return false;
-        s->yuv = grown;
-        s->yuv_cap = f_yuv;
-      }
-    } else if (f_pixels > s->pixels_cap) {
-      uint16_t *grown = realloc(s->pixels, f_pixels * sizeof(*grown));
-      if (!grown)
-        return false;
-      s->pixels = grown;
-      s->pixels_cap = f_pixels;
-    }
-    if (sample.sequence <= sub->last_sequence &&
-        (!sample.keyframe || sample.sequence <= sub->last_keyframe_sequence ||
-         sample.sequence <= sub->last_decoded_sequence))
-      return true;
-    bool seq_gap =
-        sub->last_sequence && sample.sequence > sub->last_sequence + 1;
-    if (sample.sequence > sub->last_sequence)
-      sub->last_sequence = sample.sequence;
-    if (sample.keyframe) {
-      sub->last_keyframe_sequence = sample.sequence;
-      if (legacy(o))
-        vt_client_note_keyframe_state(rt, sample.sequence, true, false);
-    } else if (seq_gap && legacy(o)) {
-      vt_client_note_keyframe_state(rt, sample.sequence, false, true);
-    }
-    if (sub->last_decoded_sequence &&
-        sample.sequence <= sub->last_decoded_sequence)
-      return true;
-    if ((sub->last_decoded_sequence &&
-         sample.sequence != sub->last_decoded_sequence + 1) ||
-        sub->decoder_w != fw || sub->decoder_h != fh) {
-      vt_predictive_close(&sub->decoder);
-      sub->decoder_w = fw;
-      sub->decoder_h = fh;
-      sub->last_decoded_sequence = 0;
-    }
-    if (!sample.keyframe && !sub->decoder) {
-      if (legacy(o))
-        vt_client_note_keyframe_state(rt, sample.sequence, false, true);
-      return true;
-    }
-    vt_decode_result dres =
-        use_yuv ? vt_predictive_decode_yuv_ex(&sub->decoder, mode, fw, fh,
-                                              sample.data, sample.size, s->yuv,
-                                              s->yuv_cap)
-                : vt_predictive_decode_ex(&sub->decoder, mode, fw, fh,
-                                          sample.data, sample.size, s->pixels);
-    if (dres == VT_DECODE_BUFFERED) {
-      sub->last_decoded_sequence = sample.sequence;
-      return true;
-    }
-    if (dres != VT_DECODE_OK) {
-      vt_predictive_close(&sub->decoder);
-      sub->decoder_w = sub->decoder_h = 0;
-      sub->last_decoded_sequence = 0;
-      if (legacy(o))
-        vt_client_note_keyframe_state(rt, sample.sequence, false, true);
-      return true;
-    }
-    sub->last_decoded_sequence = sample.sequence;
+    int rc =
+        decode_predictive_sample(s, rt, o, sub, mode, use_yuv, sample, &frame);
+    if (rc <= 0)
+      return rc == 0;
   } else if (legacy(o)) {
     if (sample.sequence <= sub->last_sequence)
       return true;
-    if (VT_VIDEO_PIXELS > s->pixels_cap) {
-      uint16_t *grown = realloc(s->pixels, VT_VIDEO_PIXELS * sizeof(*grown));
-      if (!grown)
-        return false;
-      s->pixels = grown;
-      s->pixels_cap = VT_VIDEO_PIXELS;
-    }
+    if (!ensure_video_buf(s, false, VT_VIDEO_PIXELS, 1))
+      return false;
     if (!vt_net_decode_video_ex(&rt->state, event, scratch, s->pixels,
                                 s->pixels_cap, &frame))
       return true;
@@ -634,16 +634,7 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
       s->pixels[p] = vt_get16(sample.data + 2 * p);
   }
   if (use_yuv) {
-    size_t y_size = (size_t)frame.width * frame.height;
-    size_t uv_size = (size_t)(frame.width / 2) * (frame.height / 2);
-    frame.format = VT_PIXFMT_YUV420P;
-    frame.pixels = NULL;
-    frame.planes[0] = s->yuv;
-    frame.planes[1] = s->yuv + y_size;
-    frame.planes[2] = s->yuv + y_size + uv_size;
-    frame.plane_pitch[0] = frame.width;
-    frame.plane_pitch[1] = frame.width / 2;
-    frame.plane_pitch[2] = frame.width / 2;
+    vt_video_bind_yuv420p(&frame, s->yuv);
   } else {
     frame.format = VT_PIXFMT_RGB565;
     frame.pixels = s->pixels;

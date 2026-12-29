@@ -3,6 +3,7 @@
 
 #include "fabric/discovery.h"
 #include "ipc/record.h"
+#include <string.h>
 
 enum {
   VT_IPC_INPUT_SIZE = 32,
@@ -42,6 +43,58 @@ bool vt_ipc_decode_open(const uint8_t *, size_t length, vt_ipc_open *);
 
 bool vt_ipc_encode_video(vt_ipc_tx *, uint64_t generation, uint64_t lease,
                          const vt_video *);
+
+static inline bool vt_video_yuv420p_valid(const vt_video *v,
+                                          size_t *out_bytes) {
+  if (!v || !v->width || !v->height || (v->width & 1u) != 0 ||
+      (v->height & 1u) != 0 || v->width > VT_VIDEO_MAX_WIDTH ||
+      v->height > VT_VIDEO_MAX_HEIGHT ||
+      v->width > VT_VIDEO_MAX_PIXELS / v->height || !v->planes[0] ||
+      !v->planes[1] || !v->planes[2] || v->plane_pitch[0] < v->width ||
+      v->plane_pitch[1] < v->width / 2 || v->plane_pitch[2] < v->width / 2) {
+    return false;
+  }
+  if (out_bytes) {
+    size_t y_size = (size_t)v->width * v->height;
+    size_t uv_size = (size_t)(v->width / 2) * (v->height / 2);
+    *out_bytes = y_size + 2 * uv_size;
+  }
+  return true;
+}
+
+static inline void vt_video_yuv420p_pack(const vt_video *src, uint8_t *dst) {
+  size_t y_size = (size_t)src->width * src->height;
+  size_t cw = src->width / 2;
+  size_t ch = src->height / 2;
+  size_t uv_size = cw * ch;
+  uint8_t *dst_y = dst;
+  uint8_t *dst_u = dst_y + y_size;
+  uint8_t *dst_v = dst_u + uv_size;
+  for (uint32_t row = 0; row < src->height; row++) {
+    memcpy(dst_y + (size_t)row * src->width,
+           src->planes[0] + (size_t)row * src->plane_pitch[0], src->width);
+  }
+  for (uint32_t row = 0; row < ch; row++) {
+    memcpy(dst_u + (size_t)row * cw,
+           src->planes[1] + (size_t)row * src->plane_pitch[1], cw);
+    memcpy(dst_v + (size_t)row * cw,
+           src->planes[2] + (size_t)row * src->plane_pitch[2], cw);
+  }
+}
+
+static inline void vt_video_bind_yuv420p(vt_video *v, const uint8_t *buf) {
+  size_t y_size = (size_t)v->width * v->height;
+  size_t cw = v->width / 2;
+  size_t uv_size = cw * (v->height / 2);
+  v->format = VT_PIXFMT_YUV420P;
+  v->pixels = NULL;
+  v->planes[0] = buf;
+  v->planes[1] = buf + y_size;
+  v->planes[2] = buf + y_size + uv_size;
+  v->plane_pitch[0] = v->width;
+  v->plane_pitch[1] = (uint32_t)cw;
+  v->plane_pitch[2] = (uint32_t)cw;
+}
 bool vt_ipc_encode_video_shm(vt_ipc_tx *, uint64_t generation, uint32_t slot,
                              const vt_video *);
 bool vt_ipc_encode_audio(vt_ipc_tx *, uint64_t generation, uint64_t lease,

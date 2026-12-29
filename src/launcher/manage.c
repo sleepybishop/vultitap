@@ -65,6 +65,13 @@ static void fill_run_on_status(const char *status_json,
   (void)vt_json_get_u64(status_json, "generation", &result->generation);
 }
 
+static bool query_profile_status(void *ctx, char *reply, size_t reply_cap,
+                                 char *err, size_t err_cap) {
+  const vt_admin_profile *prof = ctx;
+  return vt_admin_exec_profile(prof, "status", 3000, reply, reply_cap, err,
+                               err_cap);
+}
+
 bool vt_manage_run_on(const vt_host_store *store, const char *host_query,
                       const char *app_id, const char *observer_override,
                       bool replace, vt_run_here_confirm_fn confirm_replace,
@@ -286,62 +293,12 @@ bool vt_manage_run_on(const vt_host_store *store, const char *host_query,
   }
   uint64_t expected_gen = 0;
   (void)vt_json_get_u64(reply, "generation", &expected_gen);
-
-  uint64_t deadline =
-      vt_ipc_now() + (uint64_t)(VT_IPC_OPEN_TIMEOUT_MS + 5000) * 1000000ULL;
-  bool finished = false;
-  bool started_ok = false;
-  char sel_error[256] = {0};
-  char notice[256] = {0};
-  while (vt_ipc_now() < deadline) {
-    if (!vt_admin_exec_profile(&prof, "status", 3000, reply, sizeof(reply), err,
-                               err_cap)) {
-      goto done;
-    }
-    if (!vt_admin_reply_ok(reply)) {
-      extract_host_error(reply, "status check failed", err, err_cap);
-      goto done;
-    }
-    char sel_obj[512];
-    char sel_app[VT_INVITE_APP_SIZE] = {0};
-    char sel_res[32] = {0};
-    uint64_t sel_gen = 0;
-    if (vt_json_get_object(reply, "selection", sel_obj, sizeof(sel_obj))) {
-      (void)vt_json_get_string(sel_obj, "app", sel_app, sizeof(sel_app));
-      (void)vt_json_get_string(sel_obj, "result", sel_res, sizeof(sel_res));
-      (void)vt_json_get_u64(sel_obj, "generation", &sel_gen);
-      (void)vt_json_get_string(sel_obj, "error", sel_error, sizeof(sel_error));
-    }
-    (void)vt_json_get_string(reply, "last_notice", notice, sizeof(notice));
-    bool gen_matches =
-        !expected_gen || sel_gen == expected_gen || sel_gen > expected_gen;
-    if (!strcmp(sel_app, app_id) && gen_matches && sel_res[0] &&
-        strcmp(sel_res, "pending") != 0) {
-      finished = true;
-      started_ok = strcmp(sel_res, "ok") == 0;
-      fill_run_on_status(reply, result);
-      break;
-    }
-    poll(NULL, 0, 50);
-  }
-  if (!finished) {
-    set_err(err, err_cap, "timed out waiting for app startup");
+  if (!vt_launcher_wait_selection(query_profile_status, &prof, app_id,
+                                  expected_gen, reply, sizeof(reply), err,
+                                  err_cap)) {
     goto done;
   }
-  if (!started_ok) {
-    if (err && err_cap) {
-      if (sel_error[0] && notice[0] && strcmp(sel_error, notice) != 0) {
-        snprintf(err, err_cap, "%s (%s)", sel_error, notice);
-      } else if (sel_error[0]) {
-        snprintf(err, err_cap, "%s", sel_error);
-      } else if (notice[0]) {
-        snprintf(err, err_cap, "%s", notice);
-      } else {
-        snprintf(err, err_cap, "app startup failed");
-      }
-    }
-    goto done;
-  }
+  fill_run_on_status(reply, result);
   result->reused_app = false;
   ok = true;
 

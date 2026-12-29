@@ -685,6 +685,26 @@ static bool poll_ready_pipe(int *fd, bool *eof) {
   return false;
 }
 
+static void fail_observer_locked(vt_display_supervisor *sup,
+                                 vt_net_host *net_host, const char *reason,
+                                 int detail_max) {
+  drain_observer_stderr(sup);
+  sup->crash_count++;
+  if (sup->observer_err[0]) {
+    snprintf(sup->last_error, sizeof(sup->last_error),
+             "local observer %.32s %s: %.*s", sup->observer_id, reason,
+             detail_max, sup->observer_err);
+  } else {
+    snprintf(sup->last_error, sizeof(sup->last_error),
+             "local observer %.64s %s", sup->observer_id, reason);
+  }
+  cleanup_observer_locked(sup, net_host);
+  if (sup->state != VT_DISPLAY_UNAVAILABLE) {
+    sup->state = VT_DISPLAY_WAITING;
+    start_waiting_screen(sup);
+  }
+}
+
 uint64_t vt_display_poll(vt_display_supervisor *sup, vt_net_host *net_host,
                          uint64_t now_ns) {
   if (!sup || !sup->config.enabled) {
@@ -757,42 +777,13 @@ uint64_t vt_display_poll(vt_display_supervisor *sup, vt_net_host *net_host,
     int status = 0;
     pid_t res = waitpid(sup->observer_pid, &status, WNOHANG);
     if (res > 0 || (res < 0 && errno == ECHILD)) {
-      drain_observer_stderr(sup);
       forget_child(sup, sup->observer_pid);
       sup->observer_pid = -1;
-      sup->crash_count++;
-      if (sup->observer_err[0]) {
-        snprintf(sup->last_error, sizeof(sup->last_error),
-                 "local observer %.32s exited unexpectedly: %.88s",
-                 sup->observer_id, sup->observer_err);
-      } else {
-        snprintf(sup->last_error, sizeof(sup->last_error),
-                 "local observer %.64s exited unexpectedly", sup->observer_id);
-      }
-      cleanup_observer_locked(sup, net_host);
-      if (sup->state != VT_DISPLAY_UNAVAILABLE) {
-        sup->state = VT_DISPLAY_WAITING;
-        start_waiting_screen(sup);
-      }
+      fail_observer_locked(sup, net_host, "exited unexpectedly", 88);
     } else if (sup->state == VT_DISPLAY_STARTING && sup->start_deadline_ns &&
                now_ns >= sup->start_deadline_ns) {
-      drain_observer_stderr(sup);
-      sup->crash_count++;
-      if (sup->observer_err[0]) {
-        snprintf(
-            sup->last_error, sizeof(sup->last_error),
-            "local observer %.32s timed out waiting for first frame: %.72s",
-            sup->observer_id, sup->observer_err);
-      } else {
-        snprintf(sup->last_error, sizeof(sup->last_error),
-                 "local observer %.64s timed out waiting for first frame",
-                 sup->observer_id);
-      }
-      cleanup_observer_locked(sup, net_host);
-      if (sup->state != VT_DISPLAY_UNAVAILABLE) {
-        sup->state = VT_DISPLAY_WAITING;
-        start_waiting_screen(sup);
-      }
+      fail_observer_locked(sup, net_host, "timed out waiting for first frame",
+                           72);
     }
   }
   if (sup->state == VT_DISPLAY_UNAVAILABLE && !sup->children) {

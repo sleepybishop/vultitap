@@ -627,6 +627,20 @@ static bool read_approvals(vt_control_env *env, bool owner, char *reply,
   return false;
 }
 
+static void reply_artifact_error(vt_control_env *env, const vt_app_def *def,
+                                 int fmt, const char *fallback, char *reply,
+                                 size_t reply_cap) {
+  char detail[160] = {0};
+  if (env->artifacts &&
+      vt_artifact_last_error(env->artifacts, def->id, fmt, def->artifact_sha256,
+                             def->artifact_bytes, detail, sizeof(detail)) &&
+      detail[0]) {
+    reply_error(reply, reply_cap, detail);
+  } else {
+    reply_error(reply, reply_cap, fallback);
+  }
+}
+
 static void handle_deploy_approved(vt_control_env *env, bool owner, bool is_app,
                                    const char *id, char *reply,
                                    size_t reply_cap) {
@@ -660,17 +674,9 @@ static void handle_deploy_approved(vt_control_env *env, bool owner, bool is_app,
         return;
       }
       if (state == VT_ARTIFACT_INVALID) {
-        char detail[160] = {0};
-        if (env->artifacts &&
-            vt_artifact_last_error(env->artifacts, def->id, fmt,
-                                   def->artifact_sha256, def->artifact_bytes,
-                                   detail, sizeof(detail)) &&
-            detail[0]) {
-          reply_error(reply, reply_cap, detail);
-        } else {
-          reply_error(reply, reply_cap,
-                      "invalid artifact, owner repair required");
-        }
+        reply_artifact_error(env, def, fmt,
+                             "invalid artifact, owner repair required", reply,
+                             reply_cap);
         return;
       }
       if (fmt == VT_ARTIFACT_FMT_VTAP_V1) {
@@ -682,17 +688,9 @@ static void handle_deploy_approved(vt_control_env *env, bool owner, bool is_app,
             return;
           }
           if (next != VT_ARTIFACT_INSTALLED) {
-            char detail[160] = {0};
-            if (env->artifacts &&
-                vt_artifact_last_error(
-                    env->artifacts, def->id, fmt, def->artifact_sha256,
-                    def->artifact_bytes, detail, sizeof(detail)) &&
-                detail[0]) {
-              reply_error(reply, reply_cap, detail);
-            } else {
-              reply_error(reply, reply_cap,
-                          "bundle installation failed or not uploaded");
-            }
+            reply_artifact_error(env, def, fmt,
+                                 "bundle installation failed or not uploaded",
+                                 reply, reply_cap);
             return;
           }
         }

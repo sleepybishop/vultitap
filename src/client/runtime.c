@@ -1687,6 +1687,17 @@ static bool service_requests(vt_client_runtime *rt, uint64_t now) {
   return true;
 }
 
+static int send_neutral_input(vt_client_runtime *rt, vt_input input) {
+  qlinq_send_result_t res =
+      vt_net_send_input(rt->events_stream, &rt->grant, &input);
+  if (res == QLINQ_SEND_FAILED || res == QLINQ_SEND_INVALID) {
+    return -1;
+  }
+  return (res != QLINQ_SEND_WOULD_BLOCK && res != QLINQ_SEND_NO_SUBSCRIBERS)
+             ? 1
+             : 0;
+}
+
 static bool service_input(vt_client_runtime *rt, uint64_t now) {
   vt_client_priv *p = rt->priv;
   if (!rt->ready || !rt->grant.lease || rt->release || !rt->focused) {
@@ -1697,37 +1708,33 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
     /* immediately neutralize held inputs while seat release is in flight */
     vt_client_neutralize_input(rt);
     if (endpoint && p->pad_mask) {
-      vt_input input = {
-          .device = VT_DEVICE_GAMEPAD,
-          .seat = endpoint->seat,
-          .endpoint = endpoint->endpoint,
-          .sequence = ++p->sequence,
-          .state.pad_buttons = 0,
-      };
-      qlinq_send_result_t res =
-          vt_net_send_input(rt->events_stream, &rt->grant, &input);
-      if (res == QLINQ_SEND_FAILED || res == QLINQ_SEND_INVALID) {
+      int rc = send_neutral_input(rt, (vt_input){
+                                          .device = VT_DEVICE_GAMEPAD,
+                                          .seat = endpoint->seat,
+                                          .endpoint = endpoint->endpoint,
+                                          .sequence = ++p->sequence,
+                                          .state.pad_buttons = 0,
+                                      });
+      if (rc < 0) {
         return false;
       }
-      if (res != QLINQ_SEND_WOULD_BLOCK && res != QLINQ_SEND_NO_SUBSCRIBERS) {
+      if (rc > 0) {
         p->pad_mask = 0;
       }
     }
     const vt_endpoint *touch = vt_client_input_endpoint(rt, VT_DEVICE_TOUCH);
     if (touch && p->touch_sent_pressed) {
-      vt_input input = {
-          .device = VT_DEVICE_TOUCH,
-          .seat = touch->seat,
-          .endpoint = touch->endpoint,
-          .sequence = ++p->sequence,
-          .state.touch = {0},
-      };
-      qlinq_send_result_t res =
-          vt_net_send_input(rt->events_stream, &rt->grant, &input);
-      if (res == QLINQ_SEND_FAILED || res == QLINQ_SEND_INVALID) {
+      int rc = send_neutral_input(rt, (vt_input){
+                                          .device = VT_DEVICE_TOUCH,
+                                          .seat = touch->seat,
+                                          .endpoint = touch->endpoint,
+                                          .sequence = ++p->sequence,
+                                          .state.touch = {0},
+                                      });
+      if (rc < 0) {
         return false;
       }
-      if (res != QLINQ_SEND_WOULD_BLOCK && res != QLINQ_SEND_NO_SUBSCRIBERS) {
+      if (rc > 0) {
         p->touch_sent_pressed = false;
       }
     }

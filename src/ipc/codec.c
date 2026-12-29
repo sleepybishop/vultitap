@@ -330,6 +330,21 @@ bool vt_ipc_decode_open(const uint8_t *bytes, size_t length, vt_ipc_open *out) {
   return true;
 }
 
+static void put_video_meta(uint8_t *fields, const vt_video *video,
+                           bool include_echoes) {
+  vt_put32(fields, video->width);
+  vt_put32(fields + 4, video->height);
+  vt_put64(fields + 8, video->index);
+  vt_put64(fields + 16, video->pts_ns);
+  if (include_echoes) {
+    vt_put32(fields + 24, (uint32_t)video->echo_count);
+    for (size_t index = 0; index < video->echo_count; index++) {
+      vt_put32(fields + 28 + 12 * index, video->echoes[index].endpoint);
+      vt_put64(fields + 32 + 12 * index, video->echoes[index].sequence);
+    }
+  }
+}
+
 bool vt_ipc_encode_video(vt_ipc_tx *tx, uint64_t generation, uint64_t lease,
                          const vt_video *video) {
   if (!tx || !video || !video->width || !video->height ||
@@ -338,13 +353,13 @@ bool vt_ipc_encode_video(vt_ipc_tx *tx, uint64_t generation, uint64_t lease,
       video->echo_count > VT_MAX_ENDPOINTS) {
     return false;
   }
+  size_t metadata = 28 + 12 * video->echo_count;
   if (video->format == VT_PIXFMT_H264 || video->format == VT_PIXFMT_HEVC) {
     if (lease || !video->encoded || !video->encoded_size ||
         video->encoded_size > VT_VIDEO_ENCODED_MAX ||
         video->width > VT_VIDEO_MAX_PIXELS / video->height) {
       return false;
     }
-    size_t metadata = 28 + 12 * video->echo_count;
     vt_ipc_kind kind =
         video->format == VT_PIXFMT_HEVC ? VT_IPC_VIDEO_HEVC : VT_IPC_VIDEO_H264;
     uint8_t *bytes =
@@ -357,69 +372,28 @@ bool vt_ipc_encode_video(vt_ipc_tx *tx, uint64_t generation, uint64_t lease,
     if (!bytes) {
       return false;
     }
-    vt_put32(bytes, video->width);
-    vt_put32(bytes + 4, video->height);
-    vt_put64(bytes + 8, video->index);
-    vt_put64(bytes + 16, video->pts_ns);
-    vt_put32(bytes + 24, (uint32_t)video->echo_count);
-    for (size_t index = 0; index < video->echo_count; index++) {
-      vt_put32(bytes + 28 + 12 * index, video->echoes[index].endpoint);
-      vt_put64(bytes + 32 + 12 * index, video->echoes[index].sequence);
-    }
+    put_video_meta(bytes, video, true);
     bytes[metadata] =
         (uint8_t)((video->keyframe ? 1u : 0u) | (video->slice_more ? 2u : 0u));
     memcpy(bytes + metadata + 1, video->encoded, video->encoded_size);
     return true;
   }
   if (video->format == VT_PIXFMT_YUV420P) {
-    if (lease || (video->width & 1u) != 0 || (video->height & 1u) != 0 ||
-        video->width > VT_VIDEO_MAX_PIXELS / video->height ||
-        !video->planes[0] || !video->planes[1] || !video->planes[2] ||
-        video->plane_pitch[0] < video->width ||
-        video->plane_pitch[1] < video->width / 2 ||
-        video->plane_pitch[2] < video->width / 2) {
+    size_t yuv_bytes = 0;
+    if (lease || !vt_video_yuv420p_valid(video, &yuv_bytes)) {
       return false;
     }
-    size_t y_size = (size_t)video->width * video->height;
-    size_t cw = video->width / 2;
-    size_t ch = video->height / 2;
-    size_t uv_size = cw * ch;
-    size_t metadata = 28 + 12 * video->echo_count;
-    uint8_t *bytes =
-        vt_ipc_record(tx, (vt_ipc_header){
-                              VT_IPC_VIDEO_YUV,
-                              (uint32_t)(metadata + y_size + 2 * uv_size),
-                              generation,
-                              0,
-                          });
+    uint8_t *bytes = vt_ipc_record(tx, (vt_ipc_header){
+                                           VT_IPC_VIDEO_YUV,
+                                           (uint32_t)(metadata + yuv_bytes),
+                                           generation,
+                                           0,
+                                       });
     if (!bytes) {
       return false;
     }
-    vt_put32(bytes, video->width);
-    vt_put32(bytes + 4, video->height);
-    vt_put64(bytes + 8, video->index);
-    vt_put64(bytes + 16, video->pts_ns);
-    vt_put32(bytes + 24, (uint32_t)video->echo_count);
-    for (size_t index = 0; index < video->echo_count; index++) {
-      vt_put32(bytes + 28 + 12 * index, video->echoes[index].endpoint);
-      vt_put64(bytes + 32 + 12 * index, video->echoes[index].sequence);
-    }
-    uint8_t *dst = bytes + metadata;
-    for (uint32_t row = 0; row < video->height; row++) {
-      memcpy(dst + (size_t)row * video->width,
-             video->planes[0] + (size_t)row * video->plane_pitch[0],
-             video->width);
-    }
-    dst += y_size;
-    for (uint32_t row = 0; row < ch; row++) {
-      memcpy(dst + (size_t)row * cw,
-             video->planes[1] + (size_t)row * video->plane_pitch[1], cw);
-    }
-    dst += uv_size;
-    for (uint32_t row = 0; row < ch; row++) {
-      memcpy(dst + (size_t)row * cw,
-             video->planes[2] + (size_t)row * video->plane_pitch[2], cw);
-    }
+    put_video_meta(bytes, video, true);
+    vt_video_yuv420p_pack(video, bytes + metadata);
     return true;
   }
   size_t max_pixels = lease ? VT_VIDEO_PIXELS : VT_VIDEO_MAX_PIXELS;
@@ -428,10 +402,10 @@ bool vt_ipc_encode_video(vt_ipc_tx *tx, uint64_t generation, uint64_t lease,
     return false;
   }
   size_t pixels = (size_t)video->width * video->height;
-  size_t metadata = lease ? 32 : 28 + 12 * video->echo_count;
+  size_t hdr_size = lease ? 32 : metadata;
   uint8_t *bytes = vt_ipc_record(tx, (vt_ipc_header){
                                          lease ? VT_IPC_CAMERA : VT_IPC_VIDEO,
-                                         (uint32_t)(metadata + 2 * pixels),
+                                         (uint32_t)(hdr_size + 2 * pixels),
                                          generation,
                                          0,
                                      });
@@ -443,19 +417,9 @@ bool vt_ipc_encode_video(vt_ipc_tx *tx, uint64_t generation, uint64_t lease,
     vt_put64(fields, lease);
     fields += 8;
   }
-  vt_put32(fields, video->width);
-  vt_put32(fields + 4, video->height);
-  vt_put64(fields + 8, video->index);
-  vt_put64(fields + 16, video->pts_ns);
-  if (!lease) {
-    vt_put32(fields + 24, (uint32_t)video->echo_count);
-    for (size_t index = 0; index < video->echo_count; index++) {
-      vt_put32(fields + 28 + 12 * index, video->echoes[index].endpoint);
-      vt_put64(fields + 32 + 12 * index, video->echoes[index].sequence);
-    }
-  }
+  put_video_meta(fields, video, !lease);
   for (size_t index = 0; index < pixels; index++) {
-    vt_put16(bytes + metadata + 2 * index, video->pixels[index]);
+    vt_put16(bytes + hdr_size + 2 * index, video->pixels[index]);
   }
   return true;
 }

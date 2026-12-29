@@ -632,121 +632,110 @@ static bool stage_commit(vt_catalog_store *store, vt_catalog_rev *cand,
   return true;
 }
 
-bool vt_catalog_store_stage_upsert_app(vt_catalog_store *store,
-                                       const vt_app_def *def, char *err,
-                                       size_t err_cap) {
+static bool stage_upsert_entry(vt_catalog_store *store, bool is_observer,
+                               const void *def, const char *id, char *err,
+                               size_t err_cap) {
   if (!store || !def) {
-    set_err(err, err_cap, "invalid app definition");
+    set_err(err, err_cap,
+            is_observer ? "invalid observer definition"
+                        : "invalid app definition");
     return false;
   }
   vt_catalog_rev *cand = stage_begin(store, err, err_cap);
   if (!cand) {
     return false;
   }
+  uint8_t *arr =
+      is_observer ? (uint8_t *)cand->observers : (uint8_t *)cand->app_defs;
+  size_t *count = is_observer ? &cand->observer_count : &cand->app_count;
+  size_t max_count =
+      is_observer ? VT_CATALOG_MAX_OBSERVERS : VT_CATALOG_MAX_APPS;
+  size_t elem_size =
+      is_observer ? sizeof(cand->observers[0]) : sizeof(cand->app_defs[0]);
+  size_t id_off =
+      is_observer ? offsetof(vt_observer_def, id) : offsetof(vt_app_def, id);
   bool replaced = false;
-  for (size_t i = 0; i < cand->app_count; i++) {
-    if (!strcmp(cand->app_defs[i].id, def->id)) {
-      cand->app_defs[i] = *def;
+  for (size_t i = 0; i < *count; i++) {
+    if (!strcmp((const char *)(arr + i * elem_size + id_off), id)) {
+      memcpy(arr + i * elem_size, def, elem_size);
       replaced = true;
       break;
     }
   }
   if (!replaced) {
-    if (cand->app_count >= VT_CATALOG_MAX_APPS) {
+    if (*count >= max_count) {
       rev_release(cand);
-      set_err(err, err_cap, "catalog app capacity reached");
+      set_err(err, err_cap,
+              is_observer ? "catalog observer capacity reached"
+                          : "catalog app capacity reached");
       return false;
     }
-    cand->app_defs[cand->app_count++] = *def;
+    memcpy(arr + (*count)++ * elem_size, def, elem_size);
   }
   return stage_commit(store, cand, err, err_cap);
 }
 
-bool vt_catalog_store_stage_remove_app(vt_catalog_store *store, const char *id,
-                                       char *err, size_t err_cap) {
+static bool stage_remove_entry(vt_catalog_store *store, bool is_observer,
+                               const char *id, char *err, size_t err_cap) {
   if (!store || !id || !*id) {
-    set_err(err, err_cap, "invalid app id");
+    set_err(err, err_cap,
+            is_observer ? "invalid observer id" : "invalid app id");
     return false;
   }
   vt_catalog_rev *cand = stage_begin(store, err, err_cap);
   if (!cand) {
     return false;
   }
+  uint8_t *arr =
+      is_observer ? (uint8_t *)cand->observers : (uint8_t *)cand->app_defs;
+  size_t *count = is_observer ? &cand->observer_count : &cand->app_count;
+  size_t elem_size =
+      is_observer ? sizeof(cand->observers[0]) : sizeof(cand->app_defs[0]);
+  size_t id_off =
+      is_observer ? offsetof(vt_observer_def, id) : offsetof(vt_app_def, id);
   bool found = false;
-  for (size_t i = 0; i < cand->app_count; i++) {
-    if (!strcmp(cand->app_defs[i].id, id)) {
-      memmove(&cand->app_defs[i], &cand->app_defs[i + 1],
-              (cand->app_count - i - 1) * sizeof(*cand->app_defs));
-      cand->app_count--;
+  for (size_t i = 0; i < *count; i++) {
+    if (!strcmp((const char *)(arr + i * elem_size + id_off), id)) {
+      memmove(arr + i * elem_size, arr + (i + 1) * elem_size,
+              (*count - i - 1) * elem_size);
+      (*count)--;
       found = true;
       break;
     }
   }
   if (!found) {
     rev_release(cand);
-    set_err(err, err_cap, "app not found in catalog");
+    set_err(err, err_cap,
+            is_observer ? "observer not found in catalog"
+                        : "app not found in catalog");
     return false;
   }
   return stage_commit(store, cand, err, err_cap);
+}
+
+bool vt_catalog_store_stage_upsert_app(vt_catalog_store *store,
+                                       const vt_app_def *def, char *err,
+                                       size_t err_cap) {
+  return stage_upsert_entry(store, false, def, def ? def->id : NULL, err,
+                            err_cap);
+}
+
+bool vt_catalog_store_stage_remove_app(vt_catalog_store *store, const char *id,
+                                       char *err, size_t err_cap) {
+  return stage_remove_entry(store, false, id, err, err_cap);
 }
 
 bool vt_catalog_store_stage_upsert_observer(vt_catalog_store *store,
                                             const vt_observer_def *def,
                                             char *err, size_t err_cap) {
-  if (!store || !def) {
-    set_err(err, err_cap, "invalid observer definition");
-    return false;
-  }
-  vt_catalog_rev *cand = stage_begin(store, err, err_cap);
-  if (!cand) {
-    return false;
-  }
-  bool replaced = false;
-  for (size_t i = 0; i < cand->observer_count; i++) {
-    if (!strcmp(cand->observers[i].id, def->id)) {
-      cand->observers[i] = *def;
-      replaced = true;
-      break;
-    }
-  }
-  if (!replaced) {
-    if (cand->observer_count >= VT_CATALOG_MAX_OBSERVERS) {
-      rev_release(cand);
-      set_err(err, err_cap, "catalog observer capacity reached");
-      return false;
-    }
-    cand->observers[cand->observer_count++] = *def;
-  }
-  return stage_commit(store, cand, err, err_cap);
+  return stage_upsert_entry(store, true, def, def ? def->id : NULL, err,
+                            err_cap);
 }
 
 bool vt_catalog_store_stage_remove_observer(vt_catalog_store *store,
                                             const char *id, char *err,
                                             size_t err_cap) {
-  if (!store || !id || !*id) {
-    set_err(err, err_cap, "invalid observer id");
-    return false;
-  }
-  vt_catalog_rev *cand = stage_begin(store, err, err_cap);
-  if (!cand) {
-    return false;
-  }
-  bool found = false;
-  for (size_t i = 0; i < cand->observer_count; i++) {
-    if (!strcmp(cand->observers[i].id, id)) {
-      memmove(&cand->observers[i], &cand->observers[i + 1],
-              (cand->observer_count - i - 1) * sizeof(*cand->observers));
-      cand->observer_count--;
-      found = true;
-      break;
-    }
-  }
-  if (!found) {
-    rev_release(cand);
-    set_err(err, err_cap, "observer not found in catalog");
-    return false;
-  }
-  return stage_commit(store, cand, err, err_cap);
+  return stage_remove_entry(store, true, id, err, err_cap);
 }
 
 static vt_select_result resolve_app(void *opaque, const char *id, bool async,

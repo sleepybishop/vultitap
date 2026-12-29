@@ -297,6 +297,23 @@ done:
   return pid;
 }
 
+static bool read_video_dims(const vt_ipc_rx *rx, bool require_even,
+                            uint32_t *out_w, uint32_t *out_h) {
+  if (rx->header.length < 28U) {
+    return false;
+  }
+  uint32_t w = vt_get32(rx->payload);
+  uint32_t h = vt_get32(rx->payload + 4);
+  if (!w || !h || w > VT_VIDEO_MAX_WIDTH || h > VT_VIDEO_MAX_HEIGHT ||
+      w > VT_VIDEO_MAX_PIXELS / h ||
+      (require_even && ((w & 1u) != 0 || (h & 1u) != 0))) {
+    return false;
+  }
+  *out_w = w;
+  *out_h = h;
+  return true;
+}
+
 static int receive_media(uds_app *app, bool allow_eof, unsigned limit) {
   for (unsigned budget = 0; budget < limit; budget++) {
     vt_ipc_rx *rx = &app->media_rx;
@@ -311,29 +328,42 @@ static int receive_media(uds_app *app, bool allow_eof, unsigned limit) {
         rx->header.request != 0) {
       return -1;
     }
-    if (rx->header.kind == VT_IPC_VIDEO) {
-      if (rx->header.length < 28U) {
+    if (rx->header.kind == VT_IPC_VIDEO ||
+        rx->header.kind == VT_IPC_VIDEO_YUV) {
+      bool yuv = rx->header.kind == VT_IPC_VIDEO_YUV;
+      uint32_t w = 0, h = 0;
+      if (!read_video_dims(rx, yuv, &w, &h)) {
         return -1;
-      }
-      uint32_t w = vt_get32(rx->payload);
-      uint32_t h = vt_get32(rx->payload + 4);
-      if (!w || !h || w > VT_VIDEO_MAX_WIDTH || h > VT_VIDEO_MAX_HEIGHT ||
-          w > VT_VIDEO_MAX_PIXELS / h) {
-        return -1;
-      }
-      size_t need = (size_t)w * h;
-      if (need > app->pixels_cap) {
-        uint16_t *grown = realloc(app->pixels, need * sizeof(*grown));
-        if (!grown) {
-          return -1;
-        }
-        app->pixels = grown;
-        app->pixels_cap = need;
       }
       vt_video video;
-      if (!vt_ipc_decode_video_ex(rx, &app->manifest, app->pixels,
-                                  app->pixels_cap, &video)) {
-        return -1;
+      if (yuv) {
+        size_t need = (size_t)w * h + 2 * (size_t)(w / 2) * (h / 2);
+        if (need > app->yuv_cap) {
+          uint8_t *grown = realloc(app->yuv, need);
+          if (!grown) {
+            return -1;
+          }
+          app->yuv = grown;
+          app->yuv_cap = need;
+        }
+        if (!vt_ipc_decode_video_yuv(rx, &app->manifest, app->yuv, app->yuv_cap,
+                                     &video)) {
+          return -1;
+        }
+      } else {
+        size_t need = (size_t)w * h;
+        if (need > app->pixels_cap) {
+          uint16_t *grown = realloc(app->pixels, need * sizeof(*grown));
+          if (!grown) {
+            return -1;
+          }
+          app->pixels = grown;
+          app->pixels_cap = need;
+        }
+        if (!vt_ipc_decode_video_ex(rx, &app->manifest, app->pixels,
+                                    app->pixels_cap, &video)) {
+          return -1;
+        }
       }
       if (app->outputs.video) {
         app->outputs.video(app->outputs.context, app->outputs.generation,
@@ -363,51 +393,13 @@ static int receive_media(uds_app *app, bool allow_eof, unsigned limit) {
         video.pixels = (const uint16_t *)src;
         video.pitch_bytes = 2 * (size_t)video.width;
       } else {
-        size_t y_size = (size_t)video.width * video.height;
-        size_t uv_size = (size_t)(video.width / 2) * (video.height / 2);
-        video.planes[0] = src;
-        video.planes[1] = src + y_size;
-        video.planes[2] = src + y_size + uv_size;
-        video.plane_pitch[0] = video.width;
-        video.plane_pitch[1] = video.width / 2;
-        video.plane_pitch[2] = video.width / 2;
+        vt_video_bind_yuv420p(&video, src);
       }
       if (app->outputs.video) {
         app->outputs.video(app->outputs.context, app->outputs.generation,
                            &video);
       }
       atomic_store_explicit(&hdr->slot_busy[slot], 0u, memory_order_release);
-    } else if (rx->header.kind == VT_IPC_VIDEO_YUV) {
-      if (rx->header.length < 28U) {
-        return -1;
-      }
-      uint32_t w = vt_get32(rx->payload);
-      uint32_t h = vt_get32(rx->payload + 4);
-      if (!w || !h || (w & 1u) != 0 || (h & 1u) != 0 ||
-          w > VT_VIDEO_MAX_WIDTH || h > VT_VIDEO_MAX_HEIGHT ||
-          w > VT_VIDEO_MAX_PIXELS / h) {
-        return -1;
-      }
-      size_t y_size = (size_t)w * h;
-      size_t uv_size = (size_t)(w / 2) * (h / 2);
-      size_t need = y_size + 2 * uv_size;
-      if (need > app->yuv_cap) {
-        uint8_t *grown = realloc(app->yuv, need);
-        if (!grown) {
-          return -1;
-        }
-        app->yuv = grown;
-        app->yuv_cap = need;
-      }
-      vt_video video;
-      if (!vt_ipc_decode_video_yuv(rx, &app->manifest, app->yuv, app->yuv_cap,
-                                   &video)) {
-        return -1;
-      }
-      if (app->outputs.video) {
-        app->outputs.video(app->outputs.context, app->outputs.generation,
-                           &video);
-      }
     } else if (rx->header.kind == VT_IPC_VIDEO_H264 ||
                rx->header.kind == VT_IPC_VIDEO_HEVC) {
       vt_video video;

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "host/app_runner.h"
+#include "ipc/codec.h"
 #include "ipc/wire.h"
 #include "platform/platform.h"
 
@@ -182,18 +183,10 @@ static void output_video(void *context, uint64_t generation,
     return;
   }
   if (frame->format == VT_PIXFMT_YUV420P) {
-    if ((frame->width & 1u) != 0 || (frame->height & 1u) != 0 ||
-        !frame->planes[0] || !frame->planes[1] || !frame->planes[2] ||
-        frame->plane_pitch[0] < frame->width ||
-        frame->plane_pitch[1] < frame->width / 2 ||
-        frame->plane_pitch[2] < frame->width / 2) {
+    size_t need = 0;
+    if (!vt_video_yuv420p_valid(frame, &need)) {
       return;
     }
-    size_t y_size = (size_t)frame->width * frame->height;
-    size_t cw = frame->width / 2;
-    size_t ch = frame->height / 2;
-    size_t uv_size = cw * ch;
-    size_t need = y_size + 2 * uv_size;
     pthread_mutex_lock(&runner->lock);
     picture *slot = &runner->video[runner->write_picture];
     if (need > slot->yuv_cap) {
@@ -208,28 +201,9 @@ static void output_video(void *context, uint64_t generation,
     if (runner->video_ready) {
       runner->stats.video_replaced++;
     }
-    uint8_t *dst_y = slot->yuv;
-    uint8_t *dst_u = dst_y + y_size;
-    uint8_t *dst_v = dst_u + uv_size;
-    for (uint32_t row = 0; row < frame->height; row++) {
-      memcpy(dst_y + (size_t)row * frame->width,
-             frame->planes[0] + (size_t)row * frame->plane_pitch[0],
-             frame->width);
-    }
-    for (uint32_t row = 0; row < ch; row++) {
-      memcpy(dst_u + (size_t)row * cw,
-             frame->planes[1] + (size_t)row * frame->plane_pitch[1], cw);
-      memcpy(dst_v + (size_t)row * cw,
-             frame->planes[2] + (size_t)row * frame->plane_pitch[2], cw);
-    }
+    vt_video_yuv420p_pack(frame, slot->yuv);
     slot->frame = *frame;
-    slot->frame.pixels = NULL;
-    slot->frame.planes[0] = dst_y;
-    slot->frame.planes[1] = dst_u;
-    slot->frame.planes[2] = dst_v;
-    slot->frame.plane_pitch[0] = frame->width;
-    slot->frame.plane_pitch[1] = cw;
-    slot->frame.plane_pitch[2] = cw;
+    vt_video_bind_yuv420p(&slot->frame, slot->yuv);
     slot->frame.captured_ns = captured;
     runner->video_ready = true;
     pthread_mutex_unlock(&runner->lock);

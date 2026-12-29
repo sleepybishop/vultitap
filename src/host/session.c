@@ -4,6 +4,7 @@
 #include "apps/checkpoint.h"
 #include "host/app_runner.h"
 #include "ipc/adapter.h"
+#include "ipc/codec.h"
 #include "ipc/wire.h"
 #include "platform/platform.h"
 
@@ -151,18 +152,10 @@ static void queue_video(void *context, uint64_t generation,
     return;
   }
   if (frame->format == VT_PIXFMT_YUV420P) {
-    if ((frame->width & 1u) != 0 || (frame->height & 1u) != 0 ||
-        !frame->planes[0] || !frame->planes[1] || !frame->planes[2] ||
-        frame->plane_pitch[0] < frame->width ||
-        frame->plane_pitch[1] < frame->width / 2 ||
-        frame->plane_pitch[2] < frame->width / 2) {
+    size_t need = 0;
+    if (!vt_video_yuv420p_valid(frame, &need)) {
       return;
     }
-    size_t y_size = (size_t)frame->width * frame->height;
-    size_t cw = frame->width / 2;
-    size_t ch = frame->height / 2;
-    size_t uv_size = cw * ch;
-    size_t need = y_size + 2 * uv_size;
     if (need > session->yuv_cap) {
       uint8_t *grown = realloc(session->yuv, need);
       if (!grown) {
@@ -171,28 +164,9 @@ static void queue_video(void *context, uint64_t generation,
       session->yuv = grown;
       session->yuv_cap = need;
     }
-    uint8_t *dst_y = session->yuv;
-    uint8_t *dst_u = dst_y + y_size;
-    uint8_t *dst_v = dst_u + uv_size;
-    for (uint32_t row = 0; row < frame->height; row++) {
-      memcpy(dst_y + (size_t)row * frame->width,
-             frame->planes[0] + (size_t)row * frame->plane_pitch[0],
-             frame->width);
-    }
-    for (uint32_t row = 0; row < ch; row++) {
-      memcpy(dst_u + (size_t)row * cw,
-             frame->planes[1] + (size_t)row * frame->plane_pitch[1], cw);
-      memcpy(dst_v + (size_t)row * cw,
-             frame->planes[2] + (size_t)row * frame->plane_pitch[2], cw);
-    }
+    vt_video_yuv420p_pack(frame, session->yuv);
     session->video = *frame;
-    session->video.pixels = NULL;
-    session->video.planes[0] = dst_y;
-    session->video.planes[1] = dst_u;
-    session->video.planes[2] = dst_v;
-    session->video.plane_pitch[0] = frame->width;
-    session->video.plane_pitch[1] = cw;
-    session->video.plane_pitch[2] = cw;
+    vt_video_bind_yuv420p(&session->video, session->yuv);
     session->video.captured_ns = vt_ipc_now();
     session->video_pending = true;
     return;

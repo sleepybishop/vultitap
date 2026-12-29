@@ -167,6 +167,27 @@ static bool valid_command_offer(const vt_command_offer *cmd) {
 /* one source may have several formats, but its identity must agree across
  * every encoding; transport names are unique within a content type; bindings
  * are unique across outputs, inputs and commands */
+static bool binding_used_before(const vt_stream_catalog *c, uint64_t binding,
+                                size_t track_limit, size_t input_limit,
+                                size_t command_limit) {
+  for (size_t j = 0; j < track_limit; ++j) {
+    if (c->tracks[j].binding == binding) {
+      return true;
+    }
+  }
+  for (size_t j = 0; j < input_limit; ++j) {
+    if (c->inputs[j].binding == binding) {
+      return true;
+    }
+  }
+  for (size_t j = 0; j < command_limit; ++j) {
+    if (c->commands[j].binding == binding) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool valid_catalog(const vt_stream_catalog *c) {
   if (!c || c->count > VT_CATALOG_TRACKS ||
       c->input_count > VT_CATALOG_INPUTS ||
@@ -196,39 +217,24 @@ static bool valid_catalog(const vt_stream_catalog *c) {
   }
   for (size_t i = 0; i < c->input_count; ++i) {
     const vt_input_offer *a = &c->inputs[i];
-    if (!valid_input_offer(a)) {
+    if (!valid_input_offer(a) ||
+        binding_used_before(c, a->binding, c->count, i, 0)) {
       return false;
     }
-    for (size_t j = 0; j < c->count; ++j) {
-      if (a->binding == c->tracks[j].binding) {
-        return false;
-      }
-    }
     for (size_t j = 0; j < i; ++j) {
-      const vt_input_offer *b = &c->inputs[j];
-      if (a->binding == b->binding || !strcmp(a->name, b->name)) {
+      if (!strcmp(a->name, c->inputs[j].name)) {
         return false;
       }
     }
   }
   for (size_t i = 0; i < c->command_count; ++i) {
     const vt_command_offer *a = &c->commands[i];
-    if (!valid_command_offer(a)) {
+    if (!valid_command_offer(a) ||
+        binding_used_before(c, a->binding, c->count, c->input_count, i)) {
       return false;
     }
-    for (size_t j = 0; j < c->count; ++j) {
-      if (a->binding == c->tracks[j].binding) {
-        return false;
-      }
-    }
-    for (size_t j = 0; j < c->input_count; ++j) {
-      if (a->binding == c->inputs[j].binding) {
-        return false;
-      }
-    }
     for (size_t j = 0; j < i; ++j) {
-      const vt_command_offer *b = &c->commands[j];
-      if (a->binding == b->binding || !strcmp(a->name, b->name)) {
+      if (!strcmp(a->name, c->commands[j].name)) {
         return false;
       }
     }

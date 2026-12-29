@@ -72,4 +72,13 @@ bool vt_run_here_exec(const vt_run_here_spec *spec,
                       const vt_run_here_options *opts,
                       vt_run_here_result *result, char *err, size_t err_cap);
 
+/* poll a host's status endpoint until selection of app_id at >= expected_gen
+ * finishes; writes the final status JSON reply into final_reply */
+typedef bool (*vt_status_query_fn)(void *ctx, char *reply, size_t reply_cap,
+                                   char *err, size_t err_cap);
+bool vt_launcher_wait_selection(vt_status_query_fn query_status, void *ctx,
+                                const char *app_id, uint64_t expected_gen,
+                                char *final_reply, size_t final_reply_cap,
+                                char *err, size_t err_cap);
+
 #endif
