@@ -47,6 +47,9 @@ typedef enum {
   VT_IPC_VIDEO_HEVC,
   /* opaque app request/reply message over the control socket */
   VT_IPC_MESSAGE,
+  /* declared-input opaque payload and reset over the control socket */
+  VT_IPC_INPUT_DATA,
+  VT_IPC_INPUT_RESET,
 } vt_ipc_kind;
 
 typedef struct {

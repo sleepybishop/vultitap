@@ -31,6 +31,7 @@ typedef enum {
 
 enum {
   VT_APP_MSG_MAX = 8192,
+  VT_INPUT_DATA_MAX = 4096,
 };
 
 typedef struct {
@@ -195,6 +196,10 @@ typedef struct {
   /* optional opaque request/reply message; runs on the app thread */
   bool (*message)(vt_app *, const uint8_t *request, size_t request_len,
                   uint8_t *reply, size_t *reply_len);
+  /* optional declared-input delivery and reset; runs on the app thread */
+  bool (*input_data)(vt_app *, const char *name, uint64_t binding,
+                     uint64_t sequence, const uint8_t *data, size_t size);
+  void (*input_reset)(vt_app *, const char *name, uint64_t binding);
 } vt_app_ops_v1;
 
 #endif

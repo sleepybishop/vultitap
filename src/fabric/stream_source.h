@@ -20,6 +20,8 @@ typedef struct {
   void *context;
   bool (*on_declare)(void *context, uint64_t generation,
                      const vt_stream_offer *offers, size_t count);
+  bool (*on_declare_catalog)(void *context, uint64_t generation,
+                             const vt_stream_catalog *catalog);
   bool (*on_post)(void *context, uint64_t generation, size_t slot,
                   uint64_t sequence, uint64_t pts_ns, bool keyframe,
                   const void *data, size_t size);
@@ -41,8 +43,15 @@ void vt_stream_source_destroy(vt_stream_source *);
 void vt_stream_source_set_sink(vt_stream_source *, const vt_stream_sink *);
 bool vt_stream_source_declare(vt_stream_source *, uint64_t generation,
                               const vt_stream_offer *, size_t count);
+bool vt_stream_source_declare_catalog(
+    vt_stream_source *, uint64_t generation, const vt_stream_offer *offers,
+    size_t offer_count, const vt_input_offer *inputs, size_t input_count,
+    const vt_command_offer *commands, size_t command_count);
 bool vt_stream_source_declare_vtc1(vt_stream_source *, uint64_t generation,
                                    const uint8_t *bytes, size_t size);
+bool vt_stream_source_find_input_binding(vt_stream_source *,
+                                         uint64_t generation, const char *name,
+                                         uint64_t *binding_out);
 vt_stream_post_result vt_stream_source_post_ex(vt_stream_source *,
                                                uint64_t generation, size_t slot,
                                                uint64_t sequence,

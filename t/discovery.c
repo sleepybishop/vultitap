@@ -418,11 +418,159 @@ static void test_data_contracts(void) {
   CHECK(!vt_stream_sample_decode(&rec, 7, 10, &sample));
 }
 
+static void test_symmetric_catalog(void) {
+  uint8_t bytes[VT_CATALOG_BYTES];
+  vt_stream_catalog c = {
+      .generation = 9,
+      .revision = 3,
+      .count = 1,
+      .tracks =
+          {
+              {.name = "state/memory",
+               .stream = "state/memory",
+               .label = "Live WRAM",
+               .purpose = "telemetry",
+               .schema = "retro-state-v1",
+               .type = QLINQ_CONTENT_DATA,
+               .delivery = QLINQ_DELIVERY_RELIABLE,
+               .binding = 65},
+          },
+      .input_count = 3,
+      .inputs =
+          {
+              {.name = "assist/pad",
+               .label = "Assist gamepad overlay",
+               .purpose = "control",
+               .schema = "pad-mask-v1",
+               .contract = VT_INPUT_CONTRACT_HELD,
+               .expiry_ms = 200,
+               .max_bytes = 4,
+               .binding = 66},
+              {.name = "assist/target",
+               .label = "Target hint",
+               .purpose = "advisory",
+               .schema = "target-v1",
+               .contract = VT_INPUT_CONTRACT_LATEST,
+               .binding = 67},
+              {.name = "events/notes",
+               .label = "Ordered annotations",
+               .purpose = "events",
+               .schema = "note-v1",
+               .contract = VT_INPUT_CONTRACT_ORDERED,
+               .max_bytes = 256,
+               .binding = 68},
+          },
+      .command_count = 2,
+      .commands =
+          {
+              {.name = "memory.read",
+               .label = "Read RAM bytes",
+               .req_schema = "text-line-v1",
+               .resp_schema = "json-v1",
+               .binding = 69},
+              {.name = "memory.poke",
+               .label = "Write RAM bytes",
+               .req_schema = "text-line-v1",
+               .resp_schema = "json-v1",
+               .binding = 70},
+          },
+  };
+  size_t n = vt_catalog_encode(&c, bytes, sizeof(bytes));
+  CHECK(n > 28);
+  CHECK(bytes[6] == 0 && bytes[7] == 1); /* CATALOG_FLAG_EXTENSIONS */
+
+  vt_stream_catalog decoded = {0};
+  CHECK(vt_catalog_decode(bytes, n, &decoded));
+  CHECK(decoded.generation == 9 && decoded.revision == 3);
+  CHECK(decoded.count == 1 && decoded.input_count == 3 &&
+        decoded.command_count == 2);
+  CHECK(!strcmp(decoded.inputs[0].name, "assist/pad") &&
+        decoded.inputs[0].contract == VT_INPUT_CONTRACT_HELD &&
+        decoded.inputs[0].expiry_ms == 200 &&
+        decoded.inputs[0].max_bytes == 4 && decoded.inputs[0].binding == 66);
+  CHECK(!strcmp(decoded.inputs[1].name, "assist/target") &&
+        decoded.inputs[1].contract == VT_INPUT_CONTRACT_LATEST &&
+        decoded.inputs[1].expiry_ms == 0 && decoded.inputs[1].max_bytes == 0);
+  CHECK(!strcmp(decoded.inputs[2].name, "events/notes") &&
+        decoded.inputs[2].contract == VT_INPUT_CONTRACT_ORDERED &&
+        decoded.inputs[2].max_bytes == 256);
+  CHECK(!strcmp(decoded.commands[0].name, "memory.read") &&
+        decoded.commands[0].binding == 69 &&
+        !strcmp(decoded.commands[0].req_schema, "text-line-v1") &&
+        !strcmp(decoded.commands[0].resp_schema, "json-v1"));
+  CHECK(!strcmp(decoded.commands[1].name, "memory.poke") &&
+        decoded.commands[1].binding == 70);
+
+  /* label edits preserve binding; contract/expiry/schema edits change it */
+  vt_input_offer in_alt = decoded.inputs[0];
+  strcpy(in_alt.label, "Renamed assist pad");
+  CHECK(vt_input_offer_same_binding(&decoded.inputs[0], &in_alt));
+  in_alt.expiry_ms = 250;
+  CHECK(!vt_input_offer_same_binding(&decoded.inputs[0], &in_alt));
+  vt_command_offer cmd_alt = decoded.commands[0];
+  strcpy(cmd_alt.label, "Renamed read");
+  CHECK(vt_command_offer_same_binding(&decoded.commands[0], &cmd_alt));
+  strcpy(cmd_alt.resp_schema, "cbor-v1");
+  CHECK(!vt_command_offer_same_binding(&decoded.commands[0], &cmd_alt));
+
+  /* validation rejections */
+  vt_stream_catalog bad = c;
+  bad.inputs[0].expiry_ms = 0; /* held requires nonzero expiry */
+  CHECK(!vt_catalog_encode(&bad, bytes, sizeof(bytes)));
+  bad = c;
+  bad.inputs[0].expiry_ms = VT_INPUT_EXPIRY_MAX_MS + 1;
+  CHECK(!vt_catalog_encode(&bad, bytes, sizeof(bytes)));
+  bad = c;
+  bad.inputs[1].expiry_ms = 100; /* latest forbids expiry */
+  CHECK(!vt_catalog_encode(&bad, bytes, sizeof(bytes)));
+  bad = c;
+  bad.inputs[0].max_bytes = VT_INPUT_DATA_MAX + 1;
+  CHECK(!vt_catalog_encode(&bad, bytes, sizeof(bytes)));
+  bad = c;
+  strcpy(bad.inputs[1].name, bad.inputs[0].name); /* duplicate input name */
+  CHECK(!vt_catalog_encode(&bad, bytes, sizeof(bytes)));
+  bad = c;
+  strcpy(bad.commands[1].name, bad.commands[0].name); /* duplicate cmd name */
+  CHECK(!vt_catalog_encode(&bad, bytes, sizeof(bytes)));
+  bad = c;
+  bad.inputs[0].binding = bad.tracks[0].binding; /* binding collision */
+  CHECK(!vt_catalog_encode(&bad, bytes, sizeof(bytes)));
+  bad = c;
+  bad.commands[0].binding = bad.inputs[0].binding; /* binding collision */
+  CHECK(!vt_catalog_encode(&bad, bytes, sizeof(bytes)));
+
+  /* empty extension section (flags=1 with 0 inputs and 0 commands) rejected */
+  vt_stream_catalog only_tracks = c;
+  only_tracks.input_count = 0;
+  only_tracks.command_count = 0;
+  size_t base_n = vt_catalog_encode(&only_tracks, bytes, sizeof(bytes));
+  CHECK(base_n > 28 && bytes[6] == 0 && bytes[7] == 0);
+  uint8_t raw[VT_CATALOG_BYTES];
+  memcpy(raw, bytes, base_n);
+  put16_be(raw + 6, 1);
+  memset(raw + base_n, 0, 4);
+  CHECK(!vt_catalog_decode(raw, base_n + 4, &decoded));
+  put16_be(raw + 6, 2); /* unknown flag */
+  CHECK(!vt_catalog_decode(raw, base_n + 4, &decoded));
+
+  /* inputs-only catalog (zero tracks) round-trips cleanly */
+  vt_stream_catalog inputs_only = {
+      .generation = 4,
+      .revision = 1,
+      .input_count = 1,
+      .inputs = {c.inputs[0]},
+  };
+  n = vt_catalog_encode(&inputs_only, bytes, sizeof(bytes));
+  CHECK(n > 28 && vt_catalog_decode(bytes, n, &decoded) && decoded.count == 0 &&
+        decoded.input_count == 1 && decoded.command_count == 0);
+}
+
 int main(void) {
   test_selection();
   test_tlv();
   test_native_bounds();
   test_data_contracts();
+  test_symmetric_catalog();
   puts("Stream discovery and intent selection passed");
   return 0;
 }

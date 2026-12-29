@@ -772,38 +772,92 @@ bool vt_ipc_decode_audio(const vt_ipc_rx *rx, int16_t *samples,
   return true;
 }
 
+bool vt_ipc_encode_catalog_declare(vt_ipc_tx *tx, uint64_t generation,
+                                   const vt_stream_catalog *src) {
+  if (!tx || !generation || !src || src->count > VT_CATALOG_TRACKS ||
+      src->input_count > VT_CATALOG_INPUTS ||
+      src->command_count > VT_CATALOG_COMMANDS) {
+    return false;
+  }
+  vt_stream_catalog *catalog = malloc(sizeof(*catalog));
+  uint8_t *encoded = malloc(VT_CATALOG_BYTES);
+  if (!catalog || !encoded) {
+    free(catalog);
+    free(encoded);
+    return false;
+  }
+  *catalog = *src;
+  catalog->generation = generation;
+  if (!catalog->revision) {
+    catalog->revision = 1;
+  }
+  uint64_t next_id = 0;
+  for (size_t i = 0; i < catalog->count; i++) {
+    if (!catalog->tracks[i].binding) {
+      catalog->tracks[i].binding = ++next_id;
+    } else if (catalog->tracks[i].binding > next_id) {
+      next_id = catalog->tracks[i].binding;
+    }
+  }
+  for (size_t i = 0; i < catalog->input_count; i++) {
+    if (!catalog->inputs[i].binding) {
+      catalog->inputs[i].binding = ++next_id;
+    } else if (catalog->inputs[i].binding > next_id) {
+      next_id = catalog->inputs[i].binding;
+    }
+  }
+  for (size_t i = 0; i < catalog->command_count; i++) {
+    if (!catalog->commands[i].binding) {
+      catalog->commands[i].binding = ++next_id;
+    } else if (catalog->commands[i].binding > next_id) {
+      next_id = catalog->commands[i].binding;
+    }
+  }
+  size_t length = vt_catalog_encode(catalog, encoded, VT_CATALOG_BYTES);
+  vt_ipc_kind kind = VT_IPC_STREAMS_DECLARE;
+  for (size_t i = 0; i < catalog->count; i++) {
+    if (catalog->tracks[i].queue_mode == VT_STREAM_QUEUE_ORDERED) {
+      kind = VT_IPC_STREAMS_DECLARE_ORDERED;
+    }
+  }
+  free(catalog);
+  if (!length) {
+    free(encoded);
+    return false;
+  }
+  uint8_t *dst =
+      vt_ipc_record(tx, (vt_ipc_header){kind, (uint32_t)length, generation, 0});
+  if (!dst) {
+    free(encoded);
+    return false;
+  }
+  memcpy(dst, encoded, length);
+  free(encoded);
+  return true;
+}
+
 bool vt_ipc_encode_streams_declare(vt_ipc_tx *tx, uint64_t generation,
                                    const vt_stream_offer *offers,
                                    size_t count) {
   if (!tx || !generation || count > VT_CATALOG_TRACKS || (count && !offers)) {
     return false;
   }
-  vt_stream_catalog catalog = {
-      .generation = generation, .revision = 1, .count = count};
-  for (size_t i = 0; i < count; i++) {
-    catalog.tracks[i] = offers[i];
-    if (!catalog.tracks[i].binding) {
-      catalog.tracks[i].binding = i + 1;
-    }
-  }
-  uint8_t encoded[VT_CATALOG_BYTES];
-  size_t length = vt_catalog_encode(&catalog, encoded, sizeof(encoded));
-  if (!length) {
+  vt_stream_catalog *catalog = calloc(1, sizeof(*catalog));
+  if (!catalog) {
     return false;
   }
-  vt_ipc_kind kind = VT_IPC_STREAMS_DECLARE;
+  catalog->generation = generation;
+  catalog->revision = 1;
+  catalog->count = count;
   for (size_t i = 0; i < count; i++) {
-    if (offers[i].queue_mode == VT_STREAM_QUEUE_ORDERED) {
-      kind = VT_IPC_STREAMS_DECLARE_ORDERED;
+    catalog->tracks[i] = offers[i];
+    if (!catalog->tracks[i].binding) {
+      catalog->tracks[i].binding = i + 1;
     }
   }
-  uint8_t *dst =
-      vt_ipc_record(tx, (vt_ipc_header){kind, (uint32_t)length, generation, 0});
-  if (!dst) {
-    return false;
-  }
-  memcpy(dst, encoded, length);
-  return true;
+  bool ok = vt_ipc_encode_catalog_declare(tx, generation, catalog);
+  free(catalog);
+  return ok;
 }
 
 bool vt_ipc_encode_stream_sample(vt_ipc_tx *tx, uint64_t generation,

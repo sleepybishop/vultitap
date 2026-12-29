@@ -1,11 +1,14 @@
 #ifndef VULTITAP_DISCOVERY_H
 #define VULTITAP_DISCOVERY_H
 
+#include "apps/app.h"
+#include "fabric/grant.h"
 #include "qlinq.h"
 
 enum {
   VT_CATALOG_BYTES = 16384,
   VT_CATALOG_TRACKS = 64,
+  VT_CATALOG_COMMANDS = 32,
   VT_INTENT_CODECS = 8,
   VT_MAX_INTENTS = 8
 };
@@ -26,9 +29,18 @@ typedef struct {
 } vt_stream_offer;
 
 typedef struct {
+  char name[64], label[128], req_schema[64], resp_schema[64];
+  uint64_t binding;
+} vt_command_offer;
+
+typedef struct {
   uint64_t generation, revision;
   size_t count;
   vt_stream_offer tracks[VT_CATALOG_TRACKS];
+  size_t input_count;
+  vt_input_offer inputs[VT_CATALOG_INPUTS];
+  size_t command_count;
+  vt_command_offer commands[VT_CATALOG_COMMANDS];
 } vt_stream_catalog;
 
 /* binary TLV catalog record; returns zero on error */
@@ -76,6 +88,10 @@ typedef struct {
 
 bool vt_intent_valid(const vt_stream_intent *);
 bool vt_offer_same_binding(const vt_stream_offer *, const vt_stream_offer *);
+bool vt_input_offer_same_binding(const vt_input_offer *,
+                                 const vt_input_offer *);
+bool vt_command_offer_same_binding(const vt_command_offer *,
+                                   const vt_command_offer *);
 
 /* eligible[] filters local capabilities, current[] breaks ties */
 vt_stream_selection vt_resolve_intent(const vt_stream_catalog *,

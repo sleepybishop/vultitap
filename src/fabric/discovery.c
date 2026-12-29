@@ -1,6 +1,7 @@
 #include "fabric/discovery.h"
 #include "platform/text.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
@@ -9,6 +10,7 @@
 enum {
   CATALOG_HEADER_SIZE = 28,
   CATALOG_VERSION = 1,
+  CATALOG_FLAG_EXTENSIONS = 1u << 0,
   TLV_HEADER_SIZE = 3,
   TAG_NAME = 1,
   TAG_TYPE = 2,
@@ -24,6 +26,19 @@ enum {
   TAG_WIDTH = 12,
   TAG_HEIGHT = 13,
   TAG_QUEUE_MODE = 16,
+  ITAG_NAME = 1,
+  ITAG_BINDING = 2,
+  ITAG_LABEL = 3,
+  ITAG_PURPOSE = 4,
+  ITAG_SCHEMA = 5,
+  ITAG_CONTRACT = 6,
+  ITAG_EXPIRY_MS = 7,
+  ITAG_MAX_BYTES = 8,
+  CTAG_NAME = 1,
+  CTAG_BINDING = 2,
+  CTAG_LABEL = 3,
+  CTAG_REQ_SCHEMA = 4,
+  CTAG_RESP_SCHEMA = 5,
 };
 
 static void put16(uint8_t *p, uint16_t v) {
@@ -119,10 +134,44 @@ static bool valid_offer(const vt_stream_offer *o) {
                                         : !o->width && !o->height;
 }
 
+static bool valid_input_contract(vt_input_contract contract) {
+  return contract == VT_INPUT_CONTRACT_LATEST ||
+         contract == VT_INPUT_CONTRACT_ORDERED ||
+         contract == VT_INPUT_CONTRACT_HELD;
+}
+
+static bool valid_input_offer(const vt_input_offer *in) {
+  if (!valid_input_contract(in->contract) || !in->binding ||
+      !valid_string(in->name, sizeof(in->name), true) ||
+      !valid_string(in->label, sizeof(in->label), true) ||
+      !valid_string(in->purpose, sizeof(in->purpose), true) ||
+      !valid_string(in->schema, sizeof(in->schema), true) ||
+      reserved_name(in->name) || in->max_bytes > VT_INPUT_DATA_MAX) {
+    return false;
+  }
+  if (in->contract == VT_INPUT_CONTRACT_HELD) {
+    return in->expiry_ms > 0 && in->expiry_ms <= VT_INPUT_EXPIRY_MAX_MS;
+  }
+  return in->expiry_ms == 0;
+}
+
+static bool valid_command_offer(const vt_command_offer *cmd) {
+  return cmd->binding != 0 &&
+         valid_string(cmd->name, sizeof(cmd->name), true) &&
+         valid_string(cmd->label, sizeof(cmd->label), true) &&
+         valid_string(cmd->req_schema, sizeof(cmd->req_schema), true) &&
+         valid_string(cmd->resp_schema, sizeof(cmd->resp_schema), true) &&
+         !reserved_name(cmd->name);
+}
+
 /* one source may have several formats, but its identity must agree across
- * every encoding; transport names are unique within a content type */
+ * every encoding; transport names are unique within a content type; bindings
+ * are unique across outputs, inputs and commands */
 static bool valid_catalog(const vt_stream_catalog *c) {
-  if (!c || c->count > VT_CATALOG_TRACKS || (c->count && !c->generation) ||
+  if (!c || c->count > VT_CATALOG_TRACKS ||
+      c->input_count > VT_CATALOG_INPUTS ||
+      c->command_count > VT_CATALOG_COMMANDS ||
+      ((c->count || c->input_count || c->command_count) && !c->generation) ||
       !c->revision) {
     return false;
   }
@@ -141,6 +190,45 @@ static bool valid_catalog(const vt_stream_catalog *c) {
           (a->type != b->type || strcmp(a->purpose, b->purpose) ||
            strcmp(a->label, b->label) || strcmp(a->facing, b->facing) ||
            strcmp(a->aggregation, b->aggregation))) {
+        return false;
+      }
+    }
+  }
+  for (size_t i = 0; i < c->input_count; ++i) {
+    const vt_input_offer *a = &c->inputs[i];
+    if (!valid_input_offer(a)) {
+      return false;
+    }
+    for (size_t j = 0; j < c->count; ++j) {
+      if (a->binding == c->tracks[j].binding) {
+        return false;
+      }
+    }
+    for (size_t j = 0; j < i; ++j) {
+      const vt_input_offer *b = &c->inputs[j];
+      if (a->binding == b->binding || !strcmp(a->name, b->name)) {
+        return false;
+      }
+    }
+  }
+  for (size_t i = 0; i < c->command_count; ++i) {
+    const vt_command_offer *a = &c->commands[i];
+    if (!valid_command_offer(a)) {
+      return false;
+    }
+    for (size_t j = 0; j < c->count; ++j) {
+      if (a->binding == c->tracks[j].binding) {
+        return false;
+      }
+    }
+    for (size_t j = 0; j < c->input_count; ++j) {
+      if (a->binding == c->inputs[j].binding) {
+        return false;
+      }
+    }
+    for (size_t j = 0; j < i; ++j) {
+      const vt_command_offer *b = &c->commands[j];
+      if (a->binding == b->binding || !strcmp(a->name, b->name)) {
         return false;
       }
     }
@@ -224,6 +312,57 @@ static bool encode_offer(writer *w, const vt_stream_offer *o) {
   return true;
 }
 
+static bool encode_input_offer(writer *w, const vt_input_offer *in) {
+  if (w->cap - w->len < 2) {
+    return false;
+  }
+  size_t len_pos = w->len;
+  w->len += 2;
+  size_t body_start = w->len;
+  if (!write_str_tlv(w, ITAG_NAME, in->name) ||
+      !write_u64_tlv(w, ITAG_BINDING, in->binding) ||
+      !write_str_tlv(w, ITAG_LABEL, in->label) ||
+      !write_str_tlv(w, ITAG_PURPOSE, in->purpose) ||
+      !write_str_tlv(w, ITAG_SCHEMA, in->schema) ||
+      !write_u8_tlv(w, ITAG_CONTRACT, (uint8_t)in->contract)) {
+    return false;
+  }
+  if (in->expiry_ms && !write_u32_tlv(w, ITAG_EXPIRY_MS, in->expiry_ms)) {
+    return false;
+  }
+  if (in->max_bytes && !write_u32_tlv(w, ITAG_MAX_BYTES, in->max_bytes)) {
+    return false;
+  }
+  size_t body_len = w->len - body_start;
+  if (body_len > UINT16_MAX) {
+    return false;
+  }
+  put16(w->buf + len_pos, (uint16_t)body_len);
+  return true;
+}
+
+static bool encode_command_offer(writer *w, const vt_command_offer *cmd) {
+  if (w->cap - w->len < 2) {
+    return false;
+  }
+  size_t len_pos = w->len;
+  w->len += 2;
+  size_t body_start = w->len;
+  if (!write_str_tlv(w, CTAG_NAME, cmd->name) ||
+      !write_u64_tlv(w, CTAG_BINDING, cmd->binding) ||
+      !write_str_tlv(w, CTAG_LABEL, cmd->label) ||
+      !write_str_tlv(w, CTAG_REQ_SCHEMA, cmd->req_schema) ||
+      !write_str_tlv(w, CTAG_RESP_SCHEMA, cmd->resp_schema)) {
+    return false;
+  }
+  size_t body_len = w->len - body_start;
+  if (body_len > UINT16_MAX) {
+    return false;
+  }
+  put16(w->buf + len_pos, (uint16_t)body_len);
+  return true;
+}
+
 size_t vt_catalog_encode(const vt_stream_catalog *c, uint8_t *bytes,
                          size_t capacity) {
   if (!bytes || !capacity || !valid_catalog(c)) {
@@ -235,9 +374,10 @@ size_t vt_catalog_encode(const vt_stream_catalog *c, uint8_t *bytes,
   if (capacity < CATALOG_HEADER_SIZE) {
     return 0;
   }
+  bool has_ext = c->input_count > 0 || c->command_count > 0;
   memcpy(bytes, "VTC1", 4);
   put16(bytes + 4, CATALOG_VERSION);
-  put16(bytes + 6, 0);
+  put16(bytes + 6, has_ext ? CATALOG_FLAG_EXTENSIONS : 0);
   put64(bytes + 8, c->generation);
   put64(bytes + 16, c->revision);
   put16(bytes + 24, (uint16_t)c->count);
@@ -246,6 +386,24 @@ size_t vt_catalog_encode(const vt_stream_catalog *c, uint8_t *bytes,
   for (size_t i = 0; i < c->count; ++i) {
     if (!encode_offer(&w, &c->tracks[i])) {
       return 0;
+    }
+  }
+  if (has_ext) {
+    if (w.cap - w.len < 4) {
+      return 0;
+    }
+    put16(w.buf + w.len, (uint16_t)c->input_count);
+    put16(w.buf + w.len + 2, (uint16_t)c->command_count);
+    w.len += 4;
+    for (size_t i = 0; i < c->input_count; ++i) {
+      if (!encode_input_offer(&w, &c->inputs[i])) {
+        return 0;
+      }
+    }
+    for (size_t i = 0; i < c->command_count; ++i) {
+      if (!encode_command_offer(&w, &c->commands[i])) {
+        return 0;
+      }
     }
   }
   return w.len;
@@ -383,13 +541,168 @@ static bool decode_offer(const uint8_t *buf, size_t len, vt_stream_offer *o) {
   return true;
 }
 
+static bool decode_input_offer(const uint8_t *buf, size_t len,
+                               vt_input_offer *in) {
+  uint32_t seen = 0;
+  size_t pos = 0;
+  while (pos < len) {
+    if (len - pos < TLV_HEADER_SIZE) {
+      return false;
+    }
+    uint8_t tag = buf[pos];
+    uint16_t vlen = get16(buf + pos + 1);
+    pos += TLV_HEADER_SIZE;
+    if (len - pos < vlen) {
+      return false;
+    }
+    const uint8_t *val = buf + pos;
+    pos += vlen;
+    if (tag == 0) {
+      return false;
+    }
+    if (tag <= ITAG_MAX_BYTES) {
+      uint32_t bit = UINT32_C(1) << tag;
+      if (seen & bit) {
+        return false;
+      }
+      seen |= bit;
+    }
+    switch (tag) {
+    case ITAG_NAME:
+      if (!copy_str(val, vlen, in->name, sizeof(in->name))) {
+        return false;
+      }
+      break;
+    case ITAG_BINDING:
+      if (vlen != 8) {
+        return false;
+      }
+      in->binding = get64(val);
+      break;
+    case ITAG_LABEL:
+      if (!copy_str(val, vlen, in->label, sizeof(in->label))) {
+        return false;
+      }
+      break;
+    case ITAG_PURPOSE:
+      if (!copy_str(val, vlen, in->purpose, sizeof(in->purpose))) {
+        return false;
+      }
+      break;
+    case ITAG_SCHEMA:
+      if (!copy_str(val, vlen, in->schema, sizeof(in->schema))) {
+        return false;
+      }
+      break;
+    case ITAG_CONTRACT:
+      if (vlen != 1) {
+        return false;
+      }
+      in->contract = (vt_input_contract)val[0];
+      break;
+    case ITAG_EXPIRY_MS:
+      if (vlen != 4) {
+        return false;
+      }
+      in->expiry_ms = get32(val);
+      if (!in->expiry_ms) {
+        return false;
+      }
+      break;
+    case ITAG_MAX_BYTES:
+      if (vlen != 4) {
+        return false;
+      }
+      in->max_bytes = get32(val);
+      if (!in->max_bytes) {
+        return false;
+      }
+      break;
+    default:
+      /* ignore unknown optional TLV tags for forward compatibility */
+      break;
+    }
+  }
+  const uint32_t required =
+      (UINT32_C(1) << ITAG_NAME) | (UINT32_C(1) << ITAG_BINDING) |
+      (UINT32_C(1) << ITAG_LABEL) | (UINT32_C(1) << ITAG_PURPOSE) |
+      (UINT32_C(1) << ITAG_SCHEMA) | (UINT32_C(1) << ITAG_CONTRACT);
+  return (seen & required) == required;
+}
+
+static bool decode_command_offer(const uint8_t *buf, size_t len,
+                                 vt_command_offer *cmd) {
+  uint32_t seen = 0;
+  size_t pos = 0;
+  while (pos < len) {
+    if (len - pos < TLV_HEADER_SIZE) {
+      return false;
+    }
+    uint8_t tag = buf[pos];
+    uint16_t vlen = get16(buf + pos + 1);
+    pos += TLV_HEADER_SIZE;
+    if (len - pos < vlen) {
+      return false;
+    }
+    const uint8_t *val = buf + pos;
+    pos += vlen;
+    if (tag == 0) {
+      return false;
+    }
+    if (tag <= CTAG_RESP_SCHEMA) {
+      uint32_t bit = UINT32_C(1) << tag;
+      if (seen & bit) {
+        return false;
+      }
+      seen |= bit;
+    }
+    switch (tag) {
+    case CTAG_NAME:
+      if (!copy_str(val, vlen, cmd->name, sizeof(cmd->name))) {
+        return false;
+      }
+      break;
+    case CTAG_BINDING:
+      if (vlen != 8) {
+        return false;
+      }
+      cmd->binding = get64(val);
+      break;
+    case CTAG_LABEL:
+      if (!copy_str(val, vlen, cmd->label, sizeof(cmd->label))) {
+        return false;
+      }
+      break;
+    case CTAG_REQ_SCHEMA:
+      if (!copy_str(val, vlen, cmd->req_schema, sizeof(cmd->req_schema))) {
+        return false;
+      }
+      break;
+    case CTAG_RESP_SCHEMA:
+      if (!copy_str(val, vlen, cmd->resp_schema, sizeof(cmd->resp_schema))) {
+        return false;
+      }
+      break;
+    default:
+      /* ignore unknown optional TLV tags for forward compatibility */
+      break;
+    }
+  }
+  const uint32_t required =
+      (UINT32_C(1) << CTAG_NAME) | (UINT32_C(1) << CTAG_BINDING) |
+      (UINT32_C(1) << CTAG_LABEL) | (UINT32_C(1) << CTAG_REQ_SCHEMA) |
+      (UINT32_C(1) << CTAG_RESP_SCHEMA);
+  return (seen & required) == required;
+}
+
 bool vt_catalog_decode(const uint8_t *bytes, size_t size,
                        vt_stream_catalog *out) {
   if (!bytes || size < CATALOG_HEADER_SIZE || size > VT_CATALOG_BYTES || !out) {
     return false;
   }
+  uint16_t flags = get16(bytes + 6);
   if (memcmp(bytes, "VTC1", 4) != 0 || get16(bytes + 4) != CATALOG_VERSION ||
-      get16(bytes + 6) != 0 || get16(bytes + 26) != 0) {
+      (flags & ~CATALOG_FLAG_EXTENSIONS) != 0 || get16(bytes + 26) != 0) {
     return false;
   }
   uint64_t generation = get64(bytes + 8);
@@ -398,25 +711,81 @@ bool vt_catalog_decode(const uint8_t *bytes, size_t size,
   if (!revision || count > VT_CATALOG_TRACKS) {
     return false;
   }
-  vt_stream_catalog candidate = {
-      .generation = generation, .revision = revision, .count = count};
+  vt_stream_catalog *candidate = calloc(1, sizeof(*candidate));
+  if (!candidate) {
+    return false;
+  }
+  candidate->generation = generation;
+  candidate->revision = revision;
+  candidate->count = count;
   size_t pos = CATALOG_HEADER_SIZE;
-  for (size_t i = 0; i < count; ++i) {
+  bool ok = true;
+  for (size_t i = 0; ok && i < count; ++i) {
     if (size - pos < 2) {
-      return false;
+      ok = false;
+      break;
     }
     size_t track_len = get16(bytes + pos);
     pos += 2;
     if (size - pos < track_len ||
-        !decode_offer(bytes + pos, track_len, &candidate.tracks[i])) {
-      return false;
+        !decode_offer(bytes + pos, track_len, &candidate->tracks[i])) {
+      ok = false;
+      break;
     }
     pos += track_len;
   }
-  if (pos != size || !valid_catalog(&candidate)) {
+  if (ok && (flags & CATALOG_FLAG_EXTENSIONS) != 0) {
+    if (size - pos < 4) {
+      ok = false;
+    } else {
+      size_t input_count = get16(bytes + pos);
+      size_t command_count = get16(bytes + pos + 2);
+      pos += 4;
+      if ((!input_count && !command_count) || input_count > VT_CATALOG_INPUTS ||
+          command_count > VT_CATALOG_COMMANDS) {
+        ok = false;
+      } else {
+        candidate->input_count = input_count;
+        candidate->command_count = command_count;
+        for (size_t i = 0; ok && i < input_count; ++i) {
+          if (size - pos < 2) {
+            ok = false;
+            break;
+          }
+          size_t entry_len = get16(bytes + pos);
+          pos += 2;
+          if (size - pos < entry_len ||
+              !decode_input_offer(bytes + pos, entry_len,
+                                  &candidate->inputs[i])) {
+            ok = false;
+            break;
+          }
+          pos += entry_len;
+        }
+        for (size_t i = 0; ok && i < command_count; ++i) {
+          if (size - pos < 2) {
+            ok = false;
+            break;
+          }
+          size_t entry_len = get16(bytes + pos);
+          pos += 2;
+          if (size - pos < entry_len ||
+              !decode_command_offer(bytes + pos, entry_len,
+                                    &candidate->commands[i])) {
+            ok = false;
+            break;
+          }
+          pos += entry_len;
+        }
+      }
+    }
+  }
+  if (!ok || pos != size || !valid_catalog(candidate)) {
+    free(candidate);
     return false;
   }
-  *out = candidate;
+  *out = *candidate;
+  free(candidate);
   return true;
 }
 
@@ -428,6 +797,19 @@ bool vt_offer_same_binding(const vt_stream_offer *a, const vt_stream_offer *b) {
          !strcmp(a->schema, b->schema) && !strcmp(a->codec, b->codec) &&
          !strcmp(a->facing, b->facing) &&
          !strcmp(a->aggregation, b->aggregation);
+}
+
+bool vt_input_offer_same_binding(const vt_input_offer *a,
+                                 const vt_input_offer *b) {
+  return a->contract == b->contract && a->expiry_ms == b->expiry_ms &&
+         a->max_bytes == b->max_bytes && !strcmp(a->name, b->name) &&
+         !strcmp(a->purpose, b->purpose) && !strcmp(a->schema, b->schema);
+}
+
+bool vt_command_offer_same_binding(const vt_command_offer *a,
+                                   const vt_command_offer *b) {
+  return !strcmp(a->name, b->name) && !strcmp(a->req_schema, b->req_schema) &&
+         !strcmp(a->resp_schema, b->resp_schema);
 }
 
 bool vt_intent_valid(const vt_stream_intent *intent) {

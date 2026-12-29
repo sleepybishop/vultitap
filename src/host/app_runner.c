@@ -50,6 +50,13 @@ typedef struct {
   uint8_t *msg_reply;
   size_t *msg_reply_len;
   bool is_message;
+  const char *input_name;
+  uint64_t input_binding;
+  uint64_t input_sequence;
+  const uint8_t *input_bytes;
+  size_t input_size;
+  bool is_input_data;
+  bool is_input_reset;
   bool ok;
 } app_call;
 
@@ -357,6 +364,18 @@ static void close_app(vt_app_runner *runner) {
 
 static bool run_control(vt_app_runner *runner, const app_call *call) {
   const vt_app_ops_v1 *ops = runner->entry->ops;
+  if (call->is_input_data) {
+    return ops->input_data &&
+           ops->input_data(runner->app, call->input_name, call->input_binding,
+                           call->input_sequence, call->input_bytes,
+                           call->input_size);
+  }
+  if (call->is_input_reset) {
+    if (ops->input_reset) {
+      ops->input_reset(runner->app, call->input_name, call->input_binding);
+    }
+    return true;
+  }
   if (call->is_message) {
     if (!ops->message) {
       if (call->msg_reply_len) {
@@ -723,6 +742,37 @@ bool vt_app_runner_message(vt_app_runner *runner, const uint8_t *request,
     *reply_len = 0;
   }
   return ok;
+}
+
+bool vt_app_runner_input_data(vt_app_runner *runner, const char *name,
+                              uint64_t binding, uint64_t sequence,
+                              const uint8_t *data, size_t size) {
+  if (!runner || !name || !*name || !binding || !sequence ||
+      size > VT_INPUT_DATA_MAX || (size && !data)) {
+    return false;
+  }
+  app_call call = {
+      .input_name = name,
+      .input_binding = binding,
+      .input_sequence = sequence,
+      .input_bytes = data,
+      .input_size = size,
+      .is_input_data = true,
+  };
+  return call_app(runner, &call);
+}
+
+bool vt_app_runner_input_reset(vt_app_runner *runner, const char *name,
+                               uint64_t binding) {
+  if (!runner || !name || !*name || !binding) {
+    return false;
+  }
+  app_call call = {
+      .input_name = name,
+      .input_binding = binding,
+      .is_input_reset = true,
+  };
+  return call_app(runner, &call);
 }
 
 bool vt_app_runner_take_notice(vt_app_runner *runner, vt_notice_level *level,

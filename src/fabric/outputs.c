@@ -519,21 +519,36 @@ static bool replace_publishers(vt_outputs_net *n,
   if (extra->count > VT_CATALOG_TRACKS - n->base_count) {
     return false;
   }
-  vt_stream_catalog next = n->catalog;
-  next.revision = extra->revision;
-  next.count = n->base_count + extra->count;
-  memcpy(next.tracks + n->base_count, extra->tracks,
+  vt_stream_catalog *next = malloc(sizeof(*next));
+  if (!next) {
+    return false;
+  }
+  *next = n->catalog;
+  next->revision = extra->revision;
+  next->count = n->base_count + extra->count;
+  memcpy(next->tracks + n->base_count, extra->tracks,
          extra->count * sizeof(*extra->tracks));
-  size_t length = vt_catalog_encode(&next, n->encoded, sizeof(n->encoded));
+  next->input_count = extra->input_count;
+  if (extra->input_count) {
+    memcpy(next->inputs, extra->inputs,
+           extra->input_count * sizeof(*extra->inputs));
+  }
+  next->command_count = extra->command_count;
+  if (extra->command_count) {
+    memcpy(next->commands, extra->commands,
+           extra->command_count * sizeof(*extra->commands));
+  }
+  size_t length = vt_catalog_encode(next, n->encoded, sizeof(n->encoded));
   if (!length) {
+    free(next);
     return false;
   }
   /* preserve publisher handles across label changes and slot reordering */
   qlinq_stream_t *keep[VT_CATALOG_TRACKS] = {0};
   ordered_track *keep_ordered[VT_CATALOG_TRACKS] = {0};
   vt_track_send_stats keep_stats[VT_CATALOG_TRACKS] = {0};
-  for (size_t i = n->base_count; i < next.count; i++) {
-    const vt_stream_offer *o = &next.tracks[i];
+  for (size_t i = n->base_count; i < next->count; i++) {
+    const vt_stream_offer *o = &next->tracks[i];
     for (size_t j = n->base_count; j < n->catalog.count; j++) {
       const vt_stream_offer *old = &n->catalog.tracks[j];
       bool same_ordered = o->queue_mode == old->queue_mode &&
@@ -554,11 +569,11 @@ static bool replace_publishers(vt_outputs_net *n,
   close_publishers(n);
   memcpy(n->publishers, keep, sizeof(keep));
   memcpy(n->ordered, keep_ordered, sizeof(keep_ordered));
-  for (size_t i = n->base_count; i < next.count; i++) {
+  for (size_t i = n->base_count; i < next->count; i++) {
     if (n->publishers[i]) {
       continue;
     }
-    const vt_stream_offer *o = &next.tracks[i];
+    const vt_stream_offer *o = &next->tracks[i];
     qlinq_stream_config_t cfg = {
         .name = o->name, .content_type = o->type, .delivery = o->delivery};
     if (o->type == QLINQ_CONTENT_VIDEO &&
@@ -570,13 +585,15 @@ static bool replace_publishers(vt_outputs_net *n,
     n->publishers[i] = qlinq_publish(n->endpoint, &cfg);
     if (!n->publishers[i]) {
       close_publishers(n);
+      free(next);
       return false;
     }
   }
   memcpy(n->stats + n->base_count, keep_stats + n->base_count,
-         (next.count - n->base_count) * sizeof(*keep_stats));
-  n->catalog = next;
+         (next->count - n->base_count) * sizeof(*keep_stats));
+  n->catalog = *next;
   n->size = length;
+  free(next);
   return true;
 }
 
@@ -600,17 +617,21 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
     return true;
   }
   vt_stream_sample_buf samples[VT_CATALOG_TRACKS];
-  vt_stream_catalog extra;
+  vt_stream_catalog *extra = malloc(sizeof(*extra));
+  if (!extra) {
+    return false;
+  }
   bool changed = false;
   size_t count = 0;
   if (!vt_stream_source_take(s, generation, n->catalog.revision, &changed,
-                             &extra, samples, &count)) {
+                             extra, samples, &count)) {
+    free(extra);
     return true;
   }
   bool ok = true;
   if (changed) {
     memset(n->reported, 0, sizeof(n->reported));
-    n->suspended = !replace_publishers(n, &extra);
+    n->suspended = !replace_publishers(n, extra);
     if (n->suspended) {
       /* withdraw extras if combined declaration exceeds limits */
       fputs("Cannot publish native stream set. Check track names and catalog "
@@ -618,15 +639,18 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
             stderr);
       /* if a newer declaration already won, it may retain bindings from
        * the last published catalog; never announce a withdrawal in between */
-      if (vt_stream_source_retire(s, generation, extra.revision)) {
+      if (vt_stream_source_retire(s, generation, extra->revision)) {
         close_publishers(n);
         n->catalog.count = n->base_count;
-        n->catalog.revision = extra.revision;
+        n->catalog.input_count = 0;
+        n->catalog.command_count = 0;
+        n->catalog.revision = extra->revision;
       }
       n->size = vt_catalog_encode(&n->catalog, n->encoded, sizeof(n->encoded));
       ok = n->size != 0;
     }
   }
+  free(extra);
   n->retry_at = 0;
   for (size_t i = 0; i < count; i++) {
     size_t index = n->base_count + i;

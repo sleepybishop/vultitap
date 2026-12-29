@@ -209,6 +209,29 @@ bool vt_net_decode_app_message_resp(const qlinq_record_t *,
                                     uint64_t *participant, uint64_t *request_id,
                                     bool *ok, const uint8_t **payload,
                                     size_t *payload_len);
+qlinq_send_result_t vt_net_send_input_claim(qlinq_stream_t *, uint64_t sequence,
+                                            uint64_t participant,
+                                            uint64_t request_id,
+                                            vt_net_operation op,
+                                            const vt_binding_grant *);
+bool vt_net_decode_input_claim(const qlinq_record_t *, uint64_t *participant,
+                               uint64_t *request_id, vt_net_operation *op,
+                               vt_binding_grant *);
+size_t vt_net_encode_input_grant(uint8_t *buf, size_t cap, uint64_t participant,
+                                 uint64_t request_id,
+                                 vt_input_grant_status status,
+                                 const vt_binding_grant *);
+bool vt_net_decode_input_grant(const qlinq_record_t *, uint64_t *participant,
+                               uint64_t *request_id,
+                               vt_input_grant_status *status,
+                               vt_binding_grant *);
+qlinq_send_result_t vt_net_send_input_data(qlinq_stream_t *,
+                                           const vt_binding_grant *,
+                                           uint64_t sequence,
+                                           const uint8_t *data, size_t size);
+bool vt_net_decode_input_data(const qlinq_record_t *, vt_binding_grant *,
+                              uint64_t *sequence, const uint8_t **data,
+                              size_t *size);
 bool vt_net_decode_decision(const qlinq_record_t *, vt_net_decision *);
 bool vt_net_decode_welcome(const qlinq_record_t *, vt_net_welcome *);
 bool vt_net_decode_roster(const qlinq_record_t *, vt_net_roster *);

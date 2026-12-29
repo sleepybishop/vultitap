@@ -402,6 +402,186 @@ bool vt_net_decode_app_message_resp(const qlinq_record_t *record,
   return true;
 }
 
+qlinq_send_result_t
+vt_net_send_input_claim(qlinq_stream_t *stream, uint64_t sequence,
+                        uint64_t participant, uint64_t request_id,
+                        vt_net_operation op, const vt_binding_grant *grant) {
+  if (!stream || !participant || !request_id || !grant || !grant->binding ||
+      (op != VT_NET_CLAIM && op != VT_NET_RELEASE)) {
+    return QLINQ_SEND_INVALID;
+  }
+  uint8_t bytes[INPUT_CLAIM_REQ_SIZE];
+  vt_put16(bytes, VERSION);
+  vt_put16(bytes + 2, INPUT_CLAIM_REQ);
+  vt_put64(bytes + 4, participant);
+  vt_put64(bytes + 12, request_id);
+  vt_put64(bytes + 20, grant->generation);
+  vt_put64(bytes + 28, grant->binding);
+  vt_put64(bytes + 36, grant->lease);
+  vt_put32(bytes + 44, (uint32_t)op);
+  qlinq_record_t record = {
+      .sequence = sequence,
+      .group_id = grant->generation,
+      .data = bytes,
+      .size = sizeof(bytes),
+      .priority = VT_NET_PRIO_HIGH,
+  };
+  return qlinq_stream_send(stream, &record);
+}
+
+bool vt_net_decode_input_claim(const qlinq_record_t *record,
+                               uint64_t *participant, uint64_t *request_id,
+                               vt_net_operation *op, vt_binding_grant *grant) {
+  const uint8_t *bytes = record ? record->data : NULL;
+  if (!bytes || record->size != INPUT_CLAIM_REQ_SIZE ||
+      vt_get16(bytes) != VERSION || vt_get16(bytes + 2) != INPUT_CLAIM_REQ) {
+    return false;
+  }
+  uint64_t pid = vt_get64(bytes + 4);
+  uint64_t rid = vt_get64(bytes + 12);
+  uint64_t gen = vt_get64(bytes + 20);
+  uint64_t binding = vt_get64(bytes + 28);
+  uint64_t lease = vt_get64(bytes + 36);
+  uint32_t raw_op = vt_get32(bytes + 44);
+  if (!pid || !rid || !binding ||
+      (raw_op != VT_NET_CLAIM && raw_op != VT_NET_RELEASE)) {
+    return false;
+  }
+  if (participant) {
+    *participant = pid;
+  }
+  if (request_id) {
+    *request_id = rid;
+  }
+  if (op) {
+    *op = (vt_net_operation)raw_op;
+  }
+  if (grant) {
+    *grant = (vt_binding_grant){
+        .generation = gen,
+        .binding = binding,
+        .lease = lease,
+    };
+  }
+  return true;
+}
+
+size_t vt_net_encode_input_grant(uint8_t *buf, size_t cap, uint64_t participant,
+                                 uint64_t request_id,
+                                 vt_input_grant_status status,
+                                 const vt_binding_grant *grant) {
+  if (!buf || cap < INPUT_GRANT_RESP_SIZE || !participant || !grant ||
+      status > VT_INPUT_GRANT_REVOKED) {
+    return 0;
+  }
+  vt_put16(buf, VERSION);
+  vt_put16(buf + 2, INPUT_GRANT_RESP);
+  vt_put64(buf + 4, participant);
+  vt_put64(buf + 12, request_id);
+  vt_put64(buf + 20, grant->generation);
+  vt_put64(buf + 28, grant->binding);
+  vt_put64(buf + 36, grant->lease);
+  vt_put32(buf + 44, (uint32_t)status);
+  return INPUT_GRANT_RESP_SIZE;
+}
+
+bool vt_net_decode_input_grant(const qlinq_record_t *record,
+                               uint64_t *participant, uint64_t *request_id,
+                               vt_input_grant_status *status,
+                               vt_binding_grant *grant) {
+  const uint8_t *bytes = record ? record->data : NULL;
+  if (!bytes || record->size != INPUT_GRANT_RESP_SIZE ||
+      vt_get16(bytes) != VERSION || vt_get16(bytes + 2) != INPUT_GRANT_RESP) {
+    return false;
+  }
+  uint64_t pid = vt_get64(bytes + 4);
+  uint32_t raw_status = vt_get32(bytes + 44);
+  if (!pid || raw_status > VT_INPUT_GRANT_REVOKED) {
+    return false;
+  }
+  if (participant) {
+    *participant = pid;
+  }
+  if (request_id) {
+    *request_id = vt_get64(bytes + 12);
+  }
+  if (status) {
+    *status = (vt_input_grant_status)raw_status;
+  }
+  if (grant) {
+    *grant = (vt_binding_grant){
+        .generation = vt_get64(bytes + 20),
+        .binding = vt_get64(bytes + 28),
+        .lease = vt_get64(bytes + 36),
+    };
+  }
+  return true;
+}
+
+qlinq_send_result_t vt_net_send_input_data(qlinq_stream_t *stream,
+                                           const vt_binding_grant *grant,
+                                           uint64_t sequence,
+                                           const uint8_t *data, size_t size) {
+  if (!stream || !grant || !grant->generation || !grant->binding ||
+      !grant->lease || !sequence || !data || !size ||
+      size > VT_INPUT_DATA_MAX) {
+    return QLINQ_SEND_INVALID;
+  }
+  uint8_t bytes[INPUT_DATA_HEADER + VT_INPUT_DATA_MAX];
+  vt_put16(bytes, VERSION);
+  vt_put16(bytes + 2, INPUT_DATA);
+  vt_put64(bytes + 4, grant->generation);
+  vt_put64(bytes + 12, grant->binding);
+  vt_put64(bytes + 20, grant->lease);
+  vt_put64(bytes + 28, sequence);
+  vt_put32(bytes + 36, (uint32_t)size);
+  memcpy(bytes + INPUT_DATA_HEADER, data, size);
+  qlinq_record_t record = {
+      .sequence = sequence,
+      .group_id = grant->generation,
+      .data = bytes,
+      .size = INPUT_DATA_HEADER + size,
+      .priority = VT_NET_PRIO_HIGH,
+  };
+  return qlinq_stream_send(stream, &record);
+}
+
+bool vt_net_decode_input_data(const qlinq_record_t *record,
+                              vt_binding_grant *grant, uint64_t *sequence,
+                              const uint8_t **data, size_t *size) {
+  const uint8_t *bytes = record ? record->data : NULL;
+  if (!bytes || record->size <= INPUT_DATA_HEADER ||
+      vt_get16(bytes) != VERSION || vt_get16(bytes + 2) != INPUT_DATA) {
+    return false;
+  }
+  uint64_t gen = vt_get64(bytes + 4);
+  uint64_t binding = vt_get64(bytes + 12);
+  uint64_t lease = vt_get64(bytes + 20);
+  uint64_t seq = vt_get64(bytes + 28);
+  uint32_t len = vt_get32(bytes + 36);
+  if (!gen || !binding || !lease || !seq || !len || len > VT_INPUT_DATA_MAX ||
+      record->size != (size_t)INPUT_DATA_HEADER + len) {
+    return false;
+  }
+  if (grant) {
+    *grant = (vt_binding_grant){
+        .generation = gen,
+        .binding = binding,
+        .lease = lease,
+    };
+  }
+  if (sequence) {
+    *sequence = seq;
+  }
+  if (data) {
+    *data = bytes + INPUT_DATA_HEADER;
+  }
+  if (size) {
+    *size = len;
+  }
+  return true;
+}
+
 const char *vt_net_quality_label(const vt_net_participant *p) {
   if (!p || !p->online || !p->has_quality) {
     return "-";

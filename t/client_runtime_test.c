@@ -2353,9 +2353,265 @@ static void test_app_messages_over_qlinq(const char *cert, const char *key) {
   puts("QLINQ in-session app messages and private replies passed.");
 }
 
+typedef struct {
+  test_client client;
+  vt_discovery_status disc_status;
+  size_t input_count;
+  size_t command_count;
+  uint64_t hold_binding;
+  char command_name[64];
+  unsigned grant_events;
+  uint64_t last_req_id;
+  vt_input_grant_status last_status;
+  vt_binding_grant last_grant;
+  unsigned revoked_events;
+} sym_probe;
+
+static void on_sym_discovery(void *opaque, vt_discovery_status status,
+                             const vt_stream_catalog *catalog,
+                             const vt_stream_selection *selections,
+                             size_t count) {
+  (void)selections;
+  (void)count;
+  sym_probe *p = opaque;
+  p->disc_status = status;
+  if (catalog) {
+    p->input_count = catalog->input_count;
+    p->command_count = catalog->command_count;
+    for (size_t i = 0; i < catalog->input_count; i++) {
+      if (!strcmp(catalog->inputs[i].name, "assist/hold")) {
+        p->hold_binding = catalog->inputs[i].binding;
+      }
+    }
+    if (catalog->command_count > 0) {
+      snprintf(p->command_name, sizeof(p->command_name), "%s",
+               catalog->commands[0].name);
+    }
+  }
+}
+
+static void on_sym_input_grant(void *opaque, uint64_t request_id,
+                               vt_input_grant_status status,
+                               const vt_binding_grant *grant) {
+  sym_probe *p = opaque;
+  p->grant_events++;
+  p->last_req_id = request_id;
+  p->last_status = status;
+  p->last_grant = *grant;
+  if (status == VT_INPUT_GRANT_REVOKED) {
+    p->revoked_events++;
+  }
+}
+
+static void test_symmetric_inputs_over_qlinq(const char *cert,
+                                             const char *key) {
+  vt_stream_source *source = vt_stream_source_create();
+  assert(source);
+  vt_catalog_entry app = {
+      .id = "sym-pattern",
+      .ops = &vt_test_app_ops,
+      .config = {.width = 256,
+                 .height = 224,
+                 .config_text = "inputs=1\n",
+                 .streams = source},
+  };
+  vt_session *session = vt_session_create(&app, 1);
+  assert(session && vt_session_select(session, "sym-pattern") == VT_SELECT_OK);
+
+  uint16_t port = pick_udp_port();
+  vt_invites invites;
+  assert(vt_invites_init(&invites, "127.0.0.1", port, "127.0.0.1", cert));
+  qlinq_context_t *hctx = qlinq_context_create(NULL);
+  qlinq_endpoint_config_t hcfg = {.bind_addresses = {"127.0.0.1"},
+                                  .bind_address_count = 1,
+                                  .port = port,
+                                  .initial_rtt_ms = 1,
+                                  .security = {.certificate_file = cert,
+                                               .private_key_file = key,
+                                               .allow_insecure_peer = true}};
+  vt_net_host *host = vt_net_host_open_invites(hctx, &hcfg, session, &invites);
+  assert(host);
+
+  char tok_a[VT_INVITE_TEXT_SIZE], tok_b[VT_INVITE_TEXT_SIZE],
+      tok_obs[VT_INVITE_TEXT_SIZE], err[160];
+  vt_invite inv_a, inv_b, inv_obs;
+  assert(vt_invites_create(&invites, "sym-pattern", true, 0, "ContribA",
+                           UINT64_C(60000000000), vt_ipc_now(), tok_a, NULL));
+  assert(vt_invites_create(&invites, "sym-pattern", true, 1, "DriverB",
+                           UINT64_C(60000000000), vt_ipc_now(), tok_b, NULL));
+  assert(vt_invites_create(&invites, "sym-pattern", false, 0, "Watcher",
+                           UINT64_C(60000000000), vt_ipc_now(), tok_obs, NULL));
+  assert(vt_invite_decode(tok_a, &inv_a) && vt_invite_decode(tok_b, &inv_b) &&
+         vt_invite_decode(tok_obs, &inv_obs));
+
+  sym_probe contrib_a = {0}, driver_b = {0}, obs = {0};
+  vt_client_config cfg_a = {
+      .discover = true,
+      .allow_play = true,
+      .follow = true,
+      .mute = true,
+      .seat = 0,
+      .callbacks = {.opaque = &contrib_a,
+                    .on_discovery = on_sym_discovery,
+                    .on_input_grant = on_sym_input_grant},
+  };
+  vt_stream_intent video_intent = {
+      .type = QLINQ_CONTENT_VIDEO,
+      .stream = "video/main",
+  };
+  vt_client_config cfg_b = {
+      .discover = true,
+      .allow_play = true,
+      .follow = true,
+      .mute = true,
+      .seat = 1,
+      .intents = &video_intent,
+      .intent_count = 1,
+      .callbacks = {.opaque = &driver_b,
+                    .on_discovery = on_sym_discovery,
+                    .on_input_grant = on_sym_input_grant},
+  };
+  vt_client_config cfg_obs = {
+      .discover = true,
+      .observe = true,
+      .follow = true,
+      .mute = true,
+      .callbacks = {.opaque = &obs,
+                    .on_discovery = on_sym_discovery,
+                    .on_input_grant = on_sym_input_grant},
+  };
+  contrib_a.client.rt = vt_client_create(&cfg_a);
+  driver_b.client.rt = vt_client_create(&cfg_b);
+  obs.client.rt = vt_client_create(&cfg_obs);
+  assert(contrib_a.client.rt && driver_b.client.rt && obs.client.rt);
+  assert(
+      vt_client_connect_invite(contrib_a.client.rt, &inv_a, err, sizeof(err)));
+  assert(
+      vt_client_connect_invite(driver_b.client.rt, &inv_b, err, sizeof(err)));
+  assert(vt_client_connect_invite(obs.client.rt, &inv_obs, err, sizeof(err)));
+  vt_client_set_focused(driver_b.client.rt, true);
+
+  test_client *clients[3] = {&contrib_a.client, &driver_b.client, &obs.client};
+  uint64_t end = vt_ipc_now() + UINT64_C(6000000000);
+  while (!(contrib_a.hold_binding && driver_b.hold_binding &&
+           obs.hold_binding && contrib_a.command_count == 1 &&
+           !strcmp(contrib_a.command_name, "ping") &&
+           driver_b.client.rt->grant.seat == 1 &&
+           contrib_a.client.rt->grant.seat == 0 &&
+           contrib_a.client.rt->have_welcome && obs.client.rt->have_welcome)) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 3);
+  }
+  uint64_t binding = contrib_a.hold_binding;
+
+  /* 1. ContribA claims assist/hold without holding any seat */
+  uint64_t rid_a = vt_client_claim_input(contrib_a.client.rt, binding);
+  assert(rid_a != 0);
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  while (contrib_a.grant_events < 1) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 3);
+  }
+  assert(contrib_a.last_req_id == rid_a &&
+         contrib_a.last_status == VT_INPUT_GRANT_GRANTED &&
+         contrib_a.last_grant.binding == binding &&
+         contrib_a.last_grant.lease > 0);
+  assert(driver_b.grant_events == 0 && obs.grant_events == 0);
+  vt_binding_grant grant_a = contrib_a.last_grant;
+
+  /* 2. DriverB (single-writer conflict) and Observer are rejected */
+  uint64_t rid_b = vt_client_claim_input(driver_b.client.rt, binding);
+  uint64_t rid_o = vt_client_claim_input(obs.client.rt, binding);
+  assert(rid_b != 0 && rid_o != 0);
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  while (driver_b.grant_events < 1 || obs.grant_events < 1) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 3);
+  }
+  assert(driver_b.last_req_id == rid_b &&
+         driver_b.last_status == VT_INPUT_GRANT_REJECTED);
+  assert(obs.last_req_id == rid_o &&
+         obs.last_status == VT_INPUT_GRANT_REJECTED);
+  assert(driver_b.client.rt->grant.seat == 1);
+
+  /* 3. ContribA sends opaque input data; verify app receives it */
+  assert(vt_client_send_input_data(contrib_a.client.rt, &grant_a,
+                                   (const uint8_t *)"HOLD-A", 6) > 0);
+  uint8_t reply[128];
+  size_t rlen = 0;
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  for (;;) {
+    pump_all(hctx, host, session, clients, 3);
+    rlen = sizeof(reply) - 1;
+    if (vt_session_message(session, (const uint8_t *)"input_state", 11, reply,
+                           &rlen)) {
+      reply[rlen] = '\0';
+      if (strncmp((const char *)reply, "HOLD-A|", 7) == 0) {
+        break;
+      }
+    }
+    assert(vt_ipc_now() < end);
+  }
+
+  /* 4. Stop sending -> held expiry (120 ms) resets app and revokes grant_a */
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  while (contrib_a.revoked_events < 1) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 3);
+    vt_net_host_expire_inputs(host, vt_ipc_now());
+  }
+  assert(contrib_a.last_status == VT_INPUT_GRANT_REVOKED &&
+         contrib_a.last_grant.lease == grant_a.lease);
+  rlen = sizeof(reply) - 1;
+  assert(vt_session_message(session, (const uint8_t *)"input_state", 11, reply,
+                            &rlen));
+  reply[rlen] = '\0';
+  assert(reply[0] == '|'); /* cleared on expiry */
+
+  /* stale lease write after expiry must be dropped */
+  assert(vt_client_send_input_data(contrib_a.client.rt, &grant_a,
+                                   (const uint8_t *)"ZOMBIE", 6) > 0);
+  for (int i = 0; i < 20; i++) {
+    pump_all(hctx, host, session, clients, 3);
+  }
+  rlen = sizeof(reply) - 1;
+  assert(vt_session_message(session, (const uint8_t *)"input_state", 11, reply,
+                            &rlen));
+  reply[rlen] = '\0';
+  assert(reply[0] == '|');
+
+  /* 5. Re-claim succeeds with fresh lease; explicit host revoke resets app */
+  rid_a = vt_client_claim_input(contrib_a.client.rt, binding);
+  assert(rid_a != 0);
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  while (contrib_a.last_req_id != rid_a) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 3);
+  }
+  assert(contrib_a.last_status == VT_INPUT_GRANT_GRANTED &&
+         contrib_a.last_grant.lease != grant_a.lease);
+  assert(vt_net_host_revoke_input(host, binding));
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  while (contrib_a.revoked_events < 2) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 3);
+  }
+
+  vt_client_destroy(contrib_a.client.rt);
+  vt_client_destroy(driver_b.client.rt);
+  vt_client_destroy(obs.client.rt);
+  vt_net_host_close(host);
+  qlinq_context_destroy(hctx);
+  vt_invites_clear(&invites);
+  vt_session_destroy(session);
+  vt_stream_source_destroy(source);
+  puts("Symmetric catalog and per-binding input grants over QLINQ passed.");
+}
+
 static void test_data_contracts(const char *cert, const char *key,
                                 const char *self_exe) {
   test_app_messages_over_qlinq(cert, key);
+  test_symmetric_inputs_over_qlinq(cert, key);
   test_shared_audio_discovery(cert, key);
   run_data_contracts_case(cert, key, false, self_exe);
   run_data_contracts_case(cert, key, true, self_exe);

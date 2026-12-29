@@ -60,6 +60,8 @@ bool vt_ipc_decode_audio(const vt_ipc_rx *, int16_t *, vt_audio *);
 
 bool vt_ipc_encode_streams_declare(vt_ipc_tx *, uint64_t generation,
                                    const vt_stream_offer *, size_t count);
+bool vt_ipc_encode_catalog_declare(vt_ipc_tx *, uint64_t generation,
+                                   const vt_stream_catalog *);
 bool vt_ipc_encode_stream_sample(vt_ipc_tx *, uint64_t generation,
                                  uint32_t slot, uint64_t sequence,
                                  uint64_t pts_ns, bool keyframe,

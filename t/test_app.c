@@ -84,6 +84,9 @@ typedef struct {
   bool microphone_ready;
   uint16_t camera_pixel;
   int16_t microphone_samples[2];
+  char declared_val[64];
+  uint64_t declared_seq;
+  unsigned declared_resets;
 } pattern_state;
 
 typedef struct {
@@ -234,6 +237,30 @@ static int pattern_open(vt_app *app, const vt_config *config,
   }
   p->outputs = *outputs;
   p->manual_clock = config->manual_clock;
+  if (config->streams && config->config_text &&
+      strstr(config->config_text, "inputs=1")) {
+    vt_input_offer in = {
+        .name = "assist/hold",
+        .label = "Held test input",
+        .purpose = "control",
+        .schema = "text-v1",
+        .contract = VT_INPUT_CONTRACT_HELD,
+        .expiry_ms = 120,
+        .max_bytes = 32,
+    };
+    vt_command_offer cmd = {
+        .name = "ping",
+        .label = "Ping",
+        .req_schema = "text-v1",
+        .resp_schema = "text-v1",
+    };
+    if (!vt_stream_source_declare_catalog(config->streams, outputs->generation,
+                                          NULL, 0, &in, 1, &cmd, 1)) {
+      free(p->pixels);
+      p->pixels = NULL;
+      return -1;
+    }
+  }
   return 0;
 }
 
@@ -1197,6 +1224,16 @@ static bool test_app_message(vt_app *app, const uint8_t *req, size_t req_len,
     *reply_len = n;
     return true;
   }
+  if (req_len == 11 && memcmp(req, "input_state", 11) == 0) {
+    int n = snprintf((char *)reply, cap, "%s|%" PRIu64 "|%u",
+                     app->u.pattern.declared_val, app->u.pattern.declared_seq,
+                     app->u.pattern.declared_resets);
+    if (n > 0 && (size_t)n < cap) {
+      *reply_len = (size_t)n;
+      return true;
+    }
+    return false;
+  }
   static const char unknown[] = "unknown command";
   size_t n = sizeof(unknown) - 1;
   if (n > cap) {
@@ -1205,6 +1242,32 @@ static bool test_app_message(vt_app *app, const uint8_t *req, size_t req_len,
   memcpy(reply, unknown, n);
   *reply_len = n;
   return false;
+}
+
+static bool test_app_input_data(vt_app *app, const char *name, uint64_t binding,
+                                uint64_t sequence, const uint8_t *data,
+                                size_t size) {
+  (void)binding;
+  if (!app || app->kind != TEST_KIND_PATTERN || !name ||
+      strcmp(name, "assist/hold") != 0 || !data || !size ||
+      size >= sizeof(app->u.pattern.declared_val)) {
+    return false;
+  }
+  memcpy(app->u.pattern.declared_val, data, size);
+  app->u.pattern.declared_val[size] = '\0';
+  app->u.pattern.declared_seq = sequence;
+  return true;
+}
+
+static void test_app_input_reset(vt_app *app, const char *name,
+                                 uint64_t binding) {
+  (void)binding;
+  if (!app || app->kind != TEST_KIND_PATTERN || !name ||
+      strcmp(name, "assist/hold") != 0) {
+    return;
+  }
+  app->u.pattern.declared_val[0] = '\0';
+  app->u.pattern.declared_resets++;
 }
 
 static void test_app_close(vt_app *app) {
@@ -1234,4 +1297,6 @@ const vt_app_ops_v1 vt_test_app_ops = {
     .close = test_app_close,
     .reconfigure = test_app_reconfigure,
     .message = test_app_message,
+    .input_data = test_app_input_data,
+    .input_reset = test_app_input_reset,
 };

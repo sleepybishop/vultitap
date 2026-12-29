@@ -105,20 +105,44 @@ static bool legacy_track(const vt_stream_offer *offer) {
   return false;
 }
 
-bool vt_stream_source_declare(vt_stream_source *s, uint64_t generation,
-                              const vt_stream_offer *offers, size_t count) {
-  if (!s || !generation || count > VT_CATALOG_TRACKS || (count && !offers)) {
+bool vt_stream_source_declare_catalog(
+    vt_stream_source *s, uint64_t generation, const vt_stream_offer *offers,
+    size_t count, const vt_input_offer *inputs, size_t input_count,
+    const vt_command_offer *commands, size_t command_count) {
+  if (!s || !generation || count > VT_CATALOG_TRACKS || (count && !offers) ||
+      input_count > VT_CATALOG_INPUTS || (input_count && !inputs) ||
+      command_count > VT_CATALOG_COMMANDS || (command_count && !commands)) {
     return false;
   }
-  vt_stream_catalog next = {
-      .generation = generation, .revision = 1, .count = count};
+  vt_stream_catalog *next = calloc(1, sizeof(*next));
+  uint8_t *encoded = malloc(VT_CATALOG_BYTES);
+  if (!next || !encoded) {
+    free(next);
+    free(encoded);
+    return false;
+  }
+  next->generation = generation;
+  next->revision = 1;
+  next->count = count;
+  next->input_count = input_count;
+  next->command_count = command_count;
+  uint64_t temp_id = 0;
   for (size_t i = 0; i < count; i++) {
-    next.tracks[i] = offers[i];
-    next.tracks[i].binding = i + 1;
+    next->tracks[i] = offers[i];
+    next->tracks[i].binding = ++temp_id;
+  }
+  for (size_t i = 0; i < input_count; i++) {
+    next->inputs[i] = inputs[i];
+    next->inputs[i].binding = ++temp_id;
+  }
+  for (size_t i = 0; i < command_count; i++) {
+    next->commands[i] = commands[i];
+    next->commands[i].binding = ++temp_id;
   }
   /* validate all fixed-size strings before using them as C strings */
-  uint8_t encoded[VT_CATALOG_BYTES];
-  if (!vt_catalog_encode(&next, encoded, sizeof(encoded))) {
+  if (!vt_catalog_encode(next, encoded, VT_CATALOG_BYTES)) {
+    free(next);
+    free(encoded);
     return false;
   }
   pthread_mutex_lock(&s->lock);
@@ -129,14 +153,14 @@ bool vt_stream_source_declare(vt_stream_source *s, uint64_t generation,
   }
   /* low IDs belong to the fixed v1 media publishers */
   uint64_t id = same ? s->last_binding : VT_CATALOG_TRACKS;
-  next.revision = same ? old->revision + 1 : 2;
+  next->revision = same ? old->revision + 1 : 2;
   uint64_t next_seq[VT_CATALOG_TRACKS] = {0};
   ordered_ring *next_ordered[VT_CATALOG_TRACKS] = {0};
   size_t previous[VT_CATALOG_TRACKS];
   for (size_t i = 0; i < count; i++)
     previous[i] = VT_CATALOG_TRACKS;
   for (size_t i = 0; i < count; i++) {
-    vt_stream_offer *o = &next.tracks[i];
+    vt_stream_offer *o = &next->tracks[i];
     if (legacy_track(o) || !strcmp(o->stream, "video/main") ||
         !strcmp(o->stream, "audio/main")) {
       goto fail;
@@ -154,7 +178,33 @@ bool vt_stream_source_declare(vt_stream_source *s, uint64_t generation,
       o->binding = ++id;
     }
   }
-  if (!vt_catalog_encode(&next, encoded, sizeof(encoded))) {
+  for (size_t i = 0; i < input_count; i++) {
+    vt_input_offer *in = &next->inputs[i];
+    in->binding = 0;
+    for (size_t j = 0; same && j < old->input_count; j++) {
+      if (vt_input_offer_same_binding(in, &old->inputs[j])) {
+        in->binding = old->inputs[j].binding;
+        break;
+      }
+    }
+    if (!in->binding) {
+      in->binding = ++id;
+    }
+  }
+  for (size_t i = 0; i < command_count; i++) {
+    vt_command_offer *cmd = &next->commands[i];
+    cmd->binding = 0;
+    for (size_t j = 0; same && j < old->command_count; j++) {
+      if (vt_command_offer_same_binding(cmd, &old->commands[j])) {
+        cmd->binding = old->commands[j].binding;
+        break;
+      }
+    }
+    if (!cmd->binding) {
+      cmd->binding = ++id;
+    }
+  }
+  if (!vt_catalog_encode(next, encoded, VT_CATALOG_BYTES)) {
     goto fail;
   }
   vt_stream_sink sink = s->sink;
@@ -172,25 +222,68 @@ bool vt_stream_source_declare(vt_stream_source *s, uint64_t generation,
   memcpy(s->ordered_seq, next_seq, sizeof(next_seq));
   memset(s->anchors, 0, sizeof(s->anchors));
   s->next_anchor = 0;
-  s->declared = next;
+  s->declared = *next;
   s->last_binding = id;
   pthread_mutex_unlock(&s->lock);
-  if (sink.on_declare) {
-    return sink.on_declare(sink.context, generation, next.tracks, next.count);
+  free(encoded);
+  bool ok = true;
+  if (sink.on_declare_catalog) {
+    ok = sink.on_declare_catalog(sink.context, generation, next);
+  } else if (sink.on_declare) {
+    ok = sink.on_declare(sink.context, generation, next->tracks, next->count);
   }
-  return true;
+  free(next);
+  return ok;
 fail:
   pthread_mutex_unlock(&s->lock);
+  free(next);
+  free(encoded);
   return false;
+}
+
+bool vt_stream_source_declare(vt_stream_source *s, uint64_t generation,
+                              const vt_stream_offer *offers, size_t count) {
+  return vt_stream_source_declare_catalog(s, generation, offers, count, NULL, 0,
+                                          NULL, 0);
 }
 
 bool vt_stream_source_declare_vtc1(vt_stream_source *s, uint64_t generation,
                                    const uint8_t *bytes, size_t size) {
-  vt_stream_catalog catalog;
-  if (!s || !generation || !vt_catalog_decode(bytes, size, &catalog)) {
+  if (!s || !generation) {
     return false;
   }
-  return vt_stream_source_declare(s, generation, catalog.tracks, catalog.count);
+  vt_stream_catalog *catalog = calloc(1, sizeof(*catalog));
+  if (!catalog) {
+    return false;
+  }
+  bool ok =
+      vt_catalog_decode(bytes, size, catalog) &&
+      vt_stream_source_declare_catalog(
+          s, generation, catalog->tracks, catalog->count, catalog->inputs,
+          catalog->input_count, catalog->commands, catalog->command_count);
+  free(catalog);
+  return ok;
+}
+
+bool vt_stream_source_find_input_binding(vt_stream_source *s,
+                                         uint64_t generation, const char *name,
+                                         uint64_t *binding_out) {
+  if (!s || !generation || !name || !*name || !binding_out) {
+    return false;
+  }
+  pthread_mutex_lock(&s->lock);
+  bool found = false;
+  if (s->declared.generation == generation) {
+    for (size_t i = 0; i < s->declared.input_count; i++) {
+      if (!strcmp(s->declared.inputs[i].name, name)) {
+        *binding_out = s->declared.inputs[i].binding;
+        found = true;
+        break;
+      }
+    }
+  }
+  pthread_mutex_unlock(&s->lock);
+  return found;
 }
 
 vt_stream_post_result vt_stream_source_post_ex(vt_stream_source *s,
@@ -395,6 +488,8 @@ bool vt_stream_source_retire(vt_stream_source *s, uint64_t generation,
   if (current) {
     clear_samples(s);
     s->declared.count = 0;
+    s->declared.input_count = 0;
+    s->declared.command_count = 0;
     s->declared.revision++;
   }
   pthread_mutex_unlock(&s->lock);

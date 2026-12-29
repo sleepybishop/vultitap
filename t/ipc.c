@@ -1113,6 +1113,119 @@ static void check_app_messages(void) {
   CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
 }
 
+static unsigned expired_cb_count;
+static uint64_t expired_cb_owner;
+static uint64_t expired_cb_binding;
+
+static void on_test_input_expired(void *ctx, uint64_t owner,
+                                  const vt_binding_grant *grant,
+                                  const char *name) {
+  (void)ctx;
+  (void)name;
+  expired_cb_count++;
+  expired_cb_owner = owner;
+  expired_cb_binding = grant->binding;
+}
+
+static void check_declared_inputs(void) {
+  char helper[PATH_MAX];
+  vt_stream_source *streams = vt_stream_source_create();
+  CHECK(streams);
+  vt_catalog_entry entry = {
+      "input-app",
+      &vt_uds_ops,
+      {.width = 256,
+       .height = 224,
+       .helper_path = vt_test_app_helper(helper),
+       .config_text = "inputs=1\n",
+       .streams = streams},
+  };
+  vt_session *session = vt_session_create(&entry, 1);
+  CHECK(session);
+  CHECK(vt_session_select(session, "input-app") == VT_SELECT_OK);
+
+  vt_session_view view = vt_session_status(session);
+  vt_stream_catalog declared = {0};
+  vt_stream_sample_buf samples[VT_CATALOG_TRACKS] = {0};
+  bool changed = false;
+  size_t sample_count = 0;
+  CHECK(vt_stream_source_take(streams, view.generation, 0, &changed, &declared,
+                              samples, &sample_count));
+  CHECK(changed && declared.input_count == 1 && declared.command_count == 1);
+  CHECK(!strcmp(declared.inputs[0].name, "assist/hold") &&
+        declared.inputs[0].contract == VT_INPUT_CONTRACT_HELD &&
+        declared.inputs[0].expiry_ms == 120 &&
+        declared.inputs[0].max_bytes == 32);
+  CHECK(!strcmp(declared.commands[0].name, "ping"));
+  uint64_t binding = declared.inputs[0].binding;
+  CHECK(binding > VT_CATALOG_TRACKS);
+
+  vt_session_sync_inputs(session, declared.inputs, declared.input_count, NULL,
+                         NULL);
+
+  /* single writer claim */
+  uint64_t now = 1000000000ULL;
+  vt_binding_grant grant1 = {0}, grant2 = {0};
+  CHECK(vt_session_claim_input(session, 101, binding, now, &grant1));
+  CHECK(grant1.generation == view.generation && grant1.binding == binding &&
+        grant1.lease > 0);
+  CHECK(!vt_session_claim_input(session, 202, binding, now, &grant2));
+
+  /* deliver opaque payload over UDS; reject duplicate sequence and oversize */
+  CHECK(vt_session_input_data(session, 101, &grant1, 1, (const uint8_t *)"UP",
+                              2, now + 10000000ULL));
+  CHECK(!vt_session_input_data(session, 101, &grant1, 1,
+                               (const uint8_t *)"DOWN", 4, now + 20000000ULL));
+  uint8_t too_big[40] = {0};
+  CHECK(!vt_session_input_data(session, 101, &grant1, 2, too_big,
+                               sizeof(too_big), now + 25000000ULL));
+  CHECK(!vt_session_input_data(session, 202, &grant1, 2, (const uint8_t *)"X",
+                               1, now + 25000000ULL));
+
+  uint8_t reply[128];
+  size_t rlen = sizeof(reply);
+  CHECK(vt_session_message(session, (const uint8_t *)"input_state", 11, reply,
+                           &rlen));
+  reply[rlen] = '\0';
+  CHECK(!strcmp((const char *)reply, "UP|1|0"));
+
+  /* held-control expiry resets app state via UDS and invalidates old lease */
+  expired_cb_count = 0;
+  uint64_t wake = vt_session_expire_input_grants(session, now + 50000000ULL,
+                                                 on_test_input_expired, NULL);
+  CHECK(expired_cb_count == 0 && wake == now + 130000000ULL);
+  wake = vt_session_expire_input_grants(session, now + 130000000ULL,
+                                        on_test_input_expired, NULL);
+  CHECK(expired_cb_count == 1 && expired_cb_owner == 101 &&
+        expired_cb_binding == binding && wake == UINT64_MAX);
+  CHECK(!vt_session_input_data(session, 101, &grant1, 2,
+                               (const uint8_t *)"STALE", 5,
+                               now + 135000000ULL));
+
+  rlen = sizeof(reply);
+  CHECK(vt_session_message(session, (const uint8_t *)"input_state", 11, reply,
+                           &rlen));
+  reply[rlen] = '\0';
+  CHECK(!strcmp((const char *)reply, "|1|1"));
+
+  /* new writer can claim and disconnect triggers reset */
+  CHECK(vt_session_claim_input(session, 202, binding, now + 140000000ULL,
+                               &grant2));
+  CHECK(grant2.lease != grant1.lease);
+  CHECK(vt_session_input_data(session, 202, &grant2, 1,
+                              (const uint8_t *)"RIGHT", 5, now + 145000000ULL));
+  vt_session_disconnect(session, 202);
+  rlen = sizeof(reply);
+  CHECK(vt_session_message(session, (const uint8_t *)"input_state", 11, reply,
+                           &rlen));
+  reply[rlen] = '\0';
+  CHECK(!strcmp((const char *)reply, "|1|2"));
+
+  vt_session_destroy(session);
+  vt_stream_source_destroy(streams);
+  CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+}
+
 int main(int argc, char **argv) {
   if (argc == 1) {
     fake_peer(argv[0]);
@@ -1140,6 +1253,7 @@ int main(int argc, char **argv) {
   check_helper_lifecycle();
   check_ape_launch();
   check_app_messages();
+  check_declared_inputs();
   puts("UDS replay, inbound media, backpressure and helper recovery passed.");
   return 0;
 }

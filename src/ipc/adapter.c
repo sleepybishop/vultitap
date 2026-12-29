@@ -1029,6 +1029,50 @@ static bool uds_message(vt_app *opaque, const uint8_t *request,
   return rc == 0;
 }
 
+static bool uds_input_data(vt_app *opaque, const char *name, uint64_t binding,
+                           uint64_t sequence, const uint8_t *data,
+                           size_t size) {
+  uds_app *app = (uds_app *)opaque;
+  if (!app || !name || !*name || !binding || !sequence ||
+      size > VT_INPUT_DATA_MAX || (size && !data)) {
+    return false;
+  }
+  size_t name_len = strlen(name);
+  if (name_len >= 64) {
+    return false;
+  }
+  uint8_t buf[20 + 63 + VT_INPUT_DATA_MAX];
+  vt_put64(buf, binding);
+  vt_put64(buf + 8, sequence);
+  vt_put16(buf + 16, (uint16_t)name_len);
+  vt_put16(buf + 18, (uint16_t)size);
+  memcpy(buf + 20, name, name_len);
+  if (size) {
+    memcpy(buf + 20 + name_len, data, size);
+  }
+  return request_ex(app, VT_IPC_INPUT_DATA, buf,
+                    (uint32_t)(20 + name_len + size), 4, VT_IPC_TIMEOUT_MS,
+                    true) == 0;
+}
+
+static void uds_input_reset(vt_app *opaque, const char *name,
+                            uint64_t binding) {
+  uds_app *app = (uds_app *)opaque;
+  if (!app || app->failed || !name || !*name || !binding) {
+    return;
+  }
+  size_t name_len = strlen(name);
+  if (name_len >= 64) {
+    return;
+  }
+  uint8_t buf[10 + 63];
+  vt_put64(buf, binding);
+  vt_put16(buf + 8, (uint16_t)name_len);
+  memcpy(buf + 10, name, name_len);
+  (void)request_ex(app, VT_IPC_INPUT_RESET, buf, (uint32_t)(10 + name_len), 4,
+                   VT_IPC_TIMEOUT_MS, true);
+}
+
 static void uds_close(vt_app *opaque) { close_app((uds_app *)opaque); }
 
 const vt_app_ops_v1 vt_uds_ops = {
@@ -1046,4 +1090,6 @@ const vt_app_ops_v1 vt_uds_ops = {
     .reconfigure = uds_reconfigure,
     .wait_fd = uds_wait_fd,
     .message = uds_message,
+    .input_data = uds_input_data,
+    .input_reset = uds_input_reset,
 };

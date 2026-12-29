@@ -190,6 +190,44 @@ static bool write_offer_json(const vt_stream_offer *o) {
   return ok && putchar('}') != EOF;
 }
 
+static const char *contract_name(vt_input_contract contract) {
+  switch (contract) {
+  case VT_INPUT_CONTRACT_LATEST:
+    return "latest";
+  case VT_INPUT_CONTRACT_ORDERED:
+    return "ordered";
+  case VT_INPUT_CONTRACT_HELD:
+    return "held";
+  default:
+    return "unknown";
+  }
+}
+
+static bool write_input_offer_json(const vt_input_offer *in) {
+  bool ok = fputs("{\"name\":", stdout) != EOF && write_json_str(in->name) &&
+            printf(",\"binding\":%" PRIu64, in->binding) >= 0 &&
+            write_json_kv("label", in->label) &&
+            write_json_kv("purpose", in->purpose) &&
+            write_json_kv("schema", in->schema) &&
+            write_json_kv("contract", contract_name(in->contract));
+  if (ok && in->expiry_ms) {
+    ok = printf(",\"expiry_ms\":%" PRIu32, in->expiry_ms) >= 0;
+  }
+  if (ok && in->max_bytes) {
+    ok = printf(",\"max_bytes\":%" PRIu32, in->max_bytes) >= 0;
+  }
+  return ok && putchar('}') != EOF;
+}
+
+static bool write_command_offer_json(const vt_command_offer *cmd) {
+  bool ok = fputs("{\"name\":", stdout) != EOF && write_json_str(cmd->name) &&
+            printf(",\"binding\":%" PRIu64, cmd->binding) >= 0 &&
+            write_json_kv("label", cmd->label) &&
+            write_json_kv("req_schema", cmd->req_schema) &&
+            write_json_kv("resp_schema", cmd->resp_schema);
+  return ok && putchar('}') != EOF;
+}
+
 bool vt_cli_discovery(vt_discovery_status status,
                       const vt_stream_catalog *catalog,
                       const vt_stream_selection *selections, size_t count) {
@@ -207,6 +245,28 @@ bool vt_cli_discovery(vt_discovery_status status,
       ok = write_offer_json(&catalog->tracks[i]);
     }
     ok = ok && putchar(']') != EOF;
+    if (ok && catalog->input_count) {
+      ok = fputs(",\"inputs\":[", stdout) != EOF;
+      for (size_t i = 0; ok && i < catalog->input_count; i++) {
+        if (i && putchar(',') == EOF) {
+          ok = false;
+          break;
+        }
+        ok = write_input_offer_json(&catalog->inputs[i]);
+      }
+      ok = ok && putchar(']') != EOF;
+    }
+    if (ok && catalog->command_count) {
+      ok = fputs(",\"commands\":[", stdout) != EOF;
+      for (size_t i = 0; ok && i < catalog->command_count; i++) {
+        if (i && putchar(',') == EOF) {
+          ok = false;
+          break;
+        }
+        ok = write_command_offer_json(&catalog->commands[i]);
+      }
+      ok = ok && putchar(']') != EOF;
+    }
   }
   if (!ok || puts("}") == EOF) {
     return false;

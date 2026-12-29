@@ -114,6 +114,10 @@ static bool valid_length(vt_ipc_kind kind, uint32_t length) {
     return length <= VT_IPC_CONTROL_MAX;
   case VT_IPC_MESSAGE:
     return length <= VT_APP_MSG_MAX;
+  case VT_IPC_INPUT_DATA:
+    return length >= 21 && length <= 20 + 63 + VT_INPUT_DATA_MAX;
+  case VT_IPC_INPUT_RESET:
+    return length >= 11 && length <= 10 + 63;
   case VT_IPC_SNAPSHOT:
     return length == 0;
   case VT_IPC_RESTORE:

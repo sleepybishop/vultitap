@@ -110,6 +110,26 @@ bool vt_session_release_media(vt_session *, uint64_t owner,
                               const vt_media_grant *);
 bool vt_session_media(vt_session *, uint64_t owner, const vt_media_grant *,
                       const vt_media_input *);
+
+/* generalized per-binding declared input grants */
+void vt_session_sync_inputs(vt_session *, const vt_input_offer *inputs,
+                            size_t count, vt_input_revoked_fn on_removed,
+                            void *context);
+bool vt_session_claim_input(vt_session *, uint64_t owner, uint64_t binding,
+                            uint64_t now_ns, vt_binding_grant *);
+bool vt_session_release_input(vt_session *, uint64_t owner,
+                              const vt_binding_grant *);
+bool vt_session_revoke_input(vt_session *, uint64_t binding,
+                             uint64_t *prev_owner,
+                             vt_binding_grant *prev_grant);
+bool vt_session_input_data(vt_session *, uint64_t owner,
+                           const vt_binding_grant *, uint64_t sequence,
+                           const uint8_t *data, size_t size, uint64_t now_ns);
+bool vt_session_find_input(const vt_session *, uint64_t binding,
+                           vt_input_offer *offer_out);
+uint64_t vt_session_expire_input_grants(vt_session *, uint64_t now_ns,
+                                        vt_input_revoked_fn on_expired,
+                                        void *context);
 void vt_session_disconnect(vt_session *, uint64_t owner);
 
 /* take latest queued item; views are borrowed until the next session mutation

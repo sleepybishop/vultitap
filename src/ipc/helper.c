@@ -465,20 +465,21 @@ static void on_notice(void *context, uint64_t generation, vt_notice_level level,
   }
 }
 
-static bool on_stream_declare(void *context, uint64_t generation,
-                              const vt_stream_offer *offers, size_t count) {
+static bool on_stream_declare_catalog(void *context, uint64_t generation,
+                                      const vt_stream_catalog *catalog) {
   helper_ctx *h = context;
   /* old ordered samples must precede the replacement declaration */
   for (unsigned slot = 2; slot < VT_IPC_MEDIA_SLOTS; slot++) {
     vt_ipc_drop(&h->output, slot);
   }
   memset(h->slot_ordered, 0, sizeof(h->slot_ordered));
-  for (size_t i = 0; i < count && i < VT_CATALOG_TRACKS; i++) {
-    h->slot_ordered[i] = offers[i].queue_mode == VT_STREAM_QUEUE_ORDERED;
+  for (size_t i = 0; i < catalog->count && i < VT_CATALOG_TRACKS; i++) {
+    h->slot_ordered[i] =
+        catalog->tracks[i].queue_mode == VT_STREAM_QUEUE_ORDERED;
     h->used_ordered |= h->slot_ordered[i];
   }
   vt_ipc_tx *tx = vt_ipc_enqueue_ordered(&h->output);
-  if (!tx || !vt_ipc_encode_streams_declare(tx, generation, offers, count)) {
+  if (!tx || !vt_ipc_encode_catalog_declare(tx, generation, catalog)) {
     h->failed = true;
     return false;
   }
@@ -585,7 +586,7 @@ static int open_app(helper_ctx *h, const uint8_t *payload, uint32_t length) {
   }
   vt_stream_sink sink = {
       .context = h,
-      .on_declare = on_stream_declare,
+      .on_declare_catalog = on_stream_declare_catalog,
       .on_post_ex = on_stream_post_ex,
   };
   vt_stream_source_set_sink(h->streams, &sink);
@@ -803,6 +804,43 @@ static int handle_control(helper_ctx *h, const vt_ipc_rx *rx) {
       }
     }
     break;
+  case VT_IPC_INPUT_DATA:
+    if (h->running && h->ops->input_data && rx->header.length >= 21) {
+      uint64_t binding = vt_get64(payload);
+      uint64_t seq = vt_get64(payload + 8);
+      uint16_t name_len = vt_get16(payload + 16);
+      uint16_t data_len = vt_get16(payload + 18);
+      if (binding && seq && name_len && name_len < 64 &&
+          data_len <= VT_INPUT_DATA_MAX &&
+          rx->header.length == 20u + name_len + data_len &&
+          !memchr(payload + 20, 0, name_len)) {
+        char name[64];
+        memcpy(name, payload + 20, name_len);
+        name[name_len] = '\0';
+        const uint8_t *data = data_len ? payload + 20 + name_len : NULL;
+        status = h->ops->input_data(h->app, name, binding, seq, data, data_len)
+                     ? 0
+                     : -1;
+      }
+    }
+    break;
+  case VT_IPC_INPUT_RESET:
+    if (h->running && rx->header.length >= 11) {
+      uint64_t binding = vt_get64(payload);
+      uint16_t name_len = vt_get16(payload + 8);
+      if (binding && name_len && name_len < 64 &&
+          rx->header.length == 10u + name_len &&
+          !memchr(payload + 10, 0, name_len)) {
+        char name[64];
+        memcpy(name, payload + 10, name_len);
+        name[name_len] = '\0';
+        if (h->ops->input_reset) {
+          h->ops->input_reset(h->app, name, binding);
+        }
+        status = 0;
+      }
+    }
+    break;
   case VT_IPC_SNAPSHOT:
     if (h->running && h->ops->snapshot) {
       size_t snap_len = 0;
@@ -851,7 +889,7 @@ static int run_loop(helper_ctx *h) {
     for (unsigned budget = 0; budget < 16 && !h->closed; budget++) {
       vt_ipc_rx *rx = &h->control;
       int ready =
-          vt_ipc_read(VT_IPC_CONTROL_FD, rx, VT_IPC_OPEN, VT_IPC_MESSAGE);
+          vt_ipc_read(VT_IPC_CONTROL_FD, rx, VT_IPC_OPEN, VT_IPC_INPUT_RESET);
       if (ready < 0 || (ready == 1 && handle_control(h, rx) != 0)) {
         return -1;
       }

@@ -88,6 +88,9 @@ typedef struct {
                           const vt_video *frame, uint64_t sequence);
   void (*on_app_message_reply)(void *opaque, uint64_t request_id, bool ok,
                                const uint8_t *reply, size_t reply_len);
+  void (*on_input_grant)(void *opaque, uint64_t request_id,
+                         vt_input_grant_status status,
+                         const vt_binding_grant *grant);
 } vt_client_callbacks;
 
 typedef struct {
@@ -222,6 +225,15 @@ bool vt_client_send_microphone(vt_client_runtime *rt, const int16_t *mono,
  */
 uint64_t vt_client_send_app_message(vt_client_runtime *rt,
                                     const uint8_t *payload, size_t payload_len);
+/* request or release a per-binding grant on a declared input; returns
+ * request_id or 0 */
+uint64_t vt_client_claim_input(vt_client_runtime *rt, uint64_t binding);
+uint64_t vt_client_release_input(vt_client_runtime *rt,
+                                 const vt_binding_grant *grant);
+/* send opaque payload for an active binding grant; returns sequence or 0 */
+uint64_t vt_client_send_input_data(vt_client_runtime *rt,
+                                   const vt_binding_grant *grant,
+                                   const uint8_t *data, size_t size);
 void vt_client_neutralize_input(vt_client_runtime *rt);
 
 bool vt_client_wants_app(const vt_client_runtime *rt);

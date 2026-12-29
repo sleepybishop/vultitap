@@ -170,6 +170,7 @@ struct vt_net_host {
   size_t peer_count;
   uint16_t peer_map[PEER_MAP_SIZE]; /* slot + 1, or 0 if empty */
   input_lease input_leases[VT_MAX_ENDPOINTS];
+  uint64_t synced_inputs_gen, synced_inputs_rev;
   uint64_t video_sequence, audio_sequence;
   uint64_t switch_heartbeat, rate_generation;
   bool roster_pending;
@@ -1131,6 +1132,57 @@ static size_t seat_index(vt_session_view view, uint32_t seat) {
   return VT_MAX_ENDPOINTS;
 }
 
+static void send_input_grant_notice(vt_net_host *host, uint32_t peer_id,
+                                    uint64_t request_id,
+                                    vt_input_grant_status status,
+                                    const vt_binding_grant *grant) {
+  participant *peer = find_peer(host, peer_id);
+  if (!peer || !peer->participant || !host->state || !peer->state.stream) {
+    return;
+  }
+  uint8_t wire[INPUT_GRANT_RESP_SIZE];
+  size_t wire_len = vt_net_encode_input_grant(
+      wire, sizeof(wire), peer->participant, request_id, status, grant);
+  if (!wire_len) {
+    return;
+  }
+  qlinq_record_t rec = {
+      .sequence = peer->state.sequence + 1,
+      .group_id = grant->generation,
+      .data = wire,
+      .size = wire_len,
+      .priority = VT_NET_PRIO_HIGH,
+  };
+  qlinq_send_result_t res = qlinq_stream_send_peer(host->state, peer_id, &rec);
+  if (res == QLINQ_SEND_SENT || res == QLINQ_SEND_BUFFERED) {
+    peer->state.sequence = rec.sequence;
+  }
+}
+
+static void on_input_grant_revoked(void *context, uint64_t owner,
+                                   const vt_binding_grant *grant,
+                                   const char *name) {
+  (void)name;
+  vt_net_host *host = context;
+  send_input_grant_notice(host, (uint32_t)owner, 0, VT_INPUT_GRANT_REVOKED,
+                          grant);
+}
+
+bool vt_net_host_revoke_input(vt_net_host *host, uint64_t binding) {
+  if (!host || !host->session || !binding) {
+    return false;
+  }
+  uint64_t prev_owner = 0;
+  vt_binding_grant prev_grant = {0};
+  if (!vt_session_revoke_input(host->session, binding, &prev_owner,
+                               &prev_grant)) {
+    return false;
+  }
+  send_input_grant_notice(host, (uint32_t)prev_owner, 0, VT_INPUT_GRANT_REVOKED,
+                          &prev_grant);
+  return true;
+}
+
 uint64_t vt_net_host_expire_inputs(vt_net_host *host, uint64_t now_ns) {
   uint64_t wake = UINT64_MAX;
   for (size_t i = 0; i < VT_MAX_ENDPOINTS; i++) {
@@ -1172,6 +1224,11 @@ uint64_t vt_net_host_expire_inputs(vt_net_host *host, uint64_t now_ns) {
         wake = deadline;
       }
     }
+  }
+  uint64_t input_wake = vt_session_expire_input_grants(
+      host->session, now_ns, on_input_grant_revoked, host);
+  if (input_wake < wake) {
+    wake = input_wake;
   }
   return wake;
 }
@@ -1232,6 +1289,29 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
       vt_get16(bytes) != VERSION) {
     return;
   }
+  uint16_t kind = vt_get16(bytes + 2);
+  if (kind == INPUT_DATA) {
+    vt_binding_grant bgrant = {0};
+    uint64_t seq = 0;
+    const uint8_t *payload = NULL;
+    size_t payload_len = 0;
+    vt_input_offer offer = {0};
+    if (!vt_net_decode_input_data(&event->record, &bgrant, &seq, &payload,
+                                  &payload_len) ||
+        !vt_session_find_input(host->session, bgrant.binding, &offer)) {
+      return;
+    }
+    if (offer.contract == VT_INPUT_CONTRACT_ORDERED &&
+        event->stream != host->events) {
+      return;
+    }
+    if (event->stream != host->events && event->stream != host->pad) {
+      return;
+    }
+    (void)vt_session_input_data(host->session, event->peer_id, &bgrant, seq,
+                                payload, payload_len, now_ns);
+    return;
+  }
   vt_grant grant = vt_net_get_grant(bytes + 4);
   vt_session_view view = vt_session_status(host->session);
   size_t index = seat_index(view, grant.seat);
@@ -1244,7 +1324,6 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
     return;
   }
 
-  uint16_t kind = vt_get16(bytes + 2);
   if (kind == REFRESH) {
     if (event->stream == host->pad && event->record.size == REFRESH_SIZE &&
         !seat_has_pad(view, grant.seat)) {
@@ -1645,11 +1724,53 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
             .size = wire_len,
             .priority = VT_NET_PRIO_HIGH,
         };
-        if (qlinq_stream_send_peer(host->state, event->peer_id, &rec) ==
-            QLINQ_SEND_SENT) {
+        qlinq_send_result_t res =
+            qlinq_stream_send_peer(host->state, event->peer_id, &rec);
+        if (res == QLINQ_SEND_SENT || res == QLINQ_SEND_BUFFERED) {
           peer->state.sequence = rec.sequence;
         }
       }
+      return;
+    }
+  }
+  {
+    uint64_t claim_pid = 0, claim_rid = 0;
+    vt_net_operation claim_op = 0;
+    vt_binding_grant bgrant = {0};
+    if (vt_net_decode_input_claim(&event->record, &claim_pid, &claim_rid,
+                                  &claim_op, &bgrant)) {
+      participant *peer = find_peer(host, event->peer_id);
+      if (!peer || (peer->participant && peer->participant != claim_pid)) {
+        return;
+      }
+      if (host->invites && !vt_invites_bind_participant(
+                               host->invites, event->peer_id, claim_pid)) {
+        return;
+      }
+      peer->participant = claim_pid;
+      vt_session_view view = vt_session_status(host->session);
+      bool player = can_play(host, event->peer_id);
+      vt_input_grant_status status = VT_INPUT_GRANT_REJECTED;
+      vt_binding_grant out_grant = {
+          .generation = view.generation,
+          .binding = bgrant.binding,
+          .lease = 0,
+      };
+      if (claim_op == VT_NET_CLAIM) {
+        if (player && bgrant.generation == view.generation &&
+            vt_session_claim_input(host->session, event->peer_id,
+                                   bgrant.binding, now_ns, &out_grant)) {
+          status = VT_INPUT_GRANT_GRANTED;
+        }
+      } else if (claim_op == VT_NET_RELEASE) {
+        if (player &&
+            vt_session_release_input(host->session, event->peer_id, &bgrant)) {
+          out_grant = bgrant;
+          status = VT_INPUT_GRANT_RELEASED;
+        }
+      }
+      send_input_grant_notice(host, event->peer_id, claim_rid, status,
+                              &out_grant);
       return;
     }
   }
@@ -2670,6 +2791,8 @@ static bool publish_control(vt_net_host *host, vt_session_view view) {
   if (host->outputs && view.switching) {
     /* leave catalog revision 1 for the new app, even if opening is slow */
     vt_outputs_net_clear(host->outputs);
+    host->synced_inputs_gen = 0;
+    host->synced_inputs_rev = 0;
   } else if (host->outputs) {
     catalog = vt_outputs_net_catalog(host->outputs);
     if ((!catalog->revision || catalog->generation != view.generation) &&
@@ -2681,6 +2804,14 @@ static bool publish_control(vt_net_host *host, vt_session_view view) {
       return false;
     }
     catalog = vt_outputs_net_catalog(host->outputs);
+    if (catalog && (host->synced_inputs_gen != catalog->generation ||
+                    host->synced_inputs_rev != catalog->revision)) {
+      vt_session_sync_inputs(host->session, catalog->inputs,
+                             catalog->input_count, on_input_grant_revoked,
+                             host);
+      host->synced_inputs_gen = catalog->generation;
+      host->synced_inputs_rev = catalog->revision;
+    }
   }
 
   uint64_t native_bytes = 0, native_frames = 0;

@@ -1051,6 +1051,119 @@ bool vt_session_media(vt_session *session, uint64_t owner,
              : session->entry->ops->media(session->app, grant->lease, input);
 }
 
+static void reset_declared_input(vt_session *session, const char *name,
+                                 uint64_t binding) {
+  if (!session || !name || !*name || !binding) {
+    return;
+  }
+  if (session->runner) {
+    (void)vt_app_runner_input_reset(session->runner, name, binding);
+  } else if (session->entry && session->app &&
+             session->entry->ops->input_reset) {
+    session->entry->ops->input_reset(session->app, name, binding);
+  }
+}
+
+typedef struct {
+  vt_session *session;
+  vt_input_revoked_fn cb;
+  void *ctx;
+} input_revoke_trampoline;
+
+static void on_input_revoked_trampoline(void *opaque, uint64_t owner,
+                                        const vt_binding_grant *grant,
+                                        const char *name) {
+  input_revoke_trampoline *t = opaque;
+  reset_declared_input(t->session, name, grant->binding);
+  if (t->cb) {
+    t->cb(t->ctx, owner, grant, name);
+  }
+}
+
+void vt_session_sync_inputs(vt_session *session, const vt_input_offer *inputs,
+                            size_t count, vt_input_revoked_fn on_removed,
+                            void *context) {
+  if (!session) {
+    return;
+  }
+  input_revoke_trampoline tramp = {session, on_removed, context};
+  vt_router_sync_inputs(&session->router, inputs, count,
+                        on_input_revoked_trampoline, &tramp);
+}
+
+bool vt_session_claim_input(vt_session *session, uint64_t owner,
+                            uint64_t binding, uint64_t now_ns,
+                            vt_binding_grant *grant) {
+  if (!session || (!session->runner && !session->app)) {
+    return false;
+  }
+  return vt_router_claim_input(&session->router, owner, binding, now_ns, grant);
+}
+
+bool vt_session_release_input(vt_session *session, uint64_t owner,
+                              const vt_binding_grant *grant) {
+  if (!session) {
+    return false;
+  }
+  char name[64] = {0};
+  if (!vt_router_release_input(&session->router, owner, grant, name)) {
+    return false;
+  }
+  reset_declared_input(session, name, grant->binding);
+  return true;
+}
+
+bool vt_session_revoke_input(vt_session *session, uint64_t binding,
+                             uint64_t *prev_owner,
+                             vt_binding_grant *prev_grant) {
+  if (!session) {
+    return false;
+  }
+  char name[64] = {0};
+  if (!vt_router_revoke_input(&session->router, binding, prev_owner, prev_grant,
+                              name)) {
+    return false;
+  }
+  reset_declared_input(session, name, binding);
+  return true;
+}
+
+bool vt_session_input_data(vt_session *session, uint64_t owner,
+                           const vt_binding_grant *grant, uint64_t sequence,
+                           const uint8_t *data, size_t size, uint64_t now_ns) {
+  if (!session || (!session->runner && !session->app)) {
+    return false;
+  }
+  vt_input_offer offer = {0};
+  if (!vt_router_input_data(&session->router, owner, grant, sequence, size,
+                            now_ns, &offer)) {
+    return false;
+  }
+  if (session->runner) {
+    return vt_app_runner_input_data(session->runner, offer.name, offer.binding,
+                                    sequence, data, size);
+  }
+  return session->entry && session->entry->ops->input_data &&
+         session->entry->ops->input_data(session->app, offer.name,
+                                         offer.binding, sequence, data, size);
+}
+
+bool vt_session_find_input(const vt_session *session, uint64_t binding,
+                           vt_input_offer *offer_out) {
+  return session && vt_router_find_input(&session->router, binding, offer_out);
+}
+
+uint64_t vt_session_expire_input_grants(vt_session *session, uint64_t now_ns,
+                                        vt_input_revoked_fn on_expired,
+                                        void *context) {
+  if (!session) {
+    return UINT64_MAX;
+  }
+  input_revoke_trampoline tramp = {session, on_expired, context};
+  return vt_router_expire_inputs(&session->router, now_ns,
+                                 on_input_revoked_trampoline, &tramp);
+}
+
 void vt_session_disconnect(vt_session *session, uint64_t owner) {
   if (!owner) {
     return;
@@ -1069,6 +1182,16 @@ void vt_session_disconnect(vt_session *session, uint64_t owner) {
                               index == 0 ? VT_MEDIA_CAMERA
                                          : VT_MEDIA_MICROPHONE};
       (void)vt_session_release_media(session, owner, &grant);
+    }
+  }
+  for (size_t index = 0; index < router->input_slot_count; index++) {
+    if (router->input_slots[index].owner == owner) {
+      vt_binding_grant grant = {
+          .generation = router->generation,
+          .binding = router->input_slots[index].offer.binding,
+          .lease = router->input_slots[index].lease,
+      };
+      (void)vt_session_release_input(session, owner, &grant);
     }
   }
 }

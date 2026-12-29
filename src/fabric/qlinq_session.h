@@ -43,6 +43,7 @@ bool vt_net_host_revoke_operator(vt_net_host *, uint32_t operator_id);
 bool vt_net_host_remove_member(vt_net_host *, uint32_t member_id);
 bool vt_net_host_release_seat(vt_net_host *, uint32_t seat);
 bool vt_net_host_release_member_seat(vt_net_host *, uint32_t member_id);
+bool vt_net_host_revoke_input(vt_net_host *, uint64_t binding);
 bool vt_net_host_set_nickname(vt_net_host *, uint32_t member_id,
                               const char *nickname);
 void vt_net_host_get_info(const vt_net_host *, vt_net_host_info *);

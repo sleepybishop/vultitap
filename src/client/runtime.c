@@ -1386,6 +1386,63 @@ uint64_t vt_client_send_app_message(vt_client_runtime *rt,
   return req_id;
 }
 
+uint64_t vt_client_claim_input(vt_client_runtime *rt, uint64_t binding) {
+  if (!rt || !rt->priv || !rt->ready || !rt->requests || !rt->have_state ||
+      !rt->state.generation || !binding) {
+    return 0;
+  }
+  vt_client_priv *p = rt->priv;
+  uint64_t req_id = ++p->request_id;
+  vt_binding_grant grant = {
+      .generation = rt->state.generation,
+      .binding = binding,
+      .lease = 0,
+  };
+  qlinq_send_result_t res = vt_net_send_input_claim(
+      rt->requests, ++p->send_id, rt->id, req_id, VT_NET_CLAIM, &grant);
+  if (res == QLINQ_SEND_FAILED || res == QLINQ_SEND_INVALID ||
+      res == QLINQ_SEND_WOULD_BLOCK || res == QLINQ_SEND_NO_SUBSCRIBERS) {
+    return 0;
+  }
+  return req_id;
+}
+
+uint64_t vt_client_release_input(vt_client_runtime *rt,
+                                 const vt_binding_grant *grant) {
+  if (!rt || !rt->priv || !rt->ready || !rt->requests || !grant ||
+      !grant->generation || !grant->binding || !grant->lease) {
+    return 0;
+  }
+  vt_client_priv *p = rt->priv;
+  uint64_t req_id = ++p->request_id;
+  qlinq_send_result_t res = vt_net_send_input_claim(
+      rt->requests, ++p->send_id, rt->id, req_id, VT_NET_RELEASE, grant);
+  if (res == QLINQ_SEND_FAILED || res == QLINQ_SEND_INVALID ||
+      res == QLINQ_SEND_WOULD_BLOCK || res == QLINQ_SEND_NO_SUBSCRIBERS) {
+    return 0;
+  }
+  return req_id;
+}
+
+uint64_t vt_client_send_input_data(vt_client_runtime *rt,
+                                   const vt_binding_grant *grant,
+                                   const uint8_t *data, size_t size) {
+  if (!rt || !rt->priv || !rt->ready || !rt->events_stream || !grant ||
+      !grant->generation || !grant->binding || !grant->lease || !data ||
+      !size || size > VT_INPUT_DATA_MAX) {
+    return 0;
+  }
+  vt_client_priv *p = rt->priv;
+  uint64_t seq = ++p->sequence;
+  qlinq_send_result_t res =
+      vt_net_send_input_data(rt->events_stream, grant, seq, data, size);
+  if (res == QLINQ_SEND_FAILED || res == QLINQ_SEND_INVALID ||
+      res == QLINQ_SEND_WOULD_BLOCK || res == QLINQ_SEND_NO_SUBSCRIBERS) {
+    return 0;
+  }
+  return seq;
+}
+
 void vt_client_neutralize_input(vt_client_runtime *rt) {
   if (!rt || !rt->priv) {
     return;
@@ -2753,6 +2810,17 @@ static bool handle_control_record(vt_client_runtime *rt,
       if (pid == rt->id && rt->callbacks.on_app_message_reply) {
         rt->callbacks.on_app_message_reply(rt->callbacks.opaque, rid, ok, reply,
                                            reply_len);
+      }
+      return true;
+    }
+  }
+  {
+    uint64_t pid = 0, rid = 0;
+    vt_input_grant_status status = VT_INPUT_GRANT_REJECTED;
+    vt_binding_grant grant = {0};
+    if (vt_net_decode_input_grant(rec, &pid, &rid, &status, &grant)) {
+      if (pid == rt->id && rt->callbacks.on_input_grant) {
+        rt->callbacks.on_input_grant(rt->callbacks.opaque, rid, status, &grant);
       }
       return true;
     }

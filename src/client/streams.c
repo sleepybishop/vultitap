@@ -379,43 +379,98 @@ bool vt_streams_playable(const vt_client_streams *s) {
 
 static void snapshot(vt_client_streams *s, vt_client_runtime *rt,
                      const qlinq_record_t *record) {
-  vt_stream_catalog next;
-  if (!vt_catalog_decode(record->data, record->size, &next))
+  vt_stream_catalog *next = calloc(1, sizeof(*next));
+  if (!next || !vt_catalog_decode(record->data, record->size, next)) {
+    free(next);
     goto invalid;
+  }
   vt_stream_catalog *old = &s->catalog;
-  if ((rt->have_state && next.generation < rt->state.generation) ||
-      next.generation < old->generation ||
-      (next.generation == old->generation && next.revision < old->revision))
+  if ((rt->have_state && next->generation < rt->state.generation) ||
+      next->generation < old->generation ||
+      (next->generation == old->generation && next->revision < old->revision)) {
+    free(next);
     return;
-  if (next.generation == old->generation && next.revision == old->revision) {
-    if (s->size != record->size || memcmp(s->snapshot, record->data, s->size))
+  }
+  if (next->generation == old->generation && next->revision == old->revision) {
+    if (s->size != record->size || memcmp(s->snapshot, record->data, s->size)) {
+      free(next);
       goto invalid;
-    if (!s->invalid)
+    }
+    if (!s->invalid) {
+      free(next);
       return;
+    }
   }
   /* move subscriptions by binding; validate whole replacement first */
   subscription keep[VT_CATALOG_TRACKS] = {0};
   bool retained[VT_CATALOG_TRACKS] = {0};
   /* binding IDs increase within a generation to catch reuse after withdrawal */
-  uint64_t previous = next.generation == old->generation ? s->max_binding : 0;
+  uint64_t previous = next->generation == old->generation ? s->max_binding : 0;
   uint64_t highest = previous;
-  for (size_t i = 0; i < next.count; i++) {
-    if (next.tracks[i].binding > highest)
-      highest = next.tracks[i].binding;
-    if (next.tracks[i].binding <= previous) {
+  for (size_t i = 0; i < next->count; i++) {
+    if (next->tracks[i].binding > highest)
+      highest = next->tracks[i].binding;
+    if (next->tracks[i].binding <= previous) {
       bool found = false;
       for (size_t j = 0; j < old->count; j++) {
-        if (next.tracks[i].binding == old->tracks[j].binding) {
-          if (!vt_offer_same_binding(&next.tracks[i], &old->tracks[j]))
+        if (next->tracks[i].binding == old->tracks[j].binding) {
+          if (!vt_offer_same_binding(&next->tracks[i], &old->tracks[j])) {
+            free(next);
             goto invalid;
+          }
           keep[i] = s->subscriptions[j];
           retained[j] = true;
           found = true;
           break;
         }
       }
-      if (!found)
+      if (!found) {
+        free(next);
         goto invalid;
+      }
+    }
+  }
+  for (size_t i = 0; i < next->input_count; i++) {
+    if (next->inputs[i].binding > highest)
+      highest = next->inputs[i].binding;
+    if (next->inputs[i].binding <= previous) {
+      bool found = false;
+      for (size_t j = 0; j < old->input_count; j++) {
+        if (next->inputs[i].binding == old->inputs[j].binding) {
+          if (!vt_input_offer_same_binding(&next->inputs[i], &old->inputs[j])) {
+            free(next);
+            goto invalid;
+          }
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        free(next);
+        goto invalid;
+      }
+    }
+  }
+  for (size_t i = 0; i < next->command_count; i++) {
+    if (next->commands[i].binding > highest)
+      highest = next->commands[i].binding;
+    if (next->commands[i].binding <= previous) {
+      bool found = false;
+      for (size_t j = 0; j < old->command_count; j++) {
+        if (next->commands[i].binding == old->commands[j].binding) {
+          if (!vt_command_offer_same_binding(&next->commands[i],
+                                             &old->commands[j])) {
+            free(next);
+            goto invalid;
+          }
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        free(next);
+        goto invalid;
+      }
     }
   }
   s->max_binding = highest;
@@ -423,7 +478,8 @@ static void snapshot(vt_client_streams *s, vt_client_runtime *rt,
     if (!retained[j])
       release(&s->subscriptions[j], rt);
   memcpy(s->subscriptions, keep, sizeof(keep));
-  s->catalog = next;
+  s->catalog = *next;
+  free(next);
   memcpy(s->snapshot, record->data, record->size);
   s->size = record->size;
   s->invalid = false;
