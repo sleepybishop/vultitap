@@ -1077,6 +1077,7 @@ static int test_app_describe(vt_app *app, vt_manifest *manifest) {
   switch (app->kind) {
   case TEST_KIND_PATTERN:
     *manifest = app->u.pattern.manifest;
+    manifest->app_messages = true;
     return 0;
   case TEST_KIND_STREAMS:
     *manifest = (vt_manifest){.ticks_per_second = STREAM_HZ,
@@ -1171,6 +1172,41 @@ static bool test_app_reconfigure(vt_app *app, const char *text) {
   return false;
 }
 
+static bool test_app_message(vt_app *app, const uint8_t *req, size_t req_len,
+                             uint8_t *reply, size_t *reply_len) {
+  size_t cap = reply_len ? *reply_len : 0;
+  if (reply_len) {
+    *reply_len = 0;
+  }
+  if (!app || app->kind != TEST_KIND_PATTERN || !reply || !reply_len) {
+    return false;
+  }
+  if (req_len == 4 && memcmp(req, "ping", 4) == 0) {
+    if (cap >= 4) {
+      memcpy(reply, "pong", 4);
+      *reply_len = 4;
+    }
+    return true;
+  }
+  if (req_len >= 5 && memcmp(req, "echo ", 5) == 0) {
+    size_t n = req_len - 5;
+    if (n > cap) {
+      n = cap;
+    }
+    memcpy(reply, req + 5, n);
+    *reply_len = n;
+    return true;
+  }
+  static const char unknown[] = "unknown command";
+  size_t n = sizeof(unknown) - 1;
+  if (n > cap) {
+    n = cap;
+  }
+  memcpy(reply, unknown, n);
+  *reply_len = n;
+  return false;
+}
+
 static void test_app_close(vt_app *app) {
   switch (app->kind) {
   case TEST_KIND_PATTERN:
@@ -1197,4 +1233,5 @@ const vt_app_ops_v1 vt_test_app_ops = {
     .step = test_app_step,
     .close = test_app_close,
     .reconfigure = test_app_reconfigure,
+    .message = test_app_message,
 };

@@ -45,6 +45,8 @@ typedef enum {
   VT_IPC_VIDEO_YUV,
   /* encoded Annex B HEVC (H.265) access unit or slice passthrough */
   VT_IPC_VIDEO_HEVC,
+  /* opaque app request/reply message over the control socket */
+  VT_IPC_MESSAGE,
 } vt_ipc_kind;
 
 typedef struct {

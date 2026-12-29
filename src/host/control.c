@@ -841,20 +841,33 @@ static void execute(vt_control_env *env, const char *command, char *reply,
   const char *cmd = argv[0];
   char err[256] = {0};
   if (!owner) {
-    static const char *const allowed[] = {
-        "status",           "list",
-        "select",           "restart",
-        "stop-app",         "reconfigure",
-        "observer-attach",  "observer-stop",
-        "deploy-app",       "deploy-observer",
-        "invite",           "invites",
-        "revoke-invite-id", "members",
-        "remove-member",    "release-seat",
-        "video-fps",        "stats",
-        "operators",        "list-approved",
-        "nickname",         "release-member-seat",
-        "contact",          "join-requests",
-        "join-approve",     "join-decline"};
+    static const char *const allowed[] = {"status",
+                                          "list",
+                                          "select",
+                                          "restart",
+                                          "stop-app",
+                                          "reconfigure",
+                                          "app-message",
+                                          "observer-attach",
+                                          "observer-stop",
+                                          "deploy-app",
+                                          "deploy-observer",
+                                          "invite",
+                                          "invites",
+                                          "revoke-invite-id",
+                                          "members",
+                                          "remove-member",
+                                          "release-seat",
+                                          "video-fps",
+                                          "stats",
+                                          "operators",
+                                          "list-approved",
+                                          "nickname",
+                                          "release-member-seat",
+                                          "contact",
+                                          "join-requests",
+                                          "join-approve",
+                                          "join-decline"};
     bool permitted = false;
     for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++)
       if (!strcmp(cmd, allowed[i]))
@@ -920,6 +933,50 @@ static void execute(vt_control_env *env, const char *command, char *reply,
     } else {
       reply_ok_msg(reply, reply_cap, "reconfigured");
     }
+  } else if (!strcmp(cmd, "app-message")) {
+    if (argc < 2) {
+      reply_error(reply, reply_cap, "usage: app-message <payload>");
+      return;
+    }
+    char req[VT_APP_MSG_MAX + 1] = {0};
+    size_t req_len = 0;
+    for (size_t i = 1; i < argc; i++) {
+      size_t n = strlen(argv[i]);
+      if (req_len + (i > 1 ? 1u : 0u) + n > VT_APP_MSG_MAX) {
+        reply_error(reply, reply_cap, "app message too large");
+        return;
+      }
+      if (i > 1) {
+        req[req_len++] = ' ';
+      }
+      memcpy(req + req_len, argv[i], n);
+      req_len += n;
+    }
+    uint8_t resp[VT_APP_MSG_MAX + 1];
+    size_t resp_len = VT_APP_MSG_MAX;
+    bool ok = vt_session_message(env->session, (const uint8_t *)req, req_len,
+                                 resp, &resp_len);
+    if (resp_len > VT_APP_MSG_MAX) {
+      resp_len = 0;
+    }
+    resp[resp_len] = '\0';
+    json_buf jb = {.buf = reply, .cap = reply_cap};
+    if (ok) {
+      jb_append(&jb, "{\"ok\":true,\"reply\":");
+      jb_string(&jb, (const char *)resp);
+      jb_append(&jb, "}");
+    } else {
+      jb_append(&jb, "{\"ok\":false,\"error\":");
+      jb_string(&jb, resp_len ? (const char *)resp
+                              : "active app rejected or does not support "
+                                "app-message");
+      if (resp_len) {
+        jb_append(&jb, ",\"reply\":");
+        jb_string(&jb, (const char *)resp);
+      }
+      jb_append(&jb, "}");
+    }
+    jb_finish(&jb);
   } else if (!strcmp(cmd, "observer-attach")) {
     if (argc != 2) {
       reply_error(reply, reply_cap, "usage: observer-attach <observer-id>");

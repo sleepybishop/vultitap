@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "ipc/helper.h"
 #include "fabric/stream_source.h"
 #include "ipc/codec.h"
@@ -614,6 +616,9 @@ static int open_app(helper_ctx *h, const uint8_t *payload, uint32_t length) {
   if (h->ops->reconfigure) {
     h->manifest.reconfigure = true;
   }
+  if (h->ops->message) {
+    h->manifest.app_messages = true;
+  }
   if (h->manifest.camera && h->manifest.width && h->manifest.height) {
     h->pixels = malloc((size_t)h->manifest.width * h->manifest.height *
                        sizeof(*h->pixels));
@@ -776,6 +781,28 @@ static int handle_control(helper_ctx *h, const vt_ipc_rx *rx) {
       }
     }
     break;
+  case VT_IPC_MESSAGE:
+    if (h->running && h->ops->message && rx->header.length <= VT_APP_MSG_MAX) {
+      uint8_t *buf = malloc(4 + VT_APP_MSG_MAX);
+      if (buf) {
+        size_t reply_len = VT_APP_MSG_MAX;
+        bool ok = h->ops->message(h->app, payload, rx->header.length, buf + 4,
+                                  &reply_len);
+        if (reply_len > VT_APP_MSG_MAX) {
+          reply_len = 0;
+          ok = false;
+        }
+        if (ok) {
+          (void)flush_replay_output(h);
+        }
+        vt_put32(buf, ok ? 0u : UINT32_MAX);
+        int rc = send_reply(h, id, buf, (uint32_t)(4 + reply_len),
+                            VT_IPC_SLOW_TIMEOUT_MS);
+        free(buf);
+        return rc;
+      }
+    }
+    break;
   case VT_IPC_SNAPSHOT:
     if (h->running && h->ops->snapshot) {
       size_t snap_len = 0;
@@ -823,8 +850,8 @@ static int run_loop(helper_ctx *h) {
     bool had_event = false;
     for (unsigned budget = 0; budget < 16 && !h->closed; budget++) {
       vt_ipc_rx *rx = &h->control;
-      int ready = vt_ipc_read(VT_IPC_CONTROL_FD, rx, VT_IPC_OPEN,
-                              VT_IPC_VIDEO_SHM_INIT);
+      int ready =
+          vt_ipc_read(VT_IPC_CONTROL_FD, rx, VT_IPC_OPEN, VT_IPC_MESSAGE);
       if (ready < 0 || (ready == 1 && handle_control(h, rx) != 0)) {
         return -1;
       }

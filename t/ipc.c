@@ -1076,6 +1076,43 @@ static void check_ape_launch(void) {
   CHECK(rmdir(directory) == 0);
 }
 
+static void check_app_messages(void) {
+  char helper[PATH_MAX];
+  vt_catalog_entry entry = {
+      "msg-app",
+      &vt_uds_ops,
+      {.width = 256, .height = 224, .helper_path = vt_test_app_helper(helper)},
+  };
+  vt_session *session = vt_session_create(&entry, 1);
+  CHECK(session);
+  CHECK(vt_session_select(session, "msg-app") == VT_SELECT_OK);
+  CHECK(vt_session_status(session).manifest->app_messages);
+
+  uint8_t reply[VT_APP_MSG_MAX];
+  size_t rlen = sizeof(reply);
+  CHECK(vt_session_message(session, (const uint8_t *)"ping", 4, reply, &rlen));
+  CHECK(rlen == 4 && memcmp(reply, "pong", 4) == 0);
+
+  rlen = sizeof(reply);
+  CHECK(vt_session_message(session, (const uint8_t *)"echo hello world", 16,
+                           reply, &rlen));
+  CHECK(rlen == 11 && memcmp(reply, "hello world", 11) == 0);
+
+  /* rejected message returns error detail without killing the helper */
+  rlen = sizeof(reply);
+  CHECK(
+      !vt_session_message(session, (const uint8_t *)"bogus", 5, reply, &rlen));
+  CHECK(rlen == 15 && memcmp(reply, "unknown command", 15) == 0);
+  CHECK(vt_session_status(session).app_id != NULL);
+
+  rlen = sizeof(reply);
+  CHECK(vt_session_message(session, (const uint8_t *)"ping", 4, reply, &rlen));
+  CHECK(rlen == 4 && memcmp(reply, "pong", 4) == 0);
+
+  vt_session_destroy(session);
+  CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+}
+
 int main(int argc, char **argv) {
   if (argc == 1) {
     fake_peer(argv[0]);
@@ -1102,6 +1139,7 @@ int main(int argc, char **argv) {
   check_stalled_reader();
   check_helper_lifecycle();
   check_ape_launch();
+  check_app_messages();
   puts("UDS replay, inbound media, backpressure and helper recovery passed.");
   return 0;
 }

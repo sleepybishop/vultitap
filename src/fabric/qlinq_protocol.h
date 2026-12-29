@@ -190,6 +190,25 @@ qlinq_send_result_t vt_net_send_hello(qlinq_stream_t *, uint64_t sequence,
                                       const char *nickname);
 qlinq_send_result_t vt_net_send_report(qlinq_stream_t *, uint64_t sequence,
                                        const vt_net_quality_report *);
+qlinq_send_result_t vt_net_send_app_message(qlinq_stream_t *, uint64_t sequence,
+                                            uint64_t participant,
+                                            uint64_t request_id,
+                                            uint64_t generation,
+                                            const uint8_t *payload,
+                                            size_t payload_len);
+size_t vt_net_encode_app_message_resp(uint8_t *buf, size_t cap,
+                                      uint64_t participant, uint64_t request_id,
+                                      bool ok, const uint8_t *payload,
+                                      size_t payload_len);
+bool vt_net_decode_app_message_req(const qlinq_record_t *,
+                                   uint64_t *participant, uint64_t *request_id,
+                                   uint64_t *generation,
+                                   const uint8_t **payload,
+                                   size_t *payload_len);
+bool vt_net_decode_app_message_resp(const qlinq_record_t *,
+                                    uint64_t *participant, uint64_t *request_id,
+                                    bool *ok, const uint8_t **payload,
+                                    size_t *payload_len);
 bool vt_net_decode_decision(const qlinq_record_t *, vt_net_decision *);
 bool vt_net_decode_welcome(const qlinq_record_t *, vt_net_welcome *);
 bool vt_net_decode_roster(const qlinq_record_t *, vt_net_roster *);

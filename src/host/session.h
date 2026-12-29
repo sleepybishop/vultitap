@@ -81,6 +81,9 @@ bool vt_session_select_take(vt_session *, const char **id, vt_select_result *);
 bool vt_session_unload(vt_session *);
 /* apply live configuration to the active app if supported */
 bool vt_session_reconfigure(vt_session *, const char *config_text);
+/* send an opaque request/reply message to the active app if supported */
+bool vt_session_message(vt_session *, const uint8_t *request,
+                        size_t request_len, uint8_t *reply, size_t *reply_len);
 /* pop the next app-emitted diagnostic notice, if any */
 bool vt_session_take_notice(vt_session *, vt_notice_level *level, char *message,
                             size_t capacity);

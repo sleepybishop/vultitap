@@ -999,6 +999,36 @@ static bool uds_reconfigure(vt_app *opaque, const char *config_text) {
                     (uint32_t)len, 4, VT_IPC_SLOW_TIMEOUT_MS, true) == 0;
 }
 
+static bool uds_message(vt_app *opaque, const uint8_t *request,
+                        size_t request_len, uint8_t *reply, size_t *reply_len) {
+  uds_app *app = (uds_app *)opaque;
+  size_t cap = reply_len ? *reply_len : 0;
+  if (reply_len) {
+    *reply_len = 0;
+  }
+  if (!app->manifest.app_messages || request_len > VT_APP_MSG_MAX ||
+      (request_len && !request) || (cap && !reply)) {
+    return false;
+  }
+  int rc = request_ex(app, VT_IPC_MESSAGE, request, (uint32_t)request_len, 0,
+                      VT_IPC_SLOW_TIMEOUT_MS, true);
+  if (app->failed || app->control_rx.header.length < 4) {
+    return false;
+  }
+  size_t got = app->control_rx.header.length - 4;
+  if (got > VT_APP_MSG_MAX) {
+    return false;
+  }
+  if (got && reply && cap) {
+    size_t copy = got > cap ? cap : got;
+    memcpy(reply, app->control_rx.payload + 4, copy);
+    if (reply_len) {
+      *reply_len = copy;
+    }
+  }
+  return rc == 0;
+}
+
 static void uds_close(vt_app *opaque) { close_app((uds_app *)opaque); }
 
 const vt_app_ops_v1 vt_uds_ops = {
@@ -1015,4 +1045,5 @@ const vt_app_ops_v1 vt_uds_ops = {
     .restore = uds_restore,
     .reconfigure = uds_reconfigure,
     .wait_fd = uds_wait_fd,
+    .message = uds_message,
 };

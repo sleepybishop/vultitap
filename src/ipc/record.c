@@ -112,6 +112,8 @@ static bool valid_length(vt_ipc_kind kind, uint32_t length) {
     return length >= 28 && length <= 28 + 4 * VT_AUDIO_FRAMES;
   case VT_IPC_CONFIGURE:
     return length <= VT_IPC_CONTROL_MAX;
+  case VT_IPC_MESSAGE:
+    return length <= VT_APP_MSG_MAX;
   case VT_IPC_SNAPSHOT:
     return length == 0;
   case VT_IPC_RESTORE:

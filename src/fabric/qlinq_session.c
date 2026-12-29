@@ -1599,6 +1599,60 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
     }
     return;
   }
+  {
+    uint64_t msg_pid = 0, msg_id = 0, msg_gen = 0;
+    const uint8_t *msg_req = NULL;
+    size_t msg_req_len = 0;
+    if (vt_net_decode_app_message_req(&event->record, &msg_pid, &msg_id,
+                                      &msg_gen, &msg_req, &msg_req_len)) {
+      participant *peer = find_peer(host, event->peer_id);
+      if (!peer || (peer->participant && peer->participant != msg_pid)) {
+        return;
+      }
+      if (host->invites && !vt_invites_bind_participant(
+                               host->invites, event->peer_id, msg_pid)) {
+        return;
+      }
+      peer->participant = msg_pid;
+      vt_session_view view = vt_session_status(host->session);
+      uint8_t resp[VT_APP_MSG_MAX];
+      size_t resp_len = sizeof(resp);
+      bool ok = false;
+      if (!can_play(host, event->peer_id)) {
+        static const char msg[] = "player authorization required";
+        memcpy(resp, msg, sizeof(msg) - 1);
+        resp_len = sizeof(msg) - 1;
+      } else if (!view.app_id || msg_gen != view.generation) {
+        static const char msg[] = "stale generation";
+        memcpy(resp, msg, sizeof(msg) - 1);
+        resp_len = sizeof(msg) - 1;
+      } else {
+        ok = vt_session_message(host->session, msg_req, msg_req_len, resp,
+                                &resp_len);
+        if (resp_len > VT_APP_MSG_MAX) {
+          resp_len = 0;
+          ok = false;
+        }
+      }
+      uint8_t wire[APP_MESSAGE_RESP_HEADER + VT_APP_MSG_MAX];
+      size_t wire_len = vt_net_encode_app_message_resp(
+          wire, sizeof(wire), msg_pid, msg_id, ok, resp, resp_len);
+      if (wire_len && host->state && peer->state.stream) {
+        qlinq_record_t rec = {
+            .sequence = peer->state.sequence + 1,
+            .group_id = view.generation,
+            .data = wire,
+            .size = wire_len,
+            .priority = VT_NET_PRIO_HIGH,
+        };
+        if (qlinq_stream_send_peer(host->state, event->peer_id, &rec) ==
+            QLINQ_SEND_SENT) {
+          peer->state.sequence = rec.sequence;
+        }
+      }
+      return;
+    }
+  }
   vt_net_request request;
   if (!decode_request(&event->record, &request)) {
     return;

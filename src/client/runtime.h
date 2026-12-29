@@ -86,6 +86,8 @@ typedef struct {
                         uint64_t received_sequence);
   bool (*on_stream_video)(void *opaque, const vt_stream_offer *offer,
                           const vt_video *frame, uint64_t sequence);
+  void (*on_app_message_reply)(void *opaque, uint64_t request_id, bool ok,
+                               const uint8_t *reply, size_t reply_len);
 } vt_client_callbacks;
 
 typedef struct {
@@ -216,6 +218,10 @@ void vt_client_set_touch(vt_client_runtime *rt, int16_t x, int16_t y,
                          bool pressed);
 bool vt_client_send_microphone(vt_client_runtime *rt, const int16_t *mono,
                                size_t frame_count, uint32_t sample_rate);
+/* send an opaque app message on the active generation; returns request_id or 0
+ */
+uint64_t vt_client_send_app_message(vt_client_runtime *rt,
+                                    const uint8_t *payload, size_t payload_len);
 void vt_client_neutralize_input(vt_client_runtime *rt);
 
 bool vt_client_wants_app(const vt_client_runtime *rt);

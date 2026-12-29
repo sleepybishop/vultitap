@@ -29,6 +29,10 @@ typedef enum {
   VT_NOTICE_ERROR = 2,
 } vt_notice_level;
 
+enum {
+  VT_APP_MSG_MAX = 8192,
+};
+
 typedef struct {
   uint32_t width;
   uint32_t height;
@@ -72,10 +76,11 @@ typedef struct {
   bool microphone; /* stereo PCM16 at the declared audio rate */
   /* scheduling hint for named displays, carried by IPC v2 */
   uint32_t native_video_fps;
-  bool checkpoints;             /* true when app supports snapshot/restore */
-  bool reconfigure;             /* true when app supports live reconfigure */
-  bool encoded_video;           /* true when app emits encoded H.264/HEVC */
-  uint8_t encoded_format;       /* VT_PIXFMT_H264 (default 0) or HEVC */
+  bool checkpoints;       /* true when app supports snapshot/restore */
+  bool reconfigure;       /* true when app supports live reconfigure */
+  bool app_messages;      /* true when app supports request/reply messages */
+  bool encoded_video;     /* true when app emits encoded H.264/HEVC */
+  uint8_t encoded_format; /* VT_PIXFMT_H264 (default 0) or HEVC */
   char profile[VT_PROFILE_MAX]; /* optional presentation profile (e.g. av-v1) */
 } vt_manifest;
 
@@ -187,6 +192,9 @@ typedef struct {
   bool (*reconfigure)(vt_app *, const char *config_text);
   /* optional readable fd that wakes the host runner before next_wake_ns */
   int (*wait_fd)(vt_app *);
+  /* optional opaque request/reply message; runs on the app thread */
+  bool (*message)(vt_app *, const uint8_t *request, size_t request_len,
+                  uint8_t *reply, size_t *reply_len);
 } vt_app_ops_v1;
 
 #endif

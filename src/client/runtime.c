@@ -1366,6 +1366,26 @@ bool vt_client_send_microphone(vt_client_runtime *rt, const int16_t *mono,
   return offset > 0;
 }
 
+uint64_t vt_client_send_app_message(vt_client_runtime *rt,
+                                    const uint8_t *payload,
+                                    size_t payload_len) {
+  if (!rt || !rt->priv || !rt->ready || !rt->requests || !rt->have_state ||
+      !rt->state.app_id[0] || !rt->state.manifest.app_messages ||
+      payload_len > VT_APP_MSG_MAX || (payload_len && !payload)) {
+    return 0;
+  }
+  vt_client_priv *p = rt->priv;
+  uint64_t req_id = ++p->request_id;
+  qlinq_send_result_t res =
+      vt_net_send_app_message(rt->requests, ++p->send_id, rt->id, req_id,
+                              rt->state.generation, payload, payload_len);
+  if (res == QLINQ_SEND_FAILED || res == QLINQ_SEND_INVALID ||
+      res == QLINQ_SEND_WOULD_BLOCK || res == QLINQ_SEND_NO_SUBSCRIBERS) {
+    return 0;
+  }
+  return req_id;
+}
+
 void vt_client_neutralize_input(vt_client_runtime *rt) {
   if (!rt || !rt->priv) {
     return;
@@ -2721,6 +2741,21 @@ static bool handle_control_record(vt_client_runtime *rt,
   }
   if (vt_net_decode_decision(rec, &decision)) {
     apply_decision(rt, &decision);
+    return true;
+  }
+  {
+    uint64_t pid = 0, rid = 0;
+    bool ok = false;
+    const uint8_t *reply = NULL;
+    size_t reply_len = 0;
+    if (vt_net_decode_app_message_resp(rec, &pid, &rid, &ok, &reply,
+                                       &reply_len)) {
+      if (pid == rt->id && rt->callbacks.on_app_message_reply) {
+        rt->callbacks.on_app_message_reply(rt->callbacks.opaque, rid, ok, reply,
+                                           reply_len);
+      }
+      return true;
+    }
   }
   return true;
 }

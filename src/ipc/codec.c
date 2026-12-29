@@ -103,8 +103,9 @@ size_t vt_encode_session_manifest(uint8_t *bytes, const vt_manifest *manifest) {
   vt_put32(bytes + 8, manifest->ticks_per_second);
   vt_put32(bytes + 12, manifest->audio_rate);
   vt_put32(bytes + 16, (uint32_t)manifest->endpoint_count);
-  vt_put32(bytes + 20,
-           (uint32_t)manifest->camera | ((uint32_t)manifest->microphone << 1));
+  vt_put32(bytes + 20, (uint32_t)manifest->camera |
+                           ((uint32_t)manifest->microphone << 1) |
+                           ((uint32_t)manifest->app_messages << 2));
   for (size_t index = 0; index < manifest->endpoint_count; index++) {
     uint8_t *endpoint = bytes + 24 + index * 12;
     vt_put32(endpoint, manifest->endpoints[index].seat);
@@ -121,7 +122,7 @@ bool vt_decode_session_manifest(const uint8_t *bytes, size_t length,
   }
   uint32_t count = vt_get32(bytes + 16);
   uint32_t media = vt_get32(bytes + 20);
-  if (count > VT_MAX_ENDPOINTS || length != 24 + 12 * count || media > 3) {
+  if (count > VT_MAX_ENDPOINTS || length != 24 + 12 * count || media > 7) {
     return false;
   }
   vt_manifest decoded = {
@@ -132,6 +133,7 @@ bool vt_decode_session_manifest(const uint8_t *bytes, size_t length,
       .endpoint_count = count,
       .camera = (media & 1) != 0,
       .microphone = (media & 2) != 0,
+      .app_messages = (media & 4) != 0,
   };
   bool has_video = decoded.width != 0 || decoded.height != 0;
   if (has_video && (!decoded.width || !decoded.height ||
@@ -183,7 +185,8 @@ size_t vt_ipc_encode_manifest_ex(uint8_t *bytes, size_t capacity,
       (manifest->encoded_video ? 4u : 0u) | (video_shm ? 8u : 0u) |
       (manifest->encoded_video && manifest->encoded_format == VT_PIXFMT_HEVC
            ? 16u
-           : 0u);
+           : 0u) |
+      (manifest->app_messages ? 32u : 0u);
   vt_put32(bytes + base, manifest->native_video_fps);
   vt_put32(bytes + base + 4, caps);
   vt_put16(bytes + base + 8, (uint16_t)profile_len);
@@ -221,7 +224,7 @@ bool vt_ipc_decode_manifest_ex(const uint8_t *bytes, size_t length,
   decoded.native_video_fps = vt_get32(bytes + base);
   uint32_t caps = vt_get32(bytes + base + 4);
   uint16_t profile_len = vt_get16(bytes + base + 8);
-  if (caps > 31 || profile_len >= sizeof(decoded.profile) ||
+  if (caps > 63 || profile_len >= sizeof(decoded.profile) ||
       length != base + 10 + profile_len ||
       memchr(bytes + base + 10, 0, profile_len)) {
     return false;
@@ -232,6 +235,7 @@ bool vt_ipc_decode_manifest_ex(const uint8_t *bytes, size_t length,
   decoded.encoded_format = (caps & 16u) != 0       ? (uint8_t)VT_PIXFMT_HEVC
                            : decoded.encoded_video ? (uint8_t)VT_PIXFMT_H264
                                                    : 0;
+  decoded.app_messages = decoded.app_messages || (caps & 32u) != 0;
   if (video_shm) {
     *video_shm = (caps & 8u) != 0;
   }

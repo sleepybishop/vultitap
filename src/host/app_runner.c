@@ -45,6 +45,11 @@ typedef struct {
   vt_media_endpoint endpoint;
   const vt_media_input *input;
   const char *reconfig_text;
+  const uint8_t *msg_req;
+  size_t msg_req_len;
+  uint8_t *msg_reply;
+  size_t *msg_reply_len;
+  bool is_message;
   bool ok;
 } app_call;
 
@@ -352,6 +357,16 @@ static void close_app(vt_app_runner *runner) {
 
 static bool run_control(vt_app_runner *runner, const app_call *call) {
   const vt_app_ops_v1 *ops = runner->entry->ops;
+  if (call->is_message) {
+    if (!ops->message) {
+      if (call->msg_reply_len) {
+        *call->msg_reply_len = 0;
+      }
+      return false;
+    }
+    return ops->message(runner->app, call->msg_req, call->msg_req_len,
+                        call->msg_reply, call->msg_reply_len);
+  }
   if (call->reconfig_text) {
     return ops->reconfigure &&
            ops->reconfigure(runner->app, call->reconfig_text);
@@ -684,6 +699,30 @@ bool vt_app_runner_reconfigure(vt_app_runner *runner, const char *config_text) {
   }
   app_call call = {.reconfig_text = config_text};
   return call_app(runner, &call);
+}
+
+bool vt_app_runner_message(vt_app_runner *runner, const uint8_t *request,
+                           size_t request_len, uint8_t *reply,
+                           size_t *reply_len) {
+  if (!runner || request_len > VT_APP_MSG_MAX || (request_len && !request) ||
+      (reply_len && *reply_len && !reply)) {
+    if (reply_len) {
+      *reply_len = 0;
+    }
+    return false;
+  }
+  app_call call = {
+      .msg_req = request,
+      .msg_req_len = request_len,
+      .msg_reply = reply,
+      .msg_reply_len = reply_len,
+      .is_message = true,
+  };
+  bool ok = call_app(runner, &call);
+  if (!ok && reply_len && *reply_len > VT_APP_MSG_MAX) {
+    *reply_len = 0;
+  }
+  return ok;
 }
 
 bool vt_app_runner_take_notice(vt_app_runner *runner, vt_notice_level *level,

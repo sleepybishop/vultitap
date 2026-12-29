@@ -2228,8 +2228,134 @@ static void test_shared_audio_discovery(const char *cert, const char *key) {
   puts("Shared audio discovery and automatic playback passed.");
 }
 
+typedef struct {
+  test_client client;
+  unsigned count;
+  uint64_t last_id;
+  bool last_ok;
+  char last_reply[128];
+} app_msg_probe;
+
+static void on_app_msg_reply(void *opaque, uint64_t req_id, bool ok,
+                             const uint8_t *reply, size_t len) {
+  app_msg_probe *p = opaque;
+  p->count++;
+  p->last_id = req_id;
+  p->last_ok = ok;
+  size_t n = len >= sizeof(p->last_reply) ? sizeof(p->last_reply) - 1 : len;
+  if (n) {
+    memcpy(p->last_reply, reply, n);
+  }
+  p->last_reply[n] = '\0';
+}
+
+static void test_app_messages_over_qlinq(const char *cert, const char *key) {
+  vt_session *session = vt_session_create(vt_test_catalog, 1);
+  assert(session &&
+         vt_session_select(session, vt_test_catalog[0].id) == VT_SELECT_OK);
+  uint16_t port = pick_udp_port();
+  vt_invites invites;
+  assert(vt_invites_init(&invites, "127.0.0.1", port, "127.0.0.1", cert));
+  qlinq_context_t *hctx = qlinq_context_create(NULL);
+  qlinq_endpoint_config_t hcfg = {.bind_addresses = {"127.0.0.1"},
+                                  .bind_address_count = 1,
+                                  .port = port,
+                                  .security = {.certificate_file = cert,
+                                               .private_key_file = key,
+                                               .allow_insecure_peer = true}};
+  vt_net_host *host = vt_net_host_open_invites(hctx, &hcfg, session, &invites);
+  assert(host);
+
+  char ptok[VT_INVITE_TEXT_SIZE], wtok[VT_INVITE_TEXT_SIZE], err[160];
+  vt_invite pinv, winv;
+  assert(vt_invites_create(&invites, vt_test_catalog[0].id, true, 1, "Player",
+                           UINT64_C(60000000000), vt_ipc_now(), ptok, NULL));
+  assert(vt_invites_create(&invites, vt_test_catalog[0].id, false, 0, "Watcher",
+                           UINT64_C(60000000000), vt_ipc_now(), wtok, NULL));
+  assert(vt_invite_decode(ptok, &pinv) && vt_invite_decode(wtok, &winv));
+
+  app_msg_probe player = {0}, watcher = {0};
+  vt_client_config pcfg = {
+      .follow = true,
+      .mute = true,
+      .seat = 1,
+      .callbacks = {.opaque = &player,
+                    .on_app_message_reply = on_app_msg_reply},
+  };
+  vt_client_config wcfg = {
+      .follow = true,
+      .mute = true,
+      .observe = true,
+      .callbacks = {.opaque = &watcher,
+                    .on_app_message_reply = on_app_msg_reply},
+  };
+  player.client.rt = vt_client_create(&pcfg);
+  watcher.client.rt = vt_client_create(&wcfg);
+  assert(player.client.rt && watcher.client.rt);
+  assert(vt_client_connect_invite(player.client.rt, &pinv, err, sizeof(err)));
+  assert(vt_client_connect_invite(watcher.client.rt, &winv, err, sizeof(err)));
+  vt_client_set_focused(player.client.rt, true);
+  test_client *clients[2] = {&player.client, &watcher.client};
+
+  uint64_t end = vt_ipc_now() + UINT64_C(5000000000);
+  while (!(player.client.rt->have_state &&
+           player.client.rt->state.manifest.app_messages &&
+           watcher.client.rt->have_state &&
+           watcher.client.rt->state.manifest.app_messages &&
+           player.client.rt->grant.seat == 1)) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 2);
+  }
+
+  /* player receives private reply; watcher must not see player's reply */
+  uint64_t rid1 = vt_client_send_app_message(
+      player.client.rt, (const uint8_t *)"echo secret-42", 14);
+  assert(rid1 != 0);
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  while (player.count < 1) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 2);
+  }
+  assert(player.last_id == rid1 && player.last_ok &&
+         !strcmp(player.last_reply, "secret-42"));
+  assert(watcher.count == 0);
+
+  /* app rejection returns error reply without disconnecting */
+  uint64_t rid2 =
+      vt_client_send_app_message(player.client.rt, (const uint8_t *)"nope", 4);
+  assert(rid2 != 0);
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  while (player.count < 2) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 2);
+  }
+  assert(player.last_id == rid2 && !player.last_ok &&
+         !strcmp(player.last_reply, "unknown command"));
+
+  /* read-only watcher is rejected by host authorization */
+  uint64_t wrid =
+      vt_client_send_app_message(watcher.client.rt, (const uint8_t *)"ping", 4);
+  assert(wrid != 0);
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  while (watcher.count < 1) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 2);
+  }
+  assert(watcher.last_id == wrid && !watcher.last_ok &&
+         !strcmp(watcher.last_reply, "player authorization required"));
+
+  vt_client_destroy(player.client.rt);
+  vt_client_destroy(watcher.client.rt);
+  vt_net_host_close(host);
+  qlinq_context_destroy(hctx);
+  vt_invites_clear(&invites);
+  vt_session_destroy(session);
+  puts("QLINQ in-session app messages and private replies passed.");
+}
+
 static void test_data_contracts(const char *cert, const char *key,
                                 const char *self_exe) {
+  test_app_messages_over_qlinq(cert, key);
   test_shared_audio_discovery(cert, key);
   run_data_contracts_case(cert, key, false, self_exe);
   run_data_contracts_case(cert, key, true, self_exe);

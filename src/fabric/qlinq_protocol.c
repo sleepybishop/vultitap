@@ -281,6 +281,127 @@ qlinq_send_result_t vt_net_send_report(qlinq_stream_t *stream,
   return qlinq_stream_send(stream, &record);
 }
 
+qlinq_send_result_t
+vt_net_send_app_message(qlinq_stream_t *stream, uint64_t sequence,
+                        uint64_t participant, uint64_t request_id,
+                        uint64_t generation, const uint8_t *payload,
+                        size_t payload_len) {
+  if (!stream || !participant || !request_id || payload_len > VT_APP_MSG_MAX ||
+      (payload_len && !payload)) {
+    return QLINQ_SEND_INVALID;
+  }
+  uint8_t bytes[APP_MESSAGE_REQ_HEADER + VT_APP_MSG_MAX];
+  vt_put16(bytes, VERSION);
+  vt_put16(bytes + 2, APP_MESSAGE_REQ);
+  vt_put64(bytes + 4, participant);
+  vt_put64(bytes + 12, request_id);
+  vt_put64(bytes + 20, generation);
+  vt_put32(bytes + 28, (uint32_t)payload_len);
+  if (payload_len) {
+    memcpy(bytes + APP_MESSAGE_REQ_HEADER, payload, payload_len);
+  }
+  qlinq_record_t record = {
+      .sequence = sequence,
+      .group_id = generation,
+      .data = bytes,
+      .size = APP_MESSAGE_REQ_HEADER + payload_len,
+      .priority = VT_NET_PRIO_HIGH,
+  };
+  return qlinq_stream_send(stream, &record);
+}
+
+size_t vt_net_encode_app_message_resp(uint8_t *buf, size_t cap,
+                                      uint64_t participant, uint64_t request_id,
+                                      bool ok, const uint8_t *payload,
+                                      size_t payload_len) {
+  if (!buf || !participant || !request_id || payload_len > VT_APP_MSG_MAX ||
+      (payload_len && !payload) ||
+      cap < APP_MESSAGE_RESP_HEADER + payload_len) {
+    return 0;
+  }
+  vt_put16(buf, VERSION);
+  vt_put16(buf + 2, APP_MESSAGE_RESP);
+  vt_put64(buf + 4, participant);
+  vt_put64(buf + 12, request_id);
+  vt_put32(buf + 20, ok ? 1u : 0u);
+  vt_put32(buf + 24, (uint32_t)payload_len);
+  if (payload_len) {
+    memcpy(buf + APP_MESSAGE_RESP_HEADER, payload, payload_len);
+  }
+  return APP_MESSAGE_RESP_HEADER + payload_len;
+}
+
+bool vt_net_decode_app_message_req(const qlinq_record_t *record,
+                                   uint64_t *participant, uint64_t *request_id,
+                                   uint64_t *generation,
+                                   const uint8_t **payload,
+                                   size_t *payload_len) {
+  const uint8_t *bytes = record ? record->data : NULL;
+  if (!bytes || record->size < APP_MESSAGE_REQ_HEADER ||
+      vt_get16(bytes) != VERSION || vt_get16(bytes + 2) != APP_MESSAGE_REQ) {
+    return false;
+  }
+  uint64_t pid = vt_get64(bytes + 4);
+  uint64_t rid = vt_get64(bytes + 12);
+  uint64_t gen = vt_get64(bytes + 20);
+  uint32_t len = vt_get32(bytes + 28);
+  if (!pid || !rid || len > VT_APP_MSG_MAX ||
+      record->size != (size_t)APP_MESSAGE_REQ_HEADER + len) {
+    return false;
+  }
+  if (participant) {
+    *participant = pid;
+  }
+  if (request_id) {
+    *request_id = rid;
+  }
+  if (generation) {
+    *generation = gen;
+  }
+  if (payload) {
+    *payload = len ? bytes + APP_MESSAGE_REQ_HEADER : NULL;
+  }
+  if (payload_len) {
+    *payload_len = len;
+  }
+  return true;
+}
+
+bool vt_net_decode_app_message_resp(const qlinq_record_t *record,
+                                    uint64_t *participant, uint64_t *request_id,
+                                    bool *ok, const uint8_t **payload,
+                                    size_t *payload_len) {
+  const uint8_t *bytes = record ? record->data : NULL;
+  if (!bytes || record->size < APP_MESSAGE_RESP_HEADER ||
+      vt_get16(bytes) != VERSION || vt_get16(bytes + 2) != APP_MESSAGE_RESP) {
+    return false;
+  }
+  uint64_t pid = vt_get64(bytes + 4);
+  uint64_t rid = vt_get64(bytes + 12);
+  uint32_t flag = vt_get32(bytes + 20);
+  uint32_t len = vt_get32(bytes + 24);
+  if (!pid || !rid || flag > 1u || len > VT_APP_MSG_MAX ||
+      record->size != (size_t)APP_MESSAGE_RESP_HEADER + len) {
+    return false;
+  }
+  if (participant) {
+    *participant = pid;
+  }
+  if (request_id) {
+    *request_id = rid;
+  }
+  if (ok) {
+    *ok = flag != 0;
+  }
+  if (payload) {
+    *payload = len ? bytes + APP_MESSAGE_RESP_HEADER : NULL;
+  }
+  if (payload_len) {
+    *payload_len = len;
+  }
+  return true;
+}
+
 const char *vt_net_quality_label(const vt_net_participant *p) {
   if (!p || !p->online || !p->has_quality) {
     return "-";

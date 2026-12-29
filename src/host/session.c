@@ -770,6 +770,31 @@ bool vt_session_reconfigure(vt_session *session, const char *config_text) {
   return session->entry->ops->reconfigure(session->app, config_text);
 }
 
+bool vt_session_message(vt_session *session, const uint8_t *request,
+                        size_t request_len, uint8_t *reply, size_t *reply_len) {
+  size_t cap = reply_len ? *reply_len : 0;
+  if (!session || !session->entry || session->checkpoint_path ||
+      session->transition.entry || request_len > VT_APP_MSG_MAX ||
+      (request_len && !request) || (cap && !reply)) {
+    if (reply_len) {
+      *reply_len = 0;
+    }
+    return false;
+  }
+  if (!session->router.manifest.app_messages || !session->entry->ops->message) {
+    if (reply_len) {
+      *reply_len = 0;
+    }
+    return false;
+  }
+  if (session->runner) {
+    return vt_app_runner_message(session->runner, request, request_len, reply,
+                                 reply_len);
+  }
+  return session->entry->ops->message(session->app, request, request_len, reply,
+                                      reply_len);
+}
+
 bool vt_session_take_notice(vt_session *session, vt_notice_level *level,
                             char *message, size_t capacity) {
   if (!session || !level || !message || capacity < 2) {

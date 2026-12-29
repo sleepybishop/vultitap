@@ -48,6 +48,7 @@ static void usage(FILE *out) {
         "  watch <host> [app-id] [--client <name|path>] [--replace] [--detach] "
         "[-- args...]\n"
         "  stop <host> [--json]\n"
+        "  message <host> <payload> [--json]\n"
         "  shutdown <host> [--json]\n"
         "  observer <host> <attach <id>|stop> [--json]\n"
         "  invite <host> [watch|player] [app-or--] [--seat 1..4] [--nick <n>] "
@@ -1449,6 +1450,59 @@ static int cmd_request_join(const char *config_dir, int argc, char *argv[]) {
   return exit_code;
 }
 
+static int cmd_message(const char *config_dir, int argc, char **argv) {
+  bool as_json = false;
+  const char *host = NULL;
+  const char *payload = NULL;
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--json")) {
+      as_json = true;
+    } else if (!host) {
+      host = argv[i];
+    } else if (!payload) {
+      payload = argv[i];
+    } else {
+      return report_err(
+          as_json, "usage: vultitap message <host> <payload> [--json]", false);
+    }
+  }
+  if (!host || !payload) {
+    return report_err(
+        as_json, "usage: vultitap message <host> <payload> [--json]", false);
+  }
+  char cmd[VT_APP_MSG_MAX + 64];
+  char *a[2] = {"app-message", (char *)payload};
+  if (!vt_admin_join_args(2, a, 0, cmd, sizeof(cmd))) {
+    return report_err(as_json, "message too long", false);
+  }
+  vt_host_store store;
+  char err[512] = {0};
+  char reply[VT_ADMIN_REPLY_MAX] = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
+      !vt_manage_exec(&store, host, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
+                      sizeof(reply), err, sizeof(err))) {
+    return report_err(as_json, err, false);
+  }
+  if (as_json) {
+    puts(reply);
+  } else if (vt_admin_reply_ok(reply)) {
+    char text[VT_APP_MSG_MAX + 1] = {0};
+    if (vt_json_get_string(reply, "reply", text, sizeof(text)) && text[0]) {
+      puts(text);
+    } else {
+      puts("ok");
+    }
+  } else {
+    char msg[512] = {0};
+    if (vt_json_get_string(reply, "error", msg, sizeof(msg)) && msg[0]) {
+      fprintf(stderr, "%s\n", msg);
+    } else {
+      fprintf(stderr, "%s\n", reply);
+    }
+  }
+  return vt_admin_reply_ok(reply) ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
 int main(int argc, char *argv[]) {
   const char *config_dir = NULL;
   int idx = 1;
@@ -1523,6 +1577,9 @@ int main(int argc, char *argv[]) {
   }
   if (!strcmp(cmd, "stop")) {
     return cmd_simple_host(config_dir, "stop-app", sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "message")) {
+    return cmd_message(config_dir, sub_argc, sub_argv);
   }
   if (!strcmp(cmd, "shutdown")) {
     return cmd_simple_host(config_dir, "shutdown", sub_argc, sub_argv);
