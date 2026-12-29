@@ -122,8 +122,8 @@ def main(host, admin, client, test_app):
             eventually(lambda: not list(partial.iterdir()), "partial file retained")
             assert not (store / "staged" / digest(large)).exists()
 
-        proc = start_host(host, ["--service", "--state-dir", str(state),
-                                 "--empty-catalog", "--port", pick_port()], env)
+        proc = start_host(host, ["--state-dir", str(state),
+                                 "--port", pick_port()], env)
         try:
             pair = owner("pair-create", "field")
             run_admin(admin, ["pair", pair["token"], *profile], env)
@@ -154,7 +154,7 @@ def main(host, admin, client, test_app):
 
             def busy_then_cancel(upload):
                 # A second service must fail before cleaning the live upload.
-                other_host = subprocess.run([host, "--service", "--state-dir", state],
+                other_host = subprocess.run([host, "--state-dir", state],
                                             env=env, text=True, capture_output=True, timeout=5)
                 assert other_host.returncode and "state directory already in use" in other_host.stderr
                 assert any(f.stat().st_size for f in (store / "partial").iterdir())
@@ -352,7 +352,7 @@ def main(host, admin, client, test_app):
         moved = root / "moved"
         state.rename(moved)
         state = moved
-        proc = start_host(host, ["--service", "--state-dir", str(state)], env)
+        proc = start_host(host, ["--state-dir", str(state)], env)
         try:
             assert not (state / "artifacts" / "partial" / orphan.name).exists()
             assert status("survey")["running_artifact_sha256"] == digest(test_app)

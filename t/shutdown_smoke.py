@@ -20,7 +20,7 @@ def main(host_bin, admin_bin):
             state = root / str(iteration)
             sock = state / "control.sock"
             local = ["--socket", str(sock)]
-            args = ["--service", "--state-dir", str(state), "--catalog", str(catalog),
+            args = ["--state-dir", str(state), "--catalog", str(catalog),
                     "--port", pick_port(), "--bind", "127.0.0.1",
                     "--tls-name", "testbox.example"]
             host = start_host(host_bin, args, env)
@@ -51,7 +51,7 @@ def main(host_bin, admin_bin):
                 stop_host(host, admin_bin, sock)
         # Local shutdown still responds and exits without a remote drain.
         state = root / "local"
-        args = ["--service", "--state-dir", str(state), "--empty-catalog"]
+        args = ["--state-dir", str(state)]
         host = start_host(host_bin, args, env)
         try:
             local = ["--socket", str(state / "control.sock")]

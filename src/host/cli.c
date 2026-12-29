@@ -73,12 +73,6 @@ bool vt_host_cli_parse(int argc, char *argv[], vt_host_cli_options *opts,
                  argument + 1 < argc) {
         opts->catalog_path = argv[argument + 1];
         argument += 2;
-      } else if (strcmp(argv[argument], "--empty-catalog") == 0) {
-        /* accepted for compatibility; idle empty catalog is already default */
-        argument++;
-      } else if (strcmp(argv[argument], "--service") == 0) {
-        /* existing service units spell out the default */
-        argument++;
       } else if (strcmp(argv[argument], "--state-dir") == 0 &&
                  argument + 1 < argc) {
         opts->state_dir = argv[argument + 1];
@@ -140,8 +134,8 @@ bool vt_host_cli_parse(int argc, char *argv[], vt_host_cli_options *opts,
   }
   if (help || argument != argc) {
     fputs("usage: vultitap-host [--listen-invites <port> <cert> <key> "
-          "<trust>] [--state-dir <dir>] [--catalog <file>] [--empty-catalog] "
-          "[--service] [--port <port>] [--control-socket <path>] "
+          "<trust>] [--state-dir <dir>] [--catalog <file>] "
+          "[--port <port>] [--control-socket <path>] "
           "[--local-display|--no-local-display] [--waiting-bin <path>] "
           "[--display-driver <name>] [--bind <ip>] [--advertise <ip>] "
           "[--tls-name <name>] [--multicast-group <ip>] "

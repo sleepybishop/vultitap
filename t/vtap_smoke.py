@@ -53,7 +53,6 @@ def start_host(host_bin, state_dir, port, cwd):
     proc = subprocess.Popen(
         [
             host_bin,
-            "--service",
             "--state-dir",
             state_dir,
             "--port",

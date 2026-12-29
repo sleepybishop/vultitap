@@ -47,7 +47,6 @@ def start_host(host_bin, admin_bin, state_dir, port, env):
             host_bin,
             "--state-dir",
             str(state_dir),
-            "--empty-catalog",
             "--port",
             str(port),
             "--bind",

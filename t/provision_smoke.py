@@ -85,13 +85,13 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
     pattern_bin = str(Path(host_bin).resolve().with_name("vultitap-test-app"))
     state = root / "local-only"
     sock = state / "control.sock"
-    base = ["--service", "--state-dir", str(state)]
+    base = ["--state-dir", str(state)]
     local = ["--socket", str(sock)]
 
     def command(*args, ok=True):
         return run_admin(admin_bin, local + list(args), env, expect_ok=ok)
 
-    proc = start_host(host_bin, base + ["--empty-catalog"], env)
+    proc = start_host(host_bin, base, env)
     try:
         status = command("status")
         assert status["idle"] and status["checkpoint_result"] == "none"
@@ -179,7 +179,7 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
     state.rename(relocated)
     state = relocated
     sock = state / "control.sock"
-    base = ["--service", "--state-dir", str(state)]
+    base = ["--state-dir", str(state)]
     local = ["--socket", str(sock)]
 
     # Reject inconsistent listeners before any device identity is persisted.
@@ -195,9 +195,9 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
     ]:
         invalid_state = root / ("invalid-" + name)
         # --listen-invites is a positional prefix.
-        args = (extra + ["--service", "--state-dir", str(invalid_state)]
+        args = (extra + ["--state-dir", str(invalid_state)]
                 if name == "mixed" else
-                ["--service", "--state-dir", str(invalid_state)] + extra)
+                ["--state-dir", str(invalid_state)] + extra)
         result = subprocess.run([host_bin] + args, env=env,
                                 capture_output=True, text=True, timeout=5)
         assert result.returncode != 0, (name, result.stdout, result.stderr)
@@ -205,7 +205,7 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
         assert not (invalid_state / "device.crt").exists()
         assert not (invalid_state / "device.key").exists()
     for args in [
-        ["--service", "--port", pick_port()],
+        ["--port", pick_port()],
         ["--listen-invites", pick_port(), "absent.crt", "absent.key", "absent.crt",
          "--port", pick_port()],
     ]:
@@ -216,7 +216,7 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
     # Invalid --tls-name must be rejected before creating device.crt.
     bad_tls_dir = root / "bad-tls"
     bad_tls = subprocess.run(
-        [host_bin, "--service", "--state-dir", str(bad_tls_dir), "--port", pick_port(),
+        [host_bin, "--state-dir", str(bad_tls_dir), "--port", pick_port(),
          "--tls-name", "bad,DNS:evil.com"],
         env=env, capture_output=True, text=True, timeout=5,
     )
@@ -271,9 +271,9 @@ def check_catalog_recovery(host_bin, admin_bin, helper, root, env):
         return run_admin(admin_bin, ["--socket", str(state / "control.sock"), *args], env, ok)
 
     def boot(*args):
-        return start_host(host_bin, ["--service", "--state-dir", str(state), *args], env)
+        return start_host(host_bin, ["--state-dir", str(state), *args], env)
 
-    host = boot("--empty-catalog")
+    host = boot()
     try:
         command("deploy-app", "good", f"helper:{pattern_bin}", "config.layout=quad-pad")
         command("deploy-app", "external", f"helper:{installed}")
@@ -388,7 +388,6 @@ def check_exclusive_display_handoff(host_bin, admin_bin, root, env):
     proc = start_host(
         host_bin,
         [
-            "--service",
             "--state-dir",
             str(state),
             "--port",
@@ -530,10 +529,8 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
 
         # 1. Boot idle in service mode with closed stdin, empty catalog, and local display.
         host_args = [
-            "--service",
             "--state-dir",
             str(state_dir),
-            "--empty-catalog",
             "--port",
             port,
             "--tls-name",
@@ -611,7 +608,7 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
             stop_host(host, admin_bin, sock)
 
         # 3. Restart host: persisted device identity and paired operator trust survive reboot.
-        host = start_host(host_bin, ["--service", "--state-dir", str(state_dir)], env)
+        host = start_host(host_bin, ["--state-dir", str(state_dir)], env)
         try:
             st = run_admin(admin_bin, ["--profile", str(admin_profile), "status"], env)
             assert st["device_id"] == device_id and st["idle"]
@@ -964,7 +961,6 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
             h2 = start_host(
                 host_bin,
                 [
-                    "--service",
                     "--state-dir",
                     str(s2),
                     "--catalog",

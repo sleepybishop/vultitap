@@ -368,7 +368,6 @@ static bool spawn_local_host(const char *host_bin, const char *state_dir,
   argv[argc++] = host_bin;
   argv[argc++] = "--state-dir";
   argv[argc++] = state_dir;
-  argv[argc++] = "--empty-catalog";
   if (opts->port > 0) {
     snprintf(port_buf, sizeof(port_buf), "%u", (unsigned)opts->port);
     argv[argc++] = "--port";
