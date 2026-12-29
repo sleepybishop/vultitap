@@ -89,8 +89,12 @@ bool vt_sdl_audio_push(vt_sdl_audio *audio, const vt_audio *block,
     SDL_AudioSpec spec = {SDL_AUDIO_S16, 2, (int)sample_rate};
     audio->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
                                               &spec, NULL, NULL);
-    if (!audio->stream ||
-        (!buffered && !SDL_ResumeAudioStreamDevice(audio->stream))) {
+    if (!audio->stream) {
+      return false;
+    }
+    if (!buffered && !SDL_ResumeAudioStreamDevice(audio->stream)) {
+      SDL_DestroyAudioStream(audio->stream);
+      audio->stream = NULL;
       return false;
     }
     audio->started = !buffered;

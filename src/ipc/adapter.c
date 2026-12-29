@@ -939,7 +939,10 @@ static int uds_step(vt_app *opaque, uint64_t now_ns, uint64_t *next_wake_ns) {
       return -1;
     }
     *next_wake_ns = vt_get64(app->control_rx.payload + 4);
-  } else if (app->input_tx.length || vt_ipc_pending(&app->media_tx)) {
+  } else if (app->input_tx.length || vt_ipc_pending(&app->media_tx) ||
+             (app->media_rx.received >= VT_IPC_HEADER &&
+              app->media_rx.received ==
+                  VT_IPC_HEADER + app->media_rx.header.length)) {
     *next_wake_ns = now_ns + 2000000;
   } else {
     *next_wake_ns = now_ns + 250000000;
@@ -1010,6 +1013,7 @@ static bool uds_message(vt_app *opaque, const uint8_t *request,
       (request_len && !request) || (cap && !reply)) {
     return false;
   }
+  app->control_rx.header.length = 0;
   int rc = request_ex(app, VT_IPC_MESSAGE, request, (uint32_t)request_len, 0,
                       VT_IPC_SLOW_TIMEOUT_MS, true);
   if (app->failed || app->control_rx.header.length < 4) {

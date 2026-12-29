@@ -628,7 +628,7 @@ bool vt_display_attach_observer(vt_display_supervisor *sup,
            (unsigned long long)generation);
   unlink(sup->invite_path);
   bool wrote = vt_invite_write_file(sup->invite_path, token);
-  memset(token, 0, sizeof(token));
+  vt_secure_zero(token, sizeof(token));
   if (!wrote) {
     sup->invite_path[0] = '\0';
     revoke_local_observer_auth(invites, net_host);

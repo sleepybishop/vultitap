@@ -48,6 +48,7 @@ typedef struct {
   size_t shm_slot_bytes;
   uint32_t shm_slots;
   int shm_latest_slot;
+  bool shm_latest_pending;
 } helper_ctx;
 
 bool vt_app_config_get(const char *config_text, const char *key, char *out,
@@ -336,10 +337,13 @@ static bool write_shm_video(helper_ctx *h, uint64_t generation,
   if (vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) < 0) {
     return false;
   }
+  if (!h->output.latest[0].length) {
+    h->shm_latest_pending = false;
+  }
   shm_header *hdr = (shm_header *)h->shm_base;
   uint32_t slot = h->shm_slots;
-  if (h->output.latest[0].length && h->shm_latest_slot >= 0 &&
-      (uint32_t)h->shm_latest_slot < h->shm_slots) {
+  if (h->shm_latest_pending && h->output.latest[0].length &&
+      h->shm_latest_slot >= 0 && (uint32_t)h->shm_latest_slot < h->shm_slots) {
     slot = (uint32_t)h->shm_latest_slot;
   } else {
     for (uint32_t s = 0; s < h->shm_slots; s++) {
@@ -396,7 +400,14 @@ static bool write_shm_video(helper_ctx *h, uint64_t generation,
     return false;
   }
   h->shm_latest_slot = (int)slot;
-  return vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) >= 0;
+  h->shm_latest_pending = true;
+  if (vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) < 0) {
+    return false;
+  }
+  if (!h->output.latest[0].length) {
+    h->shm_latest_pending = false;
+  }
+  return true;
 }
 
 static void on_video(void *context, uint64_t generation,
@@ -439,6 +450,17 @@ static void on_video(void *context, uint64_t generation,
       }
       return;
     }
+    /* release any unsent SHM slot before replacing latest[0] with socket video
+     */
+    if (h->shm_latest_pending && h->output.latest[0].length &&
+        h->shm_latest_slot >= 0 &&
+        (uint32_t)h->shm_latest_slot < h->shm_slots) {
+      shm_header *hdr = (shm_header *)h->shm_base;
+      atomic_store_explicit(&hdr->slot_busy[h->shm_latest_slot], 0u,
+                            memory_order_release);
+    }
+    h->shm_latest_pending = false;
+    h->shm_latest_slot = -1;
   }
   if (!vt_ipc_encode_video(vt_ipc_latest(&h->output, 0), generation, 0,
                            video)) {

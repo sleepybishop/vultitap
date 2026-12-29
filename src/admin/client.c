@@ -167,12 +167,32 @@ static int exec_local_once(const char *sock_path, const char *command,
     return -1;
   }
   snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags >= 0) {
+    (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  }
   if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-    if (err && err_cap) {
-      snprintf(err, err_cap, "%s: %s", sock_path, strerror(errno));
+    if (errno == EINPROGRESS) {
+      struct pollfd pfd = {.fd = fd, .events = POLLOUT};
+      int pr = poll(&pfd, 1, vt_ipc_poll_ms(deadline));
+      int so_err = 0;
+      socklen_t so_len = sizeof(so_err);
+      if (pr <= 0 ||
+          getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 ||
+          so_err != 0) {
+        set_err(err, err_cap,
+                pr == 0 ? "timed out connecting to host control socket"
+                        : strerror(so_err ? so_err : errno));
+        close(fd);
+        return -1;
+      }
+    } else {
+      if (err && err_cap) {
+        snprintf(err, err_cap, "%s: %s", sock_path, strerror(errno));
+      }
+      close(fd);
+      return -1;
     }
-    close(fd);
-    return -1;
   }
   char line[8192];
   int n = snprintf(line, sizeof(line), "%s\n", command);
@@ -183,8 +203,20 @@ static int exec_local_once(const char *sock_path, const char *command,
   }
   size_t sent = 0;
   while (sent < (size_t)n) {
+    struct pollfd pfd = {.fd = fd, .events = POLLOUT};
+    int pr = poll(&pfd, 1, vt_ipc_poll_ms(deadline));
+    if (pr < 0 && errno == EINTR) {
+      continue;
+    }
+    if (pr <= 0) {
+      set_err(err, err_cap,
+              pr == 0 ? "timed out writing host control socket"
+                      : strerror(errno));
+      close(fd);
+      return -1;
+    }
     ssize_t w = write(fd, line + sent, (size_t)n - sent);
-    if (w < 0 && errno == EINTR) {
+    if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
       continue;
     }
     if (w <= 0) {
@@ -197,8 +229,19 @@ static int exec_local_once(const char *sock_path, const char *command,
   size_t got = 0;
   reply[0] = '\0';
   while (got + 1 < reply_cap) {
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    int pr = poll(&pfd, 1, vt_ipc_poll_ms(deadline));
+    if (pr < 0 && errno == EINTR) {
+      continue;
+    }
+    if (pr <= 0) {
+      if (pr == 0) {
+        set_err(err, err_cap, "timed out waiting for host control socket");
+      }
+      break;
+    }
     ssize_t r = read(fd, reply + got, reply_cap - 1 - got);
-    if (r < 0 && errno == EINTR) {
+    if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
       continue;
     }
     if (r <= 0) {
@@ -212,7 +255,9 @@ static int exec_local_once(const char *sock_path, const char *command,
   }
   close(fd);
   if (!got) {
-    set_err(err, err_cap, "no reply from host control socket");
+    if (!err || !err_cap || !err[0]) {
+      set_err(err, err_cap, "no reply from host control socket");
+    }
     return -1;
   }
   while (got && (reply[got - 1] == '\n' || reply[got - 1] == '\r')) {
@@ -315,7 +360,15 @@ bool vt_admin_exec_qlinq_auth(const vt_admin_profile *profile,
         if (connected_out) {
           *connected_out = true;
         }
-      } else if (ev.type == QLINQ_EVENT_PEER_DISCONNECTED) {
+      } else if (ev.type == QLINQ_EVENT_PEER_DISCONNECTED ||
+                 ev.type == QLINQ_EVENT_PEER_REJECTED ||
+                 ev.type == QLINQ_EVENT_ERROR) {
+        if (ev.type == QLINQ_EVENT_PEER_REJECTED) {
+          set_err(err, err_cap, "admin authentication rejected by host");
+        } else if (ev.type == QLINQ_EVENT_ERROR && ev.message &&
+                   ev.message[0]) {
+          set_err(err, err_cap, ev.message);
+        }
         qlinq_event_release(&ev);
         goto done;
       } else if (ev.type == QLINQ_EVENT_RECORD && ev.stream == resp &&

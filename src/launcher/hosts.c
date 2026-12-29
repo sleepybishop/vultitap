@@ -257,8 +257,16 @@ bool vt_hosts_save(const vt_host_store *store, char *err, size_t err_cap) {
     if (!h->slug[0]) {
       continue;
     }
+    char safe_name[VT_HOST_NAME_MAX];
+    const char *src_name = h->name[0] ? h->name : h->slug;
+    size_t ni = 0;
+    for (size_t k = 0; src_name[k] && ni + 1 < sizeof(safe_name); k++) {
+      unsigned char ch = (unsigned char)src_name[k];
+      safe_name[ni++] = (ch < 32 || ch == 127) ? ' ' : (char)ch;
+    }
+    safe_name[ni] = '\0';
     if (fprintf(f, "[host.%s]\nname = %s\n", h->slug,
-                h->name[0] ? h->name : h->slug) < 0) {
+                safe_name[0] ? safe_name : h->slug) < 0) {
       ok = false;
     }
     if (ok && h->device_id[0] &&

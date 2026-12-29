@@ -741,7 +741,9 @@ bool vt_vtap_read_file(const char *path, const vt_vtap_sink *sink,
       break;
     }
     ZSTD_inBuffer zin = {.src = in_buf, .size = nread, .pos = 0};
-    while (zin.pos < zin.size) {
+    size_t zrc = 0;
+    ZSTD_outBuffer zout = {0};
+    do {
       if (cancelled && atomic_load(cancelled)) {
         ok = fail(err, err_cap, "bundle verification cancelled");
         break;
@@ -751,8 +753,8 @@ bool vt_vtap_read_file(const char *path, const vt_vtap_sink *sink,
                   "trailing bytes or extra frame after zstd frame");
         break;
       }
-      ZSTD_outBuffer zout = {.dst = out_buf, .size = 65536, .pos = 0};
-      size_t zrc = ZSTD_decompressStream(dctx, &zout, &zin);
+      zout = (ZSTD_outBuffer){.dst = out_buf, .size = 65536, .pos = 0};
+      zrc = ZSTD_decompressStream(dctx, &zout, &zin);
       if (ZSTD_isError(zrc)) {
         ok = fail(err, err_cap, ZSTD_getErrorName(zrc));
         break;
@@ -764,7 +766,7 @@ bool vt_vtap_read_file(const char *path, const vt_vtap_sink *sink,
       if (zrc == 0) {
         frame_done = true;
       }
-    }
+    } while (ok && (zin.pos < zin.size || (zrc > 0 && zout.pos == zout.size)));
   }
 
   if (ok) {

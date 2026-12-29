@@ -678,6 +678,12 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
       free(samples[i].bytes);
       continue;
     }
+    if (n->suspended || index >= n->catalog.count) {
+      free(n->pending[i].bytes);
+      n->pending[i] = (vt_stream_sample_buf){0};
+      free(samples[i].bytes);
+      continue;
+    }
     if (n->pending[i].bytes) {
       if (samples[i].bytes) {
         n->stats[index].replaced++;

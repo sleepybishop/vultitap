@@ -127,7 +127,7 @@ bool vt_manage_run_on(const vt_host_store *store, const char *host_query,
   if (!vt_admin_exec_profile(&prof, "list", VT_ADMIN_DEFAULT_TIMEOUT_MS,
                              list_reply, sizeof(list_reply), err, err_cap) ||
       !vt_admin_reply_ok(list_reply)) {
-    if (!err[0]) {
+    if (!err || !err_cap || !err[0]) {
       extract_host_error(list_reply, "could not list host apps", err, err_cap);
     }
     goto done;
@@ -152,7 +152,7 @@ bool vt_manage_run_on(const vt_host_store *store, const char *host_query,
                                VT_ADMIN_DEFAULT_TIMEOUT_MS, approved_reply,
                                sizeof(approved_reply), err, err_cap) ||
         !vt_admin_reply_ok(approved_reply)) {
-      if (!err[0]) {
+      if (!err || !err_cap || !err[0]) {
         extract_host_error(approved_reply, "could not list approved apps", err,
                            err_cap);
       }
@@ -182,7 +182,7 @@ bool vt_manage_run_on(const vt_host_store *store, const char *host_query,
           if (!vt_admin_exec_profile(&prof, ocmd, VT_ADMIN_DEFAULT_TIMEOUT_MS,
                                      reply, sizeof(reply), err, err_cap) ||
               !vt_admin_reply_ok(reply)) {
-            if (!err[0]) {
+            if (!err || !err_cap || !err[0]) {
               extract_host_error(reply, "could not deploy approved observer",
                                  err, err_cap);
             }
@@ -201,7 +201,7 @@ bool vt_manage_run_on(const vt_host_store *store, const char *host_query,
         !vt_admin_exec_profile(&prof, dcmd, VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
                                sizeof(reply), err, err_cap) ||
         !vt_admin_reply_ok(reply)) {
-      if (!err[0]) {
+      if (!err || !err_cap || !err[0]) {
         extract_host_error(reply, "could not deploy approved app", err,
                            err_cap);
       }
@@ -238,7 +238,7 @@ bool vt_manage_run_on(const vt_host_store *store, const char *host_query,
                                      VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
                                      sizeof(reply), err, err_cap) ||
               !vt_admin_reply_ok(reply)) {
-            if (!err[0]) {
+            if (!err || !err_cap || !err[0]) {
               extract_host_error(reply, "could not stop observer", err,
                                  err_cap);
             }
@@ -252,7 +252,7 @@ bool vt_manage_run_on(const vt_host_store *store, const char *host_query,
             !vt_admin_exec_profile(&prof, ocmd, VT_ADMIN_DEFAULT_TIMEOUT_MS,
                                    reply, sizeof(reply), err, err_cap) ||
             !vt_admin_reply_ok(reply)) {
-          if (!err[0]) {
+          if (!err || !err_cap || !err[0]) {
             extract_host_error(reply, "could not attach observer", err,
                                err_cap);
           }

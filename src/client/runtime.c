@@ -133,6 +133,7 @@ struct vt_client_priv {
   const qlinq_stream_config_t *audio_config;
   bool allow_play;
   bool queued_records;
+  uint32_t configured_seat;
   size_t deferred_bytes;
   size_t ordered_count, ordered_bytes;
   int16_t touch_x, touch_y;
@@ -703,6 +704,7 @@ vt_client_runtime *vt_client_create(const vt_client_config *config) {
     rt->mute = config->mute;
     rt->multicast = config->multicast;
     rt->seat = config->seat;
+    p->configured_seat = config->seat;
     snprintf(rt->nickname, sizeof(rt->nickname), "%s", config->nickname);
     snprintf(rt->bind_address, sizeof(rt->bind_address), "%s",
              config->bind_address);
@@ -977,7 +979,10 @@ bool vt_client_connect_invite(vt_client_runtime *rt, const vt_invite *invite,
       config.group_delivery.interface_address = rt->multicast_interface;
     }
   }
-  uint32_t seat = rt->observe ? 0 : (rt->seat ? rt->seat : invite->seat_hint);
+  uint32_t seat = rt->observe
+                      ? 0
+                      : (rt->priv->configured_seat ? rt->priv->configured_seat
+                                                   : invite->seat_hint);
   bool want_any = !rt->observe && seat == 0;
   bool ok = connect_config_ex(rt, &config, invite->app_id, true, seat, want_any,
                               0, err, err_cap);
@@ -2761,6 +2766,7 @@ static bool handle_control_record(vt_client_runtime *rt,
       rt->compact_video = true;
       if (rt->video_stream && !vt_client_uses_predictive(rt)) {
         qlinq_stream_close(rt->video_stream);
+        rt->video_stream = NULL;
         p->video_epoch++;
         p->last_received_sequence = 0;
         return subscribe_video(rt);

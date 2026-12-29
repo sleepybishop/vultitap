@@ -122,8 +122,10 @@ bool vt_join_client_request(const vt_host_contact *contact, const char *name,
             set_err(err, err_cap,
                     "join requests are disabled or full on this host");
           } else if (ev.message && ev.message[0]) {
-            snprintf(err, err_cap, "host closed join-request connection: %s",
-                     ev.message);
+            if (err && err_cap) {
+              snprintf(err, err_cap, "host closed join-request connection: %s",
+                       ev.message);
+            }
           } else {
             set_err(err, err_cap, "host closed join-request connection");
           }
@@ -220,7 +222,7 @@ bool vt_join_client_request(const vt_host_contact *contact, const char *name,
     }
   }
 
-  if (!ok && !err[0]) {
+  if (!ok && (!err || !err_cap || !err[0])) {
     if (join_cancel_requested) {
       result->status = VT_JOIN_STATUS_CANCELLED;
       set_err(err, err_cap, "request cancelled");

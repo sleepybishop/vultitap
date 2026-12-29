@@ -2143,11 +2143,23 @@ static bool run(client *viewer, uint64_t frame_limit) {
   return frame_limit == 0;
 }
 
-static unsigned long number(const char *text) {
-  char *end;
+static bool parse_u64_arg(const char *text, unsigned long *out) {
+  if (!text || *text < '0' || *text > '9' || !out) {
+    return false;
+  }
+  char *end = NULL;
+  errno = 0;
   unsigned long value = strtoul(text, &end, 10);
-  return end != text && *end == '\0' && *text >= '0' && *text <= '9' ? value
-                                                                     : 0;
+  if (errno != 0 || end == text || *end != '\0') {
+    return false;
+  }
+  *out = value;
+  return true;
+}
+
+static unsigned long number(const char *text) {
+  unsigned long value = 0;
+  return parse_u64_arg(text, &value) ? value : 0;
 }
 
 static bool looks_like_vti_path(const char *arg) {
@@ -2481,13 +2493,13 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[i], "--abs-pointer")) {
       abs_pointer = true;
     } else if (!strcmp(argv[i], "--playout-ms") && i + 1 < argc) {
-      playout_ms = number(argv[++i]);
-      if (playout_ms > VT_AV_SYNC_MAX_PLAYOUT_MS) {
+      if (!parse_u64_arg(argv[++i], &playout_ms) ||
+          playout_ms > VT_AV_SYNC_MAX_PLAYOUT_MS) {
         goto usage;
       }
     } else if (!strncmp(argv[i], "--playout-ms=", 13)) {
-      playout_ms = number(argv[i] + 13);
-      if (playout_ms > VT_AV_SYNC_MAX_PLAYOUT_MS) {
+      if (!parse_u64_arg(argv[i] + 13, &playout_ms) ||
+          playout_ms > VT_AV_SYNC_MAX_PLAYOUT_MS) {
         goto usage;
       }
     } else if (!strcmp(argv[i], "--sample-file") && i + 1 < argc) {
@@ -2572,6 +2584,7 @@ int main(int argc, char **argv) {
   client *viewer = calloc(1, sizeof(*viewer));
   if (!viewer) {
     vt_secure_zero(&invite, sizeof(invite));
+    vt_return_record_cleanse(&ret_rec);
     return EXIT_FAILURE;
   }
   vt_client_prefs_defaults(&viewer->prefs);
@@ -2669,6 +2682,7 @@ int main(int argc, char **argv) {
     viewer->av_sync = vt_av_sync_create((uint32_t)playout_ms);
     if (!viewer->av_sync) {
       vt_secure_zero(&invite, sizeof(invite));
+      vt_return_record_cleanse(&ret_rec);
       vt_client_destroy(viewer->rt);
       free(viewer);
       return EXIT_FAILURE;

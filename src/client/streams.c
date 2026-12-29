@@ -192,10 +192,8 @@ static bool supported(const vt_client_streams *s, const vt_client_runtime *rt,
     if (!strcmp(o->codec, "zstd"))
       return o->width <= VT_VIDEO_PIXELS / o->height && vt_compact_available();
     vt_video_codec mode = predictive(o->codec);
-    bool raw_ok = rt->raw_encoded_video &&
-                  (mode == VT_VIDEO_H264 || mode == VT_VIDEO_HEVC);
     return vt_predictive_dimensions_supported(mode, o->width, o->height) &&
-           (vt_predictive_can_decode(mode) || raw_ok);
+           vt_predictive_can_decode(mode);
   }
   case QLINQ_CONTENT_AUDIO:
     return !strcmp(o->schema, "audio-v1") &&
@@ -498,7 +496,8 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
   const vt_stream_offer *o = &s->catalog.tracks[i];
   subscription *sub = &s->subscriptions[i];
   vt_video_codec mode = predictive(o->codec);
-  bool use_yuv = rt->prefer_yuv420p && mode == VT_VIDEO_H264;
+  bool use_yuv =
+      rt->prefer_yuv420p && (mode == VT_VIDEO_H264 || mode == VT_VIDEO_HEVC);
   size_t need_pixels = (size_t)o->width * o->height;
   if (use_yuv) {
     size_t y_size = need_pixels;

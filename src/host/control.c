@@ -1457,7 +1457,8 @@ static void execute(vt_control_env *env, const char *command, char *reply,
     jb_printf(&jb, "{\"ok\":true,\"id\":%" PRIu32 ",\"token\":", inv_id);
     jb_string(&jb, token);
     jb_append(&jb, "}");
-    memset(token, 0, sizeof(token));
+    jb_finish(&jb);
+    vt_secure_zero(token, sizeof(token));
   } else if (!strcmp(cmd, "invites")) {
     if (!env->invites || !env->invites->profile.port) {
       reply_error(reply, reply_cap, "invites not enabled");
@@ -1723,7 +1724,8 @@ static void execute(vt_control_env *env, const char *command, char *reply,
               pair_id, grant_owner ? "true" : "false");
     jb_string(&jb, token);
     jb_append(&jb, "}");
-    memset(token, 0, sizeof(token));
+    jb_finish(&jb);
+    vt_secure_zero(token, sizeof(token));
   } else if (!strcmp(cmd, "operators")) {
     if (!env->operators) {
       reply_error(reply, reply_cap, "operators unavailable");
@@ -2018,6 +2020,11 @@ void vt_control_server_service(vt_control_server *srv, vt_control_env *env,
         continue;
       }
       if (fds[f].revents & (POLLERR | POLLNVAL)) {
+        close_client(c);
+        break;
+      }
+      if ((fds[f].revents & POLLHUP) && !(fds[f].revents & POLLIN) &&
+          c->out_sent == c->out_len) {
         close_client(c);
         break;
       }

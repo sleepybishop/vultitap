@@ -620,7 +620,9 @@ static bool save_operators(const vt_operators *ops) {
     hex_encode(e->key, VT_OPERATOR_KEY_SIZE, hex);
     n = snprintf(buf + pos, sizeof(buf) - pos, "op=%u:%s:%s%s\n", e->id, hex,
                  e->name, e->owner ? ":owner" : "");
+    OPENSSL_cleanse(hex, sizeof(hex));
     if (n < 0 || pos + (size_t)n >= sizeof(buf)) {
+      OPENSSL_cleanse(buf, sizeof(buf));
       return false;
     }
     pos += (size_t)n;

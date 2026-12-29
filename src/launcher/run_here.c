@@ -387,7 +387,7 @@ static bool spawn_local_host(const char *host_bin, const char *state_dir,
     argv[argc++] = opts->tls_name;
   }
   if (opts->display) {
-    argv[argc++] = "--display";
+    argv[argc++] = "--local-display";
   }
   if (opts->display_driver && *opts->display_driver) {
     argv[argc++] = "--display-driver";
@@ -647,7 +647,7 @@ bool vt_run_here_exec(const vt_run_here_spec *spec,
                            VT_ADMIN_DEFAULT_TIMEOUT_MS, reply, sizeof(reply),
                            err, err_cap) ||
       !vt_admin_reply_ok(reply)) {
-    if (!err[0]) {
+    if (!err || !err_cap || !err[0]) {
       return extract_host_error(reply, "could not list host apps", err,
                                 err_cap);
     }
@@ -778,7 +778,7 @@ bool vt_run_here_exec(const vt_run_here_spec *spec,
                              VT_ADMIN_DEFAULT_TIMEOUT_MS, reply, sizeof(reply),
                              err, err_cap) ||
         !vt_admin_reply_ok(reply)) {
-      if (!err[0]) {
+      if (!err || !err_cap || !err[0]) {
         return extract_host_error(reply, "could not save default app", err,
                                   err_cap);
       }

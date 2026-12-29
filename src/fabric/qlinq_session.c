@@ -1628,6 +1628,30 @@ static void evaluate_adaptation(vt_net_host *host, uint64_t now_ns) {
   }
 }
 
+static bool bind_peer_participant(vt_net_host *host, participant *peer,
+                                  uint32_t peer_id, uint64_t pid,
+                                  bool allow_local_observer) {
+  if (!host || !peer || !pid) {
+    return false;
+  }
+  if ((peer->participant && peer->participant != pid) ||
+      (peer->decision.participant && peer->decision.participant != pid)) {
+    return false;
+  }
+  if (host->invites && !(allow_local_observer && peer->local_observer) &&
+      !vt_invites_bind_participant(host->invites, peer_id, pid)) {
+    return false;
+  }
+  for (size_t i = 0; i < host->peer_count; i++) {
+    if (&host->peers[i] != peer &&
+        (host->peers[i].participant == pid ||
+         host->peers[i].decision.participant == pid)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static void handle_request(vt_net_host *host, const qlinq_event_t *event,
                            uint64_t now_ns) {
   const uint8_t *bytes = event->record.data;
@@ -1635,13 +1659,12 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
       vt_get16(bytes) == VERSION && vt_get16(bytes + 2) == REPORT) {
     participant *peer = find_peer(host, event->peer_id);
     uint64_t pid = vt_get64(bytes + 4);
-    if (!peer || !pid || (peer->participant && peer->participant != pid) ||
+    if (!peer || !pid ||
         (peer->quality_at_ns &&
          now_ns - peer->quality_at_ns < UINT64_C(250000000))) {
       return;
     }
-    if (host->invites && !peer->local_observer &&
-        !vt_invites_bind_participant(host->invites, event->peer_id, pid)) {
+    if (!bind_peer_participant(host, peer, event->peer_id, pid, true)) {
       return;
     }
     peer->quality = (vt_net_quality_report){
@@ -1675,22 +1698,9 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
         memchr(bytes + 14, 0, name_len)) {
       return;
     }
-    if ((peer->participant && peer->participant != participant_id) ||
-        (peer->decision.participant &&
-         peer->decision.participant != participant_id)) {
+    if (!bind_peer_participant(host, peer, event->peer_id, participant_id,
+                               true)) {
       return;
-    }
-    if (host->invites && !peer->local_observer &&
-        !vt_invites_bind_participant(host->invites, event->peer_id,
-                                     participant_id)) {
-      return;
-    }
-    for (size_t i = 0; i < host->peer_count; i++) {
-      if (&host->peers[i] != peer &&
-          (host->peers[i].participant == participant_id ||
-           host->peers[i].decision.participant == participant_id)) {
-        return;
-      }
     }
     char raw[VT_INVITE_NICK_SIZE];
     char clean[VT_INVITE_NICK_SIZE];
@@ -1756,13 +1766,9 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
     if (vt_net_decode_app_message_req(&event->record, &msg_pid, &msg_id,
                                       &msg_gen, &msg_req, &msg_req_len)) {
       participant *peer = find_peer(host, event->peer_id);
-      if (!peer || (peer->participant && peer->participant != msg_pid) ||
-          !peer->state.stream ||
-          peer->private_count >= PEER_PRIVATE_REQ_LIMIT) {
-        return;
-      }
-      if (host->invites && !vt_invites_bind_participant(
-                               host->invites, event->peer_id, msg_pid)) {
+      if (!peer || !peer->state.stream ||
+          peer->private_count >= PEER_PRIVATE_REQ_LIMIT ||
+          !bind_peer_participant(host, peer, event->peer_id, msg_pid, false)) {
         return;
       }
       peer->participant = msg_pid;
@@ -1803,13 +1809,10 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
     if (vt_net_decode_input_claim(&event->record, &claim_pid, &claim_rid,
                                   &claim_op, &bgrant)) {
       participant *peer = find_peer(host, event->peer_id);
-      if (!peer || (peer->participant && peer->participant != claim_pid) ||
-          !peer->state.stream ||
-          peer->private_count >= PEER_PRIVATE_REQ_LIMIT) {
-        return;
-      }
-      if (host->invites && !vt_invites_bind_participant(
-                               host->invites, event->peer_id, claim_pid)) {
+      if (!peer || !peer->state.stream ||
+          peer->private_count >= PEER_PRIVATE_REQ_LIMIT ||
+          !bind_peer_participant(host, peer, event->peer_id, claim_pid,
+                                 false)) {
         return;
       }
       peer->participant = claim_pid;
@@ -1862,17 +1865,9 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
   if (peer->pending) {
     return; /* one outstanding decision per authenticated peer */
   }
-  if (host->invites &&
-      !vt_invites_bind_participant(host->invites, event->peer_id,
-                                   request.participant)) {
+  if (!bind_peer_participant(host, peer, event->peer_id, request.participant,
+                             false)) {
     return;
-  }
-  for (size_t i = 0; i < host->peer_count; i++) {
-    if (&host->peers[i] != peer &&
-        (host->peers[i].participant == request.participant ||
-         host->peers[i].decision.participant == request.participant)) {
-      return;
-    }
   }
 
   bool player = can_play(host, event->peer_id);
@@ -2151,7 +2146,8 @@ static void handle_join_event(vt_net_host *host, const qlinq_event_t *event) {
       host->join_peer_count--;
     }
     vt_join_queue_peer_left(&host->join_queue, event->peer_id);
-  } else if (event->type == QLINQ_EVENT_SUBSCRIBER_JOINED &&
+  } else if ((event->type == QLINQ_EVENT_SUBSCRIBER_JOINED ||
+              event->type == QLINQ_EVENT_STREAM_WRITABLE) &&
              event->stream == host->join_resp_stream) {
     flush_join_notifications(host, now);
   } else if (event->type == QLINQ_EVENT_RECORD &&
@@ -2261,10 +2257,18 @@ bool vt_net_host_set_join_requests(vt_net_host *host, bool enabled,
   host->join_port = qlinq_endpoint_get_path(host->join_listener, 0, &path)
                         ? path.local_port
                         : 0;
+  if (!host->join_port) {
+    qlinq_endpoint_close(host->join_listener);
+    host->join_listener = NULL;
+    host->join_req_stream = NULL;
+    host->join_resp_stream = NULL;
+    host->join_queue.enabled = false;
+    return false;
+  }
   host->join_peer_count = 0;
   host->join_queue.enabled = true;
   host->join_queue.generation = vt_session_status(host->session).generation;
-  return host->join_port > 0;
+  return true;
 }
 
 bool vt_net_host_join_requests_enabled(const vt_net_host *host,
@@ -2970,7 +2974,10 @@ static bool publish_control(vt_net_host *host, vt_session_view view) {
       peer->welcome_pending = false;
     }
     /* keep seat decision ordered behind its own session snapshot */
-    if (peer->pending && send_decision(peer, view.generation)) {
+    if (peer->pending) {
+      if (!send_decision(peer, view.generation)) {
+        continue;
+      }
       peer->pending = false;
     }
     flush_peer_private(peer);
@@ -3311,14 +3318,14 @@ static bool send_passthrough_video(vt_net_host *host, const vt_video *video,
 
 static bool queue_video(vt_net_host *host, const vt_video *video,
                         uint64_t generation) {
-  if (video->captured_ns < host->capture_floor) {
-    return true;
-  }
   if (!video || !video->width || !video->height ||
       video->width > VT_VIDEO_MAX_WIDTH ||
       video->height > VT_VIDEO_MAX_HEIGHT ||
       video->width > VT_VIDEO_MAX_PIXELS / video->height) {
     return false;
+  }
+  if (video->captured_ns < host->capture_floor) {
+    return true;
   }
   if (video->format == VT_PIXFMT_H264 || video->format == VT_PIXFMT_HEVC) {
     return send_passthrough_video(host, video, generation);

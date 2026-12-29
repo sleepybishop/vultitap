@@ -479,6 +479,15 @@ void vt_transfer_close(vt_transfer *t) {
   pthread_join(t->thread, NULL);
   t->handler(t->context, VT_XFER_CANCEL, t->app, t->sha, t->size, 0, NULL, 0,
              &t->cancel);
+  if (t->reply) {
+    qlinq_stream_close(t->reply);
+  }
+  if (t->data) {
+    qlinq_stream_close(t->data);
+  }
+  if (t->control) {
+    qlinq_stream_close(t->control);
+  }
   vt_wake_close(&t->wake);
   pthread_cond_destroy(&t->cond);
   pthread_mutex_destroy(&t->mutex);

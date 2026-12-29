@@ -133,13 +133,62 @@ static bool valid_length(vt_ipc_kind kind, uint32_t length) {
   return false;
 }
 
+static bool valid_kind_in_range(vt_ipc_kind kind, vt_ipc_kind first,
+                                vt_ipc_kind last) {
+  if (kind < first || kind > last) {
+    return false;
+  }
+  if (first == VT_IPC_VIDEO && last == VT_IPC_VIDEO_HEVC) {
+    /* media socket from helper to host */
+    switch (kind) {
+    case VT_IPC_VIDEO:
+    case VT_IPC_AUDIO:
+    case VT_IPC_STREAMS_DECLARE:
+    case VT_IPC_STREAM_SAMPLE:
+    case VT_IPC_NOTICE:
+    case VT_IPC_STREAMS_DECLARE_ORDERED:
+    case VT_IPC_VIDEO_H264:
+    case VT_IPC_VIDEO_SHM:
+    case VT_IPC_VIDEO_YUV:
+    case VT_IPC_VIDEO_HEVC:
+      return true;
+    default:
+      return false;
+    }
+  }
+  if (first == VT_IPC_OPEN && last == VT_IPC_INPUT_RESET) {
+    /* control socket from host to helper */
+    switch (kind) {
+    case VT_IPC_OPEN:
+    case VT_IPC_DESCRIBE:
+    case VT_IPC_INPUT:
+    case VT_IPC_RESET_SEAT:
+    case VT_IPC_BIND_MEDIA:
+    case VT_IPC_CLOSE:
+    case VT_IPC_TICK:
+    case VT_IPC_CONFIGURE:
+    case VT_IPC_SNAPSHOT:
+    case VT_IPC_RESTORE:
+    case VT_IPC_VIDEO_SHM_INIT:
+    case VT_IPC_MESSAGE:
+    case VT_IPC_INPUT_DATA:
+    case VT_IPC_INPUT_RESET:
+      return true;
+    default:
+      return false;
+    }
+  }
+  return true;
+}
+
 bool vt_ipc_prepare_payload(vt_ipc_rx *rx, vt_ipc_kind first,
                             vt_ipc_kind last) {
   uint16_t version = vt_get16(rx->bytes + 4);
   unsigned kind = vt_get16(rx->bytes + 6);
   uint32_t length = vt_get32(rx->bytes);
-  if (version != VT_IPC_VERSION || kind < (unsigned)first ||
-      kind > (unsigned)last || !valid_length((vt_ipc_kind)kind, length)) {
+  if (version != VT_IPC_VERSION ||
+      !valid_kind_in_range((vt_ipc_kind)kind, first, last) ||
+      !valid_length((vt_ipc_kind)kind, length)) {
     return false;
   }
   if (length > rx->capacity) {

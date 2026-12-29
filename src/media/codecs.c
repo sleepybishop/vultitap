@@ -274,6 +274,7 @@ vt_decode_result vt_predictive_decode_ex(vt_predictive **slot,
   if (recv < 0 || picture->width != (int)width ||
       picture->height != (int)height ||
       (picture->flags & AV_FRAME_FLAG_CORRUPT)) {
+    av_frame_unref(picture);
     avcodec_flush_buffers(codec->context);
     return VT_DECODE_ERROR;
   }
@@ -287,6 +288,7 @@ vt_decode_result vt_predictive_decode_ex(vt_predictive **slot,
                  sws_scale(codec->scale, (const uint8_t *const *)picture->data,
                            picture->linesize, 0, (int)height, target,
                            stride) == (int)height;
+  av_frame_unref(picture);
   /* drain any trailing frames from multi-frame access units */
   while (avcodec_receive_frame(codec->context, picture) == 0) {
     av_frame_unref(picture);
@@ -348,6 +350,7 @@ vt_decode_result vt_predictive_decode_yuv_ex(vt_predictive **slot,
   if (recv < 0 || picture->width != (int)width ||
       picture->height != (int)height ||
       (picture->flags & AV_FRAME_FLAG_CORRUPT)) {
+    av_frame_unref(picture);
     avcodec_flush_buffers(codec->context);
     return VT_DECODE_ERROR;
   }
@@ -375,6 +378,7 @@ vt_decode_result vt_predictive_decode_yuv_ex(vt_predictive **slot,
                         picture->linesize, 0, (int)height, target,
                         stride) == (int)height;
   }
+  av_frame_unref(picture);
   while (avcodec_receive_frame(codec->context, picture) == 0) {
     av_frame_unref(picture);
   }
