@@ -118,10 +118,13 @@ static void on_control_shutdown(void *context) {
 static void on_admin_request(void *context, uint32_t operator_id,
                              const char *operator_name, const char *command,
                              char *reply, size_t reply_cap) {
-  (void)operator_id;
   (void)operator_name;
   vt_host_runtime *host = context;
-  vt_control_execute_operator(&host->control_env, command, reply, reply_cap);
+  if (vt_operators_is_owner(&host->operators, operator_id)) {
+    vt_control_execute_owner(&host->control_env, command, reply, reply_cap);
+  } else {
+    vt_control_execute_operator(&host->control_env, command, reply, reply_cap);
+  }
 }
 
 static bool configure_app_thread(vt_host_runtime *host) {

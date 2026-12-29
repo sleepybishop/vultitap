@@ -45,6 +45,7 @@ typedef struct {
   uint32_t peers[VT_OPERATOR_MAX_PEERS];
   size_t peer_count;
   bool active;
+  bool owner;
   char name[VT_INVITE_NICK_SIZE];
   uint8_t key[VT_OPERATOR_KEY_SIZE];
 } vt_operator_entry;
@@ -52,6 +53,7 @@ typedef struct {
 typedef struct {
   uint32_t id;
   uint64_t expires_ns;
+  bool owner;
   char name[VT_INVITE_NICK_SIZE];
   uint8_t token[VT_OPERATOR_KEY_SIZE];
 } vt_pair_entry;
@@ -87,6 +89,11 @@ bool vt_operators_create_pair(vt_operators *, const char *name,
                               uint64_t lifetime_ns, uint64_t now_ns,
                               char text[VT_INVITE_TEXT_SIZE],
                               uint32_t *pair_id);
+bool vt_operators_create_pair_role(vt_operators *, const char *name, bool owner,
+                                   uint64_t lifetime_ns, uint64_t now_ns,
+                                   char text[VT_INVITE_TEXT_SIZE],
+                                   uint32_t *pair_id);
+bool vt_operators_is_owner(const vt_operators *, uint32_t operator_id);
 bool vt_operators_decode_pair(const char *text, vt_invite *out);
 bool vt_operators_read_pair(const char *path, vt_invite *out);
 bool vt_operators_is_auth(const uint8_t *credential, size_t size);

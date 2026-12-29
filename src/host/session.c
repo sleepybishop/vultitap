@@ -35,6 +35,7 @@ typedef struct {
   vt_app_runner *previous, *next;
   vt_manifest manifest;
   char previous_id[64];
+  char open_error[128];
   session_notice close_notices[SESSION_NOTICE_SLOTS];
   size_t close_notice_count;
 } app_switch;
@@ -43,6 +44,7 @@ struct vt_session {
   app_switch transition;
   vt_selection_status selection;
   char completed_id[64];
+  char open_error[128];
   const char *closing_id;
   uint64_t closing_generation;
   vt_catalog_resolver catalog_resolve;
@@ -391,8 +393,10 @@ static void *run_switch(void *context) {
   vt_app_runner_close_notices(job->previous, switch_notice, job);
   job->previous = NULL;
   release_ref(&job->previous_owner, &job->previous_release);
-  job->next = vt_app_runner_open(job->entry, job->generation, job->wake_fd,
-                                 valid_entry_manifest, &job->manifest);
+  job->open_error[0] = '\0';
+  job->next = vt_app_runner_open_ex(job->entry, job->generation, job->wake_fd,
+                                    valid_entry_manifest, &job->manifest,
+                                    job->open_error, sizeof(job->open_error));
   if (job->next) {
     populate_manifest_defaults(job->entry, &job->manifest);
   }
@@ -483,10 +487,11 @@ static vt_select_result select_app(vt_session *session, const char *id,
   retire_app(session, generation);
 
   vt_manifest manifest = {0};
+  session->open_error[0] = '\0';
   if (session->app_wake_fd >= 0) {
-    session->runner =
-        vt_app_runner_open(entry, generation, session->app_wake_fd,
-                           valid_entry_manifest, &manifest);
+    session->runner = vt_app_runner_open_ex(
+        entry, generation, session->app_wake_fd, valid_entry_manifest,
+        &manifest, session->open_error, sizeof(session->open_error));
     if (!session->runner) {
       release_ref(&new_owner, &new_release);
       return VT_SELECT_FAILED;
@@ -497,6 +502,14 @@ static vt_select_result select_app(vt_session *session, const char *id,
     if (ops->open(&entry->config, &outputs, &session->app) != 0 ||
         !session->app) {
       session->app = NULL;
+      for (size_t i = 0; i < session->notice_count; i++) {
+        size_t slot = (session->notice_head + i) % SESSION_NOTICE_SLOTS;
+        if (session->notices[slot].level == VT_NOTICE_ERROR &&
+            session->notices[slot].message[0]) {
+          snprintf(session->open_error, sizeof(session->open_error), "%s",
+                   session->notices[slot].message);
+        }
+      }
       release_ref(&new_owner, &new_release);
       return VT_SELECT_FAILED;
     }
@@ -533,8 +546,13 @@ static void selection_result(vt_session *session, vt_select_result result) {
                                "artifact verification in progress"},
   };
   session->selection.result = status[result].result;
-  vt_str_copy(session->selection.error, sizeof(session->selection.error),
-              status[result].error);
+  if (result == VT_SELECT_FAILED && session->open_error[0]) {
+    snprintf(session->selection.error, sizeof(session->selection.error),
+             "app startup failed: %s", session->open_error);
+  } else {
+    vt_str_copy(session->selection.error, sizeof(session->selection.error),
+                status[result].error);
+  }
 }
 
 /* a rejected request has no generation; keep paths and malformed IDs out of
@@ -615,7 +633,10 @@ bool vt_session_select_take(vt_session *session, const char **id,
     job->entry_release = NULL;
     session->router.manifest = job->manifest;
     session->revision++;
+    session->open_error[0] = '\0';
   } else {
+    snprintf(session->open_error, sizeof(session->open_error), "%s",
+             job->open_error);
     release_ref(&job->entry_owner, &job->entry_release);
   }
   *result = job->next ? VT_SELECT_OK : VT_SELECT_FAILED;

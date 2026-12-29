@@ -59,7 +59,16 @@ static int pattern_open(const vt_config *config, const vt_outputs *outputs,
   bool supported_layout = config->layout == VT_LAYOUT_DUAL_PAD ||
                           config->layout == VT_LAYOUT_KEYBOARD_POINTER ||
                           config->layout == VT_LAYOUT_QUAD_PAD;
-  if (!supported_size || !supported_layout) {
+  if (!supported_size) {
+    fprintf(stderr,
+            "unsupported pattern size %ux%u (expected 64x56, 256x224, or "
+            "640x360)\n",
+            config->width, config->height);
+    return -1;
+  }
+  if (!supported_layout) {
+    fprintf(stderr, "unsupported pattern layout %u\n",
+            (unsigned)config->layout);
     return -1;
   }
 

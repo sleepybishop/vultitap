@@ -2518,6 +2518,9 @@ int main(int argc, char **argv) {
       SDL_SetWindowFullscreen(viewer->window, true);
     }
   }
+  if (ok && !observe && !mute) {
+    vt_sdl_audio_warmup();
+  }
   if (ok && !launch_screen) {
     char err[160] = {0};
     ok = vt_client_connect_invite(viewer->rt, &invite, err, sizeof(err));

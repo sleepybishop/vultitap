@@ -13,17 +13,14 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
+#include <openssl/rsa.h>
 #include <openssl/x509v3.h>
-#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
-
-extern char **environ;
 
 static const uint64_t pair_default_ttl_ns = UINT64_C(900000000000);
 
@@ -162,6 +159,52 @@ static bool sanitize_name(const char *src, char dst[VT_INVITE_NICK_SIZE]) {
   return true;
 }
 
+static bool add_x509_ext(X509 *cert, int nid, const char *val) {
+  X509V3_CTX ctx;
+  X509V3_set_ctx_nodb(&ctx);
+  X509V3_set_ctx(&ctx, cert, cert, NULL, NULL, 0);
+  X509_EXTENSION *ext = X509V3_EXT_conf_nid(NULL, &ctx, nid, val);
+  if (!ext) {
+    return false;
+  }
+  bool ok = X509_add_ext(cert, ext, -1) == 1;
+  X509_EXTENSION_free(ext);
+  return ok;
+}
+
+static bool write_bio_file(const char *path, BIO *bio, mode_t mode) {
+  char *data = NULL;
+  long len = BIO_get_mem_data(bio, &data);
+  if (!data || len <= 0) {
+    return false;
+  }
+  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
+  if (fd < 0) {
+    return false;
+  }
+  size_t off = 0;
+  size_t total = (size_t)len;
+  bool ok = true;
+  while (off < total) {
+    ssize_t w = write(fd, data + off, total - off);
+    if (w < 0 && errno == EINTR) {
+      continue;
+    }
+    if (w <= 0) {
+      ok = false;
+      break;
+    }
+    off += (size_t)w;
+  }
+  if (ok && fsync(fd) != 0) {
+    ok = false;
+  }
+  if (close(fd) != 0) {
+    ok = false;
+  }
+  return ok;
+}
+
 static bool generate_self_signed_cert(const char *cert_path,
                                       const char *key_path,
                                       const char *bind_addr,
@@ -172,13 +215,12 @@ static bool generate_self_signed_cert(const char *cert_path,
   bool tls_ip = tls_name && (inet_pton(AF_INET, tls_name, parsed_ip) == 1 ||
                              inet_pton(AF_INET6, tls_name, parsed_ip) == 1);
   if (tls_name && *tls_name && !tls_ip) {
-    snprintf(san, sizeof(san),
-             "subjectAltName=DNS:%.250s,IP:%.64s,IP:127.0.0.1", tls_name, ip);
+    snprintf(san, sizeof(san), "DNS:%.250s,IP:%.64s,IP:127.0.0.1", tls_name,
+             ip);
   } else if (tls_ip) {
-    snprintf(san, sizeof(san), "subjectAltName=IP:%.64s,IP:%.64s,IP:127.0.0.1",
-             ip, tls_name);
+    snprintf(san, sizeof(san), "IP:%.64s,IP:%.64s,IP:127.0.0.1", ip, tls_name);
   } else {
-    snprintf(san, sizeof(san), "subjectAltName=IP:%.64s,IP:127.0.0.1", ip);
+    snprintf(san, sizeof(san), "IP:%.64s,IP:127.0.0.1", ip);
   }
   /* stage generated files inside a 0700 directory instead of changing umask */
   char tmp_dir[512];
@@ -203,48 +245,90 @@ static bool generate_self_signed_cert(const char *cert_path,
     rmdir(tmp_dir);
     return false;
   }
-  char *argv[] = {
-      "openssl", "req",   "-x509",   "-newkey", "rsa:2048",
-      "-nodes",  "-days", "365",     "-subj",   "/CN=vultitap-device",
-      "-addext", san,     "-keyout", tmp_key,   "-out",
-      tmp_cert,  NULL};
-  posix_spawn_file_actions_t actions;
-  if (posix_spawn_file_actions_init(&actions) != 0) {
-    rmdir(tmp_dir);
-    return false;
-  }
+
   bool ok = false;
-  if (posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null",
-                                       O_RDWR, 0) == 0 &&
-      posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDOUT_FILENO) ==
-          0 &&
-      posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDERR_FILENO) ==
-          0) {
-    pid_t pid = -1;
-    int rc = posix_spawnp(&pid, "openssl", &actions, NULL, argv, environ);
-    if (rc == 0) {
-      int status = 0;
-      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-      }
-      if (WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
-          chmod(tmp_key, 0600) == 0 && chmod(tmp_cert, 0644) == 0 &&
-          rename(tmp_key, key_path) == 0) {
-        if (rename(tmp_cert, cert_path) == 0) {
-          ok = true;
-        } else if (errno == EXDEV) {
-          size_t clen = 0;
-          void *cdata = vt_file_read(tmp_cert, 65536, &clen);
-          ok = cdata && vt_file_write(cert_path, cdata, clen) &&
-               chmod(cert_path, 0644) == 0;
-          free(cdata);
-        }
-        if (!ok) {
-          unlink(key_path);
-        }
-      }
+  EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+  EVP_PKEY *pkey = NULL;
+  X509 *cert = NULL;
+  BIO *key_bio = NULL;
+  BIO *cert_bio = NULL;
+  uint64_t serial = 0;
+
+  if (!kctx || EVP_PKEY_keygen_init(kctx) <= 0 ||
+      EVP_PKEY_CTX_set_rsa_keygen_bits(kctx, 2048) <= 0 ||
+      EVP_PKEY_keygen(kctx, &pkey) <= 0) {
+    goto done;
+  }
+  cert = X509_new();
+  if (!cert || X509_set_version(cert, 2) != 1) {
+    goto done;
+  }
+  if (RAND_bytes((unsigned char *)&serial, sizeof(serial)) != 1) {
+    goto done;
+  }
+  serial &= UINT64_C(0x7fffffffffffffff);
+  if (!serial) {
+    serial = 1;
+  }
+  if (ASN1_INTEGER_set_uint64(X509_get_serialNumber(cert), serial) != 1 ||
+      !X509_gmtime_adj(X509_getm_notBefore(cert), -300) ||
+      !X509_gmtime_adj(X509_getm_notAfter(cert), 365L * 86400L) ||
+      X509_set_pubkey(cert, pkey) != 1) {
+    goto done;
+  }
+  X509_NAME *name = X509_get_subject_name(cert);
+  if (!name ||
+      X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                 (const unsigned char *)"vultitap-device", -1,
+                                 -1, 0) != 1 ||
+      X509_set_issuer_name(cert, name) != 1) {
+    goto done;
+  }
+  if (!add_x509_ext(cert, NID_basic_constraints, "critical,CA:TRUE") ||
+      !add_x509_ext(cert, NID_subject_key_identifier, "hash") ||
+      !add_x509_ext(cert, NID_authority_key_identifier,
+                    "keyid:always,issuer") ||
+      !add_x509_ext(cert, NID_subject_alt_name, san) ||
+      X509_sign(cert, pkey, EVP_sha256()) <= 0) {
+    goto done;
+  }
+  key_bio = BIO_new(BIO_s_mem());
+  cert_bio = BIO_new(BIO_s_mem());
+  if (!key_bio || !cert_bio ||
+      PEM_write_bio_PrivateKey(key_bio, pkey, NULL, NULL, 0, NULL, NULL) != 1 ||
+      PEM_write_bio_X509(cert_bio, cert) != 1) {
+    goto done;
+  }
+  if (write_bio_file(tmp_key, key_bio, 0600) &&
+      write_bio_file(tmp_cert, cert_bio, 0644) &&
+      rename(tmp_key, key_path) == 0) {
+    if (rename(tmp_cert, cert_path) == 0) {
+      ok = true;
+    } else if (errno == EXDEV) {
+      size_t clen = 0;
+      void *cdata = vt_file_read(tmp_cert, 65536, &clen);
+      ok = cdata && vt_file_write(cert_path, cdata, clen) &&
+           chmod(cert_path, 0644) == 0;
+      free(cdata);
+    }
+    if (!ok) {
+      unlink(key_path);
     }
   }
-  posix_spawn_file_actions_destroy(&actions);
+
+done:
+  if (key_bio) {
+    char *kdata = NULL;
+    long klen = BIO_get_mem_data(key_bio, &kdata);
+    if (kdata && klen > 0) {
+      OPENSSL_cleanse(kdata, (size_t)klen);
+    }
+    BIO_free(key_bio);
+  }
+  BIO_free(cert_bio);
+  X509_free(cert);
+  EVP_PKEY_free(pkey);
+  EVP_PKEY_CTX_free(kctx);
   unlink(tmp_key);
   unlink(tmp_cert);
   rmdir(tmp_dir);
@@ -534,8 +618,8 @@ static bool save_operators(const vt_operators *ops) {
     }
     char hex[VT_OPERATOR_KEY_SIZE * 2 + 1];
     hex_encode(e->key, VT_OPERATOR_KEY_SIZE, hex);
-    n = snprintf(buf + pos, sizeof(buf) - pos, "op=%u:%s:%s\n", e->id, hex,
-                 e->name);
+    n = snprintf(buf + pos, sizeof(buf) - pos, "op=%u:%s:%s%s\n", e->id, hex,
+                 e->name, e->owner ? ":owner" : "");
     if (n < 0 || pos + (size_t)n >= sizeof(buf)) {
       return false;
     }
@@ -590,6 +674,12 @@ static void load_operators(vt_operators *ops) {
       }
       *first = '\0';
       *second = '\0';
+      char *third = strchr(second + 1, ':');
+      bool is_owner = false;
+      if (third) {
+        *third = '\0';
+        is_owner = strcmp(third + 1, "owner") == 0;
+      }
       unsigned long id = strtoul(line + 3, NULL, 10);
       uint8_t key[VT_OPERATOR_KEY_SIZE];
       if (!id || id > UINT32_MAX || !hex_decode(first + 1, key, sizeof(key)) ||
@@ -597,7 +687,8 @@ static void load_operators(vt_operators *ops) {
         continue;
       }
       vt_operator_entry *e = &ops->entries[idx++];
-      *e = (vt_operator_entry){.id = (uint32_t)id, .active = true};
+      *e = (vt_operator_entry){
+          .id = (uint32_t)id, .active = true, .owner = is_owner};
       memcpy(e->key, key, sizeof(key));
       sanitize_name(second + 1, e->name);
       if (e->id > ops->next_operator) {
@@ -696,10 +787,11 @@ static bool read_prefixed_token(const char *path, const char prefix[5],
   return ok;
 }
 
-bool vt_operators_create_pair(vt_operators *ops, const char *name,
-                              uint64_t lifetime_ns, uint64_t now_ns,
-                              char text[VT_INVITE_TEXT_SIZE],
-                              uint32_t *pair_id) {
+bool vt_operators_create_pair_role(vt_operators *ops, const char *name,
+                                   bool owner, uint64_t lifetime_ns,
+                                   uint64_t now_ns,
+                                   char text[VT_INVITE_TEXT_SIZE],
+                                   uint32_t *pair_id) {
   if (!ops || !ops->profile.port || !text) {
     return false;
   }
@@ -723,6 +815,7 @@ bool vt_operators_create_pair(vt_operators *ops, const char *name,
   *slot = (vt_pair_entry){
       .id = ++ops->next_pair,
       .expires_ns = now_ns + (lifetime_ns ? lifetime_ns : pair_default_ttl_ns),
+      .owner = owner,
   };
   sanitize_name(name, slot->name);
   memcpy(slot->token, inv.credential, sizeof(slot->token));
@@ -731,6 +824,27 @@ bool vt_operators_create_pair(vt_operators *ops, const char *name,
     *pair_id = slot->id;
   }
   return true;
+}
+
+bool vt_operators_create_pair(vt_operators *ops, const char *name,
+                              uint64_t lifetime_ns, uint64_t now_ns,
+                              char text[VT_INVITE_TEXT_SIZE],
+                              uint32_t *pair_id) {
+  return vt_operators_create_pair_role(ops, name, false, lifetime_ns, now_ns,
+                                       text, pair_id);
+}
+
+bool vt_operators_is_owner(const vt_operators *ops, uint32_t operator_id) {
+  if (!ops || !operator_id) {
+    return false;
+  }
+  for (size_t i = 0; i < VT_OPERATOR_CAPACITY; i++) {
+    const vt_operator_entry *e = &ops->entries[i];
+    if (e->active && e->id == operator_id) {
+      return e->owner;
+    }
+  }
+  return false;
 }
 
 bool vt_operators_decode_pair(const char *text, vt_invite *out) {
@@ -816,6 +930,7 @@ bool vt_operators_admit(vt_operators *ops, uint32_t peer_id,
         .peers = {peer_id},
         .peer_count = 1,
         .active = true,
+        .owner = match->owner,
     };
     vt_str_copy(slot->name, sizeof(slot->name), match->name);
     memcpy(slot->key, key, VT_OPERATOR_KEY_SIZE);

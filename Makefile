@@ -2,6 +2,9 @@
 
 BUILD_DIR ?= build
 NM ?= nm
+STRIP ?= strip
+PREFIX ?= /usr/local
+BINDIR ?= $(PREFIX)/bin
 UNAME_S := $(shell uname -s)
 CFLAGS ?= -O2 -g
 ifeq ($(SANITIZE),1)
@@ -436,5 +439,35 @@ $(CLI_EMIT_TEST): $(call to_objs,t/intent_cli_emit.c src/client/intent_cli.c $(P
 .PHONY: check-intent-cli
 check-intent-cli: $(CLI_EMIT_TEST)
 	python3 t/intent_cli_json.py $(CLI_EMIT_TEST)
+
+INSTALL_BINS = $(QLINQ_HOST) $(QLINQ_CLIENT) $(ADMIN_CLI) $(VTAP_PACK) $(PATTERN_HELPER)
+
+.PHONY: strip install install-strip
+strip:
+	@for b in $(INSTALL_BINS); do \
+		if [ -f "$$b" ]; then \
+			$(STRIP) -o "$$b.stripped" "$$b" && chmod 0755 "$$b.stripped" && mv -f "$$b.stripped" "$$b" || exit 1; \
+		fi; \
+	done
+
+install:
+	mkdir -p -- "$(DESTDIR)$(BINDIR)"
+	@found=0; for b in $(INSTALL_BINS); do \
+		if [ -f "$$b" ]; then \
+			found=1; name=$$(basename "$$b"); \
+			cp "$$b" "$(DESTDIR)$(BINDIR)/$$name.tmp" && chmod 0755 "$(DESTDIR)$(BINDIR)/$$name.tmp" && mv -f "$(DESTDIR)$(BINDIR)/$$name.tmp" "$(DESTDIR)$(BINDIR)/$$name" || exit 1; \
+		fi; \
+	done; \
+	if [ "$$found" -eq 0 ]; then echo "no built binaries found in $(BUILD_DIR); build host, client, admin, or pack first" >&2; exit 1; fi
+
+install-strip:
+	mkdir -p -- "$(DESTDIR)$(BINDIR)"
+	@found=0; for b in $(INSTALL_BINS); do \
+		if [ -f "$$b" ]; then \
+			found=1; name=$$(basename "$$b"); \
+			$(STRIP) -o "$(DESTDIR)$(BINDIR)/$$name.tmp" "$$b" && chmod 0755 "$(DESTDIR)$(BINDIR)/$$name.tmp" && mv -f "$(DESTDIR)$(BINDIR)/$$name.tmp" "$(DESTDIR)$(BINDIR)/$$name" || exit 1; \
+		fi; \
+	done; \
+	if [ "$$found" -eq 0 ]; then echo "no built binaries found in $(BUILD_DIR); build host, client, admin, or pack first" >&2; exit 1; fi
 
 check-qlinq: check-intent-cli

@@ -24,6 +24,20 @@ bool vt_sdl_audio_prepare(void) {
   return true;
 }
 
+/* open and close a paused playback stream before connecting so daemons like
+ * PulseAudio finish autospawn before media streams start flowing */
+void vt_sdl_audio_warmup(void) {
+  if (!vt_sdl_audio_prepare()) {
+    return;
+  }
+  SDL_AudioSpec spec = {SDL_AUDIO_S16, 2, 48000};
+  SDL_AudioStream *stream = SDL_OpenAudioDeviceStream(
+      SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+  if (stream) {
+    SDL_DestroyAudioStream(stream);
+  }
+}
+
 void vt_sdl_audio_reset(vt_sdl_audio *audio) {
   if (!audio) {
     return;

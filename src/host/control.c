@@ -117,6 +117,20 @@ static bool parse_u32_arg(const char *s, uint32_t *out) {
   return true;
 }
 
+static bool parse_u64_arg(const char *s, uint64_t *out) {
+  if (!s || !*s || *s < '0' || *s > '9') {
+    return false;
+  }
+  char *end = NULL;
+  errno = 0;
+  unsigned long long val = strtoull(s, &end, 10);
+  if (errno != 0 || !end || *end != '\0') {
+    return false;
+  }
+  *out = (uint64_t)val;
+  return true;
+}
+
 static bool copy_field(char *dst, size_t cap, const char *src) {
   size_t len = strlen(src);
   if (len >= cap) {
@@ -479,9 +493,182 @@ static bool read_approvals(vt_control_env *env, bool owner, char *reply,
   if (vt_control_load_approvals(env->approved, env->approved_path, err,
                                 sizeof err))
     return true;
+  bool safe = err[0] && !strpbrk(err, "/\\");
   reply_error(reply, cap,
-              owner && err[0] ? err : "approved definitions unavailable");
+              (owner || safe) && err[0] ? err
+                                        : "approved definitions unavailable");
   return false;
+}
+
+static void handle_deploy_approved(vt_control_env *env, bool owner, bool is_app,
+                                   const char *id, char *reply,
+                                   size_t reply_cap) {
+  char err[256] = {0};
+  if (!env->catalog || vt_catalog_store_has_staged(env->catalog)) {
+    reply_error(reply, reply_cap,
+                "activate or discard the staged catalog first");
+    return;
+  }
+  if (!read_approvals(env, owner, reply, reply_cap))
+    return;
+  bool staged = false;
+  if (is_app) {
+    const vt_app_def *def = vt_catalog_store_find_app(env->approved, id);
+    if (def && def->artifact_sha256[0]) {
+      int fmt = vt_artifact_format_code(def->artifact_format);
+      char worker_error[160] = {0};
+      if (vt_catalog_store_artifact_error(env->approved, def, worker_error,
+                                          sizeof(worker_error))) {
+        reply_error(reply, reply_cap, worker_error);
+        return;
+      }
+      int state = vt_catalog_store_artifact_state(env->approved, def);
+      if (state == VT_ARTIFACT_UNSUPPORTED) {
+        reply_error(reply, reply_cap,
+                    "bundle format vtap-v1 is not supported by this host");
+        return;
+      }
+      if (state == VT_ARTIFACT_CHECKING) {
+        reply_checking(reply, reply_cap);
+        return;
+      }
+      if (state == VT_ARTIFACT_INVALID) {
+        char detail[160] = {0};
+        if (env->artifacts &&
+            vt_artifact_last_error(env->artifacts, def->id, fmt,
+                                   def->artifact_sha256, def->artifact_bytes,
+                                   detail, sizeof(detail)) &&
+            detail[0]) {
+          reply_error(reply, reply_cap, detail);
+        } else {
+          reply_error(reply, reply_cap,
+                      "invalid artifact, owner repair required");
+        }
+        return;
+      }
+      if (fmt == VT_ARTIFACT_FMT_VTAP_V1) {
+        if (state != VT_ARTIFACT_INSTALLED) {
+          int next =
+              vt_catalog_store_artifact_install_async(env->approved, def);
+          if (next == VT_ARTIFACT_CHECKING) {
+            reply_checking(reply, reply_cap);
+            return;
+          }
+          if (next != VT_ARTIFACT_INSTALLED) {
+            char detail[160] = {0};
+            if (env->artifacts &&
+                vt_artifact_last_error(
+                    env->artifacts, def->id, fmt, def->artifact_sha256,
+                    def->artifact_bytes, detail, sizeof(detail)) &&
+                detail[0]) {
+              reply_error(reply, reply_cap, detail);
+            } else {
+              reply_error(reply, reply_cap,
+                          "bundle installation failed or not uploaded");
+            }
+            return;
+          }
+        }
+      } else {
+        char installed[VT_CATALOG_PATH_MAX];
+        if (!env->artifacts ||
+            !vt_artifact_install(env->artifacts, def->artifact_sha256,
+                                 def->artifact_bytes, installed,
+                                 sizeof installed, err, sizeof err)) {
+          reply_error(reply, reply_cap,
+                      err[0] ? err : "artifact store unavailable");
+          return;
+        }
+      }
+    }
+    if (def && !vt_catalog_store_app_available(env->approved, id)) {
+      reply_error(reply, reply_cap, "approved app executable unavailable");
+      return;
+    }
+    /* a lost reply must not consume the rollback slot; check availability
+     * first so re-delivery of a missing binary can still repair the app */
+    if (def && !vt_catalog_store_needs_recovery(env->catalog) &&
+        vt_app_def_equal(def, vt_catalog_store_find_app(env->catalog, id))) {
+      snprintf(reply, reply_cap,
+               "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
+               vt_catalog_store_revision(env->catalog));
+      return;
+    }
+    if (def)
+      staged = vt_catalog_store_stage_upsert_app(env->catalog, def, err,
+                                                 sizeof(err));
+  } else {
+    const vt_observer_def *def =
+        vt_catalog_store_find_observer(env->approved, id);
+    if (def && !vt_catalog_executable_available(def->executable)) {
+      reply_error(reply, reply_cap, "approved observer executable unavailable");
+      return;
+    }
+    const vt_observer_def *active =
+        vt_catalog_store_find_observer(env->catalog, id);
+    if (def && active && !vt_catalog_store_needs_recovery(env->catalog) &&
+        !strcmp(def->id, active->id) &&
+        !strcmp(def->executable, active->executable) &&
+        !strcmp(def->args, active->args) &&
+        !strcmp(def->profile, active->profile)) {
+      snprintf(reply, reply_cap,
+               "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
+               vt_catalog_store_revision(env->catalog));
+      return;
+    }
+    if (def)
+      staged = vt_catalog_store_stage_upsert_observer(env->catalog, def, err,
+                                                      sizeof(err));
+  }
+  if (!staged || !vt_catalog_store_activate(env->catalog, env->session, err,
+                                            sizeof(err))) {
+    vt_catalog_store_discard(env->catalog);
+    reply_error(reply, reply_cap, err[0] ? err : "unknown approved id");
+  } else {
+    json_buf jb = {.buf = reply, .cap = reply_cap};
+    jb_printf(&jb, "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
+              vt_catalog_store_revision(env->catalog));
+  }
+}
+
+static bool save_approval_entry(vt_control_env *env, const vt_app_def *app,
+                                const vt_observer_def *obs, char *err,
+                                size_t err_cap) {
+  if (!env->approved_path || !env->approved_path[0]) {
+    snprintf(err, err_cap, "approvals path unavailable");
+    return false;
+  }
+  vt_catalog_store *tmp = vt_catalog_store_create(
+      vt_builtin_catalog, vt_builtin_catalog_count, false);
+  if (!tmp) {
+    snprintf(err, err_cap, "out of memory");
+    return false;
+  }
+  vt_catalog_store_allow_missing_observers(tmp, true);
+  if (env->artifacts) {
+    vt_catalog_store_set_artifacts(tmp, env->artifacts);
+  }
+  struct stat st;
+  if (lstat(env->approved_path, &st) == 0) {
+    if (!vt_control_load_approvals(tmp, env->approved_path, err, err_cap)) {
+      vt_catalog_store_destroy(tmp);
+      return false;
+    }
+  } else if (errno != ENOENT) {
+    snprintf(err, err_cap, "could not inspect approved definitions");
+    vt_catalog_store_destroy(tmp);
+    return false;
+  }
+  bool ok =
+      (app ? vt_catalog_store_stage_upsert_app(tmp, app, err, err_cap)
+           : vt_catalog_store_stage_upsert_observer(tmp, obs, err, err_cap)) &&
+      vt_catalog_store_activate(tmp, NULL, err, err_cap) &&
+      vt_catalog_store_save_file(tmp, env->approved_path, err, err_cap);
+  if (ok) {
+    (void)chmod(env->approved_path, 0600);
+  }
+  vt_catalog_store_destroy(tmp);
+  return ok;
 }
 
 static void execute(vt_control_env *env, const char *command, char *reply,
@@ -526,134 +713,8 @@ static void execute(vt_control_env *env, const char *command, char *reply,
                     "remote deployment requires one approved id");
         return;
       }
-      if (!env->catalog || vt_catalog_store_has_staged(env->catalog)) {
-        reply_error(reply, reply_cap,
-                    "activate or discard the staged catalog first");
-        return;
-      }
-      if (!read_approvals(env, false, reply, reply_cap))
-        return;
-      bool staged = false;
-      if (!strcmp(cmd, "deploy-app")) {
-        const vt_app_def *def =
-            vt_catalog_store_find_app(env->approved, argv[1]);
-        if (def && def->artifact_sha256[0]) {
-          int fmt = vt_artifact_format_code(def->artifact_format);
-          char worker_error[160] = {0};
-          if (vt_catalog_store_artifact_error(env->approved, def, worker_error,
-                                              sizeof(worker_error))) {
-            reply_error(reply, reply_cap, worker_error);
-            return;
-          }
-          int state = vt_catalog_store_artifact_state(env->approved, def);
-          if (state == VT_ARTIFACT_UNSUPPORTED) {
-            reply_error(reply, reply_cap,
-                        "bundle format vtap-v1 is not supported by this host");
-            return;
-          }
-          if (state == VT_ARTIFACT_CHECKING) {
-            reply_checking(reply, reply_cap);
-            return;
-          }
-          if (state == VT_ARTIFACT_INVALID) {
-            char detail[160] = {0};
-            if (env->artifacts &&
-                vt_artifact_last_error(
-                    env->artifacts, def->id, fmt, def->artifact_sha256,
-                    def->artifact_bytes, detail, sizeof(detail)) &&
-                detail[0]) {
-              reply_error(reply, reply_cap, detail);
-            } else {
-              reply_error(reply, reply_cap,
-                          "invalid artifact, owner repair required");
-            }
-            return;
-          }
-          if (fmt == VT_ARTIFACT_FMT_VTAP_V1) {
-            if (state != VT_ARTIFACT_INSTALLED) {
-              int next =
-                  vt_catalog_store_artifact_install_async(env->approved, def);
-              if (next == VT_ARTIFACT_CHECKING) {
-                reply_checking(reply, reply_cap);
-                return;
-              }
-              if (next != VT_ARTIFACT_INSTALLED) {
-                char detail[160] = {0};
-                if (env->artifacts &&
-                    vt_artifact_last_error(
-                        env->artifacts, def->id, fmt, def->artifact_sha256,
-                        def->artifact_bytes, detail, sizeof(detail)) &&
-                    detail[0]) {
-                  reply_error(reply, reply_cap, detail);
-                } else {
-                  reply_error(reply, reply_cap,
-                              "bundle installation failed or not uploaded");
-                }
-                return;
-              }
-            }
-          } else {
-            char installed[VT_CATALOG_PATH_MAX];
-            if (!env->artifacts ||
-                !vt_artifact_install(env->artifacts, def->artifact_sha256,
-                                     def->artifact_bytes, installed,
-                                     sizeof installed, err, sizeof err)) {
-              reply_error(reply, reply_cap,
-                          err[0] ? err : "artifact store unavailable");
-              return;
-            }
-          }
-        }
-        if (def && !vt_catalog_store_app_available(env->approved, argv[1])) {
-          reply_error(reply, reply_cap, "approved app executable unavailable");
-          return;
-        }
-        /* a lost reply must not consume the rollback slot; check availability
-         * first so re-delivery of a missing binary can still repair the app */
-        if (def && !vt_catalog_store_needs_recovery(env->catalog) &&
-            vt_app_def_equal(
-                def, vt_catalog_store_find_app(env->catalog, argv[1]))) {
-          snprintf(reply, reply_cap,
-                   "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
-                   vt_catalog_store_revision(env->catalog));
-          return;
-        }
-        if (def)
-          staged = vt_catalog_store_stage_upsert_app(env->catalog, def, err,
-                                                     sizeof(err));
-      } else {
-        const vt_observer_def *def =
-            vt_catalog_store_find_observer(env->approved, argv[1]);
-        if (def && !vt_catalog_executable_available(def->executable)) {
-          reply_error(reply, reply_cap,
-                      "approved observer executable unavailable");
-          return;
-        }
-        const vt_observer_def *active =
-            vt_catalog_store_find_observer(env->catalog, argv[1]);
-        if (def && active && !vt_catalog_store_needs_recovery(env->catalog) &&
-            !strcmp(def->id, active->id) &&
-            !strcmp(def->executable, active->executable) &&
-            !strcmp(def->args, active->args) &&
-            !strcmp(def->profile, active->profile)) {
-          snprintf(reply, reply_cap,
-                   "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
-                   vt_catalog_store_revision(env->catalog));
-          return;
-        }
-        if (def)
-          staged = vt_catalog_store_stage_upsert_observer(env->catalog, def,
-                                                          err, sizeof(err));
-      }
-      if (!staged || !vt_catalog_store_activate(env->catalog, env->session, err,
-                                                sizeof(err))) {
-        vt_catalog_store_discard(env->catalog);
-        reply_error(reply, reply_cap, err[0] ? err : "unknown approved id");
-      } else {
-        json_buf jb = {.buf = reply, .cap = reply_cap};
-        jb_printf(&jb, "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
-                  vt_catalog_store_revision(env->catalog));
-      }
+      handle_deploy_approved(env, false, !strcmp(cmd, "deploy-app"), argv[1],
+                             reply, reply_cap);
       return;
     }
   }
@@ -794,6 +855,10 @@ static void execute(vt_control_env *env, const char *command, char *reply,
                 vt_catalog_store_revision(env->catalog));
     }
   } else if (!strcmp(cmd, "deploy-observer")) {
+    if (argc == 2) {
+      handle_deploy_approved(env, true, false, argv[1], reply, reply_cap);
+      return;
+    }
     if (env->catalog && vt_catalog_store_has_staged(env->catalog)) {
       reply_error(reply, reply_cap,
                   "activate or discard the staged catalog first");
@@ -837,6 +902,10 @@ static void execute(vt_control_env *env, const char *command, char *reply,
                 vt_catalog_store_revision(env->catalog));
     }
   } else if (!strcmp(cmd, "deploy-app")) {
+    if (argc == 2) {
+      handle_deploy_approved(env, true, true, argv[1], reply, reply_cap);
+      return;
+    }
     if (env->catalog && vt_catalog_store_has_staged(env->catalog)) {
       reply_error(reply, reply_cap,
                   "activate or discard the staged catalog first");
@@ -918,6 +987,138 @@ static void execute(vt_control_env *env, const char *command, char *reply,
       json_buf jb = {.buf = reply, .cap = reply_cap};
       jb_printf(&jb, "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
                 vt_catalog_store_revision(env->catalog));
+    }
+  } else if (!strcmp(cmd, "approve-observer")) {
+    if (argc < 3) {
+      reply_error(reply, reply_cap,
+                  "usage: approve-observer <id> <executable> [profile=...] "
+                  "[args=...]");
+      return;
+    }
+    vt_observer_def def = {0};
+    if (!copy_field(def.id, sizeof(def.id), argv[1]) ||
+        !copy_field(def.executable, sizeof(def.executable), argv[2])) {
+      reply_error(reply, reply_cap, "observer field too long");
+      return;
+    }
+    for (size_t i = 3; i < argc; i++) {
+      if (!strncmp(argv[i], "profile=", 8)) {
+        if (!copy_field(def.profile, sizeof(def.profile), argv[i] + 8)) {
+          reply_error(reply, reply_cap, "observer profile too long");
+          return;
+        }
+      } else if (!strncmp(argv[i], "args=", 5)) {
+        if (!copy_field(def.args, sizeof(def.args), argv[i] + 5)) {
+          reply_error(reply, reply_cap, "observer args too long");
+          return;
+        }
+      } else {
+        reply_error(reply, reply_cap, "unknown approve-observer option");
+        return;
+      }
+    }
+    if (!save_approval_entry(env, NULL, &def, err, sizeof(err))) {
+      reply_error(reply, reply_cap, err);
+    } else {
+      json_buf jb = {.buf = reply, .cap = reply_cap};
+      jb_append(&jb, "{\"ok\":true,\"approved_observer\":");
+      jb_string(&jb, def.id);
+      jb_append(&jb, "}");
+      jb_finish(&jb);
+    }
+  } else if (!strcmp(cmd, "approve-app")) {
+    if (argc < 4) {
+      reply_error(reply, reply_cap,
+                  "usage: approve-app <id> sha256=<hex> bytes=<n> "
+                  "[format=vtap-v1|raw] [observer=...] [width=...] "
+                  "[height=...] [profile=...] [save_dir=...] [config.k=v...]");
+      return;
+    }
+    vt_app_def def = {.is_helper = true};
+    if (!copy_field(def.id, sizeof(def.id), argv[1])) {
+      reply_error(reply, reply_cap, "app id too long");
+      return;
+    }
+    for (size_t i = 2; i < argc; i++) {
+      if (!strncmp(argv[i], "sha256=", 7)) {
+        if (!copy_field(def.artifact_sha256, sizeof(def.artifact_sha256),
+                        argv[i] + 7)) {
+          reply_error(reply, reply_cap, "invalid sha256");
+          return;
+        }
+      } else if (!strncmp(argv[i], "bytes=", 6)) {
+        if (!parse_u64_arg(argv[i] + 6, &def.artifact_bytes) ||
+            !def.artifact_bytes) {
+          reply_error(reply, reply_cap, "invalid bytes");
+          return;
+        }
+      } else if (!strncmp(argv[i], "format=", 7)) {
+        if (!strcmp(argv[i] + 7, "raw")) {
+          def.artifact_format[0] = '\0';
+        } else if (!copy_field(def.artifact_format, sizeof(def.artifact_format),
+                               argv[i] + 7)) {
+          reply_error(reply, reply_cap, "invalid artifact format");
+          return;
+        }
+      } else if (!strncmp(argv[i], "observer=", 9)) {
+        if (!copy_field(def.default_observer, sizeof(def.default_observer),
+                        argv[i] + 9)) {
+          reply_error(reply, reply_cap, "observer id too long");
+          return;
+        }
+      } else if (!strncmp(argv[i], "width=", 6)) {
+        if (!parse_u32_arg(argv[i] + 6, &def.width)) {
+          reply_error(reply, reply_cap, "invalid width");
+          return;
+        }
+      } else if (!strncmp(argv[i], "height=", 7)) {
+        if (!parse_u32_arg(argv[i] + 7, &def.height)) {
+          reply_error(reply, reply_cap, "invalid height");
+          return;
+        }
+      } else if (!strncmp(argv[i], "profile=", 8)) {
+        if (!copy_field(def.profile, sizeof(def.profile), argv[i] + 8)) {
+          reply_error(reply, reply_cap, "app profile too long");
+          return;
+        }
+      } else if (!strncmp(argv[i], "save_dir=", 9)) {
+        if (!copy_field(def.save_dir, sizeof(def.save_dir), argv[i] + 9)) {
+          reply_error(reply, reply_cap, "save_dir path too long");
+          return;
+        }
+      } else if (!strncmp(argv[i], "config.", 7)) {
+        const char *kv = argv[i] + 7;
+        const char *eq = strchr(kv, '=');
+        if (!eq || eq == kv || strchr(kv, '\n') || strchr(kv, '\r')) {
+          reply_error(reply, reply_cap, "invalid config.<key>=<value>");
+          return;
+        }
+        size_t cur = strlen(def.config_text);
+        size_t add = strlen(kv);
+        if (cur + add + 2 > sizeof(def.config_text)) {
+          reply_error(reply, reply_cap, "app config exceeds capacity");
+          return;
+        }
+        memcpy(def.config_text + cur, kv, add);
+        def.config_text[cur + add] = '\n';
+        def.config_text[cur + add + 1] = '\0';
+      } else {
+        reply_error(reply, reply_cap, "unknown approve-app option");
+        return;
+      }
+    }
+    if (!def.artifact_sha256[0] || !def.artifact_bytes) {
+      reply_error(reply, reply_cap, "approve-app requires sha256 and bytes");
+      return;
+    }
+    if (!save_approval_entry(env, &def, NULL, err, sizeof(err))) {
+      reply_error(reply, reply_cap, err);
+    } else {
+      json_buf jb = {.buf = reply, .cap = reply_cap};
+      jb_append(&jb, "{\"ok\":true,\"approved\":");
+      jb_string(&jb, def.id);
+      jb_append(&jb, "}");
+      jb_finish(&jb);
     }
   } else if (!strcmp(cmd, "remove-app") || !strcmp(cmd, "remove-observer")) {
     bool obs = !strcmp(cmd, "remove-observer");
@@ -1148,15 +1349,26 @@ static void execute(vt_control_env *env, const char *command, char *reply,
       return;
     }
     const char *name = argc >= 2 ? argv[1] : "operator";
+    bool grant_owner = false;
+    if (argc >= 3) {
+      if (!strcmp(argv[2], "owner")) {
+        grant_owner = true;
+      } else if (strcmp(argv[2], "operator") != 0) {
+        reply_error(reply, reply_cap,
+                    "usage: pair-create [name] [operator|owner]");
+        return;
+      }
+    }
     char token[VT_INVITE_TEXT_SIZE];
     uint32_t pair_id = 0;
-    if (!vt_operators_create_pair(env->operators, name, 0, vt_ipc_now(), token,
-                                  &pair_id)) {
+    if (!vt_operators_create_pair_role(env->operators, name, grant_owner, 0,
+                                       vt_ipc_now(), token, &pair_id)) {
       reply_error(reply, reply_cap, "could not create pairing token");
       return;
     }
     json_buf jb = {.buf = reply, .cap = reply_cap};
-    jb_printf(&jb, "{\"ok\":true,\"id\":%" PRIu32 ",\"token\":", pair_id);
+    jb_printf(&jb, "{\"ok\":true,\"id\":%" PRIu32 ",\"owner\":%s,\"token\":",
+              pair_id, grant_owner ? "true" : "false");
     jb_string(&jb, token);
     jb_append(&jb, "}");
     memset(token, 0, sizeof(token));
@@ -1177,8 +1389,9 @@ static void execute(vt_control_env *env, const char *command, char *reply,
         jb_append(&jb, ",");
       }
       first = false;
-      jb_printf(&jb, "{\"id\":%" PRIu32 ",\"online\":%s,\"name\":", e->id,
-                e->peer_count ? "true" : "false");
+      jb_printf(&jb, "{\"id\":%" PRIu32 ",\"online\":%s,\"owner\":%s,\"name\":",
+                e->id, e->peer_count ? "true" : "false",
+                e->owner ? "true" : "false");
       jb_string(&jb, e->name);
       jb_append(&jb, "}");
     }
@@ -1216,6 +1429,11 @@ static void vt_control_execute(vt_control_env *env, const char *command,
 void vt_control_execute_operator(vt_control_env *env, const char *command,
                                  char *reply, size_t reply_cap) {
   execute(env, command, reply, reply_cap, false);
+}
+
+void vt_control_execute_owner(vt_control_env *env, const char *command,
+                              char *reply, size_t reply_cap) {
+  execute(env, command, reply, reply_cap, true);
 }
 
 typedef struct {

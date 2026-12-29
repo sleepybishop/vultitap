@@ -38,9 +38,11 @@ typedef struct {
 bool vt_control_load_approvals(vt_catalog_store *, const char *, char *,
                                size_t);
 
-/* paired QLINQ operators have session authority, never device ownership */
+/* paired QLINQ operators have session authority unless granted owner role */
 void vt_control_execute_operator(vt_control_env *env, const char *command,
                                  char *reply, size_t reply_cap);
+void vt_control_execute_owner(vt_control_env *env, const char *command,
+                              char *reply, size_t reply_cap);
 
 /* private AF_UNIX local control socket server */
 typedef struct vt_control_server vt_control_server;

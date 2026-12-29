@@ -26,6 +26,7 @@ enum { INPUT_RECORD = VT_IPC_HEADER + 32, MAX_QUEUED_INPUTS = 64 };
 typedef struct {
   int control;
   int media;
+  int err_fd;
   pid_t child;
   uint64_t next_request;
   vt_outputs outputs;
@@ -41,6 +42,7 @@ typedef struct {
   bool manual_clock;
   uint16_t *pixels;
   int16_t samples[VT_AUDIO_FRAMES * 2];
+  char start_err[128];
 } uds_app;
 
 static void close_fd(int fd) {
@@ -69,20 +71,73 @@ static void build_child_env(char *out[], size_t cap) {
   out[count] = NULL;
 }
 
-static pid_t launch(const char *path, int fd[2]) {
+static void drain_stderr(uds_app *app) {
+  if (!app || app->err_fd < 0) {
+    return;
+  }
+  char buf[256];
+  for (;;) {
+    ssize_t n = read(app->err_fd, buf, sizeof(buf));
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      if (errno != EAGAIN && errno != EWOULDBLOCK) {
+        close_fd(app->err_fd);
+        app->err_fd = -1;
+      }
+      break;
+    }
+    if (n == 0) {
+      close_fd(app->err_fd);
+      app->err_fd = -1;
+      break;
+    }
+    if (!app->start_err[0]) {
+      size_t out = 0;
+      for (ssize_t i = 0; i < n && out + 1 < sizeof(app->start_err); i++) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c == '\r' || c == '\n') {
+          if (out > 0) {
+            break;
+          }
+          continue;
+        }
+        if (c >= 32 && c <= 126) {
+          app->start_err[out++] = (char)c;
+        }
+      }
+      while (out > 0 && app->start_err[out - 1] == ' ') {
+        out--;
+      }
+      app->start_err[out] = '\0';
+    }
+  }
+}
+
+static pid_t launch(const char *path, int fd[2], int *err_fd) {
   int control[2] = {-1, -1};
   int media[2] = {-1, -1};
+  int err_pipe[2] = {-1, -1};
   int child_control = -1;
   int child_media = -1;
+  int child_err = -1;
   pid_t pid = -1;
-  if (!vt_socketpair_nonblock(control) || !vt_socketpair_nonblock(media)) {
+  *err_fd = -1;
+  if (!vt_socketpair_nonblock(control) || !vt_socketpair_nonblock(media) ||
+      !vt_pipe_cloexec(err_pipe)) {
+    goto done;
+  }
+  int fl = fcntl(err_pipe[0], F_GETFL);
+  if (fl < 0 || fcntl(err_pipe[0], F_SETFL, fl | O_NONBLOCK) != 0) {
     goto done;
   }
 
   /* keep source descriptors separate from exec destinations */
   child_control = fcntl(control[1], F_DUPFD_CLOEXEC, VT_IPC_MEDIA_FD + 1);
   child_media = fcntl(media[1], F_DUPFD_CLOEXEC, VT_IPC_MEDIA_FD + 1);
-  if (child_control < 0 || child_media < 0) {
+  child_err = fcntl(err_pipe[1], F_DUPFD_CLOEXEC, VT_IPC_MEDIA_FD + 1);
+  if (child_control < 0 || child_media < 0 || child_err < 0) {
     goto done;
   }
   posix_spawn_file_actions_t actions;
@@ -110,7 +165,7 @@ static pid_t launch(const char *path, int fd[2]) {
                                        O_RDWR, 0) == 0 &&
       posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDOUT_FILENO) ==
           0 &&
-      posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDERR_FILENO) ==
+      posix_spawn_file_actions_adddup2(&actions, child_err, STDERR_FILENO) ==
           0 &&
       posix_spawn_file_actions_adddup2(&actions, child_control,
                                        VT_IPC_CONTROL_FD) == 0 &&
@@ -120,7 +175,8 @@ static pid_t launch(const char *path, int fd[2]) {
       posix_spawn(&pid, path, &actions, &attr, argv, environment) == 0) {
     fd[0] = control[0];
     fd[1] = media[0];
-    control[0] = media[0] = -1;
+    *err_fd = err_pipe[0];
+    control[0] = media[0] = err_pipe[0] = -1;
   } else {
     pid = -1;
   }
@@ -132,8 +188,11 @@ done:
   close_fd(control[1]);
   close_fd(media[0]);
   close_fd(media[1]);
+  close_fd(err_pipe[0]);
+  close_fd(err_pipe[1]);
   close_fd(child_control);
   close_fd(child_media);
+  close_fd(child_err);
   return pid;
 }
 
@@ -219,6 +278,7 @@ static int wait_control(uds_app *app, vt_ipc_kind kind, uint64_t deadline,
                         bool drain_media, bool allow_media_eof) {
   struct pollfd events[] = {{app->control, POLLIN, 0}, {app->media, POLLIN, 0}};
   for (;;) {
+    drain_stderr(app);
     int result = vt_ipc_read(app->control, &app->control_rx, kind, kind);
     if (drain_media &&
         receive_media(app, allow_media_eof && result == 1,
@@ -342,7 +402,10 @@ static void close_app(uds_app *app) {
     close(app->control);
     close(app->media);
     reap_child(app->child, acknowledged);
+    drain_stderr(app);
   }
+  close_fd(app->err_fd);
+  app->err_fd = -1;
   vt_ipc_rx_free(&app->control_rx);
   vt_ipc_rx_free(&app->media_rx);
   vt_ipc_queue_free(&app->media_tx);
@@ -372,21 +435,23 @@ static int uds_open(const vt_config *config, const vt_outputs *outputs,
   if (!app) {
     return -1;
   }
+  app->err_fd = -1;
   app->outputs = *outputs;
   app->streams = config->streams;
   app->manual_clock = config->manual_clock;
   app->input_tx = (vt_ipc_tx){.bytes = app->input_bytes,
                               .capacity = sizeof(app->input_bytes)};
+  const char *reason = "helper launch failed";
   int fd[2] = {-1, -1};
-  app->child = launch(path, fd);
+  app->child = launch(path, fd, &app->err_fd);
   if (app->child < 0) {
-    close_app(app);
-    return -1;
+    goto fail;
   }
   app->control = fd[0];
   app->media = fd[1];
   vt_ipc_rx *rx = &app->control_rx;
   uint64_t deadline = vt_ipc_deadline();
+  reason = "helper exited before register";
   if (wait_control(app, VT_IPC_REGISTER, deadline, false, false) != 0 ||
       rx->header.generation != 0 || rx->header.request == 0) {
     goto fail;
@@ -405,6 +470,7 @@ static int uds_open(const vt_config *config, const vt_outputs *outputs,
   if (!open_buf) {
     goto fail;
   }
+  reason = "helper rejected open";
   size_t open_len = vt_ipc_encode_open(open_buf, VT_IPC_CONTROL_MAX, config);
   int rc = open_len ? request_ex(app, VT_IPC_OPEN, open_buf, (uint32_t)open_len,
                                  4, VT_IPC_SLOW_TIMEOUT_MS, false)
@@ -418,6 +484,17 @@ static int uds_open(const vt_config *config, const vt_outputs *outputs,
 
 fail:
   app->failed = true;
+  if (app->child > 0) {
+    close(app->control);
+    close(app->media);
+    reap_child(app->child, false);
+    app->child = 0;
+  }
+  drain_stderr(app);
+  if (outputs && outputs->notice) {
+    outputs->notice(outputs->context, outputs->generation, VT_NOTICE_ERROR,
+                    app->start_err[0] ? app->start_err : reason);
+  }
   close_app(app);
   return -1;
 }
@@ -516,6 +593,7 @@ static bool uds_media(vt_app *opaque, uint64_t lease,
 
 static int uds_step(vt_app *opaque, uint64_t now_ns, uint64_t *next_wake_ns) {
   uds_app *app = (uds_app *)opaque;
+  drain_stderr(app);
   if (!app->failed) {
     app->failed = flush_input(app) < 0 ||
                   vt_ipc_flush(app->media, &app->media_tx) < 0 ||

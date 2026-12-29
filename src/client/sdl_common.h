@@ -22,6 +22,7 @@ typedef struct {
 } vt_sdl_audio;
 
 bool vt_sdl_audio_prepare(void);
+void vt_sdl_audio_warmup(void);
 void vt_sdl_audio_reset(vt_sdl_audio *audio);
 void vt_sdl_audio_apply_gain(vt_sdl_audio *audio, int volume_pct, bool muted);
 bool vt_sdl_audio_push(vt_sdl_audio *audio, const vt_audio *block,

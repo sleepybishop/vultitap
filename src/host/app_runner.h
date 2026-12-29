@@ -12,6 +12,10 @@ typedef bool (*vt_manifest_validator)(const vt_catalog_entry *,
 vt_app_runner *vt_app_runner_open(const vt_catalog_entry *, uint64_t generation,
                                   int wake_fd, vt_manifest_validator,
                                   vt_manifest *);
+vt_app_runner *vt_app_runner_open_ex(const vt_catalog_entry *,
+                                     uint64_t generation, int wake_fd,
+                                     vt_manifest_validator, vt_manifest *,
+                                     char *err, size_t err_cap);
 void vt_app_runner_close(vt_app_runner *);
 void vt_app_runner_close_notices(vt_app_runner *,
                                  void (*receive)(void *, vt_notice_level,

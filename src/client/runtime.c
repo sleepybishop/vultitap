@@ -81,6 +81,8 @@ struct vt_client_priv {
   uint64_t last_received_sequence;
   uint64_t next_audio_sample;
   uint64_t next_key_request_ns;
+  uint64_t video_rx_at_ns;
+  uint64_t video_recover_at_ns;
   uint64_t predictive_epoch;
   uint64_t predictive_last_decoded;
   bool have_audio_sample;
@@ -343,6 +345,9 @@ static bool subscribe_video(vt_client_runtime *rt) {
     return true;
   }
   rt->video_stream = qlinq_subscribe(rt->endpoint, video_stream_config(rt));
+  if (rt->video_stream && rt->priv) {
+    rt->priv->video_rx_at_ns = vt_ipc_now();
+  }
   return rt->video_stream != NULL;
 }
 
@@ -432,6 +437,8 @@ static bool refresh_playback(vt_client_runtime *rt) {
   p->have_audio_sample = false;
   p->audio_reorder_count = 0;
   p->next_key_request_ns = 0;
+  p->video_rx_at_ns = 0;
+  p->video_recover_at_ns = 0;
   p->keyframe_gap_sequence = 0;
   p->last_keyframe_sequence = 0;
   reset_report_window(p);
@@ -2020,6 +2027,7 @@ static bool receive_media(vt_client_runtime *rt, const qlinq_event_t *event) {
       p->last_received_sequence = sequence;
     rt->video_received++;
     uint64_t arrival = vt_ipc_now();
+    p->video_rx_at_ns = arrival;
     if (codec_mode != VT_VIDEO_RAW) {
       if (is_key) {
         p->last_keyframe_sequence = sequence;
@@ -2464,6 +2472,17 @@ bool vt_client_step(vt_client_runtime *rt, int service_timeout_ms) {
   }
   pump_predictive_queue(rt);
   now = vt_ipc_now();
+  if (!rt->observe && rt->ready && !rt->reconnecting && rt->video_stream &&
+      rt->audio_stream && rt->blocks && app_has_video(rt) &&
+      p->video_rx_at_ns && now - p->video_rx_at_ns >= UINT64_C(3000000000) &&
+      now >= p->video_recover_at_ns) {
+    qlinq_stream_close(rt->video_stream);
+    rt->video_stream = NULL;
+    if (!subscribe_video(rt)) {
+      return false;
+    }
+    p->video_recover_at_ns = now + UINT64_C(3000000000);
+  }
   request_keyframe_if_due(rt, now);
   if (!service_requests(rt, now)) {
     return false;

@@ -345,10 +345,14 @@ static void *run_app(void *opaque) {
   return NULL;
 }
 
-vt_app_runner *vt_app_runner_open(const vt_catalog_entry *entry,
-                                  uint64_t generation, int wake_fd,
-                                  vt_manifest_validator validate,
-                                  vt_manifest *manifest) {
+vt_app_runner *vt_app_runner_open_ex(const vt_catalog_entry *entry,
+                                     uint64_t generation, int wake_fd,
+                                     vt_manifest_validator validate,
+                                     vt_manifest *manifest, char *err,
+                                     size_t err_cap) {
+  if (err && err_cap) {
+    err[0] = '\0';
+  }
   vt_app_runner *runner = calloc(1, sizeof(*runner));
   if (!runner) {
     return NULL;
@@ -381,10 +385,28 @@ vt_app_runner *vt_app_runner_open(const vt_catalog_entry *entry,
   *manifest = runner->manifest;
   pthread_mutex_unlock(&runner->lock);
   if (!opened) {
+    if (err && err_cap) {
+      vt_notice_level level;
+      char message[VT_NOTICE_MAX + 1];
+      while (
+          vt_app_runner_take_notice(runner, &level, message, sizeof(message))) {
+        if (level == VT_NOTICE_ERROR && message[0]) {
+          snprintf(err, err_cap, "%s", message);
+        }
+      }
+    }
     vt_app_runner_close(runner);
     return NULL;
   }
   return runner;
+}
+
+vt_app_runner *vt_app_runner_open(const vt_catalog_entry *entry,
+                                  uint64_t generation, int wake_fd,
+                                  vt_manifest_validator validate,
+                                  vt_manifest *manifest) {
+  return vt_app_runner_open_ex(entry, generation, wake_fd, validate, manifest,
+                               NULL, 0);
 }
 
 void vt_app_runner_close(vt_app_runner *runner) {

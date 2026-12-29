@@ -146,7 +146,7 @@ struct vt_net_host {
   qlinq_send_result_t raw_send, compact_send, predictive_send;
   vt_compact_encoder *compressor;
   uint64_t video_generation, video_interval, video_due, capped_frames;
-  uint64_t video_budget_ns, video_deadline_skips;
+  uint64_t video_budget_ns, video_deadline_skips, video_retry_at;
   uint64_t audio_blocks, audio_payload_bytes, audio_backpressure;
   uint64_t audio_ready_until, audio_last_at, video_hold_until,
       audio_video_skips;
@@ -1817,6 +1817,8 @@ uint64_t vt_net_host_retry_at(const vt_net_host *host) {
     if (transfer_retry < next)
       next = transfer_retry;
   }
+  if (host->video_retry_at && host->video_retry_at < next)
+    next = host->video_retry_at;
   if (host->switch_heartbeat && host->switch_heartbeat < next)
     next = host->switch_heartbeat;
   for (size_t i = 0; i < host->peer_count; i++) {
@@ -2359,7 +2361,8 @@ void vt_net_host_checkpoint_loaded(vt_net_host *host, uint64_t floor_ns) {
 }
 
 bool vt_net_host_video_pending(vt_net_host *host) {
-  return host->video_sending || vt_frame_worker_busy(host->encoder);
+  return (host->video_sending && !host->video_retry_at) ||
+         vt_frame_worker_busy(host->encoder);
 }
 
 static void track_audio(vt_net_host *host, const vt_audio *audio, unsigned rate,
@@ -2531,6 +2534,12 @@ static void note_media_tx(vt_net_host *host, size_t bytes, bool is_video,
 
 static bool publish_video(vt_net_host *host, uint64_t generation) {
   const encoded_video *frame = host->video_sending;
+  if (frame && frame->generation == generation &&
+      frame->captured_ns >= host->capture_floor && host->video_retry_at &&
+      vt_ipc_now() < host->video_retry_at) {
+    return true;
+  }
+  host->video_retry_at = 0;
   if (!frame || frame->generation != generation ||
       frame->captured_ns < host->capture_floor) {
     bool ok;
@@ -2632,10 +2641,15 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
   if (host->raw_send == QLINQ_SEND_WOULD_BLOCK ||
       host->compact_send == QLINQ_SEND_WOULD_BLOCK ||
       host->predictive_send == QLINQ_SEND_WOULD_BLOCK) {
-    /* let a newer picture through for healthy tracks without waiting for
-     * the other tracks' deadline; until then, keep making progress */
-    if (vt_ipc_now() + 1000 <= expires_ns &&
-        (!any_sent || !vt_frame_worker_output_pending(host->encoder))) {
+    /* let a newer picture through when blocked; back off retries so
+     * sustained backpressure never spins the host loop at 100% CPU */
+    uint64_t now = vt_ipc_now();
+    bool fresher_ready = vt_frame_worker_output_pending(host->encoder);
+    uint64_t stale_at = frame->captured_ns + UINT64_C(33000000);
+    if (now + 1000 <= expires_ns &&
+        (!fresher_ready || (!any_sent && now < stale_at))) {
+      uint64_t retry = now + UINT64_C(4000000);
+      host->video_retry_at = retry < expires_ns ? retry : expires_ns;
       return true;
     }
     host->video_deadline_skips++;

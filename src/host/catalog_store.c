@@ -212,19 +212,21 @@ static bool build_rev_entries(const vt_catalog_store *store,
     }
     if (def->default_observer[0] &&
         strcmp(def->default_observer, "none") != 0) {
-      bool found = false;
-      for (size_t j = 0; j < rev->observer_count; j++) {
-        if (!strcmp(rev->observers[j].id, def->default_observer)) {
-          found = true;
-          break;
+      if (!store->allow_missing_observers) {
+        bool found = false;
+        for (size_t j = 0; j < rev->observer_count; j++) {
+          if (!strcmp(rev->observers[j].id, def->default_observer)) {
+            found = true;
+            break;
+          }
         }
-      }
-      if (!found) {
-        if (err && err_cap) {
-          snprintf(err, err_cap, "app %s references unknown observer: %s",
-                   def->id, def->default_observer);
+        if (!found) {
+          if (err && err_cap) {
+            snprintf(err, err_cap, "app %s references unknown observer: %s",
+                     def->id, def->default_observer);
+          }
+          return false;
         }
-        return false;
       }
     } else {
       def->default_observer[0] = '\0';

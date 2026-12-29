@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <poll.h>
 #include <stdio.h>
@@ -19,13 +20,13 @@
 #include <unistd.h>
 
 static void usage(FILE *out) {
-  fputs(
-      "usage:\n"
-      "  vultitap-admin --socket <control.sock> <command...>\n"
-      "  vultitap-admin pair <VTA1-token-or-file> --profile <admin.profile>\n"
-      "  vultitap-admin --profile <admin.profile> push-app <id> <local-file>\n"
-      "  vultitap-admin --profile <admin.profile> <command...>\n",
-      out);
+  fputs("usage:\n"
+        "  vultitap-admin --socket <control.sock> <command...>\n"
+        "  vultitap-admin pair <VTA1-token-or-file> --profile <admin.profile>\n"
+        "  vultitap-admin --profile <admin.profile> push-app [--approve] <id> "
+        "<local-file> [opts...]\n"
+        "  vultitap-admin --profile <admin.profile> <command...>\n",
+        out);
 }
 
 static bool join_args(int argc, char *argv[], int start, char *out,
@@ -295,6 +296,70 @@ static char *stage_profile(const char *path, const vt_admin_profile *profile) {
   return pending;
 }
 
+static bool hash_local_file(const char *path, char sha_hex[65],
+                            uint64_t *bytes_out) {
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return false;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+    close(fd);
+    return false;
+  }
+  EVP_MD_CTX *md = EVP_MD_CTX_new();
+  if (!md || EVP_DigestInit_ex(md, EVP_sha256(), NULL) != 1) {
+    EVP_MD_CTX_free(md);
+    close(fd);
+    return false;
+  }
+  uint8_t buf[65536];
+  uint64_t total = 0;
+  bool ok = true;
+  for (;;) {
+    ssize_t r = read(fd, buf, sizeof(buf));
+    if (r < 0 && errno == EINTR) {
+      continue;
+    }
+    if (r < 0) {
+      ok = false;
+      break;
+    }
+    if (r == 0) {
+      break;
+    }
+    if (EVP_DigestUpdate(md, buf, (size_t)r) != 1) {
+      ok = false;
+      break;
+    }
+    total += (uint64_t)r;
+  }
+  unsigned char digest[32];
+  unsigned dlen = 0;
+  if (ok && (total != (uint64_t)st.st_size ||
+             EVP_DigestFinal_ex(md, digest, &dlen) != 1 || dlen != 32)) {
+    ok = false;
+  }
+  EVP_MD_CTX_free(md);
+  close(fd);
+  if (!ok) {
+    return false;
+  }
+  static const char hex[] = "0123456789abcdef";
+  for (size_t i = 0; i < 32; i++) {
+    sha_hex[i * 2] = hex[digest[i] >> 4];
+    sha_hex[i * 2 + 1] = hex[digest[i] & 0x0f];
+  }
+  sha_hex[64] = '\0';
+  *bytes_out = total;
+  return true;
+}
+
+static bool has_vtap_suffix(const char *path) {
+  size_t len = path ? strlen(path) : 0;
+  return len >= 5 && strcmp(path + len - 5, ".vtap") == 0;
+}
+
 int main(int argc, char *argv[]) {
   if (argc < 2 || !strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")) {
     usage(stdout);
@@ -383,10 +448,65 @@ int main(int argc, char *argv[]) {
     memcpy(auth + 4, prof.key, VT_OPERATOR_KEY_SIZE);
     int rc = EXIT_FAILURE;
     if (push) {
-      /* never serialize a sender-local path into a remote command */
-      qlinq_endpoint_config_t cfg =
-          admin_config(&prof, auth, sizeof(auth), 30000);
-      rc = vt_admin_push_app(&cfg, argc - 4, argv + 4);
+      int p_argc = argc - 4;
+      char **p_argv = argv + 4;
+      if (p_argc >= 1 && !strcmp(p_argv[0], "--approve")) {
+        if (p_argc < 3) {
+          puts("{\"ok\":false,\"error\":\"usage: push-app --approve <id> "
+               "<local-file> [opts...]\"}");
+          rc = EXIT_FAILURE;
+        } else {
+          const char *app_id = p_argv[1];
+          const char *file_path = p_argv[2];
+          char sha_hex[65];
+          uint64_t file_bytes = 0;
+          if (!hash_local_file(file_path, sha_hex, &file_bytes)) {
+            puts("{\"ok\":false,\"error\":\"could not read local artifact\"}");
+            rc = EXIT_FAILURE;
+          } else {
+            bool has_fmt = false;
+            for (int i = 3; i < p_argc; i++) {
+              if (!strncmp(p_argv[i], "format=", 7)) {
+                has_fmt = true;
+              }
+            }
+            char sha_arg[80], bytes_arg[48];
+            snprintf(sha_arg, sizeof(sha_arg), "sha256=%s", sha_hex);
+            snprintf(bytes_arg, sizeof(bytes_arg), "bytes=%llu",
+                     (unsigned long long)file_bytes);
+            char *ap_argv[40];
+            int ap_argc = 0;
+            ap_argv[ap_argc++] = "approve-app";
+            ap_argv[ap_argc++] = (char *)app_id;
+            ap_argv[ap_argc++] = sha_arg;
+            ap_argv[ap_argc++] = bytes_arg;
+            if (!has_fmt && has_vtap_suffix(file_path)) {
+              ap_argv[ap_argc++] = "format=vtap-v1";
+            }
+            for (int i = 3; i < p_argc && ap_argc < 39; i++) {
+              ap_argv[ap_argc++] = p_argv[i];
+            }
+            char cmd[8192];
+            if (!join_args(ap_argc, ap_argv, 0, cmd, sizeof(cmd))) {
+              puts("{\"ok\":false,\"error\":\"approval command too long\"}");
+              rc = EXIT_FAILURE;
+            } else {
+              rc = run_qlinq_admin(&prof, auth, sizeof(auth), cmd, NULL);
+              if (rc == EXIT_SUCCESS) {
+                char *push_only[2] = {(char *)app_id, (char *)file_path};
+                qlinq_endpoint_config_t cfg =
+                    admin_config(&prof, auth, sizeof(auth), 30000);
+                rc = vt_admin_push_app(&cfg, 2, push_only);
+              }
+            }
+          }
+        }
+      } else {
+        /* never serialize a sender-local path into a remote command */
+        qlinq_endpoint_config_t cfg =
+            admin_config(&prof, auth, sizeof(auth), 30000);
+        rc = vt_admin_push_app(&cfg, p_argc, p_argv);
+      }
     } else {
       char cmd[8192];
       if (join_args(argc, argv, 3, cmd, sizeof(cmd)))
