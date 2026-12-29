@@ -79,6 +79,8 @@ struct vt_session {
   vt_audio audio;
   uint16_t *pixels;
   size_t pixels_cap;
+  uint8_t *encoded;
+  size_t encoded_cap;
   int16_t samples[VT_AUDIO_FRAMES * 2];
 };
 
@@ -118,10 +120,34 @@ static void queue_video(void *context, uint64_t generation,
   vt_session *session = context;
   const vt_manifest *manifest = &session->router.manifest;
   if (!session->entry || generation != session->router.generation || !frame ||
-      !frame->pixels || !manifest->width || !manifest->height ||
+      !manifest->width || !manifest->height ||
       frame->width != manifest->width || frame->height != manifest->height ||
-      frame->pitch_bytes != frame->width * sizeof(*frame->pixels) ||
       frame->echo_count > VT_MAX_ENDPOINTS) {
+    return;
+  }
+  if (frame->format == VT_PIXFMT_H264) {
+    if (!frame->encoded || !frame->encoded_size ||
+        frame->encoded_size > VT_VIDEO_ENCODED_MAX) {
+      return;
+    }
+    if (frame->encoded_size > session->encoded_cap) {
+      uint8_t *grown = realloc(session->encoded, frame->encoded_size);
+      if (!grown) {
+        return;
+      }
+      session->encoded = grown;
+      session->encoded_cap = frame->encoded_size;
+    }
+    memcpy(session->encoded, frame->encoded, frame->encoded_size);
+    session->video = *frame;
+    session->video.pixels = NULL;
+    session->video.encoded = session->encoded;
+    session->video.captured_ns = vt_ipc_now();
+    session->video_pending = true;
+    return;
+  }
+  if (!frame->pixels ||
+      frame->pitch_bytes != frame->width * sizeof(*frame->pixels)) {
     return;
   }
   size_t need = (size_t)frame->width * frame->height;
@@ -326,6 +352,7 @@ void vt_session_destroy(vt_session *session) {
   retire_app(session, session->router.generation);
   release_ref(&session->catalog_owner, &session->catalog_release);
   free(session->pixels);
+  free(session->encoded);
   free(session);
 }
 

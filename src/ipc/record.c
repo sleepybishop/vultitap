@@ -93,6 +93,9 @@ static bool valid_length(vt_ipc_kind kind, uint32_t length) {
   case VT_IPC_VIDEO:
     return length >= 28 &&
            length <= 28 + 12 * VT_MAX_ENDPOINTS + 2 * VT_VIDEO_MAX_PIXELS;
+  case VT_IPC_VIDEO_H264:
+    return length > 29 &&
+           length <= 29 + 12 * VT_MAX_ENDPOINTS + VT_VIDEO_ENCODED_MAX;
   case VT_IPC_CAMERA:
     return length >= 32 && length <= 32 + 2 * VT_VIDEO_PIXELS;
   case VT_IPC_AUDIO:

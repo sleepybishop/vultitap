@@ -1,6 +1,7 @@
 #include "apps/pattern/pattern.h"
 #include "host/session.h"
 #include "ipc/adapter.h"
+#include "ipc/codec.h"
 #include "platform/platform.h"
 
 #include <poll.h>
@@ -568,6 +569,54 @@ int main(void) {
   CHECK(hd_frame->pixels[0] == 0x1234 &&
         hd_frame->pixels[1920u * 1080u - 1] == 0x5678);
   vt_session_destroy(hd);
+
+  /* verify IPC manifest encoded_video flag and VT_IPC_VIDEO_H264 round-trip */
+  vt_manifest enc_in = {
+      .width = 1920,
+      .height = 1080,
+      .ticks_per_second = 60,
+      .audio_rate = 48000,
+      .native_video_fps = 60,
+      .reconfigure = true,
+      .encoded_video = true,
+  };
+  snprintf(enc_in.profile, sizeof(enc_in.profile), "av-v1");
+  uint8_t mbuf[VT_IPC_MANIFEST_MAX];
+  size_t mlen = vt_ipc_encode_manifest(mbuf, sizeof(mbuf), &enc_in);
+  CHECK(mlen > 0);
+  vt_manifest enc_out = {0};
+  CHECK(vt_ipc_decode_manifest(mbuf, mlen, &enc_out));
+  CHECK(enc_out.width == 1920 && enc_out.height == 1080 &&
+        enc_out.encoded_video && enc_out.reconfigure);
+
+  static const uint8_t fake_au[] = {0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x99};
+  vt_video h264_in = {
+      .width = 1920,
+      .height = 1080,
+      .index = 42,
+      .pts_ns = 123456789,
+      .format = VT_PIXFMT_H264,
+      .encoded = fake_au,
+      .encoded_size = sizeof(fake_au),
+      .keyframe = true,
+  };
+  uint8_t vbuf[256];
+  vt_ipc_tx vtx = {.bytes = vbuf, .capacity = sizeof(vbuf)};
+  CHECK(vt_ipc_encode_video(&vtx, 7, 0, &h264_in));
+  vt_ipc_rx vrx = {
+      .header = {.kind = (vt_ipc_kind)vt_get16(vbuf + 6),
+                 .length = vt_get32(vbuf),
+                 .generation = vt_get64(vbuf + 8),
+                 .request = vt_get64(vbuf + 16)},
+      .payload = vbuf + VT_IPC_HEADER,
+  };
+  CHECK(vrx.header.kind == VT_IPC_VIDEO_H264);
+  vt_video h264_out = {0};
+  CHECK(vt_ipc_decode_video_h264(&vrx, &enc_out, &h264_out));
+  CHECK(h264_out.format == VT_PIXFMT_H264 && h264_out.keyframe &&
+        h264_out.index == 42 && h264_out.pts_ns == 123456789 &&
+        h264_out.encoded_size == sizeof(fake_au) &&
+        memcmp(h264_out.encoded, fake_au, sizeof(fake_au)) == 0);
   puts("Native session switch passed with held input, stale output and failed "
        "startup.");
   return EXIT_SUCCESS;

@@ -35,6 +35,8 @@ typedef enum {
   VT_IPC_NOTICE,
   /* required ordered delivery: unknown to hosts predating ordered support */
   VT_IPC_STREAMS_DECLARE_ORDERED,
+  /* encoded Annex B H.264 access unit passthrough */
+  VT_IPC_VIDEO_H264,
 } vt_ipc_kind;
 
 typedef struct {

@@ -4,6 +4,7 @@
 #include "platform/platform.h"
 
 #include <libavcodec/avcodec.h>
+#include <libavcodec/bsf.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/mathematics.h>
@@ -37,7 +38,9 @@ struct vt_app {
   AVFormatContext *fmt;
   AVCodecContext *vdec;
   AVCodecContext *adec;
+  AVBSFContext *bsf;
   AVPacket *pkt;
+  AVPacket *pending_pkt;
   AVFrame *vframe;
   AVFrame *aframe;
   struct SwsContext *sws;
@@ -47,11 +50,15 @@ struct vt_app {
   int astream;
   AVRational vtb;
   AVRational atb;
+  bool passthrough;
 
   /* active scaled destination rectangle inside letterboxed RGB565 frame */
   uint32_t dst_x, dst_y, dst_w, dst_h;
   uint16_t *pixels;
   uint16_t *pending_pixels;
+  uint8_t *last_idr;
+  size_t last_idr_size;
+  size_t last_idr_cap;
   bool have_display;
   bool have_pending_video;
   uint64_t pending_video_pts_ns;
@@ -310,13 +317,33 @@ static bool decode_audio_frame(vt_app *app, const AVFrame *af,
 }
 
 static bool pump_decoders(vt_app *app, bool need_video, bool need_audio,
-                          uint64_t min_pts_ns, unsigned max_packets) {
+                          uint64_t min_pts_ns, bool require_keyframe,
+                          unsigned max_packets) {
   unsigned packets = 0;
   while ((need_video && !app->have_pending_video) ||
          (need_audio && app->adec && app->pcm_count < MEDIA_AUDIO_BLOCK * 4)) {
-    /* first drain any frames already buffered in decoders */
-    if (!app->have_pending_video &&
-        avcodec_receive_frame(app->vdec, app->vframe) == 0) {
+    /* first drain any frames/packets already buffered */
+    if (app->passthrough) {
+      if (!app->have_pending_video &&
+          av_bsf_receive_packet(app->bsf, app->pending_pkt) == 0) {
+        int64_t raw_ns = pts_to_ns(app->pending_pkt->pts != AV_NOPTS_VALUE
+                                       ? app->pending_pkt->pts
+                                       : app->pending_pkt->dts,
+                                   app->bsf->time_base_out);
+        uint64_t pts_ns = normalize_pts(app, raw_ns);
+        bool is_key = (app->pending_pkt->flags & AV_PKT_FLAG_KEY) != 0;
+        if ((!require_keyframe || is_key) && (is_key || pts_ns >= min_pts_ns) &&
+            app->pending_pkt->size > 0 &&
+            (size_t)app->pending_pkt->size <= VT_VIDEO_ENCODED_MAX) {
+          app->pending_video_pts_ns = pts_ns;
+          app->have_pending_video = true;
+        } else {
+          av_packet_unref(app->pending_pkt);
+        }
+        continue;
+      }
+    } else if (!app->have_pending_video &&
+               avcodec_receive_frame(app->vdec, app->vframe) == 0) {
       int64_t raw_ns = pts_to_ns(app->vframe->best_effort_timestamp, app->vtb);
       uint64_t pts_ns = normalize_pts(app, raw_ns);
       if (pts_ns >= min_pts_ns &&
@@ -340,14 +367,22 @@ static bool pump_decoders(vt_app *app, bool need_video, bool need_audio,
     packets++;
     if (r < 0) {
       app->eof_demux = true;
-      avcodec_send_packet(app->vdec, NULL);
+      if (app->passthrough) {
+        (void)av_bsf_send_packet(app->bsf, NULL);
+      } else {
+        avcodec_send_packet(app->vdec, NULL);
+      }
       if (app->adec) {
         avcodec_send_packet(app->adec, NULL);
       }
       continue;
     }
     if (app->pkt->stream_index == app->vstream) {
-      (void)avcodec_send_packet(app->vdec, app->pkt);
+      if (app->passthrough) {
+        (void)av_bsf_send_packet(app->bsf, app->pkt);
+      } else {
+        (void)avcodec_send_packet(app->vdec, app->pkt);
+      }
     } else if (app->adec && app->pkt->stream_index == app->astream) {
       (void)avcodec_send_packet(app->adec, app->pkt);
     }
@@ -358,6 +393,24 @@ static bool pump_decoders(vt_app *app, bool need_video, bool need_audio,
 
 static void emit_video_frame(vt_app *app, uint64_t pts_ns, uint64_t now) {
   if (!app->have_display || !app->outputs.video) {
+    return;
+  }
+  if (app->passthrough) {
+    if (!app->last_idr || !app->last_idr_size) {
+      return;
+    }
+    vt_video frame = {
+        .width = app->manifest.width,
+        .height = app->manifest.height,
+        .index = app->frame_index++,
+        .pts_ns = pts_ns,
+        .format = VT_PIXFMT_H264,
+        .encoded = app->last_idr,
+        .encoded_size = app->last_idr_size,
+        .keyframe = true,
+    };
+    app->outputs.video(app->outputs.context, app->outputs.generation, &frame);
+    app->last_emit_now_ns = now;
     return;
   }
   vt_video frame = {
@@ -372,6 +425,41 @@ static void emit_video_frame(vt_app *app, uint64_t pts_ns, uint64_t now) {
   app->last_emit_now_ns = now;
 }
 
+static void emit_passthrough_packet(vt_app *app, uint64_t pts_ns,
+                                    uint64_t now) {
+  if (!app->outputs.video || !app->pending_pkt || app->pending_pkt->size <= 0) {
+    return;
+  }
+  bool key = (app->pending_pkt->flags & AV_PKT_FLAG_KEY) != 0;
+  size_t size = (size_t)app->pending_pkt->size;
+  if (key) {
+    if (size > app->last_idr_cap) {
+      uint8_t *grown = realloc(app->last_idr, size);
+      if (grown) {
+        app->last_idr = grown;
+        app->last_idr_cap = size;
+      }
+    }
+    if (app->last_idr && size <= app->last_idr_cap) {
+      memcpy(app->last_idr, app->pending_pkt->data, size);
+      app->last_idr_size = size;
+      app->have_display = true;
+    }
+  }
+  vt_video frame = {
+      .width = app->manifest.width,
+      .height = app->manifest.height,
+      .index = app->frame_index++,
+      .pts_ns = pts_ns,
+      .format = VT_PIXFMT_H264,
+      .encoded = app->pending_pkt->data,
+      .encoded_size = size,
+      .keyframe = key,
+  };
+  app->outputs.video(app->outputs.context, app->outputs.generation, &frame);
+  app->last_emit_now_ns = now;
+}
+
 static bool seek_to(vt_app *app, uint64_t target_ms, uint64_t now,
                     bool announce) {
   uint64_t target_ns = target_ms * UINT64_C(1000000);
@@ -381,7 +469,12 @@ static bool seek_to(vt_app *app, uint64_t target_ms, uint64_t now,
   if (av_seek_frame(app->fmt, -1, seek_ts, AVSEEK_FLAG_BACKWARD) < 0) {
     return false;
   }
-  avcodec_flush_buffers(app->vdec);
+  if (app->passthrough) {
+    av_bsf_flush(app->bsf);
+    av_packet_unref(app->pending_pkt);
+  } else {
+    avcodec_flush_buffers(app->vdec);
+  }
   if (app->adec) {
     avcodec_flush_buffers(app->adec);
   }
@@ -400,17 +493,23 @@ static bool seek_to(vt_app *app, uint64_t target_ms, uint64_t now,
   app->audio_next_ns = now;
   app->have_audio_next = true;
 
-  pump_decoders(app, true, app->adec != NULL, target_ns,
+  pump_decoders(app, true, app->adec != NULL, target_ns, app->passthrough,
                 MEDIA_SEEK_MAX_PACKETS);
   if (app->have_pending_video) {
-    size_t bytes = (size_t)app->manifest.width * app->manifest.height *
-                   sizeof(*app->pixels);
-    memcpy(app->pixels, app->pending_pixels, bytes);
-    app->have_display = true;
     app->pos_ns = app->pending_video_pts_ns;
     app->origin_now_ns = now >= app->pos_ns ? now - app->pos_ns : 0;
+    app->audio_sample_index = ns_to_samples(app->pos_ns, MEDIA_AUDIO_RATE);
+    if (app->passthrough) {
+      emit_passthrough_packet(app, app->pos_ns, now);
+      av_packet_unref(app->pending_pkt);
+    } else {
+      size_t bytes = (size_t)app->manifest.width * app->manifest.height *
+                     sizeof(*app->pixels);
+      memcpy(app->pixels, app->pending_pixels, bytes);
+      app->have_display = true;
+      emit_video_frame(app, app->pos_ns, now);
+    }
     app->have_pending_video = false;
-    emit_video_frame(app, app->pos_ns, now);
   }
   if (announce) {
     char msg[96];
@@ -427,14 +526,17 @@ static void close_media(vt_app *app) {
   }
   sws_freeContext(app->sws);
   swr_free(&app->swr);
+  av_bsf_free(&app->bsf);
   av_frame_free(&app->vframe);
   av_frame_free(&app->aframe);
   av_packet_free(&app->pkt);
+  av_packet_free(&app->pending_pkt);
   avcodec_free_context(&app->vdec);
   avcodec_free_context(&app->adec);
   avformat_close_input(&app->fmt);
   free(app->pixels);
   free(app->pending_pixels);
+  free(app->last_idr);
   free(app);
 }
 
@@ -492,6 +594,17 @@ static int open_media(const vt_config *config, const vt_outputs *outputs,
     snprintf(app->title, sizeof(app->title), "media");
   }
 
+  int passthrough_want = 2; /* 0=off, 1=force, 2=auto */
+  if (config_get(config ? config->config_text : NULL, "passthrough", val,
+                 sizeof(val))) {
+    if (!strcmp(val, "0") || !strcmp(val, "false") || !strcmp(val, "off")) {
+      passthrough_want = 0;
+    } else if (!strcmp(val, "1") || !strcmp(val, "true") ||
+               !strcmp(val, "on")) {
+      passthrough_want = 1;
+    }
+  }
+
   if (avformat_open_input(&app->fmt, source, NULL, NULL) < 0) {
     fputs("could not open media source\n", stderr);
     goto fail;
@@ -503,43 +616,17 @@ static int open_media(const vt_config *config, const vt_outputs *outputs,
   const AVCodec *vcodec = NULL;
   app->vstream =
       av_find_best_stream(app->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &vcodec, 0);
-  if (app->vstream < 0 || !vcodec) {
+  if (app->vstream < 0) {
     fputs("media source has no supported video stream\n", stderr);
     goto fail;
   }
   AVStream *vs = app->fmt->streams[app->vstream];
   app->vtb = vs->time_base;
-  app->vdec = avcodec_alloc_context3(vcodec);
-  if (!app->vdec ||
-      avcodec_parameters_to_context(app->vdec, vs->codecpar) < 0) {
-    goto fail;
-  }
-  app->vdec->thread_type = FF_THREAD_SLICE;
-  app->vdec->thread_count = 2;
-  if (avcodec_open2(app->vdec, vcodec, NULL) < 0) {
-    fputs("could not open video decoder\n", stderr);
-    goto fail;
-  }
 
-  const AVCodec *acodec = NULL;
-  app->astream = av_find_best_stream(app->fmt, AVMEDIA_TYPE_AUDIO, -1,
-                                     app->vstream, &acodec, 0);
-  if (app->astream >= 0 && acodec) {
-    AVStream *as = app->fmt->streams[app->astream];
-    app->atb = as->time_base;
-    app->adec = avcodec_alloc_context3(acodec);
-    if (app->adec &&
-        avcodec_parameters_to_context(app->adec, as->codecpar) == 0 &&
-        avcodec_open2(app->adec, acodec, NULL) == 0) {
-      /* audio enabled */
-    } else {
-      avcodec_free_context(&app->adec);
-      app->astream = -1;
-    }
-  }
-
-  uint32_t src_w = app->vdec->width > 0 ? (uint32_t)app->vdec->width : 640u;
-  uint32_t src_h = app->vdec->height > 0 ? (uint32_t)app->vdec->height : 360u;
+  uint32_t src_w =
+      vs->codecpar->width > 0 ? (uint32_t)vs->codecpar->width : 640u;
+  uint32_t src_h =
+      vs->codecpar->height > 0 ? (uint32_t)vs->codecpar->height : 360u;
   uint32_t out_w = config && config->width ? config->width : src_w;
   uint32_t out_h = config && config->height ? config->height : src_h;
   if (config_get(config ? config->config_text : NULL, "width", val,
@@ -570,6 +657,65 @@ static int open_media(const vt_config *config, const vt_outputs *outputs,
   if (!out_w || !out_h || out_w > VT_VIDEO_MAX_PIXELS / out_h) {
     fputs("unsupported media output dimensions\n", stderr);
     goto fail;
+  }
+
+  bool can_passthrough = vs->codecpar->codec_id == AV_CODEC_ID_H264 &&
+                         vs->codecpar->video_delay == 0 && out_w == src_w &&
+                         out_h == src_h && src_w >= 16 && src_h >= 16 &&
+                         !(src_w & 1u) && !(src_h & 1u);
+  if (passthrough_want && can_passthrough) {
+    const AVBitStreamFilter *filter = av_bsf_get_by_name("h264_mp4toannexb");
+    if (filter && av_bsf_alloc(filter, &app->bsf) == 0 &&
+        avcodec_parameters_copy(app->bsf->par_in, vs->codecpar) >= 0) {
+      app->bsf->time_base_in = vs->time_base;
+      if (av_bsf_init(app->bsf) == 0) {
+        app->passthrough = true;
+      } else {
+        av_bsf_free(&app->bsf);
+      }
+    } else {
+      av_bsf_free(&app->bsf);
+    }
+  }
+  if (passthrough_want == 1 && !app->passthrough) {
+    fputs("h264 passthrough requires non-reordered H.264 at native size\n",
+          stderr);
+    goto fail;
+  }
+
+  if (!app->passthrough) {
+    if (!vcodec) {
+      fputs("media source has no supported video decoder\n", stderr);
+      goto fail;
+    }
+    app->vdec = avcodec_alloc_context3(vcodec);
+    if (!app->vdec ||
+        avcodec_parameters_to_context(app->vdec, vs->codecpar) < 0) {
+      goto fail;
+    }
+    app->vdec->thread_type = FF_THREAD_SLICE;
+    app->vdec->thread_count = 2;
+    if (avcodec_open2(app->vdec, vcodec, NULL) < 0) {
+      fputs("could not open video decoder\n", stderr);
+      goto fail;
+    }
+  }
+
+  const AVCodec *acodec = NULL;
+  app->astream = av_find_best_stream(app->fmt, AVMEDIA_TYPE_AUDIO, -1,
+                                     app->vstream, &acodec, 0);
+  if (app->astream >= 0 && acodec) {
+    AVStream *as = app->fmt->streams[app->astream];
+    app->atb = as->time_base;
+    app->adec = avcodec_alloc_context3(acodec);
+    if (app->adec &&
+        avcodec_parameters_to_context(app->adec, as->codecpar) == 0 &&
+        avcodec_open2(app->adec, acodec, NULL) == 0) {
+      /* audio enabled */
+    } else {
+      avcodec_free_context(&app->adec);
+      app->astream = -1;
+    }
   }
 
   /* preserve source aspect ratio with letterbox/pillarbox padding */
@@ -610,14 +756,19 @@ static int open_media(const vt_config *config, const vt_outputs *outputs,
   uint32_t fps = (uint32_t)(fps_d + 0.5);
   app->frame_period_ns = (uint64_t)(1000000000.0 / fps_d);
 
-  size_t npix = (size_t)out_w * out_h;
-  app->pixels = calloc(npix, sizeof(*app->pixels));
-  app->pending_pixels = calloc(npix, sizeof(*app->pending_pixels));
   app->pkt = av_packet_alloc();
-  app->vframe = av_frame_alloc();
+  app->pending_pkt = av_packet_alloc();
   app->aframe = av_frame_alloc();
-  if (!app->pixels || !app->pending_pixels || !app->pkt || !app->vframe ||
-      !app->aframe) {
+  if (!app->passthrough) {
+    size_t npix = (size_t)out_w * out_h;
+    app->pixels = calloc(npix, sizeof(*app->pixels));
+    app->pending_pixels = calloc(npix, sizeof(*app->pending_pixels));
+    app->vframe = av_frame_alloc();
+    if (!app->pixels || !app->pending_pixels || !app->vframe) {
+      goto fail;
+    }
+  }
+  if (!app->pkt || !app->pending_pkt || !app->aframe) {
     goto fail;
   }
 
@@ -629,6 +780,7 @@ static int open_media(const vt_config *config, const vt_outputs *outputs,
       .endpoint_count = 0,
       .native_video_fps = fps,
       .reconfigure = true,
+      .encoded_video = app->passthrough,
   };
   snprintf(app->manifest.profile, sizeof(app->manifest.profile), "av-v1");
 
@@ -719,8 +871,9 @@ static int step_media(vt_app *app, uint64_t now, uint64_t *wake) {
     app->audio_next_ns = now;
     app->have_audio_next = true;
     char msg[128];
-    snprintf(msg, sizeof(msg), "playing %.48s %ux%u", app->title,
-             app->manifest.width, app->manifest.height);
+    snprintf(msg, sizeof(msg), "playing %.40s %ux%u%s", app->title,
+             app->manifest.width, app->manifest.height,
+             app->passthrough ? " (h264 passthrough)" : "");
     emit_notice(app, VT_NOTICE_INFO, msg);
   }
   if (app->paused || app->ended) {
@@ -738,7 +891,7 @@ static int step_media(vt_app *app, uint64_t now, uint64_t *wake) {
       now >= app->origin_now_ns ? now - app->origin_now_ns : 0;
   app->pos_ns = elapsed_ns;
 
-  pump_decoders(app, !app->have_pending_video, app->adec != NULL, 0, 32);
+  pump_decoders(app, !app->have_pending_video, app->adec != NULL, 0, false, 32);
 
   /* emit audio in 10 ms (480-sample) blocks aligned to the shared timeline */
   if (app->adec && app->outputs.audio) {
@@ -772,15 +925,20 @@ static int step_media(vt_app *app, uint64_t now, uint64_t *wake) {
 
   /* emit video frame when its media PTS is due */
   if (app->have_pending_video && app->pending_video_pts_ns <= elapsed_ns) {
-    size_t bytes = (size_t)app->manifest.width * app->manifest.height *
-                   sizeof(*app->pixels);
-    memcpy(app->pixels, app->pending_pixels, bytes);
-    app->have_display = true;
     uint64_t pts = app->pending_video_pts_ns;
+    if (app->passthrough) {
+      emit_passthrough_packet(app, pts, now);
+      av_packet_unref(app->pending_pkt);
+    } else {
+      size_t bytes = (size_t)app->manifest.width * app->manifest.height *
+                     sizeof(*app->pixels);
+      memcpy(app->pixels, app->pending_pixels, bytes);
+      app->have_display = true;
+      emit_video_frame(app, pts, now);
+    }
     app->have_pending_video = false;
-    emit_video_frame(app, pts, now);
     /* prefetch next frame so wake deadline is accurate */
-    pump_decoders(app, true, false, 0, 16);
+    pump_decoders(app, true, false, 0, false, 16);
   }
 
   if (app->eof_demux && !app->have_pending_video &&

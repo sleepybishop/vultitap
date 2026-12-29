@@ -34,6 +34,8 @@ bool vt_ipc_encode_audio(vt_ipc_tx *, uint64_t generation, uint64_t lease,
                          const vt_audio *);
 bool vt_ipc_decode_video(const vt_ipc_rx *, const vt_manifest *, uint16_t *,
                          vt_video *);
+bool vt_ipc_decode_video_h264(const vt_ipc_rx *, const vt_manifest *,
+                              vt_video *);
 bool vt_ipc_decode_audio(const vt_ipc_rx *, int16_t *, vt_audio *);
 
 bool vt_ipc_encode_streams_declare(vt_ipc_tx *, uint64_t generation,

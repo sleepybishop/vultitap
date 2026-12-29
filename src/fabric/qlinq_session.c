@@ -52,6 +52,7 @@ typedef struct {
   vt_net_quality_report quality;
   char nickname[VT_INVITE_NICK_SIZE];
   vt_net_decision decision;
+  bool announced_h264;
 } participant;
 
 typedef struct {
@@ -116,7 +117,10 @@ struct vt_net_host {
       *compact_video, *audio;
   vt_media_grant mic_grant;
   uint32_t mic_owner;
-  qlinq_stream_t *predictive, *opus;
+  qlinq_stream_t *predictive, *passthrough_h264, *opus;
+  qlinq_repair_policy_t video_repair_policy;
+  uint8_t *passthrough_buf;
+  bool passthrough_drop_until_key;
   vt_predictive *predictive_encoder;
   vt_video_codec codec_mode;
   vt_opus *opus_encoder;
@@ -418,6 +422,7 @@ static vt_net_host *open_host(qlinq_context_t *context,
       vt_outputs_net_set_video_policy(host->outputs, &vpolicy,
                                       host->video_budget_ns);
     }
+    host->video_repair_policy = vpolicy;
     host->video = qlinq_publish(host->listener, &video);
     if (compact_enabled) {
       host->compact_video = qlinq_publish(host->listener, &compact);
@@ -517,6 +522,7 @@ void vt_net_host_close(vt_net_host *host) {
       free(host->admin_replies[i].bytes);
     }
     free(host->media.bytes);
+    free(host->passthrough_buf);
     vt_frame_worker_close(host->encoder);
     vt_compact_close(host->compressor);
     vt_predictive_close(&host->predictive_encoder);
@@ -2013,25 +2019,55 @@ static void add_media_offer(vt_stream_catalog *catalog,
   }
 }
 
+static qlinq_stream_t *ensure_passthrough_h264(vt_net_host *host) {
+  if (!host || !host->listener) {
+    return NULL;
+  }
+  if (host->predictive && host->codec_mode == VT_VIDEO_H264) {
+    return host->predictive;
+  }
+  if (!host->passthrough_h264) {
+    qlinq_stream_config_t cfg = vt_net_h264_stream;
+    if (host->video_repair_policy.present) {
+      cfg.repair_policy = host->video_repair_policy;
+    }
+    host->passthrough_h264 = qlinq_publish(host->listener, &cfg);
+  }
+#ifdef VT_WITH_CODECS
+  if (host->passthrough_h264 && !host->opus) {
+    host->opus = qlinq_publish(host->listener,
+                               host->audio_fec ? &vt_net_protected_audio_stream
+                                               : &vt_net_opus_stream);
+  }
+#endif
+  return host->passthrough_h264;
+}
+
 /* publish only encodings that can produce records for this app */
 static bool reset_catalog(vt_net_host *host, vt_session_view view) {
   vt_stream_catalog base = {.generation = view.generation, .revision = 1};
   const vt_manifest *m = view.manifest;
   if (m && m->width && m->height) {
-    if (m->width <= VT_VIDEO_PIXELS / m->height) {
-      add_media_offer(&base, m, &vt_net_video_stream, "rgb565");
-      if (host->compact_video) {
-        add_media_offer(&base, m, &vt_net_compact_video_stream, "zstd");
+    if (m->encoded_video) {
+      if (ensure_passthrough_h264(host)) {
+        add_media_offer(&base, m, &vt_net_h264_stream, "h264");
       }
-    }
-    if (host->predictive && vt_predictive_dimensions_supported(
-                                host->codec_mode, m->width, m->height)) {
-      if (host->codec_mode == VT_VIDEO_ZMBV) {
-        add_media_offer(&base, m, &vt_net_zmbv_stream, "zmbv");
-      } else {
-        add_media_offer(&base, m, &vt_net_h264_stream,
-                        host->codec_mode == VT_VIDEO_H264_444 ? "h264-444"
-                                                              : "h264");
+    } else {
+      if (m->width <= VT_VIDEO_PIXELS / m->height) {
+        add_media_offer(&base, m, &vt_net_video_stream, "rgb565");
+        if (host->compact_video) {
+          add_media_offer(&base, m, &vt_net_compact_video_stream, "zstd");
+        }
+      }
+      if (host->predictive && vt_predictive_dimensions_supported(
+                                  host->codec_mode, m->width, m->height)) {
+        if (host->codec_mode == VT_VIDEO_ZMBV) {
+          add_media_offer(&base, m, &vt_net_zmbv_stream, "zmbv");
+        } else {
+          add_media_offer(&base, m, &vt_net_h264_stream,
+                          host->codec_mode == VT_VIDEO_H264_444 ? "h264-444"
+                                                                : "h264");
+        }
       }
     }
   }
@@ -2067,6 +2103,9 @@ static bool send_announcements(vt_net_host *host, participant *peer,
       vt_put16(bytes + 2, kind);
       if (!send_to_peer(peer, &peer->state, generation, bytes, sizeof(bytes))) {
         return false;
+      }
+      if (kind == CODEC_MEDIA) {
+        peer->announced_h264 = true;
       }
     }
   }
@@ -2124,6 +2163,17 @@ static bool publish_control(vt_net_host *host, vt_session_view view) {
     host->switch_heartbeat = 0;
   for (size_t i = 0; i < host->peer_count; i++) {
     participant *peer = &host->peers[i];
+    if (view.manifest && view.manifest->encoded_video &&
+        !peer->announced_h264 && peer->state.stream &&
+        peer->state.retry_at <= now && ensure_passthrough_h264(host)) {
+      uint8_t bytes[4];
+      vt_put16(bytes, VERSION);
+      vt_put16(bytes + 2, CODEC_MEDIA);
+      if (send_to_peer(peer, &peer->state, view.generation, bytes,
+                       sizeof(bytes))) {
+        peer->announced_h264 = true;
+      }
+    }
     if (view.switching)
       peer->catalog.retry_at = peer->catalog.delay_ns = 0;
     if (refresh)
@@ -2393,6 +2443,76 @@ static void track_audio(vt_net_host *host, const vt_audio *audio, unsigned rate,
   }
 }
 
+static bool send_passthrough_h264(vt_net_host *host, const vt_video *video,
+                                  uint64_t generation) {
+  if (!video->encoded || !video->encoded_size ||
+      video->encoded_size > VT_VIDEO_ENCODED_MAX ||
+      video->echo_count > VT_MAX_ENDPOINTS) {
+    return false;
+  }
+  qlinq_stream_t *pub = ensure_passthrough_h264(host);
+  if (!pub || !has_subscribers(pub)) {
+    return true;
+  }
+  if (host->video_generation != generation) {
+    host->video_generation = generation;
+    host->passthrough_drop_until_key = false;
+  }
+  if (host->passthrough_drop_until_key) {
+    if (!video->keyframe) {
+      return true;
+    }
+    host->passthrough_drop_until_key = false;
+  }
+  if (!host->passthrough_buf) {
+    host->passthrough_buf = malloc(VIDEO_RECORD_MAX);
+    if (!host->passthrough_buf) {
+      return false;
+    }
+  }
+  size_t metadata = VT_IPC_HEADER + 28 + 12 * video->echo_count;
+  size_t total = metadata + 1 + video->encoded_size;
+  if (total > VIDEO_RECORD_MAX) {
+    return false;
+  }
+  uint8_t *bytes = host->passthrough_buf;
+  write_media_header(bytes, VT_NET_H264_KIND, total, generation);
+  uint8_t *fields = bytes + VT_IPC_HEADER;
+  vt_put32(fields, video->width);
+  vt_put32(fields + 4, video->height);
+  vt_put64(fields + 8, video->index);
+  vt_put64(fields + 16, video->pts_ns);
+  vt_put32(fields + 24, (uint32_t)video->echo_count);
+  for (size_t i = 0; i < video->echo_count; ++i) {
+    vt_put32(fields + 28 + 12 * i, video->echoes[i].endpoint);
+    vt_put64(fields + 32 + 12 * i, video->echoes[i].sequence);
+  }
+  bytes[metadata] = video->keyframe ? 1u : 0u;
+  memcpy(bytes + metadata + 1, video->encoded, video->encoded_size);
+  uint64_t seq = ++host->predictive_sequence;
+  uint64_t now = vt_ipc_now();
+  uint64_t expires_ns =
+      (video->captured_ns ? video->captured_ns : now) + host->video_budget_ns;
+  qlinq_record_t record = {
+      .sequence = seq,
+      .group_id = generation,
+      .data = bytes,
+      .size = total,
+      .keyframe = video->keyframe,
+      .priority = video->keyframe ? VT_NET_PRIO_HIGH : VT_NET_PRIO_DELTA,
+  };
+  qlinq_send_result_t res = send_video(pub, record, expires_ns);
+  if (res == QLINQ_SEND_SENT || res == QLINQ_SEND_BUFFERED ||
+      res == QLINQ_SEND_PARTIAL) {
+    note_media_tx(host, total, true, now);
+    return true;
+  }
+  if (res != QLINQ_SEND_NO_SUBSCRIBERS) {
+    host->passthrough_drop_until_key = true;
+  }
+  return true;
+}
+
 static bool queue_video(vt_net_host *host, const vt_video *video,
                         uint64_t generation) {
   if (video->captured_ns < host->capture_floor) {
@@ -2401,8 +2521,13 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
   if (!video || !video->width || !video->height ||
       video->width > VT_VIDEO_MAX_WIDTH ||
       video->height > VT_VIDEO_MAX_HEIGHT ||
-      video->width > VT_VIDEO_MAX_PIXELS / video->height ||
-      video->pitch_bytes != 2 * video->width || !video->pixels) {
+      video->width > VT_VIDEO_MAX_PIXELS / video->height) {
+    return false;
+  }
+  if (video->format == VT_PIXFMT_H264) {
+    return send_passthrough_h264(host, video, generation);
+  }
+  if (video->pitch_bytes != 2 * video->width || !video->pixels) {
     return false;
   }
   bool fits_raw = video->width <= VT_VIDEO_PIXELS / video->height;

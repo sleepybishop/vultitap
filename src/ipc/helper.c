@@ -28,6 +28,7 @@ typedef struct {
   bool closed;
   bool failed;
   bool used_ordered;
+  bool h264_drop_until_key;
   bool slot_ordered[VT_CATALOG_TRACKS];
 } helper_ctx;
 
@@ -189,6 +190,23 @@ static int register_helper(helper_ctx *h) {
 static void on_video(void *context, uint64_t generation,
                      const vt_video *video) {
   helper_ctx *h = context;
+  if (video && video->format == VT_PIXFMT_H264) {
+    if (h->h264_drop_until_key) {
+      if (!video->keyframe) {
+        return;
+      }
+      h->h264_drop_until_key = false;
+    }
+    vt_ipc_tx *tx = vt_ipc_enqueue_ordered(&h->output);
+    if (!tx) {
+      h->h264_drop_until_key = true;
+      return;
+    }
+    if (!vt_ipc_encode_video(tx, generation, 0, video)) {
+      h->failed = true;
+    }
+    return;
+  }
   if (!vt_ipc_encode_video(vt_ipc_latest(&h->output, 0), generation, 0,
                            video)) {
     h->failed = true;

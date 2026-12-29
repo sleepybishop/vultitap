@@ -12,6 +12,8 @@ enum {
   VT_MAX_ENDPOINTS = 4,
   /* fits raw RGB565 plus maximum video framing inside 1 MiB FEC objects */
   VT_VIDEO_PIXELS = 524238,
+  /* max encoded Annex B access unit fitting inside 1 MiB FEC objects */
+  VT_VIDEO_ENCODED_MAX = 1048000,
   /* decoded picture ceiling for predictive / local paths (up to 4K UHD) */
   VT_VIDEO_MAX_WIDTH = 4096,
   VT_VIDEO_MAX_HEIGHT = 2160,
@@ -80,6 +82,7 @@ typedef struct {
   uint32_t native_video_fps;
   bool checkpoints;             /* true when app supports snapshot/restore */
   bool reconfigure;             /* true when app supports live reconfigure */
+  bool encoded_video;           /* true when app emits encoded H.264 AUs */
   char profile[VT_PROFILE_MAX]; /* optional presentation profile (e.g. av-v1) */
 } vt_manifest;
 
@@ -116,6 +119,7 @@ typedef struct {
 typedef enum {
   VT_PIXFMT_RGB565 = 0,
   VT_PIXFMT_YUV420P = 1,
+  VT_PIXFMT_H264 = 2,
 } vt_video_format;
 
 typedef struct {
@@ -131,6 +135,9 @@ typedef struct {
   vt_video_format format;
   const uint8_t *planes[3]; /* Y, U, V when format == VT_PIXFMT_YUV420P */
   size_t plane_pitch[3];
+  const uint8_t *encoded; /* Annex B H.264 AU when format == VT_PIXFMT_H264 */
+  size_t encoded_size;
+  bool keyframe;
 } vt_video;
 
 typedef struct {
