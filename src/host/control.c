@@ -547,7 +547,10 @@ static void handle_select(vt_control_env *env, const char *app_id,
               vt_session_status(env->session).generation);
     return;
   }
-  const char *msg = "could not start app";
+  vt_selection_status sel = vt_session_selection_status(env->session);
+  const char *msg = (res == VT_SELECT_FAILED && sel.error[0])
+                        ? sel.error
+                        : "could not start app";
   if (res == VT_SELECT_UNKNOWN) {
     msg = "unknown app";
   } else if (res == VT_SELECT_INVALID) {

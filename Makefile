@@ -125,6 +125,7 @@ CLIENT_SOURCES = src/client/main.c src/client/av_sync.c src/client/intent_cli.c 
 QLINQ_HOST = $(BUILD_DIR)/vultitap-host
 QLINQ_CLIENT = $(BUILD_DIR)/vultitap-client
 ADMIN_CLI = $(BUILD_DIR)/vultitap-admin
+LAUNCHER_CLI = $(BUILD_DIR)/vultitap
 TRANSFER_SOURCES = src/fabric/transfer.c
 # Both endpoints share the network protocol and codecs. Only hosts run apps,
 # manage membership and accept transfers.
@@ -286,9 +287,10 @@ $(CLIENT_SDK_LIB): $(CLIENT_SDK_OBJS) $(CLIENT_SDK_LIBS)
 	$(AR) rcs $@.tmp $(filter %.o,$^)
 	@mv -f $@.tmp $@
 
-.PHONY: host qlinq check-qlinq check-network check-network-codecs check-provision
+.PHONY: host qlinq launcher check-qlinq check-network check-network-codecs check-provision check-run-here
 host: $(QLINQ_HOST)
-qlinq: $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_LOOPBACK) $(TEST_APP_HELPER)
+launcher: $(LAUNCHER_CLI)
+qlinq: $(QLINQ_HOST) $(ADMIN_CLI) $(LAUNCHER_CLI) $(QLINQ_LOOPBACK) $(TEST_APP_HELPER)
 
 .PHONY: portable
 portable: override CODEC_TARGET = portable
@@ -363,6 +365,10 @@ ADMIN_CLIENT_SOURCES = src/admin/client.c
 $(ADMIN_CLI): $(call to_objs,src/admin/main.c $(ADMIN_CLIENT_SOURCES) src/admin/push_app.c $(TRANSFER_SOURCES) src/host/provision.c src/fabric/invite.c src/fabric/invite_host.c src/ipc/record.c $(PLATFORM_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(LDLIBS)
 
+LAUNCHER_SOURCES = src/launcher/main.c src/launcher/run_here.c src/launcher/json_read.c
+$(LAUNCHER_CLI): $(call to_objs,$(LAUNCHER_SOURCES) $(ADMIN_CLIENT_SOURCES) src/host/provision.c src/fabric/invite.c src/fabric/invite_host.c src/ipc/record.c $(PLATFORM_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(LDLIBS)
+
 $(QLINQ_LOOPBACK): $(call to_objs,t/qlinq_loopback.c $(TEST_APP_SOURCE) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR) $(IPC_TEST) $(TEST_APP_HELPER)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
@@ -418,7 +424,10 @@ check-shutdown: $(QLINQ_HOST) $(ADMIN_CLI) $(TEST_APP_HELPER) $(SHUTDOWN_DRAIN_T
 	$(SHUTDOWN_DRAIN_TEST)
 	python3 -B t/shutdown_smoke.py $(QLINQ_HOST) $(ADMIN_CLI)
 
-check-provision: check-shutdown check-transfer $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
+check-run-here: $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(TEST_APP_HELPER)
+	python3 -B t/run_here_smoke.py $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(TEST_APP_HELPER)
+
+check-provision: check-shutdown check-transfer check-run-here $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
 	python3 -B t/provision_smoke.py $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
 
 INVITE_PROBE = $(BUILD_DIR)/invite-probe
@@ -470,7 +479,7 @@ $(CLI_EMIT_TEST): $(call to_objs,t/intent_cli_emit.c src/client/intent_cli.c $(P
 check-intent-cli: $(CLI_EMIT_TEST)
 	python3 t/intent_cli_json.py $(CLI_EMIT_TEST)
 
-INSTALL_BINS = $(QLINQ_HOST) $(QLINQ_CLIENT) $(ADMIN_CLI) $(VTAP_PACK)
+INSTALL_BINS = $(QLINQ_HOST) $(QLINQ_CLIENT) $(ADMIN_CLI) $(LAUNCHER_CLI) $(VTAP_PACK)
 
 .PHONY: strip install install-strip
 strip:

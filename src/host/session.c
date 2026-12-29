@@ -47,6 +47,8 @@ struct vt_session {
   char open_error[128];
   const char *closing_id;
   uint64_t closing_generation;
+  const char *opening_id;
+  uint64_t opening_generation;
   vt_catalog_resolver catalog_resolve;
   const vt_catalog_entry *catalog;
   size_t catalog_count;
@@ -248,6 +250,14 @@ static void queue_notice(void *context, uint64_t generation,
   vt_session *session = context;
   if (!message || !*message)
     return;
+  if (session->opening_id && generation == session->opening_generation) {
+    if (level == VT_NOTICE_ERROR) {
+      snprintf(session->open_error, sizeof(session->open_error), "%s", message);
+    } else {
+      append_notice(session, session->opening_id, level, message);
+    }
+    return;
+  }
   const char *id =
       session->closing_id && generation == session->closing_generation
           ? session->closing_id
@@ -588,24 +598,21 @@ static vt_select_result select_app(vt_session *session, const char *id,
   } else {
     const vt_outputs outputs = {session, queue_video, queue_audio, generation,
                                 queue_notice};
-    if (ops->open(&entry->config, &outputs, &session->app) != 0 ||
-        !session->app) {
+    session->opening_id = entry->id;
+    session->opening_generation = generation;
+    bool open_ok =
+        ops->open(&entry->config, &outputs, &session->app) == 0 && session->app;
+    if (!open_ok) {
       session->app = NULL;
-      for (size_t i = 0; i < session->notice_count; i++) {
-        size_t slot = (session->notice_head + i) % SESSION_NOTICE_SLOTS;
-        if (session->notices[slot].level == VT_NOTICE_ERROR &&
-            session->notices[slot].message[0]) {
-          snprintf(session->open_error, sizeof(session->open_error), "%s",
-                   session->notices[slot].message);
-        }
-      }
-      release_ref(&new_owner, &new_release);
-      return VT_SELECT_FAILED;
-    }
-    if (ops->describe(session->app, &manifest) != 0 ||
-        !valid_entry_manifest(entry, &manifest)) {
+    } else if (ops->describe(session->app, &manifest) != 0 ||
+               !valid_entry_manifest(entry, &manifest)) {
       ops->close(session->app);
       session->app = NULL;
+      open_ok = false;
+    }
+    session->opening_id = NULL;
+    session->opening_generation = 0;
+    if (!open_ok) {
       release_ref(&new_owner, &new_release);
       return VT_SELECT_FAILED;
     }
