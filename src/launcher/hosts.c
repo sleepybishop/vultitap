@@ -1,0 +1,502 @@
+#define _XOPEN_SOURCE 700
+
+#include "launcher/hosts.h"
+#include "admin/client.h"
+#include "launcher/json_read.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <openssl/crypto.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void set_err(char *err, size_t cap, const char *msg) {
+  if (err && cap) {
+    snprintf(err, cap, "%s", msg ? msg : "host store error");
+  }
+}
+
+static bool copy_str(char *dst, size_t cap, const char *src) {
+  if (!dst || !cap || !src) {
+    return false;
+  }
+  size_t len = strlen(src);
+  if (len >= cap) {
+    return false;
+  }
+  memcpy(dst, src, len + 1);
+  return true;
+}
+
+static char *trim_ws(char *s) {
+  while (*s && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) {
+    s++;
+  }
+  size_t len = strlen(s);
+  while (len && (s[len - 1] == ' ' || s[len - 1] == '\t' ||
+                 s[len - 1] == '\r' || s[len - 1] == '\n')) {
+    s[--len] = '\0';
+  }
+  return s;
+}
+
+static bool mkdir_p(const char *path, mode_t mode) {
+  if (!path || !*path) {
+    return false;
+  }
+  char tmp[512];
+  if (!copy_str(tmp, sizeof(tmp), path)) {
+    return false;
+  }
+  for (char *p = tmp + 1; *p; p++) {
+    if (*p == '/') {
+      *p = '\0';
+      if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
+        return false;
+      }
+      *p = '/';
+    }
+  }
+  return mkdir(tmp, mode) == 0 || errno == EEXIST;
+}
+
+static void make_slug(const char *src, char out[VT_HOST_SLUG_MAX]) {
+  size_t pos = 0;
+  bool last_dash = true;
+  for (const char *p = src ? src : ""; *p && pos + 1 < VT_HOST_SLUG_MAX; p++) {
+    unsigned char c = (unsigned char)*p;
+    if (isalnum(c)) {
+      out[pos++] = (char)tolower(c);
+      last_dash = false;
+    } else if (!last_dash && (c == '-' || c == '_' || c == ' ' || c == '.')) {
+      out[pos++] = '-';
+      last_dash = true;
+    }
+  }
+  while (pos > 0 && out[pos - 1] == '-') {
+    pos--;
+  }
+  out[pos] = '\0';
+  if (!out[0]) {
+    (void)copy_str(out, VT_HOST_SLUG_MAX, "host");
+  }
+}
+
+bool vt_hosts_resolve_dir(const char *override_dir, char *out, size_t cap) {
+  if (override_dir && *override_dir) {
+    return copy_str(out, cap, override_dir);
+  }
+  const char *env = getenv("VULTITAP_LAUNCHER_DIR");
+  if (env && *env) {
+    return copy_str(out, cap, env);
+  }
+#if defined(__APPLE__)
+  const char *home = getenv("HOME");
+  if (!home || !*home) {
+    return false;
+  }
+  int n = snprintf(out, cap, "%s/Library/Application Support/Vultitap", home);
+  return n > 0 && (size_t)n < cap;
+#else
+  const char *xdg = getenv("XDG_CONFIG_HOME");
+  if (xdg && *xdg) {
+    int n = snprintf(out, cap, "%s/vultitap", xdg);
+    return n > 0 && (size_t)n < cap;
+  }
+  const char *home = getenv("HOME");
+  if (!home || !*home) {
+    return false;
+  }
+  int n = snprintf(out, cap, "%s/.config/vultitap", home);
+  return n > 0 && (size_t)n < cap;
+#endif
+}
+
+bool vt_hosts_load(const char *store_dir, vt_host_store *store, char *err,
+                   size_t err_cap) {
+  if (!store) {
+    set_err(err, err_cap, "missing host store");
+    return false;
+  }
+  memset(store, 0, sizeof(*store));
+  if (!vt_hosts_resolve_dir(store_dir, store->store_dir,
+                            sizeof(store->store_dir))) {
+    set_err(err, err_cap, "could not resolve launcher config directory");
+    return false;
+  }
+  char path[600];
+  int n = snprintf(path, sizeof(path), "%s/hosts.ini", store->store_dir);
+  if (n <= 0 || (size_t)n >= sizeof(path)) {
+    set_err(err, err_cap, "hosts.ini path too long");
+    return false;
+  }
+  FILE *f = fopen(path, "r");
+  if (!f) {
+    if (errno == ENOENT) {
+      return true;
+    }
+    if (err && err_cap) {
+      snprintf(err, err_cap, "could not open %s: %s", path, strerror(errno));
+    }
+    return false;
+  }
+  vt_known_host *cur = NULL;
+  char line[1024];
+  while (fgets(line, sizeof(line), f)) {
+    char *t = trim_ws(line);
+    if (!*t || *t == '#' || *t == ';') {
+      continue;
+    }
+    if (*t == '[') {
+      char *close = strchr(t + 1, ']');
+      if (!close || close[1] != '\0') {
+        cur = NULL;
+        continue;
+      }
+      *close = '\0';
+      if (!strncmp(t + 1, "host.", 5) && t[6] &&
+          store->count < VT_LAUNCHER_MAX_HOSTS) {
+        cur = &store->entries[store->count++];
+        memset(cur, 0, sizeof(*cur));
+        (void)copy_str(cur->slug, sizeof(cur->slug), t + 6);
+        (void)copy_str(cur->name, sizeof(cur->name), t + 6);
+      } else {
+        cur = NULL;
+      }
+      continue;
+    }
+    if (!cur) {
+      continue;
+    }
+    char *eq = strchr(t, '=');
+    if (!eq) {
+      continue;
+    }
+    *eq = '\0';
+    char *key = trim_ws(t);
+    char *val = trim_ws(eq + 1);
+    if (!strcmp(key, "name")) {
+      (void)copy_str(cur->name, sizeof(cur->name), val);
+    } else if (!strcmp(key, "device_id")) {
+      (void)copy_str(cur->device_id, sizeof(cur->device_id), val);
+    } else if (!strcmp(key, "address")) {
+      (void)copy_str(cur->address, sizeof(cur->address), val);
+    } else if (!strcmp(key, "tls_name")) {
+      (void)copy_str(cur->tls_name, sizeof(cur->tls_name), val);
+    } else if (!strcmp(key, "port")) {
+      unsigned long p = strtoul(val, NULL, 10);
+      if (p > 0 && p <= 65535) {
+        cur->port = (uint16_t)p;
+      }
+    } else if (!strcmp(key, "role")) {
+      (void)copy_str(cur->role, sizeof(cur->role), val);
+    } else if (!strcmp(key, "profile_file")) {
+      if (copy_str(cur->profile_file, sizeof(cur->profile_file), val) &&
+          cur->profile_file[0]) {
+        cur->has_profile = true;
+      }
+    }
+  }
+  fclose(f);
+  return true;
+}
+
+bool vt_hosts_save(const vt_host_store *store, char *err, size_t err_cap) {
+  if (!store || !store->store_dir[0]) {
+    set_err(err, err_cap, "invalid host store");
+    return false;
+  }
+  if (!mkdir_p(store->store_dir, 0700)) {
+    set_err(err, err_cap, "could not create launcher config directory");
+    return false;
+  }
+  char path[600];
+  char tmp_path[640];
+  int n = snprintf(path, sizeof(path), "%s/hosts.ini", store->store_dir);
+  int tn = snprintf(tmp_path, sizeof(tmp_path), "%s/hosts.ini.XXXXXX",
+                    store->store_dir);
+  if (n <= 0 || (size_t)n >= sizeof(path) || tn <= 0 ||
+      (size_t)tn >= sizeof(tmp_path)) {
+    set_err(err, err_cap, "hosts.ini path too long");
+    return false;
+  }
+  int fd = mkstemp(tmp_path);
+  if (fd < 0) {
+    set_err(err, err_cap, "could not create temporary hosts.ini");
+    return false;
+  }
+  (void)fchmod(fd, 0600);
+  FILE *f = fdopen(fd, "w");
+  if (!f) {
+    close(fd);
+    unlink(tmp_path);
+    set_err(err, err_cap, "could not write hosts.ini");
+    return false;
+  }
+  bool ok = true;
+  for (size_t i = 0; i < store->count && ok; i++) {
+    const vt_known_host *h = &store->entries[i];
+    if (!h->slug[0]) {
+      continue;
+    }
+    if (fprintf(f, "[host.%s]\nname = %s\n", h->slug,
+                h->name[0] ? h->name : h->slug) < 0) {
+      ok = false;
+    }
+    if (ok && h->device_id[0] &&
+        fprintf(f, "device_id = %s\n", h->device_id) < 0) {
+      ok = false;
+    }
+    if (ok && h->address[0] && fprintf(f, "address = %s\n", h->address) < 0) {
+      ok = false;
+    }
+    if (ok && h->port && fprintf(f, "port = %u\n", (unsigned)h->port) < 0) {
+      ok = false;
+    }
+    if (ok && h->tls_name[0] &&
+        fprintf(f, "tls_name = %s\n", h->tls_name) < 0) {
+      ok = false;
+    }
+    if (ok && h->has_profile && h->profile_file[0]) {
+      if (h->role[0] && fprintf(f, "role = %s\n", h->role) < 0) {
+        ok = false;
+      }
+      if (ok && fprintf(f, "profile_file = %s\n", h->profile_file) < 0) {
+        ok = false;
+      }
+    }
+    if (ok && fputc('\n', f) == EOF) {
+      ok = false;
+    }
+  }
+  if (ok && fflush(f) != 0) {
+    ok = false;
+  }
+  if (ok && fsync(fileno(f)) != 0) {
+    ok = false;
+  }
+  if (fclose(f) != 0) {
+    ok = false;
+  }
+  if (!ok || rename(tmp_path, path) != 0) {
+    unlink(tmp_path);
+    set_err(err, err_cap, "could not save hosts.ini");
+    return false;
+  }
+  return true;
+}
+
+vt_known_host *vt_hosts_find(vt_host_store *store, const char *query) {
+  if (!store || !query || !*query) {
+    return NULL;
+  }
+  for (size_t i = 0; i < store->count; i++) {
+    vt_known_host *h = &store->entries[i];
+    if (!strcmp(h->slug, query) || !strcmp(h->name, query) ||
+        (h->device_id[0] && !strcmp(h->device_id, query))) {
+      return h;
+    }
+  }
+  return NULL;
+}
+
+const vt_known_host *vt_hosts_find_const(const vt_host_store *store,
+                                         const char *query) {
+  return vt_hosts_find((vt_host_store *)store, query);
+}
+
+bool vt_hosts_profile_path(const vt_host_store *store,
+                           const vt_known_host *host, char *out, size_t cap) {
+  if (!store || !host || !host->has_profile || !host->profile_file[0] || !out ||
+      !cap) {
+    return false;
+  }
+  if (strchr(host->profile_file, '/') || strstr(host->profile_file, "..")) {
+    return false;
+  }
+  int n = snprintf(out, cap, "%s/profiles/%s", store->store_dir,
+                   host->profile_file);
+  return n > 0 && (size_t)n < cap;
+}
+
+bool vt_hosts_load_profile(const vt_host_store *store,
+                           const vt_known_host *host, vt_admin_profile *profile,
+                           char *err, size_t err_cap) {
+  char path[640];
+  if (!vt_hosts_profile_path(store, host, path, sizeof(path))) {
+    set_err(err, err_cap, "host has no saved management profile");
+    return false;
+  }
+  if (!vt_admin_profile_load(path, profile)) {
+    set_err(err, err_cap, "could not load saved operator profile");
+    return false;
+  }
+  return true;
+}
+
+static bool choose_unique_slug(const vt_host_store *store, const char *base,
+                               char out[VT_HOST_SLUG_MAX]) {
+  make_slug(base, out);
+  if (!vt_hosts_find_const(store, out)) {
+    return true;
+  }
+  char candidate[VT_HOST_SLUG_MAX];
+  for (unsigned idx = 2; idx < 100; idx++) {
+    int n = snprintf(candidate, sizeof(candidate), "%.55s-%u", out, idx);
+    if (n > 0 && (size_t)n < sizeof(candidate) &&
+        !vt_hosts_find_const(store, candidate)) {
+      return copy_str(out, VT_HOST_SLUG_MAX, candidate);
+    }
+  }
+  return false;
+}
+
+bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
+                   const char *friendly_name, uint64_t timeout_ms,
+                   vt_known_host *host_out, char *status_reply,
+                   size_t status_cap, char *recovery_out, size_t recovery_cap,
+                   char *err, size_t err_cap) {
+  if (!store || !token_or_path || !*token_or_path) {
+    set_err(err, err_cap, "invalid pairing arguments");
+    return false;
+  }
+  vt_invite preview;
+  bool decoded = strncmp(token_or_path, "VTA1-", 5) == 0
+                     ? vt_operators_decode_pair(token_or_path, &preview)
+                     : vt_operators_read_pair(token_or_path, &preview);
+  if (!decoded) {
+    set_err(err, err_cap, "invalid VTA1 pairing token or file");
+    return false;
+  }
+  char addr[VT_INVITE_ADDRESS_SIZE];
+  char tls[VT_INVITE_NAME_SIZE];
+  uint16_t port = preview.port;
+  (void)copy_str(addr, sizeof(addr), preview.address);
+  (void)copy_str(tls, sizeof(tls), preview.tls_name);
+  OPENSSL_cleanse(&preview, sizeof(preview));
+
+  char profiles_dir[600];
+  int dn = snprintf(profiles_dir, sizeof(profiles_dir), "%s/profiles",
+                    store->store_dir);
+  if (dn <= 0 || (size_t)dn >= sizeof(profiles_dir) ||
+      !mkdir_p(store->store_dir, 0700) || !mkdir_p(profiles_dir, 0700)) {
+    set_err(err, err_cap, "could not create launcher profiles directory");
+    return false;
+  }
+
+  const char *label =
+      friendly_name && *friendly_name ? friendly_name : (tls[0] ? tls : addr);
+  char slug[VT_HOST_SLUG_MAX];
+  vt_known_host *existing_by_name = friendly_name && *friendly_name
+                                        ? vt_hosts_find(store, friendly_name)
+                                        : NULL;
+  if (existing_by_name) {
+    (void)copy_str(slug, sizeof(slug), existing_by_name->slug);
+  } else if (!choose_unique_slug(store, label, slug)) {
+    set_err(err, err_cap, "could not choose unique host slug");
+    return false;
+  }
+
+  char profile_file[128];
+  char profile_path[700];
+  snprintf(profile_file, sizeof(profile_file), "%s.profile", slug);
+  int pn = snprintf(profile_path, sizeof(profile_path), "%s/%s", profiles_dir,
+                    profile_file);
+  if (pn <= 0 || (size_t)pn >= sizeof(profile_path)) {
+    set_err(err, err_cap, "profile path too long");
+    return false;
+  }
+
+  char local_reply[VT_ADMIN_REPLY_MAX];
+  char *reply_buf =
+      status_reply && status_cap >= 2 ? status_reply : local_reply;
+  size_t reply_cap =
+      status_reply && status_cap >= 2 ? status_cap : sizeof(local_reply);
+  if (!vt_admin_pair(token_or_path, profile_path, timeout_ms, reply_buf,
+                     reply_cap, recovery_out, recovery_cap, err, err_cap)) {
+    return false;
+  }
+
+  char dev_id[VT_DEVICE_ID_SIZE] = {0};
+  char role[16] = {0};
+  (void)vt_json_get_string(reply_buf, "device_id", dev_id, sizeof(dev_id));
+  (void)vt_json_get_string(reply_buf, "role", role, sizeof(role));
+  if (!role[0]) {
+    (void)copy_str(role, sizeof(role), "operator");
+  }
+
+  /* group records by verified host identity when already known */
+  vt_known_host *target = dev_id[0] ? vt_hosts_find(store, dev_id) : NULL;
+  if (!target) {
+    target = vt_hosts_find(store, slug);
+  }
+  if (!target) {
+    if (store->count >= VT_LAUNCHER_MAX_HOSTS) {
+      set_err(err, err_cap, "known host list is full");
+      return false;
+    }
+    target = &store->entries[store->count++];
+    memset(target, 0, sizeof(*target));
+    (void)copy_str(target->slug, sizeof(target->slug), slug);
+    (void)copy_str(target->name, sizeof(target->name), label);
+  } else {
+    if (friendly_name && *friendly_name) {
+      (void)copy_str(target->name, sizeof(target->name), friendly_name);
+    }
+    if (target->has_profile && target->profile_file[0] &&
+        strcmp(target->profile_file, profile_file) != 0) {
+      char old_path[700];
+      if (vt_hosts_profile_path(store, target, old_path, sizeof(old_path))) {
+        unlink(old_path);
+      }
+    }
+  }
+  if (dev_id[0]) {
+    (void)copy_str(target->device_id, sizeof(target->device_id), dev_id);
+  }
+  (void)copy_str(target->address, sizeof(target->address), addr);
+  (void)copy_str(target->tls_name, sizeof(target->tls_name), tls);
+  target->port = port;
+  target->has_profile = true;
+  (void)copy_str(target->role, sizeof(target->role), role);
+  (void)copy_str(target->profile_file, sizeof(target->profile_file),
+                 profile_file);
+
+  if (!vt_hosts_save(store, err, err_cap)) {
+    return false;
+  }
+  if (host_out) {
+    *host_out = *target;
+  }
+  return true;
+}
+
+bool vt_hosts_forget_profile(vt_host_store *store, const char *query, char *err,
+                             size_t err_cap) {
+  vt_known_host *h = vt_hosts_find(store, query);
+  if (!h) {
+    set_err(err, err_cap, "unknown host");
+    return false;
+  }
+  if (h->has_profile && h->profile_file[0]) {
+    char path[700];
+    if (vt_hosts_profile_path(store, h, path, sizeof(path))) {
+      unlink(path);
+    }
+    h->has_profile = false;
+    h->profile_file[0] = '\0';
+    h->role[0] = '\0';
+  }
+  /* remove entry if no other record types remain */
+  size_t idx = (size_t)(h - store->entries);
+  if (idx + 1 < store->count) {
+    memmove(&store->entries[idx], &store->entries[idx + 1],
+            (store->count - idx - 1) * sizeof(*h));
+  }
+  store->count--;
+  return vt_hosts_save(store, err, err_cap);
+}

@@ -718,7 +718,7 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
                 [client_bin, guest["token"], "--frames", "1"],
                 env=env, capture_output=True, text=True, timeout=5,
             )
-            assert wrong.returncode and "vultitap-ds" in wrong.stderr, wrong.stderr
+            assert wrong.returncode and "dual-screen-v1" in wrong.stderr, wrong.stderr
             pending = run_admin(admin_bin, local + ["invites"], env)["invites"]
             assert any(i["id"] == guest["id"] for i in pending)
 

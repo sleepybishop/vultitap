@@ -1,11 +1,19 @@
 #define _XOPEN_SOURCE 700
 
+#include "admin/client.h"
+#include "apps/app.h"
+#include "fabric/invite.h"
+#include "launcher/dispatch.h"
+#include "launcher/hosts.h"
+#include "launcher/json_read.h"
+#include "launcher/manage.h"
 #include "launcher/run_here.h"
 #include "platform/json.h"
 
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <openssl/crypto.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,34 +21,40 @@
 
 static void usage(FILE *out) {
   fputs("usage:\n"
-        "  vultitap run <shortcut.ini> [options]\n"
-        "  vultitap run --app <id> --helper <path> [options]\n"
+        "  vultitap [--config-dir <dir>] <command> [options]\n"
         "\n"
-        "options:\n"
-        "  --state-dir <dir>       device state directory (default: per-user "
-        "state dir)\n"
-        "  --host-bin <path>       path to vultitap-host binary\n"
-        "  --profile <name>        presentation profile (e.g. av-v1, "
-        "dual-screen-v1)\n"
-        "  --observer <id|none>    local observer override\n"
-        "  --config <key=value>    app config entry (repeatable)\n"
-        "  --port <1..65535>       enable listener port when starting a new "
-        "host\n"
-        "  --bind <ip>             listener bind address\n"
-        "  --advertise <ip>        listener advertised address\n"
-        "  --tls-name <name>       listener TLS name\n"
-        "  --display               enable local display when starting a new "
-        "host\n"
-        "  --display-driver <drv>  local display driver override\n"
-        "  --replace, --yes        displace a different running app without "
-        "prompting\n"
-        "  --set-default           save this app as boot default after "
-        "startup succeeds\n"
-        "  --json                  print machine-readable JSON result\n",
+        "local device:\n"
+        "  run <shortcut.ini> [options]        run a trusted local app on this "
+        "device\n"
+        "  open <VT1|file.vti|--invite-fd N> [--client <name|path>] [--detach] "
+        "[-- args...]\n"
+        "\n"
+        "paired hosts:\n"
+        "  pair <VTA1|file.vtp> [--name <name>] [--json]\n"
+        "  hosts [--offline] [--json]\n"
+        "  forget <host> [--json]\n"
+        "  status <host> [--json]\n"
+        "  apps <host> [--json]\n"
+        "  run-on <host> <app-id> [--observer <id|none>] [--replace] [--json]\n"
+        "  play <host> [app-id] [--seat 1..4] [--client <name|path>] "
+        "[--replace] [--detach] [-- args...]\n"
+        "  watch <host> [app-id] [--client <name|path>] [--replace] [--detach] "
+        "[-- args...]\n"
+        "  stop <host> [--json]\n"
+        "  shutdown <host> [--json]\n"
+        "  observer <host> <attach <id>|stop> [--json]\n"
+        "  invite <host> [watch|player] [app-or--] [--seat 1..4] [--nick <n>] "
+        "[--ttl <sec>] [--out <file.vti>] [--json]\n"
+        "  invites <host> [--json]\n"
+        "  revoke-invite <host> <id> [--json]\n"
+        "  members <host> [--json]\n"
+        "  release-seat <host> <member-id> [--json]\n"
+        "  remove-member <host> <member-id> [--json]\n",
         out);
 }
 
-static bool parse_port(const char *s, uint16_t *out) {
+static bool parse_u32_range(const char *s, uint32_t min_v, uint32_t max_v,
+                            uint32_t *out) {
   if (!s || !*s) {
     return false;
   }
@@ -52,10 +66,10 @@ static bool parse_port(const char *s, uint16_t *out) {
   errno = 0;
   char *end = NULL;
   unsigned long val = strtoul(s, &end, 10);
-  if (errno != 0 || !end || *end != '\0' || val == 0 || val > 65535) {
+  if (errno != 0 || !end || *end != '\0' || val < min_v || val > max_v) {
     return false;
   }
-  *out = (uint16_t)val;
+  *out = (uint32_t)val;
   return true;
 }
 
@@ -77,26 +91,6 @@ static bool prompt_replace(void *ctx, const char *running_app,
   return buf[0] == 'y' || buf[0] == 'Y';
 }
 
-static void print_json_ok(const vt_run_here_result *r) {
-  fputs("{\"ok\":true,\"device_id\":", stdout);
-  vt_json_fputs(stdout, r->device_id);
-  fputs(",\"app\":", stdout);
-  vt_json_fputs(stdout, r->app_id);
-  fprintf(stdout,
-          ",\"generation\":%" PRIu64
-          ",\"reused_host\":%s,\"reused_app\":%s,\"observer\":",
-          r->generation, r->reused_host ? "true" : "false",
-          r->reused_app ? "true" : "false");
-  vt_json_fputs(stdout, r->observer);
-  fputs(",\"display_state\":", stdout);
-  vt_json_fputs(stdout, r->display_state);
-  fputs(",\"state_dir\":", stdout);
-  vt_json_fputs(stdout, r->state_dir);
-  fputs(",\"control_socket\":", stdout);
-  vt_json_fputs(stdout, r->control_socket);
-  fputs("}\n", stdout);
-}
-
 static void print_json_err(const char *err, bool displaced_declined) {
   fputs("{\"ok\":false,\"error\":", stdout);
   vt_json_fputs(stdout, err ? err : "failed");
@@ -104,6 +98,15 @@ static void print_json_err(const char *err, bool displaced_declined) {
     fputs(",\"displaced_declined\":true", stdout);
   }
   fputs("}\n", stdout);
+}
+
+static int report_err(bool json_out, const char *err, bool displaced_declined) {
+  if (json_out) {
+    print_json_err(err, displaced_declined);
+  } else {
+    fprintf(stderr, "%s\n", err && *err ? err : "command failed");
+  }
+  return EXIT_FAILURE;
 }
 
 static int cmd_run(int argc, char *argv[]) {
@@ -136,15 +139,16 @@ static int cmd_run(int argc, char *argv[]) {
       opts.observer_override = argv[++i];
     } else if (!strcmp(a, "--config") && i + 1 < argc) {
       if (cli_config_count >= VT_RUN_HERE_MAX_CONFIGS) {
-        fputs("too many --config entries\n", stderr);
-        return EXIT_FAILURE;
+        return report_err(json_out, "too many --config entries", false);
       }
       cli_configs[cli_config_count++] = argv[++i];
     } else if (!strcmp(a, "--port") && i + 1 < argc) {
-      if (!parse_port(argv[++i], &opts.port)) {
-        fputs("invalid --port (expected 1..65535)\n", stderr);
-        return EXIT_FAILURE;
+      uint32_t port = 0;
+      if (!parse_u32_range(argv[++i], 1, 65535, &port)) {
+        return report_err(json_out, "invalid --port (expected 1..65535)",
+                          false);
       }
+      opts.port = (uint16_t)port;
     } else if (!strcmp(a, "--bind") && i + 1 < argc) {
       opts.bind_address = argv[++i];
     } else if (!strcmp(a, "--advertise") && i + 1 < argc) {
@@ -171,15 +175,9 @@ static int cmd_run(int argc, char *argv[]) {
   }
 
   char err[512] = {0};
-  if (shortcut_path) {
-    if (!vt_run_here_load_shortcut(shortcut_path, &spec, err, sizeof(err))) {
-      if (json_out) {
-        print_json_err(err, false);
-      } else {
-        fprintf(stderr, "%s\n", err);
-      }
-      return EXIT_FAILURE;
-    }
+  if (shortcut_path &&
+      !vt_run_here_load_shortcut(shortcut_path, &spec, err, sizeof(err))) {
+    return report_err(json_out, err, false);
   }
   if (cli_app) {
     snprintf(spec.app_id, sizeof(spec.app_id), "%s", cli_app);
@@ -189,13 +187,7 @@ static int cmd_run(int argc, char *argv[]) {
     const char *src = realpath(cli_helper, resolved) ? resolved : cli_helper;
     size_t slen = strlen(src);
     if (slen >= sizeof(spec.helper_path)) {
-      const char *msg = "helper path too long";
-      if (json_out) {
-        print_json_err(msg, false);
-      } else {
-        fprintf(stderr, "%s\n", msg);
-      }
-      return EXIT_FAILURE;
+      return report_err(json_out, "helper path too long", false);
     }
     memcpy(spec.helper_path, src, slen + 1);
   }
@@ -204,23 +196,11 @@ static int cmd_run(int argc, char *argv[]) {
   }
   for (size_t i = 0; i < cli_config_count; i++) {
     if (spec.config_count >= VT_RUN_HERE_MAX_CONFIGS) {
-      const char *msg = "too many config entries";
-      if (json_out) {
-        print_json_err(msg, false);
-      } else {
-        fprintf(stderr, "%s\n", msg);
-      }
-      return EXIT_FAILURE;
+      return report_err(json_out, "too many config entries", false);
     }
     const char *kv = cli_configs[i];
     if (!strchr(kv, '=')) {
-      const char *msg = "--config requires key=value";
-      if (json_out) {
-        print_json_err(msg, false);
-      } else {
-        fprintf(stderr, "%s\n", msg);
-      }
-      return EXIT_FAILURE;
+      return report_err(json_out, "--config requires key=value", false);
     }
     if (!strncmp(kv, "config.", 7)) {
       snprintf(spec.configs[spec.config_count++], sizeof(spec.configs[0]), "%s",
@@ -234,22 +214,32 @@ static int cmd_run(int argc, char *argv[]) {
     usage(stderr);
     return EXIT_FAILURE;
   }
-
   if (json_out) {
     opts.confirm_replace = NULL;
   }
+
   vt_run_here_result result = {0};
   if (!vt_run_here_exec(&spec, &opts, &result, err, sizeof(err))) {
-    if (json_out) {
-      print_json_err(err, result.displaced_declined);
-    } else {
-      fprintf(stderr, "%s\n", err[0] ? err : "could not run app");
-    }
-    return EXIT_FAILURE;
+    return report_err(json_out, err, result.displaced_declined);
   }
-
   if (json_out) {
-    print_json_ok(&result);
+    fputs("{\"ok\":true,\"device_id\":", stdout);
+    vt_json_fputs(stdout, result.device_id);
+    fputs(",\"app\":", stdout);
+    vt_json_fputs(stdout, result.app_id);
+    fprintf(stdout,
+            ",\"generation\":%" PRIu64
+            ",\"reused_host\":%s,\"reused_app\":%s,\"observer\":",
+            result.generation, result.reused_host ? "true" : "false",
+            result.reused_app ? "true" : "false");
+    vt_json_fputs(stdout, result.observer);
+    fputs(",\"display_state\":", stdout);
+    vt_json_fputs(stdout, result.display_state);
+    fputs(",\"state_dir\":", stdout);
+    vt_json_fputs(stdout, result.state_dir);
+    fputs(",\"control_socket\":", stdout);
+    vt_json_fputs(stdout, result.control_socket);
+    fputs("}\n", stdout);
   } else {
     printf("%s %s (generation %" PRIu64 ", device %s, state %s)\n",
            result.reused_app ? "Already running" : "Running", result.app_id,
@@ -258,15 +248,733 @@ static int cmd_run(int argc, char *argv[]) {
   return EXIT_SUCCESS;
 }
 
+static int cmd_open(const char *config_dir, int argc, char *argv[]) {
+  const char *source = NULL;
+  int invite_fd = -1;
+  const char *client_override = NULL;
+  bool detach = false;
+  char *extra_argv[64];
+  int extra_argc = 0;
+
+  for (int i = 0; i < argc; i++) {
+    const char *a = argv[i];
+    if (!strcmp(a, "--")) {
+      for (int j = i + 1; j < argc && extra_argc < 64; j++) {
+        extra_argv[extra_argc++] = argv[j];
+      }
+      break;
+    } else if (!strcmp(a, "--invite-fd") && i + 1 < argc) {
+      uint32_t fd = 0;
+      if (!parse_u32_range(argv[++i], 0, 65535, &fd)) {
+        fputs("invalid --invite-fd\n", stderr);
+        return EXIT_FAILURE;
+      }
+      invite_fd = (int)fd;
+    } else if (!strcmp(a, "--invite-file") && i + 1 < argc) {
+      source = argv[++i];
+    } else if (!strcmp(a, "--client") && i + 1 < argc) {
+      client_override = argv[++i];
+    } else if (!strcmp(a, "--detach")) {
+      detach = true;
+    } else if (!source && invite_fd < 0 && a[0] != '-') {
+      source = a;
+    } else if (extra_argc < 64) {
+      extra_argv[extra_argc++] = argv[i];
+    }
+  }
+  if (!source && invite_fd < 0) {
+    usage(stderr);
+    return EXIT_FAILURE;
+  }
+
+  char store_dir[512] = {0};
+  (void)vt_hosts_resolve_dir(config_dir, store_dir, sizeof(store_dir));
+  vt_handler_registry reg;
+  vt_handlers_load(store_dir, &reg);
+
+  vt_invite invite = {0};
+  char canonical[VT_INVITE_TEXT_SIZE] = {0};
+  char err[512] = {0};
+  bool loaded = vt_dispatch_load_invite(source, invite_fd, &invite, canonical,
+                                        err, sizeof(err));
+  if (invite_fd > 2) {
+    close(invite_fd);
+  }
+  if (!loaded) {
+    fprintf(stderr, "%s\n", err);
+    return EXIT_FAILURE;
+  }
+
+  char exec_path[512];
+  char handler_name[VT_HANDLER_NAME_MAX];
+  if (!vt_handlers_select(&reg, invite.app_profile, client_override, exec_path,
+                          sizeof(exec_path), handler_name, sizeof(handler_name),
+                          err, sizeof(err))) {
+    OPENSSL_cleanse(&invite, sizeof(invite));
+    OPENSSL_cleanse(canonical, sizeof(canonical));
+    fprintf(stderr, "%s\n", err);
+    return EXIT_FAILURE;
+  }
+  OPENSSL_cleanse(&invite, sizeof(invite));
+
+  int exit_code = 0;
+  bool ok = vt_dispatch_spawn(exec_path, canonical, extra_argc, extra_argv,
+                              !detach, &exit_code, err, sizeof(err));
+  OPENSSL_cleanse(canonical, sizeof(canonical));
+  if (!ok) {
+    fprintf(stderr, "%s\n", err);
+    return EXIT_FAILURE;
+  }
+  return exit_code;
+}
+
+static int cmd_pair(const char *config_dir, int argc, char *argv[]) {
+  const char *token_or_path = NULL;
+  const char *name = NULL;
+  bool json_out = false;
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--name") && i + 1 < argc) {
+      name = argv[++i];
+    } else if (!strcmp(argv[i], "--json")) {
+      json_out = true;
+    } else if (argv[i][0] != '-' && !token_or_path) {
+      token_or_path = argv[i];
+    } else {
+      return report_err(
+          json_out,
+          "usage: vultitap pair <VTA1|file.vtp> [--name <name>] [--json]",
+          false);
+    }
+  }
+  if (!token_or_path) {
+    return report_err(
+        json_out,
+        "usage: vultitap pair <VTA1|file.vtp> [--name <name>] [--json]", false);
+  }
+  vt_host_store store;
+  char err[512] = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err))) {
+    return report_err(json_out, err, false);
+  }
+  vt_known_host host = {0};
+  char status_reply[VT_ADMIN_REPLY_MAX] = {0};
+  char recovery[600] = {0};
+  if (!vt_hosts_pair(&store, token_or_path, name, VT_ADMIN_DEFAULT_TIMEOUT_MS,
+                     &host, status_reply, sizeof(status_reply), recovery,
+                     sizeof(recovery), err, sizeof(err))) {
+    return report_err(json_out, err, false);
+  }
+  if (json_out) {
+    fputs("{\"ok\":true,\"slug\":", stdout);
+    vt_json_fputs(stdout, host.slug);
+    fputs(",\"name\":", stdout);
+    vt_json_fputs(stdout, host.name);
+    fputs(",\"device_id\":", stdout);
+    vt_json_fputs(stdout, host.device_id);
+    fputs(",\"role\":", stdout);
+    vt_json_fputs(stdout, host.role);
+    fputs(",\"address\":", stdout);
+    vt_json_fputs(stdout, host.address);
+    fprintf(stdout, ",\"port\":%u}\n", (unsigned)host.port);
+  } else {
+    printf("Paired %s (%s, role=%s, device=%s)\n", host.name, host.slug,
+           host.role, host.device_id);
+  }
+  return EXIT_SUCCESS;
+}
+
+static int cmd_hosts(const char *config_dir, int argc, char *argv[]) {
+  bool offline = false;
+  bool json_out = false;
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--offline")) {
+      offline = true;
+    } else if (!strcmp(argv[i], "--json")) {
+      json_out = true;
+    } else {
+      return report_err(json_out, "usage: vultitap hosts [--offline] [--json]",
+                        false);
+    }
+  }
+  vt_host_store store;
+  char err[512] = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err))) {
+    return report_err(json_out, err, false);
+  }
+  if (json_out) {
+    fputs("{\"ok\":true,\"hosts\":[", stdout);
+  }
+  for (size_t i = 0; i < store.count; i++) {
+    const vt_known_host *h = &store.entries[i];
+    bool online = false;
+    bool idle = true;
+    char app[VT_INVITE_APP_SIZE] = {0};
+    char role[16] = {0};
+    uint64_t online_count = 0;
+    snprintf(role, sizeof(role), "%s", h->role);
+    if (!offline && h->has_profile) {
+      char reply[VT_ADMIN_REPLY_MAX];
+      char tmp_err[256];
+      if (vt_manage_exec(&store, h->slug, "status", 2000, reply, sizeof(reply),
+                         tmp_err, sizeof(tmp_err)) &&
+          vt_admin_reply_ok(reply)) {
+        online = true;
+        (void)vt_json_get_bool(reply, "idle", &idle);
+        (void)vt_json_get_string(reply, "app", app, sizeof(app));
+        (void)vt_json_get_string(reply, "role", role, sizeof(role));
+        (void)vt_json_get_u64(reply, "online_count", &online_count);
+      }
+    }
+    if (json_out) {
+      if (i) {
+        fputc(',', stdout);
+      }
+      fputs("{\"slug\":", stdout);
+      vt_json_fputs(stdout, h->slug);
+      fputs(",\"name\":", stdout);
+      vt_json_fputs(stdout, h->name);
+      fputs(",\"device_id\":", stdout);
+      vt_json_fputs(stdout, h->device_id);
+      fputs(",\"address\":", stdout);
+      vt_json_fputs(stdout, h->address);
+      fprintf(stdout,
+              ",\"port\":%u,\"has_profile\":%s,\"role\":", (unsigned)h->port,
+              h->has_profile ? "true" : "false");
+      vt_json_fputs(stdout, role);
+      fprintf(stdout,
+              ",\"online\":%s,\"idle\":%s,\"app\":", online ? "true" : "false",
+              idle ? "true" : "false");
+      vt_json_fputs(stdout, app);
+      fprintf(stdout, ",\"online_count\":%" PRIu64 "}", online_count);
+    } else {
+      if (offline) {
+        printf("%s (%s) %s:%u [%s]\n", h->name, h->slug, h->address,
+               (unsigned)h->port, role[0] ? role : "unpaired");
+      } else if (!online) {
+        printf("%s (%s) · Offline [%s]\n", h->name, h->slug,
+               role[0] ? role : "unpaired");
+      } else if (idle || !app[0]) {
+        printf("%s (%s) · Ready [%s]\n", h->name, h->slug, role);
+      } else {
+        printf("%s (%s) · %s · %" PRIu64 " online [%s]\n", h->name, h->slug,
+               app, online_count, role);
+      }
+    }
+  }
+  if (json_out) {
+    fputs("]}\n", stdout);
+  } else if (!store.count) {
+    puts("No known hosts. Use 'vultitap pair <VTA1|file.vtp>' to pair one.");
+  }
+  return EXIT_SUCCESS;
+}
+
+static int cmd_forget(const char *config_dir, int argc, char *argv[]) {
+  const char *host = NULL;
+  bool json_out = false;
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--json")) {
+      json_out = true;
+    } else if (argv[i][0] != '-' && !host) {
+      host = argv[i];
+    } else {
+      return report_err(json_out, "usage: vultitap forget <host> [--json]",
+                        false);
+    }
+  }
+  if (!host) {
+    return report_err(json_out, "usage: vultitap forget <host> [--json]",
+                      false);
+  }
+  vt_host_store store;
+  char err[512] = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
+      !vt_hosts_forget_profile(&store, host, err, sizeof(err))) {
+    return report_err(json_out, err, false);
+  }
+  if (json_out) {
+    puts("{\"ok\":true}");
+  } else {
+    printf("Forgot host '%s'\n", host);
+  }
+  return EXIT_SUCCESS;
+}
+
+static int cmd_simple_host(const char *config_dir, const char *remote_cmd,
+                           int argc, char *argv[]) {
+  const char *host = NULL;
+  bool json_out = false;
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--json")) {
+      json_out = true;
+    } else if (argv[i][0] != '-' && !host) {
+      host = argv[i];
+    } else {
+      return report_err(json_out, "unexpected argument", false);
+    }
+  }
+  if (!host) {
+    return report_err(json_out, "missing host name", false);
+  }
+  vt_host_store store;
+  char err[512] = {0};
+  char reply[VT_ADMIN_REPLY_MAX] = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
+      !vt_manage_exec(&store, host, remote_cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS,
+                      reply, sizeof(reply), err, sizeof(err))) {
+    return report_err(json_out, err, false);
+  }
+  if (json_out) {
+    printf("%s\n", reply);
+    return vt_admin_reply_ok(reply) ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (!vt_admin_reply_ok(reply)) {
+    char msg[256];
+    if (vt_json_get_string(reply, "error", msg, sizeof(msg)) && msg[0]) {
+      fprintf(stderr, "%s\n", msg);
+    } else {
+      fprintf(stderr, "%s\n", reply);
+    }
+    return EXIT_FAILURE;
+  }
+  printf("%s\n", reply);
+  return EXIT_SUCCESS;
+}
+
+static int cmd_apps(const char *config_dir, int argc, char *argv[]) {
+  const char *host = NULL;
+  bool json_out = false;
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--json")) {
+      json_out = true;
+    } else if (argv[i][0] != '-' && !host) {
+      host = argv[i];
+    } else {
+      return report_err(json_out, "usage: vultitap apps <host> [--json]",
+                        false);
+    }
+  }
+  if (!host) {
+    return report_err(json_out, "usage: vultitap apps <host> [--json]", false);
+  }
+  vt_host_store store;
+  char err[512] = {0};
+  char list_reply[VT_ADMIN_REPLY_MAX] = {0};
+  char appr_reply[VT_ADMIN_REPLY_MAX] = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
+      !vt_manage_exec(&store, host, "list", VT_ADMIN_DEFAULT_TIMEOUT_MS,
+                      list_reply, sizeof(list_reply), err, sizeof(err)) ||
+      !vt_manage_exec(&store, host, "list-approved",
+                      VT_ADMIN_DEFAULT_TIMEOUT_MS, appr_reply,
+                      sizeof(appr_reply), err, sizeof(err))) {
+    return report_err(json_out, err, false);
+  }
+  if (!vt_admin_reply_ok(list_reply) || !vt_admin_reply_ok(appr_reply)) {
+    return report_err(json_out, "could not query host app lists", false);
+  }
+  printf("{\"ok\":true,\"installed\":%s,\"approved\":%s}\n", list_reply,
+         appr_reply);
+  return EXIT_SUCCESS;
+}
+
+static int cmd_run_on(const char *config_dir, int argc, char *argv[]) {
+  const char *host = NULL;
+  const char *app_id = NULL;
+  const char *observer = NULL;
+  bool replace = false;
+  bool json_out = false;
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--observer") && i + 1 < argc) {
+      observer = argv[++i];
+    } else if (!strcmp(argv[i], "--replace") || !strcmp(argv[i], "--yes")) {
+      replace = true;
+    } else if (!strcmp(argv[i], "--json")) {
+      json_out = true;
+    } else if (argv[i][0] != '-' && !host) {
+      host = argv[i];
+    } else if (argv[i][0] != '-' && !app_id) {
+      app_id = argv[i];
+    } else {
+      return report_err(
+          json_out,
+          "usage: vultitap run-on <host> <app-id> [--observer <id|none>] "
+          "[--replace] [--json]",
+          false);
+    }
+  }
+  if (!host || !app_id) {
+    return report_err(
+        json_out,
+        "usage: vultitap run-on <host> <app-id> [--observer <id|none>] "
+        "[--replace] [--json]",
+        false);
+  }
+  vt_host_store store;
+  char err[512] = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err))) {
+    return report_err(json_out, err, false);
+  }
+  vt_run_on_result res = {0};
+  if (!vt_manage_run_on(&store, host, app_id, observer, replace,
+                        json_out ? NULL : prompt_replace, NULL, &res, err,
+                        sizeof(err))) {
+    return report_err(json_out, err, res.displaced_declined);
+  }
+  if (json_out) {
+    fputs("{\"ok\":true,\"device_id\":", stdout);
+    vt_json_fputs(stdout, res.device_id);
+    fputs(",\"role\":", stdout);
+    vt_json_fputs(stdout, res.role);
+    fputs(",\"app\":", stdout);
+    vt_json_fputs(stdout, res.app_id);
+    fputs(",\"profile\":", stdout);
+    vt_json_fputs(stdout, res.profile);
+    fprintf(stdout,
+            ",\"generation\":%" PRIu64
+            ",\"deployed\":%s,\"reused_app\":%s,\"observer\":",
+            res.generation, res.deployed ? "true" : "false",
+            res.reused_app ? "true" : "false");
+    vt_json_fputs(stdout, res.observer);
+    fputs(",\"display_state\":", stdout);
+    vt_json_fputs(stdout, res.display_state);
+    fputs("}\n", stdout);
+  } else {
+    printf("%s %s on %s (generation %" PRIu64 ")\n",
+           res.reused_app ? "Already running" : "Running", res.app_id, host,
+           res.generation);
+  }
+  return EXIT_SUCCESS;
+}
+
+static int cmd_join(const char *config_dir, bool player, int argc,
+                    char *argv[]) {
+  const char *host = NULL;
+  const char *app_id = NULL;
+  const char *client_override = NULL;
+  uint32_t seat = 0;
+  bool replace = false;
+  bool detach = false;
+  char *extra_argv[64];
+  int extra_argc = 0;
+
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--")) {
+      for (int j = i + 1; j < argc && extra_argc < 64; j++) {
+        extra_argv[extra_argc++] = argv[j];
+      }
+      break;
+    } else if (player && !strcmp(argv[i], "--seat") && i + 1 < argc) {
+      if (!parse_u32_range(argv[++i], 1, VT_MAX_ENDPOINTS, &seat)) {
+        fputs("invalid --seat (expected 1..4)\n", stderr);
+        return EXIT_FAILURE;
+      }
+    } else if (!strcmp(argv[i], "--client") && i + 1 < argc) {
+      client_override = argv[++i];
+    } else if (!strcmp(argv[i], "--replace") || !strcmp(argv[i], "--yes")) {
+      replace = true;
+    } else if (!strcmp(argv[i], "--detach")) {
+      detach = true;
+    } else if (argv[i][0] != '-' && !host) {
+      host = argv[i];
+    } else if (argv[i][0] != '-' && !app_id) {
+      app_id = argv[i];
+    } else if (extra_argc < 64) {
+      extra_argv[extra_argc++] = argv[i];
+    }
+  }
+  if (!host) {
+    usage(stderr);
+    return EXIT_FAILURE;
+  }
+  vt_host_store store;
+  char err[512] = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err))) {
+    fprintf(stderr, "%s\n", err);
+    return EXIT_FAILURE;
+  }
+  vt_handler_registry reg;
+  vt_handlers_load(store.store_dir, &reg);
+
+  int exit_code = 0;
+  if (!vt_manage_join(&store, &reg, host, app_id, player, seat, client_override,
+                      replace, prompt_replace, NULL, extra_argc, extra_argv,
+                      !detach, &exit_code, err, sizeof(err))) {
+    fprintf(stderr, "%s\n", err);
+    return EXIT_FAILURE;
+  }
+  return exit_code;
+}
+
+static int cmd_invite(const char *config_dir, int argc, char *argv[]) {
+  const char *host = NULL;
+  const char *role = "watch";
+  const char *app = "-";
+  const char *nick = NULL;
+  const char *out_file = NULL;
+  uint32_t seat = 0;
+  uint32_t ttl = 0;
+  bool json_out = false;
+  int pos = 0;
+
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--seat") && i + 1 < argc) {
+      if (!parse_u32_range(argv[++i], 1, VT_MAX_ENDPOINTS, &seat)) {
+        return report_err(json_out, "invalid --seat", false);
+      }
+    } else if (!strcmp(argv[i], "--nick") && i + 1 < argc) {
+      nick = argv[++i];
+    } else if (!strcmp(argv[i], "--ttl") && i + 1 < argc) {
+      if (!parse_u32_range(argv[++i], 1, 3600, &ttl)) {
+        return report_err(json_out, "invalid --ttl (expected 1..3600)", false);
+      }
+    } else if (!strcmp(argv[i], "--out") && i + 1 < argc) {
+      out_file = argv[++i];
+    } else if (!strcmp(argv[i], "--json")) {
+      json_out = true;
+    } else if (argv[i][0] != '-' || !strcmp(argv[i], "-")) {
+      if (pos == 0) {
+        host = argv[i];
+      } else if (pos == 1) {
+        role = argv[i];
+      } else if (pos == 2) {
+        app = argv[i];
+      } else {
+        return report_err(json_out, "too many arguments to invite", false);
+      }
+      pos++;
+    } else {
+      return report_err(json_out, "unknown invite option", false);
+    }
+  }
+  if (!host) {
+    return report_err(json_out, "missing host for invite", false);
+  }
+  char seat_arg[16], nick_arg[64], ttl_arg[32];
+  char *iargv[8];
+  int iargc = 0;
+  iargv[iargc++] = "invite";
+  iargv[iargc++] = (char *)role;
+  iargv[iargc++] = (char *)app;
+  if (seat) {
+    snprintf(seat_arg, sizeof(seat_arg), "%u", (unsigned)seat);
+    iargv[iargc++] = seat_arg;
+  }
+  if (nick) {
+    snprintf(nick_arg, sizeof(nick_arg), "nick=%s", nick);
+    iargv[iargc++] = nick_arg;
+  }
+  if (ttl) {
+    snprintf(ttl_arg, sizeof(ttl_arg), "ttl_s=%u", (unsigned)ttl);
+    iargv[iargc++] = ttl_arg;
+  }
+  char cmd[512];
+  if (!vt_admin_join_args(iargc, iargv, 0, cmd, sizeof(cmd))) {
+    return report_err(json_out, "invite command too long", false);
+  }
+  vt_host_store store;
+  char err[512] = {0};
+  char reply[VT_ADMIN_REPLY_MAX] = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
+      !vt_manage_exec(&store, host, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
+                      sizeof(reply), err, sizeof(err))) {
+    return report_err(json_out, err, false);
+  }
+  if (!vt_admin_reply_ok(reply)) {
+    if (json_out) {
+      printf("%s\n", reply);
+      return EXIT_FAILURE;
+    }
+    char msg[256];
+    (void)vt_json_get_string(reply, "error", msg, sizeof(msg));
+    return report_err(false, msg[0] ? msg : reply, false);
+  }
+  if (out_file) {
+    char token[VT_INVITE_TEXT_SIZE];
+    if (!vt_json_get_string(reply, "token", token, sizeof(token)) ||
+        !vt_invite_write_file(out_file, token)) {
+      OPENSSL_cleanse(token, sizeof(token));
+      return report_err(json_out, "could not write invite file", false);
+    }
+    OPENSSL_cleanse(token, sizeof(token));
+  }
+  if (json_out) {
+    printf("%s\n", reply);
+  } else {
+    char token[VT_INVITE_TEXT_SIZE];
+    uint64_t inv_id = 0;
+    (void)vt_json_get_u64(reply, "id", &inv_id);
+    if (out_file) {
+      printf("Saved invite #%" PRIu64 " to %s\n", inv_id, out_file);
+    } else if (vt_json_get_string(reply, "token", token, sizeof(token))) {
+      printf("%s\n", token);
+      OPENSSL_cleanse(token, sizeof(token));
+    }
+  }
+  OPENSSL_cleanse(reply, sizeof(reply));
+  return EXIT_SUCCESS;
+}
+
+static int cmd_host_id_action(const char *config_dir, const char *remote_verb,
+                              int argc, char *argv[]) {
+  const char *host = NULL;
+  const char *target_id = NULL;
+  bool json_out = false;
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--json")) {
+      json_out = true;
+    } else if (argv[i][0] != '-' && !host) {
+      host = argv[i];
+    } else if (argv[i][0] != '-' && !target_id) {
+      target_id = argv[i];
+    } else {
+      return report_err(json_out, "unexpected argument", false);
+    }
+  }
+  if (!host || !target_id) {
+    return report_err(json_out, "missing host or id", false);
+  }
+  char cmd[256];
+  char *a[2] = {(char *)remote_verb, (char *)target_id};
+  if (!vt_admin_join_args(2, a, 0, cmd, sizeof(cmd))) {
+    return report_err(json_out, "command too long", false);
+  }
+  vt_host_store store;
+  char err[512] = {0};
+  char reply[VT_ADMIN_REPLY_MAX] = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
+      !vt_manage_exec(&store, host, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
+                      sizeof(reply), err, sizeof(err))) {
+    return report_err(json_out, err, false);
+  }
+  printf("%s\n", reply);
+  return vt_admin_reply_ok(reply) ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+static int cmd_observer(const char *config_dir, int argc, char *argv[]) {
+  const char *host = NULL;
+  const char *action = NULL;
+  const char *obs_id = NULL;
+  bool json_out = false;
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--json")) {
+      json_out = true;
+    } else if (argv[i][0] != '-' && !host) {
+      host = argv[i];
+    } else if (argv[i][0] != '-' && !action) {
+      action = argv[i];
+    } else if (argv[i][0] != '-' && !obs_id) {
+      obs_id = argv[i];
+    } else {
+      return report_err(
+          json_out,
+          "usage: vultitap observer <host> <attach <id>|stop> [--json]", false);
+    }
+  }
+  if (!host || !action) {
+    return report_err(
+        json_out, "usage: vultitap observer <host> <attach <id>|stop> [--json]",
+        false);
+  }
+  char cmd[256];
+  if (!strcmp(action, "stop")) {
+    snprintf(cmd, sizeof(cmd), "observer-stop");
+  } else if (!strcmp(action, "attach") && obs_id) {
+    char *a[2] = {"observer-attach", (char *)obs_id};
+    if (!vt_admin_join_args(2, a, 0, cmd, sizeof(cmd))) {
+      return report_err(json_out, "command too long", false);
+    }
+  } else {
+    return report_err(
+        json_out, "usage: vultitap observer <host> <attach <id>|stop> [--json]",
+        false);
+  }
+  vt_host_store store;
+  char err[512] = {0};
+  char reply[VT_ADMIN_REPLY_MAX] = {0};
+  if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
+      !vt_manage_exec(&store, host, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
+                      sizeof(reply), err, sizeof(err))) {
+    return report_err(json_out, err, false);
+  }
+  printf("%s\n", reply);
+  return vt_admin_reply_ok(reply) ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
 int main(int argc, char *argv[]) {
-  if (argc < 2 || !strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")) {
+  const char *config_dir = NULL;
+  int idx = 1;
+  while (idx < argc && !strcmp(argv[idx], "--config-dir") && idx + 1 < argc) {
+    config_dir = argv[idx + 1];
+    idx += 2;
+  }
+  if (idx >= argc || !strcmp(argv[idx], "--help") || !strcmp(argv[idx], "-h")) {
     usage(stdout);
-    return argc < 2 ? EXIT_FAILURE : EXIT_SUCCESS;
+    return idx >= argc ? EXIT_FAILURE : EXIT_SUCCESS;
   }
-  if (!strcmp(argv[1], "run")) {
-    return cmd_run(argc - 2, argv + 2);
+  const char *cmd = argv[idx];
+  int sub_argc = argc - (idx + 1);
+  char **sub_argv = argv + (idx + 1);
+
+  if (!strcmp(cmd, "run")) {
+    return cmd_run(sub_argc, sub_argv);
   }
-  fprintf(stderr, "unknown command: %s\n", argv[1]);
+  if (!strcmp(cmd, "open")) {
+    return cmd_open(config_dir, sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "pair")) {
+    return cmd_pair(config_dir, sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "hosts")) {
+    return cmd_hosts(config_dir, sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "forget")) {
+    return cmd_forget(config_dir, sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "status")) {
+    return cmd_simple_host(config_dir, "status", sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "apps")) {
+    return cmd_apps(config_dir, sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "run-on")) {
+    return cmd_run_on(config_dir, sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "play")) {
+    return cmd_join(config_dir, true, sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "watch")) {
+    return cmd_join(config_dir, false, sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "stop")) {
+    return cmd_simple_host(config_dir, "stop-app", sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "shutdown")) {
+    return cmd_simple_host(config_dir, "shutdown", sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "observer")) {
+    return cmd_observer(config_dir, sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "invite")) {
+    return cmd_invite(config_dir, sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "invites")) {
+    return cmd_simple_host(config_dir, "invites", sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "revoke-invite")) {
+    return cmd_host_id_action(config_dir, "revoke-invite-id", sub_argc,
+                              sub_argv);
+  }
+  if (!strcmp(cmd, "members")) {
+    return cmd_simple_host(config_dir, "members", sub_argc, sub_argv);
+  }
+  if (!strcmp(cmd, "release-seat")) {
+    return cmd_host_id_action(config_dir, "release-member-seat", sub_argc,
+                              sub_argv);
+  }
+  if (!strcmp(cmd, "remove-member")) {
+    return cmd_host_id_action(config_dir, "remove-member", sub_argc, sub_argv);
+  }
+  fprintf(stderr, "unknown command: %s\n", cmd);
   usage(stderr);
   return EXIT_FAILURE;
 }

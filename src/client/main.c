@@ -693,10 +693,12 @@ static void disconnect_session(client *viewer) {
 static bool invite_compatible(const client *viewer, const vt_invite *invite,
                               char *error, size_t error_size) {
   if (invite && !viewer->rt->follow && !viewer->rt->observe &&
-      !viewer->discover && !strcmp(invite->app_profile, "dual-screen-v1")) {
+      !viewer->discover && invite->app_profile[0] &&
+      strcmp(invite->app_profile, "av-v1") != 0) {
     snprintf(error, error_size,
-             "Open %s in vultitap-ds for dual-screen play, or pass --follow.",
-             invite->app_id);
+             "%.32s requires profile '%.32s' (use vultitap open, a matching "
+             "client, or --follow).",
+             invite->app_id, invite->app_profile);
     return false;
   }
   return true;

@@ -287,7 +287,7 @@ $(CLIENT_SDK_LIB): $(CLIENT_SDK_OBJS) $(CLIENT_SDK_LIBS)
 	$(AR) rcs $@.tmp $(filter %.o,$^)
 	@mv -f $@.tmp $@
 
-.PHONY: host qlinq launcher check-qlinq check-network check-network-codecs check-provision check-run-here
+.PHONY: host qlinq launcher check-qlinq check-network check-network-codecs check-provision check-run-here check-launcher
 host: $(QLINQ_HOST)
 launcher: $(LAUNCHER_CLI)
 qlinq: $(QLINQ_HOST) $(ADMIN_CLI) $(LAUNCHER_CLI) $(QLINQ_LOOPBACK) $(TEST_APP_HELPER)
@@ -365,7 +365,7 @@ ADMIN_CLIENT_SOURCES = src/admin/client.c
 $(ADMIN_CLI): $(call to_objs,src/admin/main.c $(ADMIN_CLIENT_SOURCES) src/admin/push_app.c $(TRANSFER_SOURCES) src/host/provision.c src/fabric/invite.c src/fabric/invite_host.c src/ipc/record.c $(PLATFORM_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(LDLIBS)
 
-LAUNCHER_SOURCES = src/launcher/main.c src/launcher/run_here.c src/launcher/json_read.c
+LAUNCHER_SOURCES = src/launcher/main.c src/launcher/run_here.c src/launcher/json_read.c src/launcher/hosts.c src/launcher/dispatch.c src/launcher/manage.c
 $(LAUNCHER_CLI): $(call to_objs,$(LAUNCHER_SOURCES) $(ADMIN_CLIENT_SOURCES) src/host/provision.c src/fabric/invite.c src/fabric/invite_host.c src/ipc/record.c $(PLATFORM_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(LDLIBS)
 
@@ -427,7 +427,10 @@ check-shutdown: $(QLINQ_HOST) $(ADMIN_CLI) $(TEST_APP_HELPER) $(SHUTDOWN_DRAIN_T
 check-run-here: $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(TEST_APP_HELPER)
 	python3 -B t/run_here_smoke.py $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(TEST_APP_HELPER)
 
-check-provision: check-shutdown check-transfer check-run-here $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
+check-launcher: $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
+	python3 -B t/launcher_smoke.py $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
+
+check-provision: check-shutdown check-transfer check-run-here check-launcher $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
 	python3 -B t/provision_smoke.py $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
 
 INVITE_PROBE = $(BUILD_DIR)/invite-probe
