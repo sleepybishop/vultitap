@@ -579,9 +579,10 @@ static bool decode_predictive(vt_client_runtime *rt, const video_record *record,
         decoded->yuv = grown;
         decoded->yuv_cap = need;
       }
-      if (vt_predictive_decode_yuv(&p->predictive_decoder,
-                                   decoded->timing.codec_mode, w, h, payload,
-                                   length, decoded->yuv, decoded->yuv_cap)) {
+      vt_decode_result dres = vt_predictive_decode_yuv_ex(
+          &p->predictive_decoder, decoded->timing.codec_mode, w, h, payload,
+          length, decoded->yuv, decoded->yuv_cap);
+      if (dres == VT_DECODE_OK) {
         p->predictive_last_decoded = step_seq;
         decoded->frame.format = VT_PIXFMT_YUV420P;
         decoded->frame.pixels = NULL;
@@ -594,6 +595,10 @@ static bool decode_predictive(vt_client_runtime *rt, const video_record *record,
         decoded->timing.keyframe = key;
         return true;
       }
+      if (dres == VT_DECODE_BUFFERED) {
+        p->predictive_last_decoded = step_seq;
+        return false;
+      }
     } else {
       size_t need = (size_t)w * h;
       if (need > decoded->pixels_cap) {
@@ -604,14 +609,19 @@ static bool decode_predictive(vt_client_runtime *rt, const video_record *record,
         decoded->pixels = grown;
         decoded->pixels_cap = need;
       }
-      if (vt_predictive_decode(&p->predictive_decoder,
-                               decoded->timing.codec_mode, w, h, payload,
-                               length, decoded->pixels)) {
+      vt_decode_result dres = vt_predictive_decode_ex(
+          &p->predictive_decoder, decoded->timing.codec_mode, w, h, payload,
+          length, decoded->pixels);
+      if (dres == VT_DECODE_OK) {
         p->predictive_last_decoded = step_seq;
         decoded->frame.format = VT_PIXFMT_RGB565;
         decoded->frame.pixels = decoded->pixels;
         decoded->timing.keyframe = key;
         return true;
+      }
+      if (dres == VT_DECODE_BUFFERED) {
+        p->predictive_last_decoded = step_seq;
+        return false;
       }
     }
   }
@@ -2035,7 +2045,12 @@ static bool play_audio(vt_client_runtime *rt, const uint8_t *bytes,
     }
     uint64_t first = vt_get64(bytes + VT_IPC_HEADER);
     if (p->have_audio_sample && first < p->next_audio_sample) {
-      return true;
+      if (p->next_audio_sample - first <= VT_OPUS_RATE) {
+        return true;
+      }
+      /* large backward jump indicates an app seek or loop; resync timeline */
+      vt_opus_close(&p->opus_decoder);
+      p->have_audio_sample = false;
     }
     if (p->have_audio_sample) {
       missing = first - p->next_audio_sample;

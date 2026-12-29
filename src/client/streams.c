@@ -529,13 +529,17 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
         vt_client_note_keyframe_state(rt, sample.sequence, false, true);
       return true;
     }
-    bool decoded_ok =
-        use_yuv
-            ? vt_predictive_decode_yuv(&sub->decoder, mode, fw, fh, sample.data,
-                                       sample.size, s->yuv, s->yuv_cap)
-            : vt_predictive_decode(&sub->decoder, mode, fw, fh, sample.data,
-                                   sample.size, s->pixels);
-    if (!decoded_ok) {
+    vt_decode_result dres =
+        use_yuv ? vt_predictive_decode_yuv_ex(&sub->decoder, mode, fw, fh,
+                                              sample.data, sample.size, s->yuv,
+                                              s->yuv_cap)
+                : vt_predictive_decode_ex(&sub->decoder, mode, fw, fh,
+                                          sample.data, sample.size, s->pixels);
+    if (dres == VT_DECODE_BUFFERED) {
+      sub->last_decoded_sequence = sample.sequence;
+      return true;
+    }
+    if (dres != VT_DECODE_OK) {
       vt_predictive_close(&sub->decoder);
       sub->decoder_w = sub->decoder_h = 0;
       sub->last_decoded_sequence = 0;
