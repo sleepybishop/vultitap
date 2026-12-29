@@ -37,6 +37,11 @@ typedef enum {
   VT_IPC_STREAMS_DECLARE_ORDERED,
   /* encoded Annex B H.264 access unit passthrough */
   VT_IPC_VIDEO_H264,
+  /* shared-memory raw video ring setup (control) and frame handoff (media) */
+  VT_IPC_VIDEO_SHM_INIT,
+  VT_IPC_VIDEO_SHM,
+  /* raw planar YUV420P video fallback over socket */
+  VT_IPC_VIDEO_YUV,
 } vt_ipc_kind;
 
 typedef struct {

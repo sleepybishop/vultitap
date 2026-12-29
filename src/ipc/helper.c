@@ -2,12 +2,21 @@
 #include "fabric/stream_source.h"
 #include "ipc/codec.h"
 #include "ipc/wire.h"
+#include "platform/platform.h"
 
 #include <ctype.h>
 #include <errno.h>
 #include <poll.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef struct {
+  _Atomic uint32_t slot_busy[VT_IPC_SHM_SLOTS];
+} shm_header;
 
 typedef struct {
   const vt_app_ops_v1 *ops;
@@ -30,6 +39,11 @@ typedef struct {
   bool used_ordered;
   bool h264_drop_until_key;
   bool slot_ordered[VT_CATALOG_TRACKS];
+  uint8_t *shm_base;
+  size_t shm_size;
+  size_t shm_slot_bytes;
+  uint32_t shm_slots;
+  int shm_latest_slot;
 } helper_ctx;
 
 bool vt_app_config_get(const char *config_text, const char *key, char *out,
@@ -187,6 +201,79 @@ static int register_helper(helper_ctx *h) {
   return -1;
 }
 
+static bool write_shm_video(helper_ctx *h, uint64_t generation,
+                            const vt_video *video) {
+  if (!video || video->width != h->manifest.width ||
+      video->height != h->manifest.height ||
+      video->echo_count > VT_MAX_ENDPOINTS) {
+    return false;
+  }
+  if (vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) < 0) {
+    return false;
+  }
+  shm_header *hdr = (shm_header *)h->shm_base;
+  uint32_t slot = h->shm_slots;
+  if (h->output.latest[0].length && h->shm_latest_slot >= 0 &&
+      (uint32_t)h->shm_latest_slot < h->shm_slots) {
+    slot = (uint32_t)h->shm_latest_slot;
+  } else {
+    for (uint32_t s = 0; s < h->shm_slots; s++) {
+      if (atomic_load_explicit(&hdr->slot_busy[s], memory_order_acquire) == 0) {
+        slot = s;
+        break;
+      }
+    }
+  }
+  if (slot >= h->shm_slots) {
+    /* host has not released any slot yet; drop frame rather than tearing */
+    return true;
+  }
+  uint8_t *dst =
+      h->shm_base + VT_IPC_SHM_HEADER_BYTES + (size_t)slot * h->shm_slot_bytes;
+  if (video->format == VT_PIXFMT_RGB565) {
+    if (!video->pixels || video->pitch_bytes != 2 * (size_t)video->width) {
+      return false;
+    }
+    memcpy(dst, video->pixels, 2 * (size_t)video->width * video->height);
+  } else if (video->format == VT_PIXFMT_YUV420P) {
+    if ((video->width & 1u) != 0 || (video->height & 1u) != 0 ||
+        !video->planes[0] || !video->planes[1] || !video->planes[2] ||
+        video->plane_pitch[0] < video->width ||
+        video->plane_pitch[1] < video->width / 2 ||
+        video->plane_pitch[2] < video->width / 2) {
+      return false;
+    }
+    size_t y_size = (size_t)video->width * video->height;
+    size_t cw = video->width / 2;
+    size_t ch = video->height / 2;
+    size_t uv_size = cw * ch;
+    for (uint32_t row = 0; row < video->height; row++) {
+      memcpy(dst + (size_t)row * video->width,
+             video->planes[0] + (size_t)row * video->plane_pitch[0],
+             video->width);
+    }
+    uint8_t *u_dst = dst + y_size;
+    for (uint32_t row = 0; row < ch; row++) {
+      memcpy(u_dst + (size_t)row * cw,
+             video->planes[1] + (size_t)row * video->plane_pitch[1], cw);
+    }
+    uint8_t *v_dst = u_dst + uv_size;
+    for (uint32_t row = 0; row < ch; row++) {
+      memcpy(v_dst + (size_t)row * cw,
+             video->planes[2] + (size_t)row * video->plane_pitch[2], cw);
+    }
+  } else {
+    return false;
+  }
+  atomic_store_explicit(&hdr->slot_busy[slot], 1u, memory_order_release);
+  if (!vt_ipc_encode_video_shm(&h->output.latest[0], generation, slot, video)) {
+    atomic_store_explicit(&hdr->slot_busy[slot], 0u, memory_order_release);
+    return false;
+  }
+  h->shm_latest_slot = (int)slot;
+  return vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) >= 0;
+}
+
 static void on_video(void *context, uint64_t generation,
                      const vt_video *video) {
   helper_ctx *h = context;
@@ -203,6 +290,12 @@ static void on_video(void *context, uint64_t generation,
       return;
     }
     if (!vt_ipc_encode_video(tx, generation, 0, video)) {
+      h->failed = true;
+    }
+    return;
+  }
+  if (h->shm_base) {
+    if (!write_shm_video(h, generation, video)) {
       h->failed = true;
     }
     return;
@@ -384,7 +477,7 @@ static int open_app(helper_ctx *h, const uint8_t *payload, uint32_t length) {
   if (h->ops->reconfigure) {
     h->manifest.reconfigure = true;
   }
-  if (h->manifest.width && h->manifest.height) {
+  if (h->manifest.camera && h->manifest.width && h->manifest.height) {
     h->pixels = malloc((size_t)h->manifest.width * h->manifest.height *
                        sizeof(*h->pixels));
     if (!h->pixels) {
@@ -397,6 +490,62 @@ static int open_app(helper_ctx *h, const uint8_t *payload, uint32_t length) {
   if (flush_replay_output(h) != 0) {
     return -1;
   }
+  return 0;
+}
+
+static int recv_fd_until(int sock, int *out_fd, uint64_t deadline) {
+  for (;;) {
+    int ready = vt_recv_fd(sock, out_fd);
+    if (ready != 0) {
+      return ready == 1 ? 0 : -1;
+    }
+    int timeout = vt_ipc_poll_ms(deadline);
+    if (timeout == 0) {
+      return -1;
+    }
+    struct pollfd event = {sock, POLLIN, 0};
+    int polled = poll(&event, 1, timeout);
+    if (polled == 0 || (polled < 0 && errno != EINTR)) {
+      return -1;
+    }
+  }
+}
+
+static int init_video_shm(helper_ctx *h, const uint8_t *payload) {
+  int fd = -1;
+  if (recv_fd_until(VT_IPC_CONTROL_FD, &fd, vt_ipc_deadline()) != 0 || fd < 0) {
+    return -1;
+  }
+  uint32_t slot_count = vt_get32(payload);
+  uint32_t slot_bytes = vt_get32(payload + 4);
+  if (!h->running || h->shm_base || h->manifest.encoded_video ||
+      !h->manifest.width || !h->manifest.height ||
+      slot_count != VT_IPC_SHM_SLOTS || (slot_bytes & 63u) != 0) {
+    close(fd);
+    return -1;
+  }
+  size_t min_slot = 2 * (size_t)h->manifest.width * h->manifest.height;
+  if ((size_t)slot_bytes < min_slot ||
+      (size_t)slot_bytes > (SIZE_MAX - VT_IPC_SHM_HEADER_BYTES) / slot_count) {
+    close(fd);
+    return -1;
+  }
+  size_t total = VT_IPC_SHM_HEADER_BYTES + (size_t)slot_count * slot_bytes;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_size < 0 || (size_t)st.st_size < total) {
+    close(fd);
+    return -1;
+  }
+  void *mapped = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  close(fd);
+  if (mapped == MAP_FAILED) {
+    return -1;
+  }
+  h->shm_base = mapped;
+  h->shm_size = total;
+  h->shm_slot_bytes = slot_bytes;
+  h->shm_slots = slot_count;
+  h->shm_latest_slot = -1;
   return 0;
 }
 
@@ -425,14 +574,22 @@ static int handle_control(helper_ctx *h, const vt_ipc_rx *rx) {
     break;
   case VT_IPC_DESCRIBE:
     if (h->app) {
-      size_t mlen =
-          vt_ipc_encode_manifest(small + 4, sizeof(small) - 4, &h->manifest);
+#if defined(__linux__) || defined(__APPLE__)
+      bool shm_ok = true;
+#else
+      bool shm_ok = false;
+#endif
+      size_t mlen = vt_ipc_encode_manifest_ex(small + 4, sizeof(small) - 4,
+                                              &h->manifest, shm_ok);
       if (mlen) {
         length += (uint32_t)mlen;
         h->running = true;
         status = 0;
       }
     }
+    break;
+  case VT_IPC_VIDEO_SHM_INIT:
+    status = init_video_shm(h, payload);
     break;
   case VT_IPC_RESET_SEAT:
     if (h->running) {
@@ -528,8 +685,8 @@ static int run_loop(helper_ctx *h) {
     bool had_event = false;
     for (unsigned budget = 0; budget < 16 && !h->closed; budget++) {
       vt_ipc_rx *rx = &h->control;
-      int ready =
-          vt_ipc_read(VT_IPC_CONTROL_FD, rx, VT_IPC_OPEN, VT_IPC_RESTORE);
+      int ready = vt_ipc_read(VT_IPC_CONTROL_FD, rx, VT_IPC_OPEN,
+                              VT_IPC_VIDEO_SHM_INIT);
       if (ready < 0 || (ready == 1 && handle_control(h, rx) != 0)) {
         return -1;
       }
@@ -573,10 +730,13 @@ int vt_helper_run(const vt_app_ops_v1 *ops, uint32_t adapter_id) {
       !ops->input || !ops->reset_seat || !ops->step || !ops->close) {
     return EXIT_FAILURE;
   }
-  helper_ctx h = {.ops = ops, .adapter_id = adapter_id};
+  helper_ctx h = {.ops = ops, .adapter_id = adapter_id, .shm_latest_slot = -1};
   int status = register_helper(&h) == 0 ? run_loop(&h) : -1;
   if (h.app) {
     ops->close(h.app);
+  }
+  if (h.shm_base) {
+    munmap(h.shm_base, h.shm_size);
   }
   vt_stream_source_destroy(h.streams);
   free(h.pixels);

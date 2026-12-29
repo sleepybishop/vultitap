@@ -128,8 +128,8 @@ bool vt_decode_session_manifest(const uint8_t *bytes, size_t length,
   return true;
 }
 
-size_t vt_ipc_encode_manifest(uint8_t *bytes, size_t capacity,
-                              const vt_manifest *manifest) {
+size_t vt_ipc_encode_manifest_ex(uint8_t *bytes, size_t capacity,
+                                 const vt_manifest *manifest, bool video_shm) {
   if (!bytes || !manifest || manifest->endpoint_count > VT_MAX_ENDPOINTS) {
     return 0;
   }
@@ -145,7 +145,7 @@ size_t vt_ipc_encode_manifest(uint8_t *bytes, size_t capacity,
   vt_encode_session_manifest(bytes, manifest);
   uint32_t caps = (manifest->checkpoints ? 1u : 0u) |
                   (manifest->reconfigure ? 2u : 0u) |
-                  (manifest->encoded_video ? 4u : 0u);
+                  (manifest->encoded_video ? 4u : 0u) | (video_shm ? 8u : 0u);
   vt_put32(bytes + base, manifest->native_video_fps);
   vt_put32(bytes + base + 4, caps);
   vt_put16(bytes + base + 8, (uint16_t)profile_len);
@@ -155,8 +155,16 @@ size_t vt_ipc_encode_manifest(uint8_t *bytes, size_t capacity,
   return total;
 }
 
-bool vt_ipc_decode_manifest(const uint8_t *bytes, size_t length,
-                            vt_manifest *manifest) {
+size_t vt_ipc_encode_manifest(uint8_t *bytes, size_t capacity,
+                              const vt_manifest *manifest) {
+  return vt_ipc_encode_manifest_ex(bytes, capacity, manifest, false);
+}
+
+bool vt_ipc_decode_manifest_ex(const uint8_t *bytes, size_t length,
+                               vt_manifest *manifest, bool *video_shm) {
+  if (video_shm) {
+    *video_shm = false;
+  }
   if (!bytes || !manifest || length < 24) {
     return false;
   }
@@ -175,7 +183,7 @@ bool vt_ipc_decode_manifest(const uint8_t *bytes, size_t length,
   decoded.native_video_fps = vt_get32(bytes + base);
   uint32_t caps = vt_get32(bytes + base + 4);
   uint16_t profile_len = vt_get16(bytes + base + 8);
-  if (caps > 7 || profile_len >= sizeof(decoded.profile) ||
+  if (caps > 15 || profile_len >= sizeof(decoded.profile) ||
       length != base + 10 + profile_len ||
       memchr(bytes + base + 10, 0, profile_len)) {
     return false;
@@ -183,12 +191,20 @@ bool vt_ipc_decode_manifest(const uint8_t *bytes, size_t length,
   decoded.checkpoints = (caps & 1u) != 0;
   decoded.reconfigure = (caps & 2u) != 0;
   decoded.encoded_video = (caps & 4u) != 0;
+  if (video_shm) {
+    *video_shm = (caps & 8u) != 0;
+  }
   if (profile_len) {
     memcpy(decoded.profile, bytes + base + 10, profile_len);
     decoded.profile[profile_len] = '\0';
   }
   *manifest = decoded;
   return true;
+}
+
+bool vt_ipc_decode_manifest(const uint8_t *bytes, size_t length,
+                            vt_manifest *manifest) {
+  return vt_ipc_decode_manifest_ex(bytes, length, manifest, NULL);
 }
 
 size_t vt_ipc_encode_open(uint8_t *bytes, size_t capacity,
@@ -308,6 +324,57 @@ bool vt_ipc_encode_video(vt_ipc_tx *tx, uint64_t generation, uint64_t lease,
     memcpy(bytes + metadata + 1, video->encoded, video->encoded_size);
     return true;
   }
+  if (video->format == VT_PIXFMT_YUV420P) {
+    if (lease || (video->width & 1u) != 0 || (video->height & 1u) != 0 ||
+        video->width > VT_VIDEO_MAX_PIXELS / video->height ||
+        !video->planes[0] || !video->planes[1] || !video->planes[2] ||
+        video->plane_pitch[0] < video->width ||
+        video->plane_pitch[1] < video->width / 2 ||
+        video->plane_pitch[2] < video->width / 2) {
+      return false;
+    }
+    size_t y_size = (size_t)video->width * video->height;
+    size_t cw = video->width / 2;
+    size_t ch = video->height / 2;
+    size_t uv_size = cw * ch;
+    size_t metadata = 28 + 12 * video->echo_count;
+    uint8_t *bytes =
+        vt_ipc_record(tx, (vt_ipc_header){
+                              VT_IPC_VIDEO_YUV,
+                              (uint32_t)(metadata + y_size + 2 * uv_size),
+                              generation,
+                              0,
+                          });
+    if (!bytes) {
+      return false;
+    }
+    vt_put32(bytes, video->width);
+    vt_put32(bytes + 4, video->height);
+    vt_put64(bytes + 8, video->index);
+    vt_put64(bytes + 16, video->pts_ns);
+    vt_put32(bytes + 24, (uint32_t)video->echo_count);
+    for (size_t index = 0; index < video->echo_count; index++) {
+      vt_put32(bytes + 28 + 12 * index, video->echoes[index].endpoint);
+      vt_put64(bytes + 32 + 12 * index, video->echoes[index].sequence);
+    }
+    uint8_t *dst = bytes + metadata;
+    for (uint32_t row = 0; row < video->height; row++) {
+      memcpy(dst + (size_t)row * video->width,
+             video->planes[0] + (size_t)row * video->plane_pitch[0],
+             video->width);
+    }
+    dst += y_size;
+    for (uint32_t row = 0; row < ch; row++) {
+      memcpy(dst + (size_t)row * cw,
+             video->planes[1] + (size_t)row * video->plane_pitch[1], cw);
+    }
+    dst += uv_size;
+    for (uint32_t row = 0; row < ch; row++) {
+      memcpy(dst + (size_t)row * cw,
+             video->planes[2] + (size_t)row * video->plane_pitch[2], cw);
+    }
+    return true;
+  }
   size_t max_pixels = lease ? VT_VIDEO_PIXELS : VT_VIDEO_MAX_PIXELS;
   if (!video->pixels || video->width > max_pixels / video->height ||
       video->pitch_bytes != 2 * video->width) {
@@ -342,6 +409,41 @@ bool vt_ipc_encode_video(vt_ipc_tx *tx, uint64_t generation, uint64_t lease,
   }
   for (size_t index = 0; index < pixels; index++) {
     vt_put16(bytes + metadata + 2 * index, video->pixels[index]);
+  }
+  return true;
+}
+
+bool vt_ipc_encode_video_shm(vt_ipc_tx *tx, uint64_t generation, uint32_t slot,
+                             const vt_video *video) {
+  if (!tx || !video || !video->width || !video->height ||
+      video->width > VT_VIDEO_MAX_WIDTH ||
+      video->height > VT_VIDEO_MAX_HEIGHT ||
+      video->width > VT_VIDEO_MAX_PIXELS / video->height ||
+      video->echo_count > VT_MAX_ENDPOINTS ||
+      (video->format != VT_PIXFMT_RGB565 &&
+       video->format != VT_PIXFMT_YUV420P)) {
+    return false;
+  }
+  if (video->format == VT_PIXFMT_YUV420P &&
+      ((video->width & 1u) != 0 || (video->height & 1u) != 0)) {
+    return false;
+  }
+  size_t length = 36 + 12 * video->echo_count;
+  uint8_t *bytes = vt_ipc_record(
+      tx, (vt_ipc_header){VT_IPC_VIDEO_SHM, (uint32_t)length, generation, 0});
+  if (!bytes) {
+    return false;
+  }
+  vt_put32(bytes, video->width);
+  vt_put32(bytes + 4, video->height);
+  vt_put64(bytes + 8, video->index);
+  vt_put64(bytes + 16, video->pts_ns);
+  vt_put32(bytes + 24, (uint32_t)video->echo_count);
+  vt_put32(bytes + 28, slot);
+  vt_put32(bytes + 32, (uint32_t)video->format);
+  for (size_t index = 0; index < video->echo_count; index++) {
+    vt_put32(bytes + 36 + 12 * index, video->echoes[index].endpoint);
+    vt_put64(bytes + 40 + 12 * index, video->echoes[index].sequence);
   }
   return true;
 }
@@ -395,6 +497,98 @@ bool vt_ipc_decode_video(const vt_ipc_rx *rx, const vt_manifest *manifest,
   }
   for (size_t index = 0; index < count; index++) {
     pixels[index] = vt_get16(rx->payload + metadata + 2 * index);
+  }
+  return true;
+}
+
+bool vt_ipc_decode_video_yuv(const vt_ipc_rx *rx, const vt_manifest *manifest,
+                             uint8_t *yuv, size_t yuv_cap, vt_video *video) {
+  if (!rx || !rx->payload || !manifest || !yuv || !video ||
+      rx->header.kind != VT_IPC_VIDEO_YUV || !manifest->width ||
+      !manifest->height || (manifest->width & 1u) != 0 ||
+      (manifest->height & 1u) != 0 || manifest->width > VT_VIDEO_MAX_WIDTH ||
+      manifest->height > VT_VIDEO_MAX_HEIGHT ||
+      manifest->width > VT_VIDEO_MAX_PIXELS / manifest->height ||
+      manifest->endpoint_count > VT_MAX_ENDPOINTS || rx->header.length < 28U) {
+    return false;
+  }
+  const uint8_t *fields = rx->payload;
+  uint32_t width = vt_get32(fields);
+  uint32_t height = vt_get32(fields + 4);
+  uint32_t echoes = vt_get32(fields + 24);
+  if (width != manifest->width || height != manifest->height ||
+      echoes != manifest->endpoint_count) {
+    return false;
+  }
+  size_t y_size = (size_t)width * height;
+  size_t uv_size = (size_t)(width / 2) * (height / 2);
+  size_t total_yuv = y_size + 2 * uv_size;
+  size_t metadata = 28 + 12 * (size_t)echoes;
+  if (total_yuv > yuv_cap || rx->header.length != metadata + total_yuv) {
+    return false;
+  }
+  memcpy(yuv, rx->payload + metadata, total_yuv);
+  *video = (vt_video){
+      .width = width,
+      .height = height,
+      .index = vt_get64(fields + 8),
+      .pts_ns = vt_get64(fields + 16),
+      .echo_count = echoes,
+      .format = VT_PIXFMT_YUV420P,
+      .planes = {yuv, yuv + y_size, yuv + y_size + uv_size},
+      .plane_pitch = {width, width / 2, width / 2},
+  };
+  for (size_t index = 0; index < echoes; index++) {
+    video->echoes[index] = (vt_input_echo){vt_get32(fields + 28 + 12 * index),
+                                           vt_get64(fields + 32 + 12 * index)};
+    if (video->echoes[index].endpoint != manifest->endpoints[index].endpoint) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool vt_ipc_decode_video_shm(const vt_ipc_rx *rx, const vt_manifest *manifest,
+                             uint32_t slot_count, uint32_t *slot,
+                             vt_video *video) {
+  if (!rx || !rx->payload || !manifest || !slot || !video || !slot_count ||
+      rx->header.kind != VT_IPC_VIDEO_SHM || !manifest->width ||
+      !manifest->height || manifest->width > VT_VIDEO_MAX_WIDTH ||
+      manifest->height > VT_VIDEO_MAX_HEIGHT ||
+      manifest->width > VT_VIDEO_MAX_PIXELS / manifest->height ||
+      manifest->endpoint_count > VT_MAX_ENDPOINTS || rx->header.length < 36U) {
+    return false;
+  }
+  const uint8_t *fields = rx->payload;
+  uint32_t width = vt_get32(fields);
+  uint32_t height = vt_get32(fields + 4);
+  uint32_t echoes = vt_get32(fields + 24);
+  uint32_t s = vt_get32(fields + 28);
+  uint32_t fmt = vt_get32(fields + 32);
+  if (width != manifest->width || height != manifest->height ||
+      echoes != manifest->endpoint_count || s >= slot_count ||
+      (fmt != VT_PIXFMT_RGB565 && fmt != VT_PIXFMT_YUV420P) ||
+      rx->header.length != 36U + 12U * echoes) {
+    return false;
+  }
+  if (fmt == VT_PIXFMT_YUV420P && ((width & 1u) != 0 || (height & 1u) != 0)) {
+    return false;
+  }
+  *slot = s;
+  *video = (vt_video){
+      .width = width,
+      .height = height,
+      .index = vt_get64(fields + 8),
+      .pts_ns = vt_get64(fields + 16),
+      .echo_count = echoes,
+      .format = (vt_video_format)fmt,
+  };
+  for (size_t index = 0; index < echoes; index++) {
+    video->echoes[index] = (vt_input_echo){vt_get32(fields + 36 + 12 * index),
+                                           vt_get64(fields + 40 + 12 * index)};
+    if (video->echoes[index].endpoint != manifest->endpoints[index].endpoint) {
+      return false;
+    }
   }
   return true;
 }

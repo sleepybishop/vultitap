@@ -71,6 +71,8 @@ typedef struct {
   vt_video video;
   uint16_t *pixels;
   size_t pixels_cap;
+  uint8_t *yuv;
+  size_t yuv_cap;
 } video_job;
 
 static void free_video_job(void *opaque) {
@@ -78,6 +80,9 @@ static void free_video_job(void *opaque) {
   free(job->pixels);
   job->pixels = NULL;
   job->pixels_cap = 0;
+  free(job->yuv);
+  job->yuv = NULL;
+  job->yuv_cap = 0;
 }
 
 typedef struct {
@@ -2527,13 +2532,23 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
   if (video->format == VT_PIXFMT_H264) {
     return send_passthrough_h264(host, video, generation);
   }
-  if (video->pitch_bytes != 2 * video->width || !video->pixels) {
+  bool is_yuv = video->format == VT_PIXFMT_YUV420P;
+  if (is_yuv) {
+    if ((video->width & 1u) != 0 || (video->height & 1u) != 0 ||
+        !video->planes[0] || !video->planes[1] || !video->planes[2] ||
+        video->plane_pitch[0] < video->width ||
+        video->plane_pitch[1] < video->width / 2 ||
+        video->plane_pitch[2] < video->width / 2) {
+      return false;
+    }
+  } else if (video->pitch_bytes != 2 * video->width || !video->pixels) {
     return false;
   }
-  bool fits_raw = video->width <= VT_VIDEO_PIXELS / video->height;
+  bool fits_raw = !is_yuv && video->width <= VT_VIDEO_PIXELS / video->height;
   bool compact = fits_raw && has_subscribers(host->compact_video);
   bool raw = fits_raw && has_subscribers(host->video);
   bool predictive = has_subscribers(host->predictive) &&
+                    (!is_yuv || host->codec_mode != VT_VIDEO_ZMBV) &&
                     vt_predictive_dimensions_supported(
                         host->codec_mode, video->width, video->height);
   if (!raw && !compact && !predictive) {
@@ -2571,7 +2586,21 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
   }
   size_t need = (size_t)video->width * video->height;
   video_job *job = vt_frame_worker_input(host->encoder);
-  if (need > job->pixels_cap) {
+  if (is_yuv) {
+    size_t cw = video->width / 2;
+    size_t ch = video->height / 2;
+    size_t uv_size = cw * ch;
+    size_t yuv_need = need + 2 * uv_size;
+    if (yuv_need > job->yuv_cap) {
+      uint8_t *grown = realloc(job->yuv, yuv_need);
+      if (!grown) {
+        vt_frame_worker_cancel(host->encoder);
+        return false;
+      }
+      job->yuv = grown;
+      job->yuv_cap = yuv_need;
+    }
+  } else if (need > job->pixels_cap) {
     uint16_t *grown = realloc(job->pixels, need * sizeof(*grown));
     if (!grown) {
       vt_frame_worker_cancel(host->encoder);
@@ -2608,8 +2637,35 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
   }
   job->bitrate_kbps = bitrate_kbps;
   job->video = *video;
-  memcpy(job->pixels, video->pixels, video->pitch_bytes * video->height);
-  job->video.pixels = job->pixels;
+  if (is_yuv) {
+    size_t cw = video->width / 2;
+    size_t ch = video->height / 2;
+    size_t uv_size = cw * ch;
+    uint8_t *dst_y = job->yuv;
+    uint8_t *dst_u = dst_y + need;
+    uint8_t *dst_v = dst_u + uv_size;
+    for (uint32_t row = 0; row < video->height; row++) {
+      memcpy(dst_y + (size_t)row * video->width,
+             video->planes[0] + (size_t)row * video->plane_pitch[0],
+             video->width);
+    }
+    for (uint32_t row = 0; row < ch; row++) {
+      memcpy(dst_u + (size_t)row * cw,
+             video->planes[1] + (size_t)row * video->plane_pitch[1], cw);
+      memcpy(dst_v + (size_t)row * cw,
+             video->planes[2] + (size_t)row * video->plane_pitch[2], cw);
+    }
+    job->video.pixels = NULL;
+    job->video.planes[0] = dst_y;
+    job->video.planes[1] = dst_u;
+    job->video.planes[2] = dst_v;
+    job->video.plane_pitch[0] = video->width;
+    job->video.plane_pitch[1] = cw;
+    job->video.plane_pitch[2] = cw;
+  } else {
+    memcpy(job->pixels, video->pixels, video->pitch_bytes * video->height);
+    job->video.pixels = job->pixels;
+  }
   if (predictive) {
     host->last_predictive_queue_at = now;
   }

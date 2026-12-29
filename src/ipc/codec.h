@@ -11,11 +11,17 @@ bool vt_ipc_decode_input(const uint8_t bytes[32], vt_input *);
 enum {
   VT_SESSION_MANIFEST_MAX = 24 + 12 * VT_MAX_ENDPOINTS,
   VT_IPC_MANIFEST_MAX = VT_SESSION_MANIFEST_MAX + 10 + VT_PROFILE_MAX - 1,
+  VT_IPC_SHM_SLOTS = 3,
+  VT_IPC_SHM_HEADER_BYTES = 64,
 };
 size_t vt_encode_session_manifest(uint8_t *, const vt_manifest *);
 bool vt_decode_session_manifest(const uint8_t *, size_t length, vt_manifest *);
 size_t vt_ipc_encode_manifest(uint8_t *, size_t capacity, const vt_manifest *);
+size_t vt_ipc_encode_manifest_ex(uint8_t *, size_t capacity,
+                                 const vt_manifest *, bool video_shm);
 bool vt_ipc_decode_manifest(const uint8_t *, size_t length, vt_manifest *);
+bool vt_ipc_decode_manifest_ex(const uint8_t *, size_t length, vt_manifest *,
+                               bool *video_shm);
 
 size_t vt_ipc_encode_open(uint8_t *, size_t capacity, const vt_config *);
 typedef struct {
@@ -30,10 +36,16 @@ bool vt_ipc_decode_open(const uint8_t *, size_t length, vt_ipc_open *);
 
 bool vt_ipc_encode_video(vt_ipc_tx *, uint64_t generation, uint64_t lease,
                          const vt_video *);
+bool vt_ipc_encode_video_shm(vt_ipc_tx *, uint64_t generation, uint32_t slot,
+                             const vt_video *);
 bool vt_ipc_encode_audio(vt_ipc_tx *, uint64_t generation, uint64_t lease,
                          const vt_audio *);
 bool vt_ipc_decode_video(const vt_ipc_rx *, const vt_manifest *, uint16_t *,
                          vt_video *);
+bool vt_ipc_decode_video_yuv(const vt_ipc_rx *, const vt_manifest *, uint8_t *,
+                             size_t yuv_cap, vt_video *);
+bool vt_ipc_decode_video_shm(const vt_ipc_rx *, const vt_manifest *,
+                             uint32_t slot_count, uint32_t *slot, vt_video *);
 bool vt_ipc_decode_video_h264(const vt_ipc_rx *, const vt_manifest *,
                               vt_video *);
 bool vt_ipc_decode_audio(const vt_ipc_rx *, int16_t *, vt_audio *);

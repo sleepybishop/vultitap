@@ -617,6 +617,74 @@ int main(void) {
         h264_out.index == 42 && h264_out.pts_ns == 123456789 &&
         h264_out.encoded_size == sizeof(fake_au) &&
         memcmp(h264_out.encoded, fake_au, sizeof(fake_au)) == 0);
+
+  /* verify manifest video_shm capability bit and VT_IPC_VIDEO_SHM / YUV */
+  vt_manifest yuv_m = {
+      .width = 16,
+      .height = 16,
+      .ticks_per_second = 60,
+      .audio_rate = 48000,
+      .endpoint_count = 1,
+      .endpoints = {{1, 1, VT_DEVICE_GAMEPAD}},
+  };
+  size_t shm_mlen = vt_ipc_encode_manifest_ex(mbuf, sizeof(mbuf), &yuv_m, true);
+  CHECK(shm_mlen > 0);
+  vt_manifest shm_out = {0};
+  bool has_shm = false;
+  CHECK(vt_ipc_decode_manifest_ex(mbuf, shm_mlen, &shm_out, &has_shm));
+  CHECK(has_shm && shm_out.width == 16 && shm_out.height == 16);
+
+  uint8_t y_plane[16 * 16];
+  uint8_t u_plane[8 * 8];
+  uint8_t v_plane[8 * 8];
+  memset(y_plane, 0x77, sizeof(y_plane));
+  memset(u_plane, 0x55, sizeof(u_plane));
+  memset(v_plane, 0xaa, sizeof(v_plane));
+  vt_video yuv_in = {
+      .width = 16,
+      .height = 16,
+      .index = 9,
+      .pts_ns = 987654,
+      .echo_count = 1,
+      .echoes = {{1, 77}},
+      .format = VT_PIXFMT_YUV420P,
+      .planes = {y_plane, u_plane, v_plane},
+      .plane_pitch = {16, 8, 8},
+  };
+  uint8_t shm_buf[128];
+  vt_ipc_tx stx = {.bytes = shm_buf, .capacity = sizeof(shm_buf)};
+  CHECK(vt_ipc_encode_video_shm(&stx, 5, 2, &yuv_in));
+  vt_ipc_rx srx = {
+      .header = {.kind = (vt_ipc_kind)vt_get16(shm_buf + 6),
+                 .length = vt_get32(shm_buf),
+                 .generation = vt_get64(shm_buf + 8),
+                 .request = vt_get64(shm_buf + 16)},
+      .payload = shm_buf + VT_IPC_HEADER,
+  };
+  uint32_t out_slot = 99;
+  vt_video shm_vid = {0};
+  CHECK(vt_ipc_decode_video_shm(&srx, &yuv_m, VT_IPC_SHM_SLOTS, &out_slot,
+                                &shm_vid));
+  CHECK(out_slot == 2 && shm_vid.format == VT_PIXFMT_YUV420P &&
+        shm_vid.index == 9 && shm_vid.echoes[0].sequence == 77);
+
+  uint8_t yuv_wire[1024];
+  vt_ipc_tx ytx = {.bytes = yuv_wire, .capacity = sizeof(yuv_wire)};
+  CHECK(vt_ipc_encode_video(&ytx, 5, 0, &yuv_in));
+  vt_ipc_rx yrx = {
+      .header = {.kind = (vt_ipc_kind)vt_get16(yuv_wire + 6),
+                 .length = vt_get32(yuv_wire),
+                 .generation = vt_get64(yuv_wire + 8),
+                 .request = vt_get64(yuv_wire + 16)},
+      .payload = yuv_wire + VT_IPC_HEADER,
+  };
+  uint8_t yuv_dec[16 * 16 + 2 * 8 * 8];
+  vt_video yuv_out = {0};
+  CHECK(vt_ipc_decode_video_yuv(&yrx, &yuv_m, yuv_dec, sizeof(yuv_dec),
+                                &yuv_out));
+  CHECK(yuv_out.format == VT_PIXFMT_YUV420P && yuv_out.planes[0][0] == 0x77 &&
+        yuv_out.planes[1][0] == 0x55 && yuv_out.planes[2][0] == 0xaa &&
+        yuv_out.echoes[0].sequence == 77);
   puts("Native session switch passed with held input, stale output and failed "
        "startup.");
   return EXIT_SUCCESS;

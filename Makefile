@@ -107,6 +107,8 @@ MEDIA_LDLIBS ?= $(shell pkg-config --libs $(MEDIA_PACKAGES) 2>/dev/null)
 PATTERN_SMOKE = $(BUILD_DIR)/pattern-smoke
 PATTERN_SOURCE = src/apps/pattern/pattern.c
 PATTERN_HELPER = $(BUILD_DIR)/vultitap-pattern
+SCENE_SOURCE = src/apps/scene/scene.c
+SCENE_HELPER = $(BUILD_DIR)/vultitap-scene
 MEDIA_SOURCE = src/apps/media/media.c
 MEDIA_HELPER = $(BUILD_DIR)/vultitap-media
 RECORD_SOURCES = src/ipc/record.c src/ipc/codec.c src/fabric/discovery.c
@@ -123,6 +125,7 @@ CLIENT_UI_TEST = $(BUILD_DIR)/client-ui-test
 CLIENT_RUNTIME_TEST = $(BUILD_DIR)/client-runtime-test
 AV_SYNC_TEST = $(BUILD_DIR)/av-sync-test
 NETWORK_BENCH = $(BUILD_DIR)/network-bench
+HD_INTERACTIVE_BENCH = $(BUILD_DIR)/hd-interactive-bench
 CLIENT_UI_SOURCES = src/client/prefs.c src/client/ui_state.c
 CLIENT_RUNTIME_SOURCES = src/client/runtime.c src/client/streams.c src/client/ui_state.c
 CLIENT_SOURCES = src/client/main.c src/client/av_sync.c src/client/intent_cli.c src/client/sdl_common.c
@@ -200,7 +203,7 @@ $(BUILD_DIR)/sdl/%.o: %.c Makefile $(CONFIG_STAMP) $(SDL_STAMP) $(QLINQ_HEADERS)
 	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(SDL_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
 
 .PHONY: all check clean indent sdk
-all: $(PATTERN_HELPER) $(PATTERN_SMOKE) $(SESSION_TEST) $(IPC_TEST)
+all: $(PATTERN_HELPER) $(SCENE_HELPER) $(PATTERN_SMOKE) $(SESSION_TEST) $(IPC_TEST)
 
 check: all $(APP_RUNNER_TEST) $(AV_SYNC_TEST) check-output-pacing
 	$(APP_RUNNER_TEST)
@@ -221,6 +224,12 @@ $(PATTERN_SMOKE): $(call to_objs,$(PATTERN_SOURCE) t/pattern_smoke.c) | $(BUILD_
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 $(PATTERN_HELPER): $(call to_objs,src/ipc/pattern_main.c $(PATTERN_SOURCE) $(HELPER_SDK_SOURCES)) | $(BUILD_DIR)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+.PHONY: scene
+scene: $(SCENE_HELPER)
+
+$(SCENE_HELPER): $(call to_objs,src/ipc/scene_main.c $(SCENE_SOURCE) $(HELPER_SDK_SOURCES)) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 .PHONY: media
@@ -349,6 +358,10 @@ check-network: $(NETWORK_BENCH)
 check-network-codecs: $(NETWORK_BENCH)
 	sh t/network_bench.sh $(NETWORK_BENCH) 1
 
+.PHONY: check-hd-interactive
+check-hd-interactive: $(HD_INTERACTIVE_BENCH) $(SCENE_HELPER)
+	$(HD_INTERACTIVE_BENCH) $(SCENE_HELPER)
+
 $(CLIENT_UI_TEST): $(call to_objs,t/client_ui_test.c $(CLIENT_UI_SOURCES) $(PLATFORM_BASE)) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -359,6 +372,9 @@ $(BUILD_DIR)/client-recovery-test: $(call to_objs,t/client_recovery.c) $(CLIENT_
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(NETWORK_BENCH): $(call to_objs,t/network_bench.c $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+
+$(HD_INTERACTIVE_BENCH): $(call to_objs,t/hd_interactive_bench.c $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(QLINQ_HOST): $(call to_objs,src/host/main.c src/host/cli.c src/host/console.c src/host/tui.c $(HOST_PROVISION_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)
@@ -465,7 +481,7 @@ $(CLI_EMIT_TEST): $(call to_objs,t/intent_cli_emit.c src/client/intent_cli.c $(P
 check-intent-cli: $(CLI_EMIT_TEST)
 	python3 t/intent_cli_json.py $(CLI_EMIT_TEST)
 
-INSTALL_BINS = $(QLINQ_HOST) $(QLINQ_CLIENT) $(ADMIN_CLI) $(VTAP_PACK) $(PATTERN_HELPER) $(MEDIA_HELPER)
+INSTALL_BINS = $(QLINQ_HOST) $(QLINQ_CLIENT) $(ADMIN_CLI) $(VTAP_PACK) $(PATTERN_HELPER) $(SCENE_HELPER) $(MEDIA_HELPER)
 
 .PHONY: strip install install-strip
 strip:

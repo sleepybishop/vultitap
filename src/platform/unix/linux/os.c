@@ -7,7 +7,9 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -74,6 +76,114 @@ bool vt_socketpair_nonblock(int fds[2]) {
 
 ssize_t vt_send_nosigpipe(int fd, const void *buf, size_t len) {
   return send(fd, buf, len, MSG_NOSIGNAL);
+}
+
+int vt_shm_create(size_t size) {
+  if (!size) {
+    return -1;
+  }
+  int fd = memfd_create("vultitap-video", MFD_CLOEXEC);
+  if (fd < 0) {
+    return -1;
+  }
+  if (ftruncate(fd, (off_t)size) != 0) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+int vt_send_fd(int sock, int fd) {
+  uint8_t marker = 0x53;
+  struct iovec iov = {.iov_base = &marker, .iov_len = 1};
+  union {
+    char buf[CMSG_SPACE(sizeof(int))];
+    struct cmsghdr align;
+  } ctrl;
+  memset(&ctrl, 0, sizeof(ctrl));
+  struct msghdr msg = {
+      .msg_iov = &iov,
+      .msg_iovlen = 1,
+      .msg_control = ctrl.buf,
+      .msg_controllen = sizeof(ctrl.buf),
+  };
+  struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+  cmsg->cmsg_level = SOL_SOCKET;
+  cmsg->cmsg_type = SCM_RIGHTS;
+  cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
+  for (;;) {
+    ssize_t n = sendmsg(sock, &msg, MSG_NOSIGNAL);
+    if (n == 1) {
+      return 1;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
+  }
+}
+
+int vt_recv_fd(int sock, int *out_fd) {
+  if (!out_fd) {
+    return -1;
+  }
+  *out_fd = -1;
+  uint8_t marker = 0;
+  struct iovec iov = {.iov_base = &marker, .iov_len = 1};
+  union {
+    char buf[CMSG_SPACE(sizeof(int) * 4)];
+    struct cmsghdr align;
+  } ctrl;
+  memset(&ctrl, 0, sizeof(ctrl));
+  struct msghdr msg = {
+      .msg_iov = &iov,
+      .msg_iovlen = 1,
+      .msg_control = ctrl.buf,
+      .msg_controllen = sizeof(ctrl.buf),
+  };
+  ssize_t n;
+  for (;;) {
+    n = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    break;
+  }
+  if (n < 0) {
+    return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+  }
+  int received = -1;
+  bool valid = n == 1 && marker == 0x53 && !(msg.msg_flags & MSG_CTRUNC);
+  for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg;
+       cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+    if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
+      continue;
+    }
+    size_t data_len = cmsg->cmsg_len >= CMSG_LEN(0)
+                          ? (size_t)(cmsg->cmsg_len - CMSG_LEN(0))
+                          : 0;
+    size_t count = data_len / sizeof(int);
+    for (size_t i = 0; i < count; i++) {
+      int fd = -1;
+      memcpy(&fd, (const uint8_t *)CMSG_DATA(cmsg) + i * sizeof(int),
+             sizeof(int));
+      if (valid && received < 0) {
+        received = fd;
+      } else if (fd >= 0) {
+        close(fd);
+        valid = false;
+      }
+    }
+  }
+  if (!valid || received < 0) {
+    if (received >= 0) {
+      close(received);
+    }
+    return -1;
+  }
+  *out_fd = received;
+  return 1;
 }
 
 bool vt_spawn_configure_close(posix_spawnattr_t *attr,

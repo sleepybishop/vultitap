@@ -12,12 +12,18 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+typedef struct {
+  _Atomic uint32_t slot_busy[VT_IPC_SHM_SLOTS];
+} shm_header;
 
 extern char **environ;
 
@@ -41,6 +47,12 @@ typedef struct {
   bool failed;
   bool manual_clock;
   uint16_t *pixels;
+  uint8_t *yuv;
+  size_t yuv_cap;
+  uint8_t *shm_base;
+  size_t shm_size;
+  size_t shm_slot_bytes;
+  uint32_t shm_slots;
   int16_t samples[VT_AUDIO_FRAMES * 2];
   char start_err[128];
 } uds_app;
@@ -199,7 +211,7 @@ done:
 static int receive_media(uds_app *app, bool allow_eof, unsigned limit) {
   for (unsigned budget = 0; budget < limit; budget++) {
     vt_ipc_rx *rx = &app->media_rx;
-    int ready = vt_ipc_read(app->media, rx, VT_IPC_VIDEO, VT_IPC_VIDEO_H264);
+    int ready = vt_ipc_read(app->media, rx, VT_IPC_VIDEO, VT_IPC_VIDEO_YUV);
     if (ready < 0) {
       return allow_eof ? 0 : -1;
     }
@@ -212,8 +224,70 @@ static int receive_media(uds_app *app, bool allow_eof, unsigned limit) {
     }
     if (rx->header.kind == VT_IPC_VIDEO) {
       vt_video video;
-      if (!app->pixels ||
-          !vt_ipc_decode_video(rx, &app->manifest, app->pixels, &video)) {
+      uint16_t *tmp = NULL;
+      uint16_t *dst = app->pixels;
+      if (!dst && app->shm_base) {
+        /* handle a single pre-SHM frame emitted between DESCRIBE and SHM_INIT
+         */
+        tmp = malloc((size_t)app->manifest.width * app->manifest.height *
+                     sizeof(*tmp));
+        dst = tmp;
+      }
+      if (!dst || !vt_ipc_decode_video(rx, &app->manifest, dst, &video)) {
+        free(tmp);
+        return -1;
+      }
+      if (app->outputs.video) {
+        app->outputs.video(app->outputs.context, app->outputs.generation,
+                           &video);
+      }
+      free(tmp);
+    } else if (rx->header.kind == VT_IPC_VIDEO_SHM) {
+      vt_video video;
+      uint32_t slot = 0;
+      if (!app->shm_base ||
+          !vt_ipc_decode_video_shm(rx, &app->manifest, app->shm_slots, &slot,
+                                   &video)) {
+        return -1;
+      }
+      shm_header *hdr = (shm_header *)app->shm_base;
+      (void)atomic_load_explicit(&hdr->slot_busy[slot], memory_order_acquire);
+      const uint8_t *src = app->shm_base + VT_IPC_SHM_HEADER_BYTES +
+                           (size_t)slot * app->shm_slot_bytes;
+      if (video.format == VT_PIXFMT_RGB565) {
+        video.pixels = (const uint16_t *)src;
+        video.pitch_bytes = 2 * (size_t)video.width;
+      } else {
+        size_t y_size = (size_t)video.width * video.height;
+        size_t uv_size = (size_t)(video.width / 2) * (video.height / 2);
+        video.planes[0] = src;
+        video.planes[1] = src + y_size;
+        video.planes[2] = src + y_size + uv_size;
+        video.plane_pitch[0] = video.width;
+        video.plane_pitch[1] = video.width / 2;
+        video.plane_pitch[2] = video.width / 2;
+      }
+      if (app->outputs.video) {
+        app->outputs.video(app->outputs.context, app->outputs.generation,
+                           &video);
+      }
+      atomic_store_explicit(&hdr->slot_busy[slot], 0u, memory_order_release);
+    } else if (rx->header.kind == VT_IPC_VIDEO_YUV) {
+      size_t y_size = (size_t)app->manifest.width * app->manifest.height;
+      size_t uv_size =
+          (size_t)(app->manifest.width / 2) * (app->manifest.height / 2);
+      size_t need = y_size + 2 * uv_size;
+      if (need > app->yuv_cap) {
+        uint8_t *grown = realloc(app->yuv, need);
+        if (!grown) {
+          return -1;
+        }
+        app->yuv = grown;
+        app->yuv_cap = need;
+      }
+      vt_video video;
+      if (!vt_ipc_decode_video_yuv(rx, &app->manifest, app->yuv, app->yuv_cap,
+                                   &video)) {
         return -1;
       }
       if (app->outputs.video) {
@@ -418,7 +492,11 @@ static void close_app(uds_app *app) {
   vt_ipc_rx_free(&app->control_rx);
   vt_ipc_rx_free(&app->media_rx);
   vt_ipc_queue_free(&app->media_tx);
+  if (app->shm_base) {
+    munmap(app->shm_base, app->shm_size);
+  }
   free(app->pixels);
+  free(app->yuv);
   free(app);
 }
 
@@ -508,27 +586,114 @@ fail:
   return -1;
 }
 
+static int send_fd_until(int sock, int fd, uint64_t deadline) {
+  for (;;) {
+    int ready = vt_send_fd(sock, fd);
+    if (ready != 0) {
+      return ready == 1 ? 0 : -1;
+    }
+    int timeout = vt_ipc_poll_ms(deadline);
+    if (timeout == 0) {
+      return -1;
+    }
+    struct pollfd event = {sock, POLLOUT, 0};
+    int polled = poll(&event, 1, timeout);
+    if (polled == 0 || (polled < 0 && errno != EINTR)) {
+      return -1;
+    }
+  }
+}
+
+static bool setup_video_shm(uds_app *app) {
+  size_t raw_bytes = 2 * (size_t)app->manifest.width * app->manifest.height;
+  size_t slot_bytes = (raw_bytes + 63u) & ~(size_t)63u;
+  if (!slot_bytes || slot_bytes > UINT32_MAX ||
+      slot_bytes > (SIZE_MAX - VT_IPC_SHM_HEADER_BYTES) / VT_IPC_SHM_SLOTS) {
+    return false;
+  }
+  size_t total = VT_IPC_SHM_HEADER_BYTES + VT_IPC_SHM_SLOTS * slot_bytes;
+  int fd = vt_shm_create(total);
+  if (fd < 0) {
+    return false;
+  }
+  void *mapped = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (mapped == MAP_FAILED) {
+    close(fd);
+    return false;
+  }
+  memset(mapped, 0, VT_IPC_SHM_HEADER_BYTES);
+  if (finish_input(app) < 0 || app->next_request == UINT64_MAX) {
+    munmap(mapped, total);
+    close(fd);
+    return false;
+  }
+  uint8_t payload[8];
+  vt_put32(payload, VT_IPC_SHM_SLOTS);
+  vt_put32(payload + 4, (uint32_t)slot_bytes);
+  uint64_t id = ++app->next_request;
+  uint64_t generation = app->outputs.generation;
+  uint64_t deadline = vt_ipc_deadline();
+  vt_ipc_header outgoing = {VT_IPC_VIDEO_SHM_INIT, sizeof(payload), generation,
+                            id};
+  int rc = vt_ipc_send(app->control, outgoing, payload, deadline);
+  if (rc == 0) {
+    rc = send_fd_until(app->control, fd, deadline);
+  }
+  close(fd);
+  if (rc != 0 || wait_control(app, VT_IPC_REPLY, deadline, false, false) != 0) {
+    munmap(mapped, total);
+    app->failed = true;
+    return false;
+  }
+  vt_ipc_rx *rx = &app->control_rx;
+  vt_ipc_consume(rx);
+  if (rx->header.request != id || rx->header.generation != generation ||
+      rx->header.length != 4 || vt_get32(rx->payload) != 0) {
+    munmap(mapped, total);
+    return false;
+  }
+  app->shm_base = mapped;
+  app->shm_size = total;
+  app->shm_slot_bytes = slot_bytes;
+  app->shm_slots = VT_IPC_SHM_SLOTS;
+  return true;
+}
+
 static int uds_describe(vt_app *opaque, vt_manifest *manifest) {
   uds_app *app = (uds_app *)opaque;
   if (request(app, VT_IPC_DESCRIBE, NULL, 0, 0) != 0) {
     app->failed = true;
     return -1;
   }
-  if (!vt_ipc_decode_manifest(app->control_rx.payload + 4,
-                              app->control_rx.header.length - 4,
-                              &app->manifest)) {
+  bool helper_shm = false;
+  if (!vt_ipc_decode_manifest_ex(app->control_rx.payload + 4,
+                                 app->control_rx.header.length - 4,
+                                 &app->manifest, &helper_shm)) {
     app->failed = true;
     return -1;
   }
   free(app->pixels);
   app->pixels = NULL;
+  if (app->shm_base) {
+    munmap(app->shm_base, app->shm_size);
+    app->shm_base = NULL;
+    app->shm_size = 0;
+  }
   if (app->manifest.width && app->manifest.height &&
       !app->manifest.encoded_video) {
-    app->pixels = malloc((size_t)app->manifest.width * app->manifest.height *
-                         sizeof(*app->pixels));
-    if (!app->pixels) {
-      app->failed = true;
-      return -1;
+    if (helper_shm) {
+      (void)setup_video_shm(app);
+      if (app->failed) {
+        return -1;
+      }
+    }
+    if (!app->shm_base) {
+      app->pixels = malloc((size_t)app->manifest.width * app->manifest.height *
+                           sizeof(*app->pixels));
+      if (!app->pixels) {
+        app->failed = true;
+        return -1;
+      }
     }
   }
   *manifest = app->manifest;

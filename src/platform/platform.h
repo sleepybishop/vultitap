@@ -25,6 +25,9 @@ void vt_wake_drain(int read_fd);
 bool vt_pipe_cloexec(int fds[2]);
 bool vt_socketpair_nonblock(int fds[2]);
 ssize_t vt_send_nosigpipe(int fd, const void *buf, size_t len);
+int vt_shm_create(size_t size);
+int vt_send_fd(int sock, int fd);
+int vt_recv_fd(int sock, int *out_fd);
 bool vt_spawn_configure_close(posix_spawnattr_t *attr,
                               posix_spawn_file_actions_t *actions, int min_fd);
 

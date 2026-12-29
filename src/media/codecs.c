@@ -123,7 +123,7 @@ static vt_predictive *open_video_codec(const AVCodec *implementation,
     ctx->bit_rate = bitrate_kbps * INT64_C(1000);
     ctx->rc_max_rate = yuv444 ? ctx->bit_rate : ctx->bit_rate * 6 / 5;
     ctx->gop_size =
-        pixels > 640u * 360u ? (int)(fps * 2u) : (int)((fps + 3u) / 4u);
+        pixels > 640u * 360u ? (int)(fps * 4u) : (int)((fps + 3u) / 4u);
     if (ctx->gop_size < 1) {
       ctx->gop_size = 1;
     }
@@ -132,7 +132,14 @@ static vt_predictive *open_video_codec(const AVCodec *implementation,
       ctx->me_range = 1;
       ctx->compression_level = 3;
     } else if (strcmp(implementation->name, "libx264") == 0) {
-      ctx->rc_buffer_size = (int)(ctx->bit_rate / 5);
+      /* tighten VBV to ~2-4 frames for HD+ interactive gaming to cap IDR bursts
+       */
+      int64_t vbv = pixels > 640u * 360u ? (ctx->bit_rate * 2) / (int64_t)fps
+                                         : ctx->bit_rate / 5;
+      if (vbv < ctx->bit_rate / 15) {
+        vbv = ctx->bit_rate / 15;
+      }
+      ctx->rc_buffer_size = (int)vbv;
       if (av_opt_set(ctx->priv_data, "preset", "ultrafast", 0) < 0 ||
           av_opt_set(ctx->priv_data, "tune", "zerolatency", 0) < 0 ||
           av_opt_set(ctx->priv_data, "profile", yuv444 ? "high444" : "baseline",
@@ -152,12 +159,7 @@ static vt_predictive *open_video_codec(const AVCodec *implementation,
     codec->frame->format = ctx->pix_fmt;
     codec->frame->width = ctx->width;
     codec->frame->height = ctx->height;
-    if (!zmbv) {
-      codec->scale = sws_getContext(ctx->width, ctx->height, AV_PIX_FMT_RGB565,
-                                    ctx->width, ctx->height, ctx->pix_fmt,
-                                    SWS_BILINEAR, NULL, NULL, NULL);
-    }
-    if ((!zmbv && !codec->scale) || av_frame_get_buffer(codec->frame, 0) < 0) {
+    if (av_frame_get_buffer(codec->frame, 0) < 0) {
       goto fail;
     }
   } else {
@@ -179,12 +181,27 @@ size_t vt_predictive_encode(vt_predictive **slot, vt_video_codec mode,
                             const vt_video *frame, unsigned fps,
                             unsigned bitrate_kbps, bool force_key,
                             uint8_t *bytes, size_t capacity, bool *key) {
-  if (!slot || !frame || !frame->pixels || !bytes || !key || !fps ||
+  if (!slot || !frame || !bytes || !key || !fps ||
       fps > (unsigned)INT_MAX - 3 ||
       !vt_predictive_dimensions_supported(mode, frame->width, frame->height) ||
-      frame->pitch_bytes < 2 * (size_t)frame->width ||
-      (frame->pitch_bytes & 1u) != 0 || frame->pitch_bytes > (size_t)INT_MAX ||
       (mode != VT_VIDEO_ZMBV && (!bitrate_kbps || bitrate_kbps > 100000))) {
+    return 0;
+  }
+  bool is_yuv = frame->format == VT_PIXFMT_YUV420P;
+  if (is_yuv) {
+    if (mode == VT_VIDEO_ZMBV || !frame->planes[0] || !frame->planes[1] ||
+        !frame->planes[2] || frame->plane_pitch[0] < frame->width ||
+        frame->plane_pitch[1] < frame->width / 2 ||
+        frame->plane_pitch[2] < frame->width / 2 ||
+        frame->plane_pitch[0] > (size_t)INT_MAX ||
+        frame->plane_pitch[1] > (size_t)INT_MAX ||
+        frame->plane_pitch[2] > (size_t)INT_MAX) {
+      return 0;
+    }
+  } else if (frame->format != VT_PIXFMT_RGB565 || !frame->pixels ||
+             frame->pitch_bytes < 2 * (size_t)frame->width ||
+             (frame->pitch_bytes & 1u) != 0 ||
+             frame->pitch_bytes > (size_t)INT_MAX) {
     return 0;
   }
   if (*slot &&
@@ -204,8 +221,6 @@ size_t vt_predictive_encode(vt_predictive **slot, vt_video_codec mode,
   if (!codec || av_frame_make_writable(codec->frame) < 0) {
     return 0;
   }
-  const uint8_t *source[4] = {(const uint8_t *)frame->pixels};
-  int stride[4] = {(int)frame->pitch_bytes};
   AVFrame *picture = codec->frame;
   if (mode == VT_VIDEO_ZMBV) {
     for (uint32_t y = 0; y < frame->height; y++) {
@@ -218,10 +233,47 @@ size_t vt_predictive_encode(vt_predictive **slot, vt_video_codec mode,
         out[3] = 0;
       }
     }
-  } else if (sws_scale(codec->scale, source, stride, 0, (int)frame->height,
-                       picture->data,
-                       picture->linesize) != (int)frame->height) {
-    return 0;
+  } else if (is_yuv && codec->context->pix_fmt == AV_PIX_FMT_YUV420P) {
+    /* direct planar YUV420P handoff without CPU color conversion */
+    uint32_t cw = frame->width / 2;
+    uint32_t ch = frame->height / 2;
+    for (uint32_t y = 0; y < frame->height; y++) {
+      memcpy(picture->data[0] + (ptrdiff_t)y * picture->linesize[0],
+             frame->planes[0] + (size_t)y * frame->plane_pitch[0],
+             frame->width);
+    }
+    for (uint32_t y = 0; y < ch; y++) {
+      memcpy(picture->data[1] + (ptrdiff_t)y * picture->linesize[1],
+             frame->planes[1] + (size_t)y * frame->plane_pitch[1], cw);
+      memcpy(picture->data[2] + (ptrdiff_t)y * picture->linesize[2],
+             frame->planes[2] + (size_t)y * frame->plane_pitch[2], cw);
+    }
+  } else if (is_yuv) {
+    codec->scale = sws_getCachedContext(
+        codec->scale, (int)frame->width, (int)frame->height, AV_PIX_FMT_YUV420P,
+        (int)frame->width, (int)frame->height, codec->context->pix_fmt,
+        SWS_BILINEAR, NULL, NULL, NULL);
+    const uint8_t *source[4] = {frame->planes[0], frame->planes[1],
+                                frame->planes[2], NULL};
+    int stride[4] = {(int)frame->plane_pitch[0], (int)frame->plane_pitch[1],
+                     (int)frame->plane_pitch[2], 0};
+    if (!codec->scale ||
+        sws_scale(codec->scale, source, stride, 0, (int)frame->height,
+                  picture->data, picture->linesize) != (int)frame->height) {
+      return 0;
+    }
+  } else {
+    codec->scale = sws_getCachedContext(
+        codec->scale, (int)frame->width, (int)frame->height, AV_PIX_FMT_RGB565,
+        (int)frame->width, (int)frame->height, codec->context->pix_fmt,
+        SWS_BILINEAR, NULL, NULL, NULL);
+    const uint8_t *source[4] = {(const uint8_t *)frame->pixels};
+    int stride[4] = {(int)frame->pitch_bytes};
+    if (!codec->scale ||
+        sws_scale(codec->scale, source, stride, 0, (int)frame->height,
+                  picture->data, picture->linesize) != (int)frame->height) {
+      return 0;
+    }
   }
   picture->pts = codec->pts++;
   picture->pict_type = force_key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
