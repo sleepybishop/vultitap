@@ -981,21 +981,6 @@ bool vt_session_input(vt_session *session, uint64_t owner,
   return vt_session_inputs(session, owner, grant, input, 1);
 }
 
-bool vt_session_input_datagram(vt_session *session, uint64_t owner,
-                               const vt_grant *grant, const vt_input *input) {
-  if (!vt_router_input_datagram(&session->router, owner, grant, input)) {
-    return false;
-  }
-  if (session->runner) {
-    return vt_app_runner_inputs(session->runner, input, 1);
-  }
-  if (!session->entry->ops->input(session->app, input)) {
-    fail_app(session);
-    return false;
-  }
-  return true;
-}
-
 static bool bind_media(vt_session *session, vt_media_endpoint endpoint,
                        uint64_t lease) {
   bool ok =

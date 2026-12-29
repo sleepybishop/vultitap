@@ -102,8 +102,6 @@ bool vt_session_inputs(vt_session *, uint64_t owner, const vt_grant *,
                        const vt_input *, size_t count);
 bool vt_session_input(vt_session *, uint64_t owner, const vt_grant *,
                       const vt_input *);
-bool vt_session_input_datagram(vt_session *, uint64_t owner, const vt_grant *,
-                               const vt_input *);
 
 /* claim is the participant opt-in; media data is borrowed for the call */
 bool vt_session_claim_media(vt_session *, uint64_t owner, vt_media_endpoint,

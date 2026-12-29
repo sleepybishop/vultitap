@@ -59,15 +59,13 @@ bool vt_router_release(vt_router *router, uint64_t owner,
   for (size_t index = 0; index < router->manifest.endpoint_count; index++) {
     if (router->manifest.endpoints[index].seat == grant->seat) {
       router->sequences[index] = 0;
-      router->datagram_sequences[index] = 0;
     }
   }
   return true;
 }
 
-static bool accept_input(vt_router *router, uint64_t owner,
-                         const vt_grant *grant, const vt_input *input,
-                         bool datagram) {
+bool vt_router_input(vt_router *router, uint64_t owner, const vt_grant *grant,
+                     const vt_input *input) {
   if (input->seat != grant->seat || !authorized_seat(router, owner, grant)) {
     return false;
   }
@@ -75,29 +73,12 @@ static bool accept_input(vt_router *router, uint64_t owner,
     const vt_endpoint *endpoint = &router->manifest.endpoints[index];
     if (endpoint->endpoint == input->endpoint &&
         endpoint->seat == input->seat && endpoint->device == input->device &&
-        input->sequence > router->sequences[index] &&
-        (!datagram || input->sequence > router->datagram_sequences[index])) {
-      /* track datagram refreshes separately so they cannot shadow delayed
-       * reliable edges in router->sequences[index] */
-      if (datagram) {
-        router->datagram_sequences[index] = input->sequence;
-      } else {
-        router->sequences[index] = input->sequence;
-      }
+        input->sequence > router->sequences[index]) {
+      router->sequences[index] = input->sequence;
       return true;
     }
   }
   return false;
-}
-
-bool vt_router_input(vt_router *router, uint64_t owner, const vt_grant *grant,
-                     const vt_input *input) {
-  return accept_input(router, owner, grant, input, false);
-}
-
-bool vt_router_input_datagram(vt_router *router, uint64_t owner,
-                              const vt_grant *grant, const vt_input *input) {
-  return accept_input(router, owner, grant, input, true);
 }
 
 static vt_seat *find_media(vt_router *router, vt_media_endpoint endpoint) {

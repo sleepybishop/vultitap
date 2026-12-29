@@ -567,6 +567,84 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
         assert '"event":"frame"' in d_ret.stdout, d_ret.stdout
         run_json([launcher_bin, "forget-return", "detached-room", "--json"], env=env)
 
+        # Rejected detached open --remember must NOT create a phantom host/return entry.
+        run_cmd(
+            [
+                launcher_bin,
+                "open",
+                d_inv["token"],  # already spent above
+                "--remember",
+                "Ghost Room",
+                "--detach",
+                "--",
+                "--observe",
+                "--frames",
+                "2",
+            ],
+            env=env,
+        )
+        time.sleep(0.5)
+        assert not (cfg_dir / "returns" / "ghost-room.vtr").exists()
+        ghost_hosts = run_json([launcher_bin, "hosts", "--offline", "--json"], env=env)["hosts"]
+        assert not any(h["slug"] == "ghost-room" for h in ghost_hosts), ghost_hosts
+
+        # Concurrent foreground open --remember sessions must preserve both saved hosts.
+        c1_inv = run_json(
+            [launcher_bin, "invite", "living-room", "watch", "quad-pad", "--nick", "ConcA", "--json"],
+            env=env,
+        )
+        c2_inv = run_json(
+            [launcher_bin, "invite", "living-room", "watch", "quad-pad", "--nick", "ConcB", "--json"],
+            env=env,
+        )
+        proc_a = subprocess.Popen(
+            [
+                launcher_bin,
+                "open",
+                c1_inv["token"],
+                "--remember",
+                "Concurrent A",
+                "--",
+                "--observe",
+                "--frames",
+                "5",
+            ],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            time.sleep(0.2)
+            run_cmd(
+                [
+                    launcher_bin,
+                    "open",
+                    c2_inv["token"],
+                    "--remember",
+                    "Concurrent B",
+                    "--",
+                    "--observe",
+                    "--frames",
+                    "1",
+                ],
+                env=env,
+            )
+            _, err_a = proc_a.communicate(timeout=10)
+            assert proc_a.returncode == 0, (proc_a.returncode, err_a)
+        finally:
+            if proc_a.poll() is None:
+                proc_a.terminate()
+                proc_a.wait(timeout=5)
+        conc_hosts = run_json([launcher_bin, "hosts", "--offline", "--json"], env=env)["hosts"]
+        conc_slugs = {h["slug"]: h for h in conc_hosts}
+        assert "concurrent-a" in conc_slugs and conc_slugs["concurrent-a"]["has_return"], conc_hosts
+        assert "concurrent-b" in conc_slugs and conc_slugs["concurrent-b"]["has_return"], conc_hosts
+        assert conc_slugs["concurrent-a"]["name"] == "Concurrent A", conc_hosts
+        assert conc_slugs["concurrent-b"]["name"] == "Concurrent B", conc_hosts
+        run_json([launcher_bin, "forget-return", "concurrent-a", "--json"], env=env)
+        run_json([launcher_bin, "forget-return", "concurrent-b", "--json"], env=env)
+
         # Reboot host: operator pairing survives, guest return is rejected & cleared!
         stop_host(host, admin_bin, state_dir, env)
         host = start_host(host_bin, admin_bin, state_dir, port, env)

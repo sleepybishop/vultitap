@@ -1450,6 +1450,7 @@ void vt_client_neutralize_input(vt_client_runtime *rt) {
   memset(p->keys, 0, sizeof(p->keys));
   p->pad_held = 0;
   p->pad_at = 0;
+  p->desktop_at = 0;
   p->touch_pressed = false;
   p->touch_at = 0;
 }
@@ -1784,46 +1785,42 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
     if (ev->device == VT_DEVICE_GAMEPAD) {
       p->pad_mask = ev->state.pad_buttons;
       p->pad_at = now + VT_NET_INPUT_INTERVAL_NS;
+      p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
     } else if (ev->device == VT_DEVICE_TOUCH) {
       p->touch_sent_x = ev->state.touch.x;
       p->touch_sent_y = ev->state.touch.y;
       p->touch_sent_pressed = ev->state.touch.pressed;
       p->touch_at = now + VT_NET_INPUT_INTERVAL_NS;
+      p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
     }
     p->input_head = (p->input_head + 1) % VT_CLIENT_INPUT_QUEUE;
     p->input_count--;
   }
   uint16_t mask = endpoint && !rt->paused ? p->pad_held : 0;
   bool changed = endpoint && (!p->pad_at || mask != p->pad_mask);
-  if (!p->input_count && (changed || now >= p->pad_at)) {
+  if (!p->input_count && changed) {
     uint64_t sequence = ++p->sequence;
-    qlinq_send_result_t result;
-    if (endpoint) {
-      vt_input input = {
-          .device = VT_DEVICE_GAMEPAD,
-          .seat = endpoint->seat,
-          .endpoint = endpoint->endpoint,
-          .sequence = sequence,
-          .state.pad_buttons = mask,
-      };
-      result = vt_net_send_input(changed ? rt->events_stream : rt->pad_stream,
-                                 &rt->grant, &input);
-    } else {
-      result = vt_net_send_refresh(rt->pad_stream, &rt->grant, sequence);
-    }
+    vt_input input = {
+        .device = VT_DEVICE_GAMEPAD,
+        .seat = endpoint->seat,
+        .endpoint = endpoint->endpoint,
+        .sequence = sequence,
+        .state.pad_buttons = mask,
+    };
+    qlinq_send_result_t result =
+        vt_net_send_input(rt->events_stream, &rt->grant, &input);
     if (result == QLINQ_SEND_FAILED || result == QLINQ_SEND_INVALID) {
       return false;
     }
     if (result != QLINQ_SEND_WOULD_BLOCK &&
         result != QLINQ_SEND_NO_SUBSCRIBERS) {
-      if (endpoint && (changed || p->trace)) {
-        size_t slot = sequence % VT_CLIENT_INPUT_QUEUE;
-        p->samples[slot].sequence = sequence;
-        p->samples[slot].queued_ns = now;
-        p->samples[slot].changed = changed;
-      }
+      size_t slot = sequence % VT_CLIENT_INPUT_QUEUE;
+      p->samples[slot].sequence = sequence;
+      p->samples[slot].queued_ns = now;
+      p->samples[slot].changed = true;
       p->pad_mask = mask;
       p->pad_at = now + VT_NET_INPUT_INTERVAL_NS;
+      p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
     }
   }
   const vt_endpoint *touch = vt_client_input_endpoint(rt, VT_DEVICE_TOUCH);
@@ -1834,7 +1831,7 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
     bool touch_changed =
         !p->touch_at || pressed != p->touch_sent_pressed ||
         (pressed && (tx != p->touch_sent_x || ty != p->touch_sent_y));
-    if (touch_changed || now >= p->touch_at) {
+    if (touch_changed) {
       vt_input input = {
           .device = VT_DEVICE_TOUCH,
           .seat = touch->seat,
@@ -1843,8 +1840,7 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
           .state.touch = {.x = tx, .y = ty, .pressed = pressed},
       };
       qlinq_send_result_t result =
-          vt_net_send_input(touch_changed ? rt->events_stream : rt->pad_stream,
-                            &rt->grant, &input);
+          vt_net_send_input(rt->events_stream, &rt->grant, &input);
       if (result == QLINQ_SEND_FAILED || result == QLINQ_SEND_INVALID) {
         return false;
       }
@@ -1854,19 +1850,94 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
         p->touch_sent_y = ty;
         p->touch_sent_pressed = pressed;
         p->touch_at = now + VT_NET_INPUT_INTERVAL_NS;
+        p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
       }
     }
   }
-  if (!endpoint && !p->input_count && now >= p->desktop_at) {
+  /* send steady-state resync on reliable events_stream so it stays strictly
+   * ordered behind edges while still restoring held controls after outage */
+  if (!p->input_count && now >= p->desktop_at) {
+    bool resync_ok = true;
+    if (endpoint) {
+      uint64_t sequence = ++p->sequence;
+      vt_input input = {
+          .device = VT_DEVICE_GAMEPAD,
+          .seat = endpoint->seat,
+          .endpoint = endpoint->endpoint,
+          .sequence = sequence,
+          .state.pad_buttons = mask,
+      };
+      qlinq_send_result_t result =
+          vt_net_send_input(rt->events_stream, &rt->grant, &input);
+      if (result == QLINQ_SEND_FAILED || result == QLINQ_SEND_INVALID) {
+        return false;
+      }
+      if (result == QLINQ_SEND_WOULD_BLOCK ||
+          result == QLINQ_SEND_NO_SUBSCRIBERS) {
+        resync_ok = false;
+      } else {
+        if (p->trace) {
+          size_t slot = sequence % VT_CLIENT_INPUT_QUEUE;
+          p->samples[slot].sequence = sequence;
+          p->samples[slot].queued_ns = now;
+          p->samples[slot].changed = false;
+        }
+        p->pad_mask = mask;
+        p->pad_at = now + VT_NET_INPUT_INTERVAL_NS;
+      }
+    }
+    if (touch && resync_ok) {
+      bool pressed = !rt->paused && p->touch_pressed;
+      int16_t tx = pressed ? p->touch_x : 0;
+      int16_t ty = pressed ? p->touch_y : 0;
+      vt_input input = {
+          .device = VT_DEVICE_TOUCH,
+          .seat = touch->seat,
+          .endpoint = touch->endpoint,
+          .sequence = ++p->sequence,
+          .state.touch = {.x = tx, .y = ty, .pressed = pressed},
+      };
+      qlinq_send_result_t result =
+          vt_net_send_input(rt->events_stream, &rt->grant, &input);
+      if (result == QLINQ_SEND_FAILED || result == QLINQ_SEND_INVALID) {
+        return false;
+      }
+      if (result == QLINQ_SEND_WOULD_BLOCK ||
+          result == QLINQ_SEND_NO_SUBSCRIBERS) {
+        resync_ok = false;
+      } else {
+        p->touch_sent_x = tx;
+        p->touch_sent_y = ty;
+        p->touch_sent_pressed = pressed;
+        p->touch_at = now + VT_NET_INPUT_INTERVAL_NS;
+      }
+    }
+    if (!endpoint && !touch && resync_ok) {
+      qlinq_send_result_t result =
+          vt_net_send_desktop_state(rt->events_stream, &rt->grant,
+                                    ++p->sequence, p->keys, p->pointer_buttons);
+      if (result == QLINQ_SEND_FAILED || result == QLINQ_SEND_INVALID) {
+        return false;
+      }
+      if (result == QLINQ_SEND_WOULD_BLOCK ||
+          result == QLINQ_SEND_NO_SUBSCRIBERS) {
+        resync_ok = false;
+      }
+    }
+    if (resync_ok) {
+      p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
+    }
+  }
+  /* keep the lease alive on the datagram channel without mutating app state */
+  if (!p->input_count && now >= p->pad_at) {
     qlinq_send_result_t result =
-        vt_net_send_desktop_state(rt->events_stream, &rt->grant, ++p->sequence,
-                                  p->keys, p->pointer_buttons);
+        vt_net_send_refresh(rt->pad_stream, &rt->grant, ++p->sequence);
     if (result == QLINQ_SEND_FAILED || result == QLINQ_SEND_INVALID) {
       return false;
     }
     if (result != QLINQ_SEND_WOULD_BLOCK &&
         result != QLINQ_SEND_NO_SUBSCRIBERS) {
-      p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
+      p->pad_at = now + VT_NET_INPUT_INTERVAL_NS;
     }
   }
   return true;
@@ -1896,6 +1967,7 @@ static void apply_decision(vt_client_runtime *rt,
         rt->release = true;
       }
       p->pad_at = 0;
+      p->desktop_at = 0;
       if (rt->callbacks.on_seat_claimed) {
         rt->callbacks.on_seat_claimed(rt->callbacks.opaque, &rt->grant);
       }

@@ -209,6 +209,14 @@ def main(launcher_bin, host_bin, admin_bin, helper_bin):
         assert save1.read_bytes() == b"dev1-save"
         assert save2.read_bytes() == b"dev2-save"
 
+        # Attaching a nonexistent observer to an already-active local app must fail.
+        bad_obs = run_json(
+            base_cmd + ["--state-dir", str(dev1), "--observer", "nonexistent-observer"],
+            cwd=cwd_a,
+            expect_ok=False,
+        )
+        assert bad_obs.get("error"), bad_obs
+
         print(
             "Run-here smoke passed: two clean devices with distinct identities "
             "and saves, live-app reuse without restart, displacement guard, "

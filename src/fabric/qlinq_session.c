@@ -14,8 +14,8 @@
 
 enum {
   PEER_MAP_SIZE = 2048,
-  PEER_PRIVATE_QUEUE = 24,
-  PEER_PRIVATE_REQ_LIMIT = 16,
+  PEER_PRIVATE_REQ_LIMIT = 256,
+  PEER_PRIVATE_MAX = 320,
 };
 
 typedef struct {
@@ -59,8 +59,8 @@ typedef struct {
   char nickname[VT_INVITE_NICK_SIZE];
   vt_net_decision decision;
   uint16_t announced_codec_kind;
-  peer_private_msg private_q[PEER_PRIVATE_QUEUE];
-  size_t private_head, private_count;
+  peer_private_msg *private_q;
+  size_t private_cap, private_head, private_count;
 } participant;
 
 typedef struct {
@@ -563,10 +563,12 @@ static void clear_peer_private_q(participant *peer) {
     return;
   }
   for (size_t i = 0; i < peer->private_count; i++) {
-    size_t idx = (peer->private_head + i) % PEER_PRIVATE_QUEUE;
+    size_t idx = (peer->private_head + i) % peer->private_cap;
     free(peer->private_q[idx].bytes);
-    peer->private_q[idx] = (peer_private_msg){0};
   }
+  free(peer->private_q);
+  peer->private_q = NULL;
+  peer->private_cap = 0;
   peer->private_head = 0;
   peer->private_count = 0;
 }
@@ -1178,7 +1180,7 @@ static bool send_to_peer(participant *peer, snapshot_delivery *delivery,
                          size_t length);
 
 static void flush_peer_private(participant *peer) {
-  if (!peer || !peer->state.stream) {
+  if (!peer || !peer->state.stream || !peer->private_cap) {
     return;
   }
   while (peer->private_count && peer->state.stream) {
@@ -1189,19 +1191,44 @@ static void flush_peer_private(participant *peer) {
     }
     free(msg->bytes);
     *msg = (peer_private_msg){0};
-    peer->private_head = (peer->private_head + 1) % PEER_PRIVATE_QUEUE;
+    peer->private_head = (peer->private_head + 1) % peer->private_cap;
     peer->private_count--;
   }
 }
 
+static bool grow_peer_private_q(participant *peer, size_t max_cap) {
+  if (peer->private_count < peer->private_cap) {
+    return true;
+  }
+  size_t next_cap = peer->private_cap ? peer->private_cap * 2 : 16;
+  if (next_cap > max_cap) {
+    next_cap = max_cap;
+  }
+  if (next_cap <= peer->private_cap) {
+    return false;
+  }
+  peer_private_msg *next = calloc(next_cap, sizeof(*next));
+  if (!next) {
+    return false;
+  }
+  for (size_t i = 0; i < peer->private_count; i++) {
+    next[i] = peer->private_q[(peer->private_head + i) % peer->private_cap];
+  }
+  free(peer->private_q);
+  peer->private_q = next;
+  peer->private_cap = next_cap;
+  peer->private_head = 0;
+  return true;
+}
+
 static bool enqueue_peer_private(participant *peer, uint64_t generation,
                                  const uint8_t *wire, size_t wire_len,
-                                 bool is_revocation) {
+                                 bool priority) {
   if (!peer || !wire || !wire_len) {
     return false;
   }
-  size_t limit = is_revocation ? PEER_PRIVATE_QUEUE : PEER_PRIVATE_REQ_LIMIT;
-  if (peer->private_count >= limit) {
+  size_t limit = priority ? PEER_PRIVATE_MAX : PEER_PRIVATE_REQ_LIMIT;
+  if (peer->private_count >= limit || !grow_peer_private_q(peer, limit)) {
     return false;
   }
   uint8_t *copy = malloc(wire_len);
@@ -1209,8 +1236,7 @@ static bool enqueue_peer_private(participant *peer, uint64_t generation,
     return false;
   }
   memcpy(copy, wire, wire_len);
-  size_t idx =
-      (peer->private_head + peer->private_count++) % PEER_PRIVATE_QUEUE;
+  size_t idx = (peer->private_head + peer->private_count++) % peer->private_cap;
   peer->private_q[idx] = (peer_private_msg){
       .generation = generation,
       .bytes = copy,
@@ -1222,22 +1248,24 @@ static bool enqueue_peer_private(participant *peer, uint64_t generation,
   return true;
 }
 
-static void send_input_grant_notice(vt_net_host *host, uint32_t peer_id,
+static bool send_input_grant_notice(vt_net_host *host, uint32_t peer_id,
                                     uint64_t request_id,
                                     vt_input_grant_status status,
                                     const vt_binding_grant *grant) {
   participant *peer = find_peer(host, peer_id);
   if (!peer || !peer->participant || !host->state) {
-    return;
+    return false;
   }
   uint8_t wire[INPUT_GRANT_RESP_SIZE];
   size_t wire_len = vt_net_encode_input_grant(
       wire, sizeof(wire), peer->participant, request_id, status, grant);
   if (!wire_len) {
-    return;
+    return false;
   }
-  (void)enqueue_peer_private(peer, grant->generation, wire, wire_len,
-                             status == VT_INPUT_GRANT_REVOKED);
+  bool priority =
+      status == VT_INPUT_GRANT_REVOKED || status == VT_INPUT_GRANT_RELEASED;
+  return enqueue_peer_private(peer, grant->generation, wire, wire_len,
+                              priority);
 }
 
 static void on_input_grant_revoked(void *context, uint64_t owner,
@@ -1458,10 +1486,7 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
     return;
   }
   bool applied =
-      event->stream == host->pad
-          ? vt_session_input_datagram(host->session, event->peer_id, &grant,
-                                      &input)
-          : vt_session_input(host->session, event->peer_id, &grant, &input);
+      vt_session_input(host->session, event->peer_id, &grant, &input);
   if (applied && state_input) {
     lease->refreshed_at = now_ns;
     lease->neutralized = false;
@@ -1796,8 +1821,14 @@ static bool handle_app_message_req(vt_net_host *host,
   }
   participant *peer = find_peer(host, event->peer_id);
   if (!peer || !peer->state.stream ||
-      peer->private_count >= PEER_PRIVATE_REQ_LIMIT ||
       !bind_peer_participant(host, peer, event->peer_id, msg_pid, false)) {
+    return true;
+  }
+  if (!peer->state.retry_at) {
+    flush_peer_private(peer);
+  }
+  if (peer->private_count >= PEER_PRIVATE_REQ_LIMIT) {
+    close_peer(host, event->peer_id, 0, "private reply queue overflow");
     return true;
   }
   peer->participant = msg_pid;
@@ -1824,8 +1855,9 @@ static bool handle_app_message_req(vt_net_host *host,
   uint8_t wire[APP_MESSAGE_RESP_HEADER + VT_APP_MSG_MAX];
   size_t wire_len = vt_net_encode_app_message_resp(wire, sizeof(wire), msg_pid,
                                                    msg_id, ok, resp, resp_len);
-  if (wire_len && host->state) {
-    (void)enqueue_peer_private(peer, view.generation, wire, wire_len, false);
+  if (wire_len && host->state &&
+      !enqueue_peer_private(peer, view.generation, wire, wire_len, false)) {
+    close_peer(host, event->peer_id, 0, "private reply queue overflow");
   }
   return true;
 }
@@ -1842,8 +1874,16 @@ static bool handle_input_claim_req(vt_net_host *host,
   }
   participant *peer = find_peer(host, event->peer_id);
   if (!peer || !peer->state.stream ||
-      peer->private_count >= PEER_PRIVATE_REQ_LIMIT ||
       !bind_peer_participant(host, peer, event->peer_id, claim_pid, false)) {
+    return true;
+  }
+  if (!peer->state.retry_at) {
+    flush_peer_private(peer);
+  }
+  /* never gate releases on request capacity so held inputs always reset */
+  if (claim_op != VT_NET_RELEASE &&
+      peer->private_count >= PEER_PRIVATE_REQ_LIMIT) {
+    close_peer(host, event->peer_id, 0, "private reply queue overflow");
     return true;
   }
   peer->participant = claim_pid;
@@ -1868,7 +1908,10 @@ static bool handle_input_claim_req(vt_net_host *host,
       status = VT_INPUT_GRANT_RELEASED;
     }
   }
-  send_input_grant_notice(host, event->peer_id, claim_rid, status, &out_grant);
+  if (!send_input_grant_notice(host, event->peer_id, claim_rid, status,
+                               &out_grant)) {
+    close_peer(host, event->peer_id, 0, "private reply queue overflow");
+  }
   return true;
 }
 

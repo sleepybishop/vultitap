@@ -418,18 +418,11 @@ static void check_lost_tap(loopback *test, vt_grant grant) {
   }
   CHECK(viewer->right_pixel == 0);
 
-  /* a newer datagram state refresh arriving ahead of delayed reliable edges
-   * must not advance the reliable router sequence floor and drop a short tap */
-  vt_input refresh_pad = {.seat = 1,
-                          .endpoint = 1,
-                          .device = VT_DEVICE_GAMEPAD,
-                          .sequence = 10,
-                          .state.pad_buttons = 0};
-  send_pad(test, player, grant, refresh_pad);
-  while (viewer->echo != refresh_pad.sequence) {
-    CHECK(vt_ipc_now() < deadline);
-    CHECK(vt_session_step(test->session, test->next_tick, &test->next_tick) ==
-          0);
+  /* a newer datagram lease refresh arriving ahead of delayed reliable edges
+   * must not advance the router sequence floor or drop a short tap */
+  CHECK(vt_net_send_refresh(player->pad, &grant, 10) == QLINQ_SEND_SENT);
+  uint64_t refresh_wait = vt_ipc_now() + UINT64_C(20000000);
+  while (vt_ipc_now() < refresh_wait) {
     pump(test);
   }
   input.sequence = 3;
@@ -452,17 +445,50 @@ static void check_lost_tap(loopback *test, vt_grant grant) {
     pump(test);
   }
   CHECK(viewer->right_pixel == 0);
-  /* stale datagram below reliable floor must be rejected */
-  refresh_pad.sequence = 3;
-  refresh_pad.state.pad_buttons = right;
-  send_pad(test, player, grant, refresh_pad);
+
+  /* out-of-order state-mutating input (e.g. B at seq 7 arriving ahead of
+   * neutral at seq 5 and B at seq 6) must never rewind state or replay
+   * phantom A -> B -> neutral -> B transitions */
+  const uint16_t btn_b = 1u << 0;
+  vt_input out_of_order = {.seat = 1,
+                           .endpoint = 1,
+                           .device = VT_DEVICE_GAMEPAD,
+                           .sequence = 7,
+                           .state.pad_buttons = btn_b};
+  send_pad(test, player, grant, out_of_order);
+  while (viewer->echo != out_of_order.sequence) {
+    CHECK(vt_ipc_now() < deadline);
+    CHECK(vt_session_step(test->session, test->next_tick, &test->next_tick) ==
+          0);
+    pump(test);
+  }
+  CHECK(viewer->pixel == 0x07e0);
+  input.sequence = 5;
+  input.state.pad_buttons = 0;
+  CHECK(vt_net_send_input(player->events, &grant, &input) == QLINQ_SEND_SENT);
+  input.sequence = 6;
+  input.state.pad_buttons = right;
+  CHECK(vt_net_send_input(player->events, &grant, &input) == QLINQ_SEND_SENT);
   for (int i = 0; i < 6; i++) {
     CHECK(vt_session_step(test->session, test->next_tick, &test->next_tick) ==
           0);
     pump(test);
   }
-  CHECK(viewer->right_pixel == 0);
-  puts("Reliable gamepad edge transitions arrived without tap-latching.");
+  CHECK(viewer->echo == 7 && viewer->pixel == 0x07e0 &&
+        viewer->right_pixel == 0);
+  /* leave seat 1 neutral for the outage test below */
+  input.sequence = 8;
+  input.state.pad_buttons = 0;
+  CHECK(vt_net_send_input(player->events, &grant, &input) == QLINQ_SEND_SENT);
+  while (viewer->echo != input.sequence) {
+    CHECK(vt_ipc_now() < deadline);
+    CHECK(vt_session_step(test->session, test->next_tick, &test->next_tick) ==
+          0);
+    pump(test);
+  }
+  CHECK(viewer->pixel == 0 && viewer->right_pixel == 0);
+  puts("Reliable gamepad edge transitions arrived without tap-latching or "
+       "reordered phantom presses.");
 }
 
 static void check_player_outage(loopback *test) {

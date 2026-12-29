@@ -739,17 +739,31 @@ bool vt_run_here_exec(const vt_run_here_spec *spec,
     if (opts->observer_override && *opts->observer_override) {
       if (!strcmp(opts->observer_override, "none")) {
         if (result->observer[0]) {
-          (void)vt_admin_exec_local(result->control_socket, "observer-stop",
-                                    VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
-                                    sizeof(reply), tmp_err, sizeof(tmp_err));
+          if (!vt_admin_exec_local(result->control_socket, "observer-stop",
+                                   VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
+                                   sizeof(reply), err, err_cap)) {
+            return false;
+          }
+          if (!vt_admin_reply_ok(reply)) {
+            return extract_host_error(reply, "observer stop failed", err,
+                                      err_cap);
+          }
         }
       } else if (strcmp(result->observer, opts->observer_override) != 0) {
         char ocmd[256];
         char *oa[2] = {"observer-attach", (char *)opts->observer_override};
-        if (vt_admin_join_args(2, oa, 0, ocmd, sizeof(ocmd))) {
-          (void)vt_admin_exec_local(result->control_socket, ocmd,
-                                    VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
-                                    sizeof(reply), tmp_err, sizeof(tmp_err));
+        if (!vt_admin_join_args(2, oa, 0, ocmd, sizeof(ocmd))) {
+          set_err(err, err_cap, "observer command too long");
+          return false;
+        }
+        if (!vt_admin_exec_local(result->control_socket, ocmd,
+                                 VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
+                                 sizeof(reply), err, err_cap)) {
+          return false;
+        }
+        if (!vt_admin_reply_ok(reply)) {
+          return extract_host_error(reply, "observer attach failed", err,
+                                    err_cap);
         }
       }
     }

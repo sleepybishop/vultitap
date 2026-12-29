@@ -35,7 +35,6 @@ typedef struct {
   /* each seat uses the slot of its first endpoint */
   vt_seat seats[VT_MAX_ENDPOINTS];
   uint64_t sequences[VT_MAX_ENDPOINTS];
-  uint64_t datagram_sequences[VT_MAX_ENDPOINTS];
   vt_seat media[2]; /* camera and microphone grants are independent of seats */
   vt_input_slot input_slots[VT_CATALOG_INPUTS];
   size_t input_slot_count;
@@ -46,8 +45,6 @@ bool vt_router_owns_seat(vt_router *, uint64_t owner, const vt_grant *);
 bool vt_router_release(vt_router *, uint64_t owner, const vt_grant *);
 bool vt_router_input(vt_router *, uint64_t owner, const vt_grant *,
                      const vt_input *);
-bool vt_router_input_datagram(vt_router *, uint64_t owner, const vt_grant *,
-                              const vt_input *);
 
 bool vt_router_claim_media(vt_router *, uint64_t owner, vt_media_endpoint,
                            vt_media_grant *);

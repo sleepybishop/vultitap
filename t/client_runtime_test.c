@@ -2346,26 +2346,46 @@ static void test_app_messages_over_qlinq(const char *cert, const char *key) {
   assert(watcher.last_id == wrid && !watcher.last_ok &&
          !strcmp(watcher.last_reply, "player authorization required"));
 
-  /* burst of large app messages must deliver every reply without drops */
+  /* burst of 32 large app messages under forced backpressure (host services
+   * requests while client is paused) must deliver every reply without drops */
   uint8_t burst_req[4096];
   memcpy(burst_req, "echo ", 5);
   memset(burst_req + 5, 'Z', sizeof(burst_req) - 5);
   unsigned before_burst = player.count;
   uint64_t last_burst_id = 0;
-  for (unsigned i = 0; i < 12; i++) {
-    burst_req[5] = (uint8_t)('A' + i);
-    uint64_t bid = vt_client_send_app_message(player.client.rt, burst_req,
-                                              sizeof(burst_req));
-    assert(bid != 0);
+  for (unsigned i = 0; i < 32; i++) {
+    burst_req[5] = (uint8_t)('!' + i);
+    uint64_t bid = 0;
+    end = vt_ipc_now() + UINT64_C(4000000000);
+    while (!(bid = vt_client_send_app_message(player.client.rt, burst_req,
+                                              sizeof(burst_req)))) {
+      assert(vt_ipc_now() < end);
+      assert(qlinq_service(player.client.rt->context, 1) >= 0);
+      assert(qlinq_service(hctx, 1) >= 0);
+      qlinq_event_t ev;
+      while (qlinq_next_event(hctx, &ev)) {
+        vt_net_host_event(host, &ev);
+        qlinq_event_release(&ev);
+      }
+    }
     last_burst_id = bid;
   }
-  end = vt_ipc_now() + UINT64_C(6000000000);
-  while (player.count < before_burst + 12) {
+  /* pump host without draining client state so private_q hits backpressure */
+  for (int i = 0; i < 16; i++) {
+    assert(qlinq_service(hctx, 2) >= 0);
+    qlinq_event_t ev;
+    while (qlinq_next_event(hctx, &ev)) {
+      vt_net_host_event(host, &ev);
+      qlinq_event_release(&ev);
+    }
+  }
+  end = vt_ipc_now() + UINT64_C(8000000000);
+  while (player.count < before_burst + 32) {
     assert(vt_ipc_now() < end);
     pump_all(hctx, host, session, clients, 2);
   }
   assert(player.last_id == last_burst_id && player.last_ok &&
-         player.last_reply[0] == 'L');
+         player.last_reply[0] == (char)('!' + 31));
   assert(watcher.count == 1);
 
   vt_client_destroy(player.client.rt);
@@ -2604,7 +2624,8 @@ static void test_symmetric_inputs_over_qlinq(const char *cert,
   reply[rlen] = '\0';
   assert(reply[0] == '|');
 
-  /* 5. Re-claim succeeds with fresh lease; explicit host revoke resets app */
+  /* 5. Re-claim succeeds with fresh lease; explicit release under message
+   * burst backpressure must still reset the app and deliver RELEASED */
   rid_a = vt_client_claim_input(contrib_a.client.rt, binding);
   assert(rid_a != 0);
   end = vt_ipc_now() + UINT64_C(4000000000);
@@ -2614,6 +2635,51 @@ static void test_symmetric_inputs_over_qlinq(const char *cert,
   }
   assert(contrib_a.last_status == VT_INPUT_GRANT_GRANTED &&
          contrib_a.last_grant.lease != grant_a.lease);
+  vt_binding_grant grant_a2 = contrib_a.last_grant;
+  assert(vt_client_send_input_data(contrib_a.client.rt, &grant_a2,
+                                   (const uint8_t *)"HOLD-B", 6) > 0);
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  for (;;) {
+    pump_all(hctx, host, session, clients, 3);
+    rlen = sizeof(reply) - 1;
+    if (vt_session_message(session, (const uint8_t *)"input_state", 11, reply,
+                           &rlen)) {
+      reply[rlen] = '\0';
+      if (strncmp((const char *)reply, "HOLD-B|", 7) == 0) {
+        break;
+      }
+    }
+    assert(vt_ipc_now() < end);
+  }
+  for (unsigned i = 0; i < 24; i++) {
+    (void)vt_client_send_app_message(contrib_a.client.rt,
+                                     (const uint8_t *)"input_state", 11);
+  }
+  uint64_t rel_id = vt_client_release_input(contrib_a.client.rt, &grant_a2);
+  assert(rel_id != 0);
+  end = vt_ipc_now() + UINT64_C(6000000000);
+  while (contrib_a.last_req_id != rel_id) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 3);
+  }
+  assert(contrib_a.last_status == VT_INPUT_GRANT_RELEASED &&
+         contrib_a.last_grant.lease == grant_a2.lease);
+  rlen = sizeof(reply) - 1;
+  assert(vt_session_message(session, (const uint8_t *)"input_state", 11, reply,
+                            &rlen));
+  reply[rlen] = '\0';
+  assert(reply[0] == '|');
+
+  /* 6. Re-claim again; explicit host revoke resets app */
+  rid_a = vt_client_claim_input(contrib_a.client.rt, binding);
+  assert(rid_a != 0);
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  while (contrib_a.last_req_id != rid_a) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 3);
+  }
+  assert(contrib_a.last_status == VT_INPUT_GRANT_GRANTED &&
+         contrib_a.last_grant.lease != grant_a2.lease);
   assert(vt_net_host_revoke_input(host, binding));
   end = vt_ipc_now() + UINT64_C(4000000000);
   while (contrib_a.revoked_events < 2) {

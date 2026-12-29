@@ -282,11 +282,6 @@ static int dispatch_invite_and_remember(vt_host_store *store,
   char rem_slug[VT_HOST_SLUG_MAX] = {0};
   char rem_path[640] = {0};
   char rem_file[128] = {0};
-  char rem_addr[sizeof(invite->address)] = {0};
-  char rem_tls[sizeof(invite->tls_name)] = {0};
-  char rem_app[sizeof(invite->app_id)] = {0};
-  char rem_profile[sizeof(invite->app_profile)] = {0};
-  uint16_t rem_port = 0;
   if (remember_label && *remember_label) {
     if (!vt_hosts_prepare_return_path(store, remember_label, rem_slug, rem_path,
                                       err, sizeof(err))) {
@@ -294,11 +289,6 @@ static int dispatch_invite_and_remember(vt_host_store *store,
       return EXIT_FAILURE;
     }
     snprintf(rem_file, sizeof(rem_file), "%s.vtr", rem_slug);
-    snprintf(rem_addr, sizeof(rem_addr), "%s", invite->address);
-    snprintf(rem_tls, sizeof(rem_tls), "%s", invite->tls_name);
-    snprintf(rem_app, sizeof(rem_app), "%s", invite->app_id);
-    snprintf(rem_profile, sizeof(rem_profile), "%s", invite->app_profile);
-    rem_port = invite->port;
     extra_argv[extra_argc++] = "--remember";
     extra_argv[extra_argc++] = rem_path;
   }
@@ -310,21 +300,16 @@ static int dispatch_invite_and_remember(vt_host_store *store,
     fprintf(stderr, "%s\n", err);
     return EXIT_FAILURE;
   }
-  if (remember_label && *remember_label) {
-    if (detach) {
-      /* index detached return record immediately; return validates .vtr */
-      (void)vt_hosts_record_return(store, rem_slug, remember_label, rem_addr,
-                                   rem_port, rem_tls, rem_app, rem_profile,
-                                   rem_file, err, sizeof(err));
-    } else {
-      vt_return_record saved;
-      if (vt_return_record_load(rem_path, &saved)) {
-        (void)vt_hosts_record_return(store, rem_slug, remember_label,
-                                     saved.address, saved.port, saved.tls_name,
-                                     saved.app_id, saved.app_profile, rem_file,
-                                     err, sizeof(err));
-        vt_return_record_cleanse(&saved);
-      }
+  /* for detached launches, vt_hosts_load discovers .vtr only if the child
+   * actually connected and wrote it, preventing phantom entries on rejection */
+  if (remember_label && *remember_label && !detach) {
+    vt_return_record saved;
+    if (vt_return_record_load(rem_path, &saved)) {
+      (void)vt_hosts_record_return(store, rem_slug, remember_label,
+                                   saved.address, saved.port, saved.tls_name,
+                                   saved.app_id, saved.app_profile, rem_file,
+                                   err, sizeof(err));
+      vt_return_record_cleanse(&saved);
     }
   }
   return exit_code;
