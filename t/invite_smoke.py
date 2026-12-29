@@ -11,9 +11,59 @@ import sys
 import tempfile
 import threading
 
+from host_service import issue_invite, loopback_env, loopback_identity, running_host
+from provision_smoke import pick_port
+
 
 def run(args, env):
     return subprocess.run(args, env=env, capture_output=True, text=True, timeout=16)
+
+
+def check_invite_export(reply, path, env):
+    share = Path(__file__).resolve().parents[1] / "scripts" / "share-invite.py"
+    saved = path / "shared.vti"
+
+    def export(data, target, success):
+        result = subprocess.run([sys.executable, share, "-", "--save", target],
+                                input=json.dumps(data), env=env, capture_output=True,
+                                text=True, timeout=5)
+        assert (result.returncode == 0) == success
+        assert data["token"] not in result.stdout + result.stderr
+
+    export(reply, saved, True)
+    assert saved.stat().st_mode & 0o777 == 0o600
+    export(dict(reply, token="VT1-other"), saved, False)
+    assert saved.read_text() == reply["token"] + "\n"
+    rejected = path / "rejected.vti"
+    export(dict(reply, token="VTA1-pairing"), rejected, False)
+    export(dict(reply, ok=False), rejected, False)
+    assert not rejected.exists()
+    return saved.read_text().strip()
+
+
+def decode_invite(token):
+    assert token.startswith("VT1-")
+    encoded = token[4:]
+    return bytearray(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+
+
+def encode_invite(data):
+    return "VT1-" + base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def check_revoke(admin, path, probe, env):
+    for ttl in ("0", "3601"):
+        failed = admin("invite", "watch", "dual-pad", f"ttl_s={ttl}", ok=False)
+        assert "ttl_s" in failed["error"], failed
+    revoked = path / "revoked.vti"
+    invite_id = issue_invite(admin, revoked, "player", "dual-pad", 2, "nick=Alex", "ttl_s=300")
+    pending, = (entry for entry in admin("invites")["invites"] if entry["id"] == invite_id)
+    assert "token" not in pending and 270 < pending["ttl_s"] <= 300
+    assert pending["app"] == "dual-pad" and pending["name"] == "Alex"
+    assert pending["player"] and pending["seat_hint"] == 2
+    admin("revoke-invite-id", str(invite_id))
+    assert all(entry["id"] != invite_id for entry in admin("invites")["invites"])
+    subprocess.run([probe, "reject", str(revoked)], env=env, check=True, timeout=10)
 
 
 def check_discovery(client_binary, issue, path, env, video_track):
@@ -87,10 +137,9 @@ def check_network_reconnect(client_binary, invite, healthy_invite, port, env, di
          socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as back:
         front.bind(("127.0.0.1", 0))
         back.connect(("127.0.0.1", int(port)))
-        encoded = invite.read_text().strip()[4:]
-        data = bytearray(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+        data = decode_invite(invite.read_text().strip())
         data[:2] = front.getsockname()[1].to_bytes(2, "big")
-        token = "VT1-" + base64.urlsafe_b64encode(data).decode().rstrip("=")
+        token = encode_invite(data)
         blocked, finished = threading.Event(), threading.Event()
 
         def forward():
@@ -154,208 +203,162 @@ def run_test(host_binary, client_binary, probe, stream_helper=None, zstd="0"):
             f"[app.sensors]\ntype = helper\nexecutable = {stream_helper}\n"
             "profile = telemetry-v1\n"
         )
-        cert = str(path / "host.crt")
-        key = str(path / "host.key")
-        subprocess.run(
-            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
-             "-subj", "/CN=Vultitap invite test", "-addext", "subjectAltName=IP:127.0.0.1",
-             "-keyout", key, "-out", cert],
-            check=True, capture_output=True,
-        )
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as socket_probe:
-            socket_probe.bind(("127.0.0.1", 0))
-            port = str(socket_probe.getsockname()[1])
-        env = dict(os.environ, VULTITAP_BIND_ADDRESS="127.0.0.1",
-                   SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy")
-        for variable in ("VULTITAP_STATE_DIR", "VULTITAP_SESSION_SECRET",
-                         "VULTITAP_TLS_SERVER_NAME",
-                         "VULTITAP_INVITE_ADDRESS", "VULTITAP_CODECS", "VULTITAP_VIDEO_FPS"):
-            env.pop(variable, None)
+        cert, key = loopback_identity(path)
+        port = pick_port()
+        env = dict(loopback_env(), SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy")
+        listener = ["--listen-invites", port, cert, key, cert]
+        # Advertising an address must not change where the listener binds.
+        args = [*listener, "--advertise", "192.0.2.1", "--tls-name", "127.0.0.1", "--select", "dual-pad"]
+        with running_host(host_binary, path, args, env) as admin:
+            reply = admin("invite", "watch", "dual-pad")
+            data = decode_invite(check_invite_export(reply, path, env))
+            assert data[39 : 39 + data[2]] == b"192.0.2.1"
+            data[39 : 39 + data[2]] = b"127.0.0.1"
+            local = encode_invite(data)
+            result = run([client_binary, local, "--mute", "--frames", "1"], env)
+            assert result.returncode == 0, result.stdout + result.stderr
 
-        advertised = subprocess.run(
-            [host_binary, "--listen-invites", port, cert, key, cert,
-             "--advertise", "192.0.2.1", "--no-tui"],
-            input="stop\n", env=env, capture_output=True, text=True, timeout=5,
-        )
-        assert advertised.returncode == 0, advertised.stdout + advertised.stderr
-        assert "listener bound to 127.0.0.1" in advertised.stderr, advertised.stderr
-
-        subprocess.run([probe, "expiry", cert, str(path / "expired.vti")], env=env, check=True)
+        expired = path / "expired.vti"
+        subprocess.run([probe, "expiry", cert, str(expired)], env=env, check=True)
+        assert expired.stat().st_mode & 0o777 == 0o600
         host_trace, client_trace = path / "host-trace.jsonl", path / "observer-trace.jsonl"
-        with subprocess.Popen(
-            [host_binary, "--listen-invites", port, cert, key, cert,
-             "--catalog", str(catalog_path), "--select", "dual-pad"],
-            env=dict(env, VULTITAP_TRACE_FILE=str(host_trace)),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        ) as host:
-            def host_line():
-                readable, _, _ = select.select([host.stdout], [], [], 5)
-                assert readable, "invite host did not respond"
-                return host.stdout.readline()
-
+        args = [*listener, "--catalog", str(catalog_path), "--select", "dual-pad"]
+        with running_host(host_binary, path, args, dict(env, VULTITAP_TRACE_FILE=str(host_trace))) as admin:
             def issue(name, role="watch", app="dual-pad", seat=None):
                 invite_file = path / name
-                hint = f" {seat}" if seat else ""
-                host.stdin.write(f"invite {role} {app} {invite_file}{hint}\n")
-                host.stdin.flush()
-                assert host_line() == f"wrote {role} invite to {invite_file}\n"
-                assert invite_file.stat().st_mode & 0o777 == 0o600
+                issue_invite(admin, invite_file, role, app, seat)
                 return invite_file
 
             def playback(args):
                 return run([client_binary, *args, "--frames", "12"], env)
 
-            test_error = None
-            try:
-                assert host_line() == "running dual-pad (generation 1)\n"
-                check_discovery(client_binary, issue, path, env, video_track)
+            live = admin("status")
+            assert live["app"] == "dual-pad" and live["generation"] == 1, live
+            check_discovery(client_binary, issue, path, env, video_track)
 
-                invalid = path / "bad.vti"
-                for bad_text in ("VT2-abcd", "VT1-!", "VT1-" + "A" * 7000):
-                    invalid.write_text(bad_text)
-                    failed = playback(["--invite-file", str(invalid)])
-                    assert failed.returncode and "Invalid VT1 invite" in failed.stderr
+            invalid = path / "bad.vti"
+            for bad_text in ("VT2-abcd", "VT1-!", "VT1-" + "A" * 7000):
+                invalid.write_text(bad_text)
+                failed = playback(["--invite-file", str(invalid)])
+                assert failed.returncode and "Invalid VT1 invite" in failed.stderr
 
-                invite_file = issue("live.vti")
-                token = invite_file.read_text().strip()
-                # Preserve the credential and trust anchor while changing the expected TLS name.
-                encoded = token[4:]
-                data = bytearray(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
-                offset = 39 + data[2]
-                assert data[3] == len(b"wrong.tld")
-                data[offset : offset + data[3]] = b"wrong.tld"
-                wrong = "VT1-" + base64.urlsafe_b64encode(data).decode().rstrip("=")
-                failed = playback([wrong])
-                assert failed.returncode and "QLINQ connected" not in failed.stdout
+            invite_file = issue("live.vti")
+            token = invite_file.read_text().strip()
+            # Preserve the credential and trust anchor while changing the expected TLS name.
+            data = decode_invite(token)
+            offset = 39 + data[2]
+            assert data[3] == len(b"wrong.tld")
+            data[offset : offset + data[3]] = b"wrong.tld"
+            wrong = encode_invite(data)
+            failed = playback([wrong])
+            assert failed.returncode and "QLINQ connected" not in failed.stdout
 
-                result = playback([token])
-                assert result.returncode == 0, result.stdout + result.stderr
-                assert "Presented 12 frames and received" in result.stdout
-                print(result.stdout, end="")
-                subprocess.run([probe, "reject", str(invite_file)], env=env, check=True, timeout=10)
+            result = playback([token])
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert "Presented 12 frames and received" in result.stdout
+            print(result.stdout, end="")
+            subprocess.run([probe, "reject", str(invite_file)], env=env, check=True, timeout=10)
 
-                host.stdin.write("video-fps 10\n")
-                host.stdin.flush()
-                assert host_line() == "Video rate cap: 10 FPS (0 uses the app rate)\n"
-                capped = run([client_binary, "--invite-file", str(issue("capped.vti")),
-                              "--observe", "--sample-hz", "60", "--frames", "14"],
-                             dict(env, VULTITAP_TRACE_FILE=str(client_trace)))
-                assert capped.returncode == 0, capped.stdout + capped.stderr
-                frames = [event for line in capped.stdout.splitlines()
-                          if (event := json.loads(line))["event"] == "frame"]
-                assert len(frames) == 14 and frames[-1]["stream"] == video_track, frames
-                first, last = frames[1], frames[-1]
-                elapsed = (last["pts_us"] - first["pts_us"]) / 1_000_000
-                video_fps = (len(frames) - 2) / elapsed
-                app_fps = (last["frame"] - first["frame"]) / elapsed
-                assert 8 <= video_fps <= 12 and 55 <= app_fps <= 65, (video_fps, app_fps)
-                assert not any('"event":"gap"' in line for line in capped.stdout.splitlines())
-                print(f"Capped video: {video_fps:.1f} FPS published; app still {app_fps:.1f} FPS.")
-                host.stdin.write("video-fps 0\n")
-                host.stdin.flush()
-                assert host_line() == "Video rate cap: 0 FPS (0 uses the app rate)\n"
+            admin("video-fps", "10")
+            assert admin("stats")["video_fps_cap"] == 10
+            capped = run([client_binary, "--invite-file", str(issue("capped.vti")),
+                          "--observe", "--sample-hz", "60", "--frames", "14"],
+                         dict(env, VULTITAP_TRACE_FILE=str(client_trace)))
+            assert capped.returncode == 0, capped.stdout + capped.stderr
+            frames = [event for line in capped.stdout.splitlines()
+                      if (event := json.loads(line))["event"] == "frame"]
+            assert len(frames) == 14 and frames[-1]["stream"] == video_track, frames
+            first, last = frames[1], frames[-1]
+            elapsed = (last["pts_us"] - first["pts_us"]) / 1_000_000
+            video_fps = (len(frames) - 2) / elapsed
+            app_fps = (last["frame"] - first["frame"]) / elapsed
+            assert 8 <= video_fps <= 12 and 55 <= app_fps <= 65, (video_fps, app_fps)
+            assert not any('"event":"gap"' in line for line in capped.stdout.splitlines())
+            print(f"Capped video: {video_fps:.1f} FPS published; app still {app_fps:.1f} FPS.")
+            admin("video-fps", "0")
+            assert admin("stats")["video_fps_cap"] == 0
 
-                check_network_reconnect(
-                    client_binary, issue("network-reconnect.vti"), issue("healthy-viewer.vti"), port, env,
+            check_network_reconnect(
+                client_binary, issue("network-reconnect.vti"), issue("healthy-viewer.vti"), port, env,
+            )
+
+            check_network_reconnect(
+                client_binary, issue("intent-reconnect.vti"), issue("peer.vti"), port, env, discover=True,
+            )
+
+            check_revoke(admin, path, probe, env)
+
+            denied = issue("watch.vti")
+            subprocess.run([probe, "watch", str(denied)], env=env, check=True, timeout=10)
+
+            race = issue("race.vti")
+            command = [client_binary, "--invite-file", str(race), "--frames", "12"]
+            with subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as a, \
+                 subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as b:
+                messages = [a.communicate(timeout=16), b.communicate(timeout=16)]
+                assert sorted((a.returncode, b.returncode)) == [0, 1], messages
+                assert sum("Presented 12 frames" in out for out, _ in messages) == 1
+                assert sum("Invitation expired, revoked, or already used. Ask for a new one." in err
+                           for _, err in messages) == 1
+
+            spectator = issue("spectator.vti")
+            player = issue("player.vti", "player", seat=2)
+
+            def wait_line(process, expected):
+                readable, _, _ = select.select([process.stdout], [], [], 12)
+                assert readable, f"client did not report {expected}"
+                assert process.stdout.readline().strip() == expected
+
+            def start_client(invite):
+                return subprocess.Popen(
+                    [client_binary, "--invite-file", str(invite), "--mute"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
                 )
 
-                check_network_reconnect(
-                    client_binary, issue("intent-reconnect.vti"), issue("peer.vti"), port, env, discover=True,
-                )
-
-                revoked = issue("revoked.vti")
-                host.stdin.write(f"revoke-invite {revoked}\n")
-                host.stdin.flush()
-                assert host_line() == "invite revoked\n"
-                subprocess.run([probe, "reject", str(revoked)], env=env, check=True, timeout=10)
-
-                denied = issue("watch.vti")
-                subprocess.run([probe, "watch", str(denied)], env=env, check=True, timeout=10)
-
-                race = issue("race.vti")
-                command = [client_binary, "--invite-file", str(race), "--frames", "12"]
-                with subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
-                                      stderr=subprocess.PIPE, text=True) as a, \
-                     subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
-                                      stderr=subprocess.PIPE, text=True) as b:
-                    messages = [a.communicate(timeout=16), b.communicate(timeout=16)]
-                    assert sorted((a.returncode, b.returncode)) == [0, 1], messages
-                    assert sum("Presented 12 frames" in out for out, _ in messages) == 1
-                    assert sum("Invitation expired, revoked, or already used. Ask for a new one." in err
-                               for _, err in messages) == 1
-
-                spectator = issue("spectator.vti")
-                player = issue("player.vti", "player", seat=2)
-
-                def wait_line(process, expected):
-                    readable, _, _ = select.select([process.stdout], [], [], 12)
-                    assert readable, f"client did not report {expected}"
-                    assert process.stdout.readline().strip() == expected
-
-                def start_client(invite):
-                    return subprocess.Popen(
-                        [client_binary, "--invite-file", str(invite), "--mute"],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
-                    )
-
-                with start_client(spectator) as watcher, subprocess.Popen(
-                    [probe, "player", str(player)], stdout=subprocess.PIPE, text=True, env=env,
-                ) as joined:
-                    try:
-                        wait_line(watcher, "QLINQ connected")
-                        wait_line(joined, "Seat 2 input echoed after reconnect with a fresh grant")
-                        busy = issue("busy.vti", "player", seat=2)
-                        subprocess.run([probe, "busy", str(busy)], env=env, check=True, timeout=10)
-                        host.stdin.write("members\n")
-                        host.stdin.flush()
-                        member_id = None
-                        line = host_line()
-                        while line.strip() != "end members":
-                            if line.endswith(" player online\n"):
-                                member_id = line.split()[1]
-                            line = host.stdout.readline()
-                            assert line
-                        assert member_id, "player membership is missing"
-                        host.stdin.write(f"remove-member {member_id}\n")
-                        host.stdin.flush()
-                        assert host_line() == f"removed member {member_id}\n"
-                        assert joined.wait(timeout=12) == 0
-                        assert watcher.poll() is None
-                    finally:
-                        watcher.terminate()
-                        if joined.poll() is None:
-                            joined.terminate()
-
-                host.stdin.write("select sensors\n")
-                host.stdin.flush()
-                assert host_line() == "running sensors (generation 2)\n"
-                telemetry = run([client_binary, str(issue("sensors.vti", app="sensors")),
-                                 "--observe", "--intent", "type=data,purpose=telemetry,aggregation=combined",
-                                 "--frames", "3"], env)
-                assert telemetry.returncode == 0, telemetry.stdout + telemetry.stderr
-                events = [json.loads(line) for line in telemetry.stdout.splitlines()]
-                assert not any(e["event"] == "frame" for e in events), events
-                records = [e for e in events if e["event"] == "record"]
-                assert len(records) == 3, events
-                for record in records:
-                    assert record["generation"] == 2 and record["stream"] == "telemetry/samples"
-                    assert record["samples"]["speed_mm_s"] > 0 and record["samples"]["battery_mv"] > 0
-                print("Telemetry-only observer received speed and battery samples.")
-                panel = run([client_binary, str(issue("rear.vti", app="sensors")),
-                             "--intent", "type=video,purpose=camera,facing=aft,prefer=zstd|rgb565",
-                             "--frames", "3"], env)
-                assert panel.returncode == 0, panel.stdout + panel.stderr
-                assert "Presented 3 video frames." in panel.stdout and "Claimed seat" not in panel.stdout
-            except BaseException as exc:
-                test_error = exc
-                raise
-            finally:
+            with start_client(spectator) as watcher, subprocess.Popen(
+                [probe, "player", str(player)], stdout=subprocess.PIPE, text=True, env=env,
+            ) as joined:
                 try:
-                    out, err = host.communicate("stop\n", timeout=5)
-                except BrokenPipeError:
-                    out, err = host.communicate(timeout=5)
-                if host.returncode and test_error is None:
-                    raise RuntimeError(out + err)
+                    wait_line(watcher, "QLINQ connected")
+                    wait_line(joined, "Seat 2 input echoed after reconnect with a fresh grant")
+                    busy = issue("busy.vti", "player", seat=2)
+                    subprocess.run([probe, "busy", str(busy)], env=env, check=True, timeout=10)
+                    members = admin("members")["members"]
+                    player_id, = (m["id"] for m in members
+                                  if m["online"] and m["player"] and m["name"] == "Player2Renamed")
+                    admin("release-member-seat", str(player_id))
+                    admin("nickname", str(player_id), "FormerPlayer")
+                    member, = (m for m in admin("members")["members"] if m["id"] == player_id)
+                    assert member["online"] and member["seat"] == 0 and member["name"] == "FormerPlayer"
+                    admin("remove-member", str(player_id))
+                    assert joined.wait(timeout=12) == 0
+                    assert watcher.poll() is None
+                finally:
+                    watcher.terminate()
+                    if joined.poll() is None:
+                        joined.terminate()
+
+            selected = admin("select", "sensors")
+            assert selected["generation"] == 2, selected
+            telemetry = run([client_binary, str(issue("sensors.vti", app="sensors")),
+                             "--observe", "--intent", "type=data,purpose=telemetry,aggregation=combined",
+                             "--frames", "3"], env)
+            assert telemetry.returncode == 0, telemetry.stdout + telemetry.stderr
+            events = [json.loads(line) for line in telemetry.stdout.splitlines()]
+            assert not any(e["event"] == "frame" for e in events), events
+            records = [e for e in events if e["event"] == "record"]
+            assert len(records) == 3, events
+            for record in records:
+                assert record["generation"] == 2 and record["stream"] == "telemetry/samples"
+                assert record["samples"]["speed_mm_s"] > 0 and record["samples"]["battery_mv"] > 0
+            print("Telemetry-only observer received speed and battery samples.")
+            panel = run([client_binary, str(issue("rear.vti", app="sensors")),
+                         "--intent", "type=video,purpose=camera,facing=aft,prefer=zstd|rgb565",
+                         "--frames", "3"], env)
+            assert panel.returncode == 0, panel.stdout + panel.stderr
+            assert "Presented 3 video frames." in panel.stdout and "Claimed seat" not in panel.stdout
         check_media_traces(host_trace, client_trace, video_track)
     print("VT1 checks passed: admission, Seat 2 input, busy seat, reconnect and member removal.")
 

@@ -173,6 +173,53 @@ static size_t split_tokens(char *line, char *argv[], size_t max_args) {
   return argc;
 }
 
+static void handle_stats(vt_net_host *network, char *reply, size_t cap) {
+  if (!network) {
+    reply_error(reply, cap, "network not active");
+    return;
+  }
+  json_buf jb = {.buf = reply, .cap = cap};
+  vt_net_host_info info;
+  vt_net_host_get_info(network, &info);
+  const vt_net_delivery_stats *stats = &info.delivery;
+  jb_printf(&jb, "{\"ok\":true,\"multicast\":%s,\"group\":",
+            stats->multicast_enabled ? "true" : "false");
+  jb_string(&jb, stats->group_address);
+  jb_printf(&jb, ",\"port\":%u,\"interface\":", (unsigned)stats->group_port);
+  jb_string(&jb, stats->interface_address);
+  jb_printf(
+      &jb,
+      ",\"group_packets_sent\":%" PRIu64
+      ",\"group_native_packets_sent\":%" PRIu64 ",\"group_fallbacks\":%" PRIu64
+      ",\"group_rekeys\":%" PRIu64
+      ",\"active_group_flows\":%zu,\"active_group_members\":%zu"
+      ",\"active_connections\":%zu,\"udp_packets_sent\":%" PRIu64
+      ",\"udp_bytes_sent\":%" PRIu64 ",\"proactive_source_bytes_sent\":%" PRIu64
+      ",\"proactive_parity_bytes_sent\":%" PRIu64
+      ",\"reactive_repair_bytes_sent\":%" PRIu64
+      ",\"publish_blocked_path_budget\":%" PRIu64
+      ",\"publish_blocked_quic_datagram_queue\":%" PRIu64
+      ",\"publish_blocked_cwnd\":%" PRIu64
+      ",\"publish_blocked_sent_cache\":%" PRIu64
+      ",\"publish_expired_before_wire\":%" PRIu64
+      ",\"obsolete_repairs_dropped\":%" PRIu64
+      ",\"adapt_enabled\":%s,\"adapt_level\":%u"
+      ",\"adapt_step_downs\":%" PRIu64 ",\"adapt_recoveries\":%" PRIu64
+      ",\"video_fps_cap\":%u}",
+      stats->group_packets_sent, stats->group_native_packets_sent,
+      stats->group_fallbacks, stats->group_rekeys, stats->active_group_flows,
+      stats->active_group_members, stats->active_connections,
+      stats->udp_packets_sent, stats->udp_bytes_sent,
+      stats->proactive_source_bytes_sent, stats->proactive_parity_bytes_sent,
+      stats->reactive_repair_bytes_sent, stats->publish_blocked_path_budget,
+      stats->publish_blocked_quic_datagram_queue, stats->publish_blocked_cwnd,
+      stats->publish_blocked_sent_cache, stats->publish_expired_before_wire,
+      stats->obsolete_repairs_dropped, info.adapt_enabled ? "true" : "false",
+      info.adapt_level, info.adapt_step_downs, info.adapt_recoveries,
+      info.video_fps_cap);
+  jb_finish(&jb);
+}
+
 static void handle_status(vt_control_env *env, char *reply, size_t cap) {
   vt_session_view view = vt_session_status(env->session);
   vt_display_status disp;
@@ -217,6 +264,8 @@ static void handle_status(vt_control_env *env, char *reply, size_t cap) {
   jb_append(&jb, ",\"error\":");
   jb_string(&jb, selection.error);
   jb_append(&jb, "}");
+  jb_append(&jb, ",\"checkpoint_result\":");
+  jb_string(&jb, env->checkpoint_result ? env->checkpoint_result : "none");
   jb_append(&jb, ",\"last_notice\":");
   jb_string(&jb, env->last_notice);
   if (env->network) {
@@ -692,13 +741,17 @@ static void execute(vt_control_env *env, const char *command, char *reply,
   char err[256] = {0};
   if (!owner) {
     static const char *const allowed[] = {
-        "status",           "list",          "select",
-        "restart",          "stop-app",      "reconfigure",
-        "observer-attach",  "observer-stop", "deploy-app",
-        "deploy-observer",  "invite",        "invites",
-        "revoke-invite-id", "members",       "remove-member",
-        "release-seat",     "video-fps",     "stats",
-        "operators",        "list-approved"};
+        "status",           "list",
+        "select",           "restart",
+        "stop-app",         "reconfigure",
+        "observer-attach",  "observer-stop",
+        "deploy-app",       "deploy-observer",
+        "invite",           "invites",
+        "revoke-invite-id", "members",
+        "remove-member",    "release-seat",
+        "video-fps",        "stats",
+        "operators",        "list-approved",
+        "nickname",         "release-member-seat"};
     bool permitted = false;
     for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++)
       if (!strcmp(cmd, allowed[i]))
@@ -1189,10 +1242,10 @@ static void execute(vt_control_env *env, const char *command, char *reply,
       reply_ok_msg(reply, reply_cap, load ? "loading state" : "saving state");
     }
   } else if (!strcmp(cmd, "invite")) {
-    /* invite watch|player <app-or-> [seat] [nick=<name>] */
     if (!env->invites || !env->invites->profile.port || argc < 3) {
       reply_error(reply, reply_cap,
-                  "usage: invite watch|player <app-or-> [seat] [nick=<name>]");
+                  "usage: invite watch|player <app-or-> [seat] [nick=<name>] "
+                  "[ttl_s=<seconds>]");
       return;
     }
     bool player = !strcmp(argv[1], "player");
@@ -1218,9 +1271,16 @@ static void execute(vt_control_env *env, const char *command, char *reply,
     }
     uint8_t seat = 0;
     const char *nick = NULL;
+    uint32_t ttl_s = 0;
     for (size_t i = 3; i < argc; i++) {
       if (!strncmp(argv[i], "nick=", 5)) {
         nick = argv[i] + 5;
+      } else if (!strncmp(argv[i], "ttl_s=", 6)) {
+        if (ttl_s || !parse_u32_arg(argv[i] + 6, &ttl_s) || !ttl_s ||
+            ttl_s > 3600) {
+          reply_error(reply, reply_cap, "invite ttl_s must be 1..3600");
+          return;
+        }
       } else if (argv[i][0] >= '1' && argv[i][0] <= '0' + VT_MAX_ENDPOINTS &&
                  argv[i][1] == '\0') {
         seat = (uint8_t)(argv[i][0] - '0');
@@ -1235,8 +1295,9 @@ static void execute(vt_control_env *env, const char *command, char *reply,
     }
     char token[VT_INVITE_TEXT_SIZE];
     uint32_t inv_id = 0;
-    if (!vt_invites_create(env->invites, app, player, seat, nick, 0,
-                           vt_ipc_now(), token, &inv_id)) {
+    if (!vt_invites_create(env->invites, app, player, seat, nick,
+                           ttl_s * UINT64_C(1000000000), vt_ipc_now(), token,
+                           &inv_id)) {
       reply_error(reply, reply_cap, "could not create invite");
       return;
     }
@@ -1262,9 +1323,15 @@ static void execute(vt_control_env *env, const char *command, char *reply,
         }
         first = false;
         jb_printf(&jb,
-                  "{\"id\":%" PRIu32 ",\"player\":%s,\"ttl_s\":%" PRIu64 "}",
+                  "{\"id\":%" PRIu32 ",\"player\":%s,\"ttl_s\":%" PRIu64
+                  ",\"seat_hint\":%u,\"app\":",
                   e->id, e->player ? "true" : "false",
-                  (e->expires_ns - now) / UINT64_C(1000000000));
+                  (e->expires_ns - now) / UINT64_C(1000000000),
+                  (unsigned)e->seat_hint);
+        jb_string(&jb, e->app_id);
+        jb_append(&jb, ",\"name\":");
+        jb_string(&jb, e->nickname);
+        jb_append(&jb, "}");
       }
     }
     jb_append(&jb, "]}");
@@ -1297,11 +1364,33 @@ static void execute(vt_control_env *env, const char *command, char *reply,
                 p->member_id, p->online ? "true" : "false",
                 p->player ? "true" : "false", (unsigned)p->seat);
       jb_string(&jb, p->nickname);
-      jb_printf(&jb, ",\"fps\":%.1f,\"quality\":\"%s\"}",
-                (double)p->fps_tenths / 10.0, vt_net_quality_label(p));
+      jb_printf(&jb,
+                ",\"rtt_ms\":%" PRId32 ",\"has_quality\":%s,\"fps\":%.1f"
+                ",\"max_freeze_ms\":%u,\"freezes\":%u,\"audio_gaps\":%u"
+                ",\"video_dropped\":%u,\"quality\":\"%s\"}",
+                p->rtt_ms, p->has_quality ? "true" : "false",
+                (double)p->fps_tenths / 10.0, (unsigned)p->max_freeze_ms,
+                (unsigned)p->freeze_count, (unsigned)p->audio_gaps,
+                (unsigned)p->video_dropped, vt_net_quality_label(p));
     }
     jb_append(&jb, "]}");
     jb_finish(&jb);
+  } else if (!strcmp(cmd, "nickname") && argc == 3) {
+    uint32_t id = 0;
+    if (!env->network || !parse_u32_arg(argv[1], &id) ||
+        !vt_net_host_set_nickname(env->network, id, argv[2])) {
+      reply_error(reply, reply_cap, "could not update nickname");
+    } else {
+      reply_ok_msg(reply, reply_cap, "nickname updated");
+    }
+  } else if (!strcmp(cmd, "release-member-seat") && argc == 2) {
+    uint32_t id = 0;
+    if (!env->network || !parse_u32_arg(argv[1], &id) ||
+        !vt_net_host_release_member_seat(env->network, id)) {
+      reply_error(reply, reply_cap, "member has no seat");
+    } else {
+      reply_ok_msg(reply, reply_cap, "seat released");
+    }
   } else if (!strcmp(cmd, "remove-member") && argc == 2) {
     uint32_t id = 0;
     if (!env->network || !parse_u32_arg(argv[1], &id) || !id ||
@@ -1328,21 +1417,7 @@ static void execute(vt_control_env *env, const char *command, char *reply,
       reply_ok_msg(reply, reply_cap, "video-fps updated");
     }
   } else if (!strcmp(cmd, "stats")) {
-    if (!env->network) {
-      reply_error(reply, reply_cap, "network not active");
-      return;
-    }
-    vt_net_host_info info;
-    vt_net_host_get_info(env->network, &info);
-    const vt_net_delivery_stats *s = &info.delivery;
-    json_buf jb = {.buf = reply, .cap = reply_cap};
-    jb_printf(&jb,
-              "{\"ok\":true,\"active_connections\":%zu,"
-              "\"udp_bytes_sent\":%" PRIu64 ",\"group_packets_sent\":%" PRIu64
-              ",\"group_native_packets_sent\":%" PRIu64
-              ",\"group_fallbacks\":%" PRIu64 "}",
-              s->active_connections, s->udp_bytes_sent, s->group_packets_sent,
-              s->group_native_packets_sent, s->group_fallbacks);
+    handle_stats(env->network, reply, reply_cap);
   } else if (!strcmp(cmd, "pair-create")) {
     if (!env->operators || !env->operators->profile.port) {
       reply_error(reply, reply_cap, "operator pairing unavailable");

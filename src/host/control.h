@@ -31,6 +31,7 @@ typedef struct {
                             const char *observer_override);
   void (*on_shutdown)(void *context);
   void *context;
+  const char *checkpoint_result;
   char last_notice[VT_NOTICE_MAX + 1];
   vt_notice_level last_notice_level;
 } vt_control_env;

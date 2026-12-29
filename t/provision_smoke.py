@@ -40,11 +40,11 @@ def wait_status(admin_bin, conn_args, env, predicate, timeout=10.0):
     raise AssertionError(f"timed out waiting for host status: {last!r}")
 
 
-def start_host(host_bin, args, env):
+def start_host(host_bin, args, env, *, stdin=subprocess.DEVNULL):
     proc = subprocess.Popen(
         [host_bin] + args,
         env=env,
-        stdin=subprocess.DEVNULL,
+        stdin=stdin,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -92,7 +92,10 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
 
     proc = start_host(host_bin, base + ["--empty-catalog"], env)
     try:
-        assert command("status")["idle"]
+        status = command("status")
+        assert status["idle"] and status["checkpoint_result"] == "none"
+        command("save-state", str(root / "idle.state"), ok=False)
+        assert command("status")["checkpoint_result"] == "failed"
         assert not command("list")["apps"]
         command("deploy-app", "first", "builtin:dual-pad")
         command("deploy-app", "second", "builtin:quad-pad")
@@ -159,10 +162,10 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
     finally:
         stop_host(proc, admin_bin, sock)
 
-    # Even with a real, writable device in the environment the CLI smoke test
-    # must only perform its temporary startup selections in memory.
+    # The startup checks must leave an inherited device profile alone.
     saved_profile = (state / "host.conf").read_bytes()
-    subprocess.run(["sh", str(Path(__file__).with_name("host_cli.sh")), host_bin],
+    subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("host_startup.py")),
+                    host_bin, admin_bin],
                    env=dict(env, VULTITAP_STATE_DIR=str(state)),
                    check=True, timeout=15, capture_output=True, text=True)
     assert (state / "host.conf").read_bytes() == saved_profile
@@ -834,8 +837,14 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
                         lambda s: s["display_state"] == "waiting" and s["observer_crash_count"] >= 1,
                     )
                     assert st["generation"] == gen_pad and st["waiting_pid"] > 0
-                    m = run_admin(admin_bin, ["--profile", str(admin_profile), "members"], env)
-                    assert any(x["name"] == "RemoteP1" and x["seat"] == 1 for x in m["members"])
+                    m = run_admin(admin_bin, remote + ["members"], env)
+                    guest, = (x for x in m["members"] if x["name"] == "RemoteP1" and x["seat"] == 1)
+                    assert {"has_quality", "video_dropped", "rtt_ms"} <= guest.keys()
+                    member_id = str(guest["id"])
+                    run_admin(admin_bin, remote + ["nickname", member_id, "Remote Guest"], env)
+                    roster = run_admin(admin_bin, local + ["members"], env)["members"]
+                    assert any(x["id"] == guest["id"] and x["name"] == "Remote Guest" for x in roster)
+                    run_admin(admin_bin, remote + ["release-member-seat", member_id], env)
                 finally:
                     player.terminate()
                     player.wait(timeout=5)

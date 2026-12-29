@@ -177,22 +177,6 @@ bool vt_invites_create(vt_invites *invites, const char *app_id, bool player,
   return false;
 }
 
-bool vt_invites_issue(vt_invites *invites, const char *app_id, bool player,
-                      uint8_t seat_hint, const char *path, uint64_t now_ns) {
-  char text[VT_INVITE_TEXT_SIZE];
-  uint32_t id = 0;
-  if (!vt_invites_create(invites, app_id, player, seat_hint, NULL, 0, now_ns,
-                         text, &id)) {
-    return false;
-  }
-  bool ok = vt_invite_write_file(path, text);
-  OPENSSL_cleanse(text, sizeof(text));
-  if (!ok) {
-    vt_invites_revoke_id(invites, id, now_ns);
-  }
-  return ok;
-}
-
 static vt_invite_entry *
 find_invite(vt_invites *invites, const uint8_t *credential, uint64_t now_ns) {
   for (size_t i = 0; i < VT_INVITE_CAPACITY; i++) {
@@ -351,19 +335,6 @@ bool vt_invites_remove(vt_invites *invites, uint32_t id, uint32_t *peer_id) {
     }
   }
   return false;
-}
-
-bool vt_invites_revoke(vt_invites *invites, const char *path, uint64_t now_ns) {
-  vt_invite invite;
-  if (!vt_invite_read(path, &invite)) {
-    return false;
-  }
-  vt_invite_entry *entry = find_invite(invites, invite.credential, now_ns);
-  OPENSSL_cleanse(&invite, sizeof(invite));
-  if (entry) {
-    OPENSSL_cleanse(entry, sizeof(*entry));
-  }
-  return entry != NULL;
 }
 
 bool vt_invites_revoke_id(vt_invites *invites, uint32_t invite_id,

@@ -62,10 +62,6 @@ bool vt_host_cli_parse(int argc, char *argv[], vt_host_cli_options *opts,
     opts->trust_arg = argv[5];
     argument = 6;
   }
-  if (argument < argc && strcmp(argv[argument], "--no-tui") == 0) {
-    opts->no_tui = true;
-    argument++;
-  }
   bool help = argc - argument == 1 && strcmp(argv[argument], "--help") == 0;
   if (!help) {
     while (argument < argc) {
@@ -81,10 +77,7 @@ bool vt_host_cli_parse(int argc, char *argv[], vt_host_cli_options *opts,
         opts->empty_catalog = true;
         argument++;
       } else if (strcmp(argv[argument], "--service") == 0) {
-        opts->service_mode = true;
-        argument++;
-      } else if (strcmp(argv[argument], "--no-tui") == 0 && !opts->no_tui) {
-        opts->no_tui = true;
+        /* existing service units spell out the default */
         argument++;
       } else if (strcmp(argv[argument], "--state-dir") == 0 &&
                  argument + 1 < argc) {
@@ -152,7 +145,7 @@ bool vt_host_cli_parse(int argc, char *argv[], vt_host_cli_options *opts,
           "[--local-display|--no-local-display] [--waiting-bin <path>] "
           "[--display-driver <name>] [--bind <ip>] [--advertise <ip>] "
           "[--tls-name <name>] [--multicast-group <ip>] "
-          "[--multicast-port <port>] [--multicast-interface <ip>] [--no-tui] "
+          "[--multicast-port <port>] [--multicast-interface <ip>] "
           "[--select <id>]\n",
           help ? stdout : stderr);
     *exit_code = help ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -172,9 +165,6 @@ bool vt_host_cli_parse(int argc, char *argv[], vt_host_cli_options *opts,
     fputs("--port requires --state-dir\n", stderr);
     *exit_code = EXIT_FAILURE;
     return false;
-  }
-  if (opts->service_mode) {
-    opts->no_tui = true;
   }
   return true;
 }

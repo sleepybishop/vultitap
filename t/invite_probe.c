@@ -20,13 +20,15 @@ static void expired(const char *trust, const char *path) {
   vt_invite invite;
   uint64_t now = UINT64_C(4500000000000);
   CHECK(vt_invites_init(&invites, "127.0.0.1", 12345, "127.0.0.1", trust));
-  CHECK(vt_invites_issue(&invites, "dual-pad", false, 0, path, now));
+  char token[VT_INVITE_TEXT_SIZE];
+  CHECK(vt_invites_create(&invites, "dual-pad", false, 0, NULL, 0, now, token,
+                          NULL));
+  CHECK(vt_invite_write_file(path, token));
   CHECK(vt_invite_read(path, &invite));
   CHECK(!vt_invites_admit(&invites, 1, invite.credential,
                           sizeof(invite.credential),
                           now + UINT64_C(900000000000)));
 
-  char token[VT_INVITE_TEXT_SIZE];
   uint32_t id1 = 0, id2 = 0;
   CHECK(vt_invites_create(&invites, "dual-pad", true, 2, "Mike",
                           UINT64_C(300000000000), now, token, &id1));

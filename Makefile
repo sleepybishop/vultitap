@@ -318,7 +318,7 @@ $(DISCOVERY_TEST): $(call to_objs,t/discovery.c src/fabric/discovery.c) | $(BUIL
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 check-qlinq: qlinq $(BUILD_DIR)/client-recovery-test $(DISCOVERY_TEST) $(IPC_TEST) $(CLIENT_UI_TEST) $(CLIENT_RUNTIME_TEST) $(PATTERN_HELPER)
-	sh t/host_cli.sh $(QLINQ_HOST)
+	python3 -B t/host_startup.py $(QLINQ_HOST) $(ADMIN_CLI)
 	$(DISCOVERY_TEST)
 	$(CLIENT_UI_TEST)
 	sh t/client_runtime_test.sh $(CLIENT_RUNTIME_TEST)
@@ -357,7 +357,7 @@ $(HD_INTERACTIVE_BENCH): $(call to_objs,t/hd_interactive_bench.c $(CLIENT_RUNTIM
 $(UHD_PASSTHROUGH_TEST): $(call to_objs,t/uhd_passthrough_test.c $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
-$(QLINQ_HOST): $(call to_objs,src/host/main.c src/host/cli.c src/host/console.c src/host/tui.c $(HOST_PROVISION_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)
+$(QLINQ_HOST): $(call to_objs,src/host/main.c src/host/cli.c $(HOST_PROVISION_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(ADMIN_CLI): $(call to_objs,src/admin/main.c src/admin/push_app.c $(TRANSFER_SOURCES) src/host/provision.c src/fabric/invite.c src/fabric/invite_host.c src/ipc/record.c $(PLATFORM_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
@@ -376,11 +376,11 @@ $(QLINQ_CLIENT): $(call to_objs,$(CLIENT_SOURCES)) $(CLIENT_SDK_LIB) $(QLINQ_LIB
 check-client-deps: $(QLINQ_CLIENT) $(CLIENT_SDK_LIB)
 	sh t/client_deps.sh "$(NM)" $(QLINQ_CLIENT) $(CLIENT_SDK_LIB)
 
-check-client: check-client-deps $(QLINQ_HOST) $(PATTERN_HELPER)
-	python3 t/client_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT)
+check-client: check-client-deps $(QLINQ_HOST) $(PATTERN_HELPER) $(ADMIN_CLI)
+	python3 -B t/client_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT)
 
-check-client-codecs: $(QLINQ_CLIENT) $(QLINQ_HOST) $(PATTERN_HELPER)
-	python3 t/client_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) --codecs
+check-client-codecs: $(QLINQ_CLIENT) $(QLINQ_HOST) $(PATTERN_HELPER) $(ADMIN_CLI)
+	python3 -B t/client_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) --codecs
 
 TRANSFER_TEST = $(BUILD_DIR)/transfer-protocol-test
 $(TRANSFER_TEST): $(call to_objs,t/transfer_protocol.c $(TRANSFER_SOURCES) $(PLATFORM_SOURCES)) $(OUTPUT_PACING_WIRE) | $(BUILD_DIR)
@@ -410,20 +410,20 @@ check-transfer: check-transfer-protocol check-artifact-store $(QLINQ_HOST) $(ADM
 	python3 -B t/transfer_smoke.py $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(STREAM_HELPER) $(PATTERN_HELPER)
 
 check-provision: check-transfer $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(STREAM_HELPER) $(PATTERN_HELPER)
-	python3 t/provision_smoke.py $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(STREAM_HELPER)
+	python3 -B t/provision_smoke.py $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(STREAM_HELPER)
 
 INVITE_PROBE = $(BUILD_DIR)/invite-probe
 MULTICAST_TEST = $(BUILD_DIR)/multicast-test
 
 .PHONY: check-invite check-multicast check-multicast-client
-check-invite: $(QLINQ_CLIENT) $(QLINQ_HOST) $(STREAM_HELPER) $(INVITE_PROBE) $(PATTERN_HELPER)
-	python3 t/invite_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) $(INVITE_PROBE) $(STREAM_HELPER) $(ZSTD)
+check-invite: $(QLINQ_CLIENT) $(QLINQ_HOST) $(STREAM_HELPER) $(INVITE_PROBE) $(PATTERN_HELPER) $(ADMIN_CLI)
+	python3 -B t/invite_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) $(INVITE_PROBE) $(STREAM_HELPER) $(ZSTD)
 
-check-multicast: $(MULTICAST_TEST) $(QLINQ_HOST) $(PATTERN_HELPER)
-	sh t/multicast_test.sh $(MULTICAST_TEST) $(QLINQ_HOST)
+check-multicast: $(MULTICAST_TEST) $(QLINQ_HOST) $(PATTERN_HELPER) $(ADMIN_CLI)
+	python3 -B t/multicast_test.py $(MULTICAST_TEST) $(QLINQ_HOST)
 
-check-multicast-client: $(QLINQ_HOST) $(QLINQ_CLIENT) $(PATTERN_HELPER)
-	python3 t/multicast_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT)
+check-multicast-client: $(QLINQ_HOST) $(QLINQ_CLIENT) $(PATTERN_HELPER) $(ADMIN_CLI)
+	python3 -B t/multicast_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT)
 
 $(INVITE_PROBE): $(call to_objs,t/invite_probe.c $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)

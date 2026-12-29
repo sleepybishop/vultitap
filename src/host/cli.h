@@ -24,8 +24,6 @@ typedef struct vt_host_cli_options {
   const char *multicast_iface;
   uint16_t service_port;
   bool empty_catalog;
-  bool service_mode;
-  bool no_tui;
   bool local_display;
   bool local_display_set;
 } vt_host_cli_options;

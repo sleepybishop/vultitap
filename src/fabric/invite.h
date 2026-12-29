@@ -49,8 +49,6 @@ bool vt_invites_create(vt_invites *, const char *app_id, bool player,
                        uint8_t seat_hint, const char *nickname,
                        uint64_t lifetime_ns, uint64_t now_ns,
                        char text[VT_INVITE_TEXT_SIZE], uint32_t *invite_id);
-bool vt_invites_issue(vt_invites *, const char *app_id, bool player,
-                      uint8_t seat_hint, const char *path, uint64_t now_ns);
 bool vt_invites_admit(vt_invites *, uint32_t peer_id, const uint8_t *, size_t,
                       uint64_t now_ns);
 const vt_membership *vt_invites_member(const vt_invites *, uint32_t peer_id);
@@ -60,7 +58,6 @@ bool vt_invites_bind_participant(vt_invites *, uint32_t peer_id,
                                  uint64_t participant);
 void vt_invites_detach(vt_invites *, uint32_t peer_id);
 bool vt_invites_remove(vt_invites *, uint32_t member_id, uint32_t *peer_id);
-bool vt_invites_revoke(vt_invites *, const char *path, uint64_t now_ns);
 bool vt_invites_revoke_id(vt_invites *, uint32_t invite_id, uint64_t now_ns);
 bool vt_invites_create_local_observer(vt_invites *, uint64_t generation,
                                       const char *app_id,

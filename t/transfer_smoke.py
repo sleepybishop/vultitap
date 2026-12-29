@@ -372,15 +372,18 @@ def main(host, admin, client, stream_helper, pattern):
         finally:
             stop_host(proc, admin, state / "control.sock")
 
-        # The interactive console is a separate selection path. After repair,
-        # its first cold selection must report verification, not a bad entry.
+        # After repair, the first cold selection must finish verification
+        # and launch the restored bytes without requiring a new deployment.
         damaged.unlink()
         damaged.write_bytes(stream_helper.read_bytes())
         damaged.chmod(0o500)
-        console = subprocess.run([host, "--state-dir", state, "--no-tui"],
-                                 env=env, input="select survey\n", text=True,
-                                 capture_output=True, timeout=10)
-        assert console.returncode == 0 and "Verifying survey" in console.stderr, console.stderr
+        proc = start_host(host, ["--state-dir", str(state)], env)
+        try:
+            assert owner("status")["app"] == "dual-pad"
+            owner("select", "survey")
+            assert status("survey")["running_artifact_sha256"] == digest(stream_helper)
+        finally:
+            stop_host(proc, admin, state / "control.sock")
     print("Verified helper transfer, seated playback, deployment retries, rollback and relocation passed.")
 
 
