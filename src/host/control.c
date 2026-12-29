@@ -821,6 +821,75 @@ static bool save_approval_entry(vt_control_env *env, const vt_app_def *app,
   return ok;
 }
 
+static bool parse_observer_opts(size_t start, size_t argc, char *argv[],
+                                vt_observer_def *def, bool strict, char *reply,
+                                size_t reply_cap, const char *unknown_msg) {
+  for (size_t i = start; i < argc; i++) {
+    if (!strncmp(argv[i], "profile=", 8)) {
+      if (!copy_field(def->profile, sizeof(def->profile), argv[i] + 8)) {
+        reply_error(reply, reply_cap, "observer profile too long");
+        return false;
+      }
+    } else if (!strncmp(argv[i], "args=", 5)) {
+      if (!copy_field(def->args, sizeof(def->args), argv[i] + 5)) {
+        reply_error(reply, reply_cap, "observer args too long");
+        return false;
+      }
+    } else if (strict) {
+      reply_error(reply, reply_cap, unknown_msg);
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool parse_app_common_opt(const char *arg, vt_app_def *def, char *reply,
+                                 size_t reply_cap, bool *handled) {
+  *handled = true;
+  if (!strncmp(arg, "observer=", 9)) {
+    if (!copy_field(def->default_observer, sizeof(def->default_observer),
+                    arg + 9)) {
+      reply_error(reply, reply_cap, "observer id too long");
+      return false;
+    }
+    return true;
+  }
+  if (!strncmp(arg, "profile=", 8)) {
+    if (!copy_field(def->profile, sizeof(def->profile), arg + 8)) {
+      reply_error(reply, reply_cap, "app profile too long");
+      return false;
+    }
+    return true;
+  }
+  if (!strncmp(arg, "save_dir=", 9)) {
+    if (!copy_field(def->save_dir, sizeof(def->save_dir), arg + 9)) {
+      reply_error(reply, reply_cap, "save_dir path too long");
+      return false;
+    }
+    return true;
+  }
+  if (!strncmp(arg, "config.", 7)) {
+    const char *kv = arg + 7;
+    const char *eq = strchr(kv, '=');
+    if (!eq || eq == kv || strchr(kv, '\n') || strchr(kv, '\r')) {
+      reply_error(reply, reply_cap, "invalid config.<key>=<value>");
+      return false;
+    }
+    size_t cur = strlen(def->config_text);
+    size_t add = strlen(kv);
+    if (cur + add + 2 > sizeof(def->config_text)) {
+      reply_error(reply, reply_cap, "app config exceeds capacity");
+      return false;
+    }
+    memcpy(def->config_text + cur, kv, add);
+    def->config_text[cur + add] = '\n';
+    def->config_text[cur + add + 1] = '\0';
+    return true;
+  }
+  *handled = false;
+  return true;
+}
+
 static void execute(vt_control_env *env, const char *command, char *reply,
                     size_t reply_cap, bool owner) {
   if (!env || !command || !reply || reply_cap < 32) {
@@ -1090,18 +1159,9 @@ static void execute(vt_control_env *env, const char *command, char *reply,
       reply_error(reply, reply_cap, "observer field too long");
       return;
     }
-    for (size_t i = 3; i < argc; i++) {
-      if (!strncmp(argv[i], "profile=", 8)) {
-        if (!copy_field(def.profile, sizeof(def.profile), argv[i] + 8)) {
-          reply_error(reply, reply_cap, "observer profile too long");
-          return;
-        }
-      } else if (!strncmp(argv[i], "args=", 5)) {
-        if (!copy_field(def.args, sizeof(def.args), argv[i] + 5)) {
-          reply_error(reply, reply_cap, "observer args too long");
-          return;
-        }
-      }
+    if (!parse_observer_opts(3, argc, argv, &def, false, reply, reply_cap,
+                             "unknown deploy-observer option")) {
+      return;
     }
     if (!vt_catalog_store_stage_upsert_observer(env->catalog, &def, err,
                                                 sizeof(err)) ||
@@ -1148,38 +1208,9 @@ static void execute(vt_control_env *env, const char *command, char *reply,
       return;
     }
     for (size_t i = 3; i < argc; i++) {
-      if (!strncmp(argv[i], "observer=", 9)) {
-        if (!copy_field(def.default_observer, sizeof(def.default_observer),
-                        argv[i] + 9)) {
-          reply_error(reply, reply_cap, "observer id too long");
-          return;
-        }
-      } else if (!strncmp(argv[i], "profile=", 8)) {
-        if (!copy_field(def.profile, sizeof(def.profile), argv[i] + 8)) {
-          reply_error(reply, reply_cap, "app profile too long");
-          return;
-        }
-      } else if (!strncmp(argv[i], "save_dir=", 9)) {
-        if (!copy_field(def.save_dir, sizeof(def.save_dir), argv[i] + 9)) {
-          reply_error(reply, reply_cap, "save_dir path too long");
-          return;
-        }
-      } else if (!strncmp(argv[i], "config.", 7)) {
-        const char *kv = argv[i] + 7;
-        const char *eq = strchr(kv, '=');
-        if (!eq || eq == kv || strchr(kv, '\n') || strchr(kv, '\r')) {
-          reply_error(reply, reply_cap, "invalid config.<key>=<value>");
-          return;
-        }
-        size_t cur = strlen(def.config_text);
-        size_t add = strlen(kv);
-        if (cur + add + 2 > sizeof(def.config_text)) {
-          reply_error(reply, reply_cap, "app config exceeds capacity");
-          return;
-        }
-        memcpy(def.config_text + cur, kv, add);
-        def.config_text[cur + add] = '\n';
-        def.config_text[cur + add + 1] = '\0';
+      bool handled = false;
+      if (!parse_app_common_opt(argv[i], &def, reply, reply_cap, &handled)) {
+        return;
       }
     }
     if (!vt_catalog_store_stage_upsert_app(env->catalog, &def, err,
@@ -1206,21 +1237,9 @@ static void execute(vt_control_env *env, const char *command, char *reply,
       reply_error(reply, reply_cap, "observer field too long");
       return;
     }
-    for (size_t i = 3; i < argc; i++) {
-      if (!strncmp(argv[i], "profile=", 8)) {
-        if (!copy_field(def.profile, sizeof(def.profile), argv[i] + 8)) {
-          reply_error(reply, reply_cap, "observer profile too long");
-          return;
-        }
-      } else if (!strncmp(argv[i], "args=", 5)) {
-        if (!copy_field(def.args, sizeof(def.args), argv[i] + 5)) {
-          reply_error(reply, reply_cap, "observer args too long");
-          return;
-        }
-      } else {
-        reply_error(reply, reply_cap, "unknown approve-observer option");
-        return;
-      }
+    if (!parse_observer_opts(3, argc, argv, &def, true, reply, reply_cap,
+                             "unknown approve-observer option")) {
+      return;
     }
     if (!save_approval_entry(env, NULL, &def, err, sizeof(err))) {
       reply_error(reply, reply_cap, err);
@@ -1245,6 +1264,13 @@ static void execute(vt_control_env *env, const char *command, char *reply,
       return;
     }
     for (size_t i = 2; i < argc; i++) {
+      bool handled = false;
+      if (!parse_app_common_opt(argv[i], &def, reply, reply_cap, &handled)) {
+        return;
+      }
+      if (handled) {
+        continue;
+      }
       if (!strncmp(argv[i], "sha256=", 7)) {
         if (!copy_field(def.artifact_sha256, sizeof(def.artifact_sha256),
                         argv[i] + 7)) {
@@ -1265,12 +1291,6 @@ static void execute(vt_control_env *env, const char *command, char *reply,
           reply_error(reply, reply_cap, "invalid artifact format");
           return;
         }
-      } else if (!strncmp(argv[i], "observer=", 9)) {
-        if (!copy_field(def.default_observer, sizeof(def.default_observer),
-                        argv[i] + 9)) {
-          reply_error(reply, reply_cap, "observer id too long");
-          return;
-        }
       } else if (!strncmp(argv[i], "width=", 6)) {
         if (!parse_u32_arg(argv[i] + 6, &def.width)) {
           reply_error(reply, reply_cap, "invalid width");
@@ -1281,32 +1301,6 @@ static void execute(vt_control_env *env, const char *command, char *reply,
           reply_error(reply, reply_cap, "invalid height");
           return;
         }
-      } else if (!strncmp(argv[i], "profile=", 8)) {
-        if (!copy_field(def.profile, sizeof(def.profile), argv[i] + 8)) {
-          reply_error(reply, reply_cap, "app profile too long");
-          return;
-        }
-      } else if (!strncmp(argv[i], "save_dir=", 9)) {
-        if (!copy_field(def.save_dir, sizeof(def.save_dir), argv[i] + 9)) {
-          reply_error(reply, reply_cap, "save_dir path too long");
-          return;
-        }
-      } else if (!strncmp(argv[i], "config.", 7)) {
-        const char *kv = argv[i] + 7;
-        const char *eq = strchr(kv, '=');
-        if (!eq || eq == kv || strchr(kv, '\n') || strchr(kv, '\r')) {
-          reply_error(reply, reply_cap, "invalid config.<key>=<value>");
-          return;
-        }
-        size_t cur = strlen(def.config_text);
-        size_t add = strlen(kv);
-        if (cur + add + 2 > sizeof(def.config_text)) {
-          reply_error(reply, reply_cap, "app config exceeds capacity");
-          return;
-        }
-        memcpy(def.config_text + cur, kv, add);
-        def.config_text[cur + add] = '\n';
-        def.config_text[cur + add + 1] = '\0';
       } else {
         reply_error(reply, reply_cap, "unknown approve-app option");
         return;

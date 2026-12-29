@@ -245,114 +245,109 @@ static bool parse_range(const char *value, unsigned long min, unsigned long max,
   return true;
 }
 
-static vt_net_host *open_host(qlinq_context_t *context,
-                              const qlinq_endpoint_config_t *config,
-                              vt_session *session, vt_invites *invites,
-                              vt_transfer_handler upload,
-                              void *upload_context) {
-  vt_net_host *host = calloc(1, sizeof(*host));
-  if (!host) {
-    return NULL;
+static bool parse_env_bool(const char *name, bool *out, bool *was_set) {
+  const char *val = getenv(name);
+  if (was_set) {
+    *was_set = false;
   }
+  if (!val || !*val) {
+    return true;
+  }
+  if (!strcmp(val, "1")) {
+    *out = true;
+    if (was_set) {
+      *was_set = true;
+    }
+    return true;
+  }
+  if (!strcmp(val, "0")) {
+    *out = false;
+    if (was_set) {
+      *was_set = true;
+    }
+    return true;
+  }
+  fprintf(stderr, "%s must be 0 or 1.\n", name);
+  return false;
+}
+
+static bool parse_host_env(vt_net_host *host,
+                           qlinq_endpoint_config_t *transport,
+                           unsigned long *video_parity_pct,
+                           bool *explicit_video_parity) {
   const char *deadline = getenv("VULTITAP_VIDEO_DEADLINE_MS");
   unsigned long deadline_ms = 100;
   if (deadline && *deadline && !parse_range(deadline, 1, 1000, &deadline_ms)) {
     fputs("VULTITAP_VIDEO_DEADLINE_MS must be an integer from 1 to 1000.\n",
           stderr);
-    free(host);
-    return NULL;
+    return false;
   }
   host->video_budget_ns = deadline_ms * UINT64_C(1000000);
-  const char *setting = getenv("VULTITAP_CODECS");
-  if (setting && *setting) {
-    if (!strcmp(setting, "1")) {
+
+  bool codecs = false, codecs_set = false;
+  if (!parse_env_bool("VULTITAP_CODECS", &codecs, &codecs_set)) {
+    return false;
+  }
+  if (codecs_set) {
+    if (codecs) {
       host->codec_mode = VT_VIDEO_H264;
-    } else if (!strcmp(setting, "0")) {
-      host->codecs_explicit_off = true;
     } else {
-      fputs("VULTITAP_CODECS must be 0 or 1.\n", stderr);
-      free(host);
-      return NULL;
+      host->codecs_explicit_off = true;
     }
   }
-  bool codecs = host->codec_mode != VT_VIDEO_RAW;
-  const char *loss_tolerant = getenv("VULTITAP_LOSS_TOLERANT");
-  if (loss_tolerant && *loss_tolerant) {
-    if (!strcmp(loss_tolerant, "1")) {
-      host->loss_tolerant = true;
-    } else if (strcmp(loss_tolerant, "0") != 0) {
-      fputs("VULTITAP_LOSS_TOLERANT must be 0 or 1.\n", stderr);
-      free(host);
-      return NULL;
-    }
+  if (!parse_env_bool("VULTITAP_LOSS_TOLERANT", &host->loss_tolerant, NULL)) {
+    return false;
   }
   bool audio_fec = host->loss_tolerant;
-  const char *audio_fec_env = getenv("VULTITAP_AUDIO_FEC");
-  if (audio_fec_env && *audio_fec_env) {
-    if (!strcmp(audio_fec_env, "1")) {
-      audio_fec = true;
-    } else if (!strcmp(audio_fec_env, "0")) {
-      audio_fec = false;
-    } else {
-      fputs("VULTITAP_AUDIO_FEC must be 0 or 1.\n", stderr);
-      free(host);
-      return NULL;
-    }
+  if (!parse_env_bool("VULTITAP_AUDIO_FEC", &audio_fec, NULL)) {
+    return false;
   }
 #ifndef VT_WITH_CODECS
   if (audio_fec) {
     fputs("Protected Opus audio (VULTITAP_LOSS_TOLERANT / VULTITAP_AUDIO_FEC) "
           "requires a build with Opus.\n",
           stderr);
-    free(host);
-    return NULL;
+    return false;
   }
 #endif
   host->audio_fec = audio_fec;
-  unsigned long video_parity_pct = VIDEO_PARITY_PERCENT;
-  bool explicit_video_parity = false;
+
+  *video_parity_pct = VIDEO_PARITY_PERCENT;
+  *explicit_video_parity = false;
   const char *parity_env = getenv("VULTITAP_VIDEO_PARITY");
   if (parity_env && *parity_env) {
-    if (!parse_range(parity_env, 0, 50, &video_parity_pct)) {
+    if (!parse_range(parity_env, 0, 50, video_parity_pct)) {
       fputs("VULTITAP_VIDEO_PARITY must be an integer from 0 to 50.\n", stderr);
-      free(host);
-      return NULL;
+      return false;
     }
-    explicit_video_parity = true;
+    *explicit_video_parity = true;
   }
-  qlinq_endpoint_config_t transport = *config;
+
   const char *cc_env = getenv("VULTITAP_CC");
   if (cc_env && *cc_env) {
     if (!strcmp(cc_env, "default")) {
-      transport.congestion_control = QLINQ_CC_DEFAULT;
+      transport->congestion_control = QLINQ_CC_DEFAULT;
     } else if (!strcmp(cc_env, "reno")) {
-      transport.congestion_control = QLINQ_CC_RENO;
+      transport->congestion_control = QLINQ_CC_RENO;
     } else if (!strcmp(cc_env, "cubic")) {
-      transport.congestion_control = QLINQ_CC_CUBIC;
+      transport->congestion_control = QLINQ_CC_CUBIC;
     } else if (!strcmp(cc_env, "bbr")) {
-      transport.congestion_control = QLINQ_CC_BBR;
-      transport.pacing = QLINQ_PACING_DEFAULT;
+      transport->congestion_control = QLINQ_CC_BBR;
+      transport->pacing = QLINQ_PACING_DEFAULT;
     } else {
       fputs("VULTITAP_CC must be default, reno, cubic, or bbr.\n", stderr);
-      free(host);
-      return NULL;
+      return false;
     }
-    transport.experimental_cuback = false;
-  } else if (transport.congestion_control == QLINQ_CC_DEFAULT &&
-             !transport.experimental_cuback &&
-             transport.pacing != QLINQ_PACING_DISABLED) {
+    transport->experimental_cuback = false;
+  } else if (transport->congestion_control == QLINQ_CC_DEFAULT &&
+             !transport->experimental_cuback &&
+             transport->pacing != QLINQ_PACING_DISABLED) {
     /* default only the unicast sender; QLINQ manages group CC separately */
-    transport.congestion_control = QLINQ_CC_BBR;
+    transport->congestion_control = QLINQ_CC_BBR;
   }
-  const char *adapt_env = getenv("VULTITAP_ADAPT");
-  if (adapt_env && *adapt_env) {
-    if (!strcmp(adapt_env, "1")) {
-      host->adapt_enabled = true;
-    } else if (strcmp(adapt_env, "0") != 0) {
-      fputs("VULTITAP_ADAPT must be 0 or 1.\n", stderr);
-      free(host);
-      return NULL;
-    }
+
+  if (!parse_env_bool("VULTITAP_ADAPT", &host->adapt_enabled, NULL)) {
+    return false;
   }
   host->h264_bitrate_kbps = 1500;
   const char *bitrate = getenv("VULTITAP_H264_BITRATE_KBPS");
@@ -362,8 +357,7 @@ static vt_net_host *open_host(qlinq_context_t *context,
       fputs("VULTITAP_H264_BITRATE_KBPS must be an integer from 100 to "
             "100000.\n",
             stderr);
-      free(host);
-      return NULL;
+      return false;
     }
     host->h264_bitrate_kbps = (unsigned)kbps;
     host->explicit_h264_bitrate = true;
@@ -373,9 +367,29 @@ static vt_net_host *open_host(qlinq_context_t *context,
     fputs("VULTITAP_CODECS requires an FFmpeg OpenH264 or x264 encoder "
           "and an H.264 decoder.\n",
           stderr);
+    return false;
+  }
+  return true;
+}
+
+static vt_net_host *open_host(qlinq_context_t *context,
+                              const qlinq_endpoint_config_t *config,
+                              vt_session *session, vt_invites *invites,
+                              vt_transfer_handler upload,
+                              void *upload_context) {
+  vt_net_host *host = calloc(1, sizeof(*host));
+  if (!host) {
+    return NULL;
+  }
+  qlinq_endpoint_config_t transport = *config;
+  unsigned long video_parity_pct = VIDEO_PARITY_PERCENT;
+  bool explicit_video_parity = false;
+  if (!parse_host_env(host, &transport, &video_parity_pct,
+                      &explicit_video_parity)) {
     free(host);
     return NULL;
   }
+  bool codecs = host->codec_mode != VT_VIDEO_RAW;
   atomic_init(&host->force_key, false);
   host->session = session;
   host->invites = invites;
@@ -1513,6 +1527,23 @@ static void handle_microphone(vt_net_host *host, const qlinq_event_t *event,
                          &media);
 }
 
+static unsigned default_resolution_bitrate_kbps(size_t pixels,
+                                                unsigned fallback) {
+  if (pixels >= 3840u * 2160u) {
+    return 24000u;
+  }
+  if (pixels >= 2560u * 1440u) {
+    return 14000u;
+  }
+  if (pixels >= 1920u * 1080u) {
+    return 8000u;
+  }
+  if (pixels >= 1280u * 720u) {
+    return 4000u;
+  }
+  return fallback;
+}
+
 static void apply_adaptation_level(vt_net_host *host) {
   static const unsigned fps_tiers[] = {0, 30, 20};
   static const unsigned bitrate_pct[] = {100, 75, 50};
@@ -1534,11 +1565,7 @@ static void apply_adaptation_level(vt_net_host *host) {
     if (view.manifest && view.manifest->encoded_video && view.manifest->width &&
         view.manifest->height) {
       size_t need = (size_t)view.manifest->width * view.manifest->height;
-      unsigned res_base = need >= 3840u * 2160u   ? 24000u
-                          : need >= 2560u * 1440u ? 14000u
-                          : need >= 1920u * 1080u ? 8000u
-                          : need >= 1280u * 720u  ? 4000u
-                                                  : base;
+      unsigned res_base = default_resolution_bitrate_kbps(need, base);
       unsigned target = (res_base * bitrate_pct[lvl]) / 100;
       if (target < 300u) {
         target = 300u;
@@ -1652,196 +1679,201 @@ static bool bind_peer_participant(vt_net_host *host, participant *peer,
   return true;
 }
 
-static void handle_request(vt_net_host *host, const qlinq_event_t *event,
-                           uint64_t now_ns) {
+static void handle_report_req(vt_net_host *host, const qlinq_event_t *event,
+                              uint64_t now_ns) {
   const uint8_t *bytes = event->record.data;
-  if (bytes && event->record.size == VT_NET_REPORT_SIZE &&
-      vt_get16(bytes) == VERSION && vt_get16(bytes + 2) == REPORT) {
-    participant *peer = find_peer(host, event->peer_id);
-    uint64_t pid = vt_get64(bytes + 4);
-    if (!peer || !pid ||
-        (peer->quality_at_ns &&
-         now_ns - peer->quality_at_ns < UINT64_C(250000000))) {
-      return;
-    }
-    if (!bind_peer_participant(host, peer, event->peer_id, pid, true)) {
-      return;
-    }
-    peer->quality = (vt_net_quality_report){
-        .participant = pid,
-        .fps_tenths = vt_get16(bytes + 12),
-        .max_freeze_ms = vt_get16(bytes + 14),
-        .freeze_count = vt_get16(bytes + 16),
-        .audio_gaps = vt_get16(bytes + 18),
-        .input_latency_ms = vt_get16(bytes + 20),
-        .rtt_ms = vt_get16(bytes + 22),
-        .video_dropped = vt_get16(bytes + 24),
-        .decode_backlog = vt_get16(bytes + 26),
-        .delivery_mode = bytes[28] <= VT_NET_DELIVERY_FALLBACK
-                             ? bytes[28]
-                             : VT_NET_DELIVERY_UNICAST,
-    };
-    peer->has_quality = true;
-    peer->quality_at_ns = now_ns;
-    /* spectator samples must not consume the next player evaluation slot */
-    if (!peer->observer && membership_can_play(host, peer->peer_id))
-      evaluate_adaptation(host, now_ns);
+  participant *peer = find_peer(host, event->peer_id);
+  uint64_t pid = vt_get64(bytes + 4);
+  if (!peer || !pid ||
+      (peer->quality_at_ns &&
+       now_ns - peer->quality_at_ns < UINT64_C(250000000))) {
     return;
   }
-  if (bytes && event->record.size >= 14 && vt_get16(bytes) == VERSION &&
-      vt_get16(bytes + 2) == HELLO) {
-    participant *peer = find_peer(host, event->peer_id);
-    uint64_t participant_id = vt_get64(bytes + 4);
-    size_t name_len = bytes[13];
-    if (!peer || !participant_id || bytes[12] > 1 ||
-        name_len > VT_NET_NICK_MAX || event->record.size != 14 + name_len ||
-        memchr(bytes + 14, 0, name_len)) {
-      return;
-    }
-    if (!bind_peer_participant(host, peer, event->peer_id, participant_id,
-                               true)) {
-      return;
-    }
-    char raw[VT_INVITE_NICK_SIZE];
-    char clean[VT_INVITE_NICK_SIZE];
-    memcpy(raw, bytes + 14, name_len);
-    raw[name_len] = '\0';
-    vt_net_sanitize_nickname(raw, clean);
-    bool first_hello = peer->participant == 0;
-    bool new_obs = peer->observer;
-    if (!peer_seat(host, event->peer_id)) {
-      new_obs = bytes[12] != 0;
-    }
-    bool nick_update = clean[0] != '\0' || peer->client_nick_set;
-    bool changed = first_hello || new_obs != peer->observer ||
-                   (nick_update && strcmp(peer->nickname, clean) != 0);
-    if (!changed && peer->last_hello_ns &&
-        now_ns - peer->last_hello_ns < UINT64_C(200000000)) {
-      return;
-    }
-    peer->last_hello_ns = now_ns;
-    peer->participant = participant_id;
-    peer->welcome_pending = true;
-    peer->observer = peer->local_observer ? true : new_obs;
-    if (nick_update && !peer->local_observer) {
-      vt_str_copy(peer->nickname, sizeof(peer->nickname), clean);
-      peer->client_nick_set = clean[0] != '\0';
-      if (host->invites) {
-        const vt_membership *member =
-            vt_invites_member(host->invites, event->peer_id);
-        if (member) {
-          vt_invites_set_nickname(host->invites, member->id, peer->nickname);
-        }
-      }
-    }
-    if (changed && !peer->local_observer) {
-      host->roster_pending = true;
-    }
+  if (!bind_peer_participant(host, peer, event->peer_id, pid, true)) {
     return;
   }
-  if ((host->predictive || host->passthrough_h264 || host->passthrough_hevc) &&
-      bytes && event->record.size == 12 && vt_get16(bytes) == VERSION &&
-      vt_get16(bytes + 2) == KEYFRAME_REQUEST) {
-    participant *peer = find_peer(host, event->peer_id);
-    vt_session_view view = vt_session_status(host->session);
-    bool have_sub = has_subscribers(host->predictive) ||
-                    has_subscribers(host->passthrough_h264) ||
-                    has_subscribers(host->passthrough_hevc);
-    if (peer && have_sub &&
-        (!peer->last_key_request_ns ||
-         now_ns - peer->last_key_request_ns >= keyframe_interval_ns) &&
-        vt_get64(bytes + 4) == view.generation) {
-      peer->last_key_request_ns = now_ns;
-      atomic_store(&host->force_key, true);
-      if (view.manifest && view.manifest->encoded_video) {
-        host->app_keyframe_pending = true;
-      }
-    }
+  peer->quality = (vt_net_quality_report){
+      .participant = pid,
+      .fps_tenths = vt_get16(bytes + 12),
+      .max_freeze_ms = vt_get16(bytes + 14),
+      .freeze_count = vt_get16(bytes + 16),
+      .audio_gaps = vt_get16(bytes + 18),
+      .input_latency_ms = vt_get16(bytes + 20),
+      .rtt_ms = vt_get16(bytes + 22),
+      .video_dropped = vt_get16(bytes + 24),
+      .decode_backlog = vt_get16(bytes + 26),
+      .delivery_mode = bytes[28] <= VT_NET_DELIVERY_FALLBACK
+                           ? bytes[28]
+                           : VT_NET_DELIVERY_UNICAST,
+  };
+  peer->has_quality = true;
+  peer->quality_at_ns = now_ns;
+  /* spectator samples must not consume the next player evaluation slot */
+  if (!peer->observer && membership_can_play(host, peer->peer_id)) {
+    evaluate_adaptation(host, now_ns);
+  }
+}
+
+static void handle_hello_req(vt_net_host *host, const qlinq_event_t *event,
+                             uint64_t now_ns) {
+  const uint8_t *bytes = event->record.data;
+  participant *peer = find_peer(host, event->peer_id);
+  uint64_t participant_id = vt_get64(bytes + 4);
+  size_t name_len = bytes[13];
+  if (!peer || !participant_id || bytes[12] > 1 || name_len > VT_NET_NICK_MAX ||
+      event->record.size != 14 + name_len || memchr(bytes + 14, 0, name_len)) {
     return;
   }
-  {
-    uint64_t msg_pid = 0, msg_id = 0, msg_gen = 0;
-    const uint8_t *msg_req = NULL;
-    size_t msg_req_len = 0;
-    if (vt_net_decode_app_message_req(&event->record, &msg_pid, &msg_id,
-                                      &msg_gen, &msg_req, &msg_req_len)) {
-      participant *peer = find_peer(host, event->peer_id);
-      if (!peer || !peer->state.stream ||
-          peer->private_count >= PEER_PRIVATE_REQ_LIMIT ||
-          !bind_peer_participant(host, peer, event->peer_id, msg_pid, false)) {
-        return;
+  if (!bind_peer_participant(host, peer, event->peer_id, participant_id,
+                             true)) {
+    return;
+  }
+  char raw[VT_INVITE_NICK_SIZE];
+  char clean[VT_INVITE_NICK_SIZE];
+  memcpy(raw, bytes + 14, name_len);
+  raw[name_len] = '\0';
+  vt_net_sanitize_nickname(raw, clean);
+  bool first_hello = peer->participant == 0;
+  bool new_obs = peer->observer;
+  if (!peer_seat(host, event->peer_id)) {
+    new_obs = bytes[12] != 0;
+  }
+  bool nick_update = clean[0] != '\0' || peer->client_nick_set;
+  bool changed = first_hello || new_obs != peer->observer ||
+                 (nick_update && strcmp(peer->nickname, clean) != 0);
+  if (!changed && peer->last_hello_ns &&
+      now_ns - peer->last_hello_ns < UINT64_C(200000000)) {
+    return;
+  }
+  peer->last_hello_ns = now_ns;
+  peer->participant = participant_id;
+  peer->welcome_pending = true;
+  peer->observer = peer->local_observer ? true : new_obs;
+  if (nick_update && !peer->local_observer) {
+    vt_str_copy(peer->nickname, sizeof(peer->nickname), clean);
+    peer->client_nick_set = clean[0] != '\0';
+    if (host->invites) {
+      const vt_membership *member =
+          vt_invites_member(host->invites, event->peer_id);
+      if (member) {
+        vt_invites_set_nickname(host->invites, member->id, peer->nickname);
       }
-      peer->participant = msg_pid;
-      vt_session_view view = vt_session_status(host->session);
-      uint8_t resp[VT_APP_MSG_MAX];
-      size_t resp_len = sizeof(resp);
-      bool ok = false;
-      if (!can_play(host, event->peer_id)) {
-        static const char msg[] = "player authorization required";
-        memcpy(resp, msg, sizeof(msg) - 1);
-        resp_len = sizeof(msg) - 1;
-      } else if (!view.app_id || msg_gen != view.generation) {
-        static const char msg[] = "stale generation";
-        memcpy(resp, msg, sizeof(msg) - 1);
-        resp_len = sizeof(msg) - 1;
-      } else {
-        ok = vt_session_message(host->session, msg_req, msg_req_len, resp,
-                                &resp_len);
-        if (resp_len > VT_APP_MSG_MAX) {
-          resp_len = 0;
-          ok = false;
-        }
-      }
-      uint8_t wire[APP_MESSAGE_RESP_HEADER + VT_APP_MSG_MAX];
-      size_t wire_len = vt_net_encode_app_message_resp(
-          wire, sizeof(wire), msg_pid, msg_id, ok, resp, resp_len);
-      if (wire_len && host->state) {
-        (void)enqueue_peer_private(peer, view.generation, wire, wire_len,
-                                   false);
-      }
-      return;
     }
   }
-  {
-    uint64_t claim_pid = 0, claim_rid = 0;
-    vt_net_operation claim_op = 0;
-    vt_binding_grant bgrant = {0};
-    if (vt_net_decode_input_claim(&event->record, &claim_pid, &claim_rid,
-                                  &claim_op, &bgrant)) {
-      participant *peer = find_peer(host, event->peer_id);
-      if (!peer || !peer->state.stream ||
-          peer->private_count >= PEER_PRIVATE_REQ_LIMIT ||
-          !bind_peer_participant(host, peer, event->peer_id, claim_pid,
-                                 false)) {
-        return;
-      }
-      peer->participant = claim_pid;
-      vt_session_view view = vt_session_status(host->session);
-      bool player = can_play(host, event->peer_id);
-      vt_input_grant_status status = VT_INPUT_GRANT_REJECTED;
-      vt_binding_grant out_grant = {
-          .generation = view.generation,
-          .binding = bgrant.binding,
-          .lease = 0,
-      };
-      if (claim_op == VT_NET_CLAIM) {
-        if (player && bgrant.generation == view.generation &&
-            vt_session_claim_input(host->session, event->peer_id,
-                                   bgrant.binding, now_ns, &out_grant)) {
-          status = VT_INPUT_GRANT_GRANTED;
-        }
-      } else if (claim_op == VT_NET_RELEASE) {
-        if (player &&
-            vt_session_release_input(host->session, event->peer_id, &bgrant)) {
-          out_grant = bgrant;
-          status = VT_INPUT_GRANT_RELEASED;
-        }
-      }
-      send_input_grant_notice(host, event->peer_id, claim_rid, status,
-                              &out_grant);
-      return;
+  if (changed && !peer->local_observer) {
+    host->roster_pending = true;
+  }
+}
+
+static void handle_keyframe_req(vt_net_host *host, const qlinq_event_t *event,
+                                uint64_t now_ns) {
+  const uint8_t *bytes = event->record.data;
+  participant *peer = find_peer(host, event->peer_id);
+  vt_session_view view = vt_session_status(host->session);
+  bool have_sub = has_subscribers(host->predictive) ||
+                  has_subscribers(host->passthrough_h264) ||
+                  has_subscribers(host->passthrough_hevc);
+  if (peer && have_sub &&
+      (!peer->last_key_request_ns ||
+       now_ns - peer->last_key_request_ns >= keyframe_interval_ns) &&
+      vt_get64(bytes + 4) == view.generation) {
+    peer->last_key_request_ns = now_ns;
+    atomic_store(&host->force_key, true);
+    if (view.manifest && view.manifest->encoded_video) {
+      host->app_keyframe_pending = true;
     }
   }
+}
+
+static bool handle_app_message_req(vt_net_host *host,
+                                   const qlinq_event_t *event) {
+  uint64_t msg_pid = 0, msg_id = 0, msg_gen = 0;
+  const uint8_t *msg_req = NULL;
+  size_t msg_req_len = 0;
+  if (!vt_net_decode_app_message_req(&event->record, &msg_pid, &msg_id,
+                                     &msg_gen, &msg_req, &msg_req_len)) {
+    return false;
+  }
+  participant *peer = find_peer(host, event->peer_id);
+  if (!peer || !peer->state.stream ||
+      peer->private_count >= PEER_PRIVATE_REQ_LIMIT ||
+      !bind_peer_participant(host, peer, event->peer_id, msg_pid, false)) {
+    return true;
+  }
+  peer->participant = msg_pid;
+  vt_session_view view = vt_session_status(host->session);
+  uint8_t resp[VT_APP_MSG_MAX];
+  size_t resp_len = sizeof(resp);
+  bool ok = false;
+  if (!can_play(host, event->peer_id)) {
+    static const char msg[] = "player authorization required";
+    memcpy(resp, msg, sizeof(msg) - 1);
+    resp_len = sizeof(msg) - 1;
+  } else if (!view.app_id || msg_gen != view.generation) {
+    static const char msg[] = "stale generation";
+    memcpy(resp, msg, sizeof(msg) - 1);
+    resp_len = sizeof(msg) - 1;
+  } else {
+    ok = vt_session_message(host->session, msg_req, msg_req_len, resp,
+                            &resp_len);
+    if (resp_len > VT_APP_MSG_MAX) {
+      resp_len = 0;
+      ok = false;
+    }
+  }
+  uint8_t wire[APP_MESSAGE_RESP_HEADER + VT_APP_MSG_MAX];
+  size_t wire_len = vt_net_encode_app_message_resp(wire, sizeof(wire), msg_pid,
+                                                   msg_id, ok, resp, resp_len);
+  if (wire_len && host->state) {
+    (void)enqueue_peer_private(peer, view.generation, wire, wire_len, false);
+  }
+  return true;
+}
+
+static bool handle_input_claim_req(vt_net_host *host,
+                                   const qlinq_event_t *event,
+                                   uint64_t now_ns) {
+  uint64_t claim_pid = 0, claim_rid = 0;
+  vt_net_operation claim_op = 0;
+  vt_binding_grant bgrant = {0};
+  if (!vt_net_decode_input_claim(&event->record, &claim_pid, &claim_rid,
+                                 &claim_op, &bgrant)) {
+    return false;
+  }
+  participant *peer = find_peer(host, event->peer_id);
+  if (!peer || !peer->state.stream ||
+      peer->private_count >= PEER_PRIVATE_REQ_LIMIT ||
+      !bind_peer_participant(host, peer, event->peer_id, claim_pid, false)) {
+    return true;
+  }
+  peer->participant = claim_pid;
+  vt_session_view view = vt_session_status(host->session);
+  bool player = can_play(host, event->peer_id);
+  vt_input_grant_status status = VT_INPUT_GRANT_REJECTED;
+  vt_binding_grant out_grant = {
+      .generation = view.generation,
+      .binding = bgrant.binding,
+      .lease = 0,
+  };
+  if (claim_op == VT_NET_CLAIM) {
+    if (player && bgrant.generation == view.generation &&
+        vt_session_claim_input(host->session, event->peer_id, bgrant.binding,
+                               now_ns, &out_grant)) {
+      status = VT_INPUT_GRANT_GRANTED;
+    }
+  } else if (claim_op == VT_NET_RELEASE) {
+    if (player &&
+        vt_session_release_input(host->session, event->peer_id, &bgrant)) {
+      out_grant = bgrant;
+      status = VT_INPUT_GRANT_RELEASED;
+    }
+  }
+  send_input_grant_notice(host, event->peer_id, claim_rid, status, &out_grant);
+  return true;
+}
+
+static void handle_seat_req(vt_net_host *host, const qlinq_event_t *event,
+                            uint64_t now_ns) {
   vt_net_request request;
   if (!decode_request(&event->record, &request)) {
     return;
@@ -1915,6 +1947,32 @@ static void handle_request(vt_net_host *host, const qlinq_event_t *event,
       accepted,
   };
   peer->pending = true;
+}
+
+static void handle_request(vt_net_host *host, const qlinq_event_t *event,
+                           uint64_t now_ns) {
+  const uint8_t *bytes = event->record.data;
+  if (bytes && event->record.size == VT_NET_REPORT_SIZE &&
+      vt_get16(bytes) == VERSION && vt_get16(bytes + 2) == REPORT) {
+    handle_report_req(host, event, now_ns);
+    return;
+  }
+  if (bytes && event->record.size >= 14 && vt_get16(bytes) == VERSION &&
+      vt_get16(bytes + 2) == HELLO) {
+    handle_hello_req(host, event, now_ns);
+    return;
+  }
+  if ((host->predictive || host->passthrough_h264 || host->passthrough_hevc) &&
+      bytes && event->record.size == 12 && vt_get16(bytes) == VERSION &&
+      vt_get16(bytes + 2) == KEYFRAME_REQUEST) {
+    handle_keyframe_req(host, event, now_ns);
+    return;
+  }
+  if (handle_app_message_req(host, event) ||
+      handle_input_claim_req(host, event, now_ns)) {
+    return;
+  }
+  handle_seat_req(host, event, now_ns);
 }
 
 static void flush_admin_replies(vt_net_host *host, uint64_t now_ns) {
@@ -3418,11 +3476,8 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
   unsigned bitrate_kbps = host->h264_bitrate_kbps;
   if (!host->explicit_h264_bitrate && host->base_h264_bitrate_kbps &&
       need > 640u * 360u) {
-    unsigned res_base = need >= 3840u * 2160u   ? 24000u
-                        : need >= 2560u * 1440u ? 14000u
-                        : need >= 1920u * 1080u ? 8000u
-                        : need >= 1280u * 720u  ? 4000u
-                                                : host->base_h264_bitrate_kbps;
+    unsigned res_base =
+        default_resolution_bitrate_kbps(need, host->base_h264_bitrate_kbps);
     bitrate_kbps = (unsigned)(((uint64_t)res_base * host->h264_bitrate_kbps) /
                               host->base_h264_bitrate_kbps);
     if (bitrate_kbps < 300u) {

@@ -794,7 +794,7 @@ uint64_t vt_display_poll(vt_display_supervisor *sup, vt_net_host *net_host,
       sup->crash_count++;
       if (sup->observer_err[0]) {
         snprintf(sup->last_error, sizeof(sup->last_error),
-                 "local observer %.32s exited unexpectedly: %.96s",
+                 "local observer %.32s exited unexpectedly: %.88s",
                  sup->observer_id, sup->observer_err);
       } else {
         snprintf(sup->last_error, sizeof(sup->last_error),
@@ -812,7 +812,7 @@ uint64_t vt_display_poll(vt_display_supervisor *sup, vt_net_host *net_host,
       if (sup->observer_err[0]) {
         snprintf(
             sup->last_error, sizeof(sup->last_error),
-            "local observer %.32s timed out waiting for first frame: %.80s",
+            "local observer %.32s timed out waiting for first frame: %.72s",
             sup->observer_id, sup->observer_err);
       } else {
         snprintf(sup->last_error, sizeof(sup->last_error),
