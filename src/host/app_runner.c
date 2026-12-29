@@ -16,7 +16,7 @@ enum {
   AUDIO_SLOTS = 4,
   MIC_SLOTS = 8,
   NOTICE_SLOTS = 8,
-  ENCODED_VIDEO_SLOTS = 8
+  ENCODED_VIDEO_SLOTS = 16
 };
 
 typedef struct {
@@ -112,7 +112,7 @@ static void output_video(void *context, uint64_t generation,
     return;
   }
   uint64_t captured = vt_ipc_now();
-  if (frame->format == VT_PIXFMT_H264) {
+  if (frame->format == VT_PIXFMT_H264 || frame->format == VT_PIXFMT_HEVC) {
     if (!frame->encoded || !frame->encoded_size ||
         frame->encoded_size > VT_VIDEO_ENCODED_MAX) {
       return;

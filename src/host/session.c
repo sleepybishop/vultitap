@@ -127,7 +127,7 @@ static void queue_video(void *context, uint64_t generation,
       frame->echo_count > VT_MAX_ENDPOINTS) {
     return;
   }
-  if (frame->format == VT_PIXFMT_H264) {
+  if (frame->format == VT_PIXFMT_H264 || frame->format == VT_PIXFMT_HEVC) {
     if (!frame->encoded || !frame->encoded_size ||
         frame->encoded_size > VT_VIDEO_ENCODED_MAX) {
       return;

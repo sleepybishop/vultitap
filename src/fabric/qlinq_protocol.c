@@ -64,6 +64,15 @@ const qlinq_stream_config_t vt_net_h264_stream = {
                       .reactive_repair = true,
                       .max_initial_extra_percent = VIDEO_PARITY_PERCENT},
 };
+const qlinq_stream_config_t vt_net_hevc_stream = {
+    .name = "video/hevc",
+    .content_type = QLINQ_CONTENT_VIDEO,
+    .delivery = QLINQ_DELIVERY_FIXEDRATE,
+    .repair_policy = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA |
+                                 QLINQ_REPAIR_REACTIVE,
+                      .reactive_repair = true,
+                      .max_initial_extra_percent = VIDEO_PARITY_PERCENT},
+};
 const qlinq_stream_config_t vt_net_zmbv_stream = {
     .name = "video/zmbv",
     .content_type = QLINQ_CONTENT_VIDEO,
@@ -419,6 +428,8 @@ vt_video_codec vt_net_advertised_codec(const qlinq_record_t *record) {
     return VT_VIDEO_H264_444;
   case CODEC_MEDIA_ZMBV:
     return VT_VIDEO_ZMBV;
+  case CODEC_MEDIA_HEVC:
+    return VT_VIDEO_HEVC;
   default:
     return VT_VIDEO_RAW;
   }
@@ -507,7 +518,8 @@ bool vt_net_media_current(const vt_net_state *state,
   return (event->content_type == QLINQ_CONTENT_VIDEO &&
           (kind == VT_IPC_VIDEO ||
            (kind == VIDEO_ZSTD_KIND && vt_compact_available()) ||
-           kind == VT_NET_H264_KIND || kind == VT_NET_ZMBV_KIND)) ||
+           kind == VT_NET_H264_KIND || kind == VT_NET_HEVC_KIND ||
+           kind == VT_NET_ZMBV_KIND)) ||
          (event->content_type == QLINQ_CONTENT_AUDIO &&
           (kind == VT_IPC_AUDIO || kind == VT_NET_OPUS_KIND));
 }
@@ -545,10 +557,10 @@ bool vt_net_decode_video(const vt_net_state *state, const qlinq_event_t *event,
          vt_ipc_decode_video(&rx, manifest, pixels, frame);
 }
 
-bool vt_net_predictive_payload(const vt_net_state *state, const uint8_t *bytes,
-                               size_t size, vt_video *video,
-                               const uint8_t **payload, size_t *length,
-                               bool *key) {
+bool vt_net_predictive_payload_ex(const vt_net_state *state,
+                                  const uint8_t *bytes, size_t size,
+                                  vt_video *video, const uint8_t **payload,
+                                  size_t *length, bool *key, bool *slice_more) {
   if (!state || !bytes || !video || !payload || !length || !key) {
     return false;
   }
@@ -561,7 +573,7 @@ bool vt_net_predictive_payload(const vt_net_state *state, const uint8_t *bytes,
     return false;
   }
   size_t metadata = VT_IPC_HEADER + 28 + 12 * manifest->endpoint_count;
-  if (size <= metadata + 1 || bytes[metadata] > 1) {
+  if (size <= metadata + 1 || bytes[metadata] > 3) {
     return false;
   }
   const uint8_t *fields = bytes + VT_IPC_HEADER;
@@ -577,6 +589,8 @@ bool vt_net_predictive_payload(const vt_net_state *state, const uint8_t *bytes,
       .index = vt_get64(fields + 8),
       .pts_ns = vt_get64(fields + 16),
       .echo_count = manifest->endpoint_count,
+      .keyframe = (bytes[metadata] & 1u) != 0,
+      .slice_more = (bytes[metadata] & 2u) != 0,
   };
   for (size_t i = 0; i < video->echo_count; ++i) {
     video->echoes[i] = (vt_input_echo){vt_get32(fields + 28 + 12 * i),
@@ -585,10 +599,21 @@ bool vt_net_predictive_payload(const vt_net_state *state, const uint8_t *bytes,
       return false;
     }
   }
-  *key = bytes[metadata] != 0;
+  *key = video->keyframe;
+  if (slice_more) {
+    *slice_more = video->slice_more;
+  }
   *payload = bytes + metadata + 1;
   *length = size - metadata - 1;
   return true;
+}
+
+bool vt_net_predictive_payload(const vt_net_state *state, const uint8_t *bytes,
+                               size_t size, vt_video *video,
+                               const uint8_t **payload, size_t *length,
+                               bool *key) {
+  return vt_net_predictive_payload_ex(state, bytes, size, video, payload,
+                                      length, key, NULL);
 }
 
 static int address_family_of(const char *address, struct in_addr *v4,

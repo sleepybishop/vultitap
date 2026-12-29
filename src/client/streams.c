@@ -143,6 +143,8 @@ static vt_video_codec predictive(const char *codec) {
     return VT_VIDEO_H264;
   if (!strcmp(codec, "h264-444"))
     return VT_VIDEO_H264_444;
+  if (!strcmp(codec, "hevc"))
+    return VT_VIDEO_HEVC;
   if (!strcmp(codec, "zmbv"))
     return VT_VIDEO_ZMBV;
   return VT_VIDEO_RAW;
@@ -166,6 +168,7 @@ static bool supported(const vt_client_streams *s, const vt_client_runtime *rt,
                          : !strcmp(o->codec, "zstd")
                              ? vt_net_compact_video_stream.name
                          : !strcmp(o->codec, "zmbv") ? vt_net_zmbv_stream.name
+                         : !strcmp(o->codec, "hevc") ? vt_net_hevc_stream.name
                                                      : vt_net_h264_stream.name;
       if (strcmp(o->name, name))
         return false;
@@ -193,8 +196,10 @@ static bool supported(const vt_client_streams *s, const vt_client_runtime *rt,
     if (!strcmp(o->codec, "zstd"))
       return o->width <= VT_VIDEO_PIXELS / o->height && vt_compact_available();
     vt_video_codec mode = predictive(o->codec);
+    bool raw_ok = rt->raw_encoded_video &&
+                  (mode == VT_VIDEO_H264 || mode == VT_VIDEO_HEVC);
     return vt_predictive_dimensions_supported(mode, o->width, o->height) &&
-           vt_predictive_can_decode(mode);
+           (vt_predictive_can_decode(mode) || raw_ok);
   }
   case QLINQ_CONTENT_AUDIO:
     return !strcmp(o->schema, "audio-v1") &&

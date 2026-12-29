@@ -211,7 +211,7 @@ done:
 static int receive_media(uds_app *app, bool allow_eof, unsigned limit) {
   for (unsigned budget = 0; budget < limit; budget++) {
     vt_ipc_rx *rx = &app->media_rx;
-    int ready = vt_ipc_read(app->media, rx, VT_IPC_VIDEO, VT_IPC_VIDEO_YUV);
+    int ready = vt_ipc_read(app->media, rx, VT_IPC_VIDEO, VT_IPC_VIDEO_HEVC);
     if (ready < 0) {
       return allow_eof ? 0 : -1;
     }
@@ -294,7 +294,8 @@ static int receive_media(uds_app *app, bool allow_eof, unsigned limit) {
         app->outputs.video(app->outputs.context, app->outputs.generation,
                            &video);
       }
-    } else if (rx->header.kind == VT_IPC_VIDEO_H264) {
+    } else if (rx->header.kind == VT_IPC_VIDEO_H264 ||
+               rx->header.kind == VT_IPC_VIDEO_HEVC) {
       vt_video video;
       if (!vt_ipc_decode_video_h264(rx, &app->manifest, &video)) {
         return -1;

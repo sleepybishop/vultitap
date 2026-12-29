@@ -126,6 +126,7 @@ CLIENT_RUNTIME_TEST = $(BUILD_DIR)/client-runtime-test
 AV_SYNC_TEST = $(BUILD_DIR)/av-sync-test
 NETWORK_BENCH = $(BUILD_DIR)/network-bench
 HD_INTERACTIVE_BENCH = $(BUILD_DIR)/hd-interactive-bench
+UHD_PASSTHROUGH_TEST = $(BUILD_DIR)/uhd-passthrough-test
 CLIENT_UI_SOURCES = src/client/prefs.c src/client/ui_state.c
 CLIENT_RUNTIME_SOURCES = src/client/runtime.c src/client/streams.c src/client/ui_state.c
 CLIENT_SOURCES = src/client/main.c src/client/av_sync.c src/client/intent_cli.c src/client/sdl_common.c
@@ -358,9 +359,12 @@ check-network: $(NETWORK_BENCH)
 check-network-codecs: $(NETWORK_BENCH)
 	sh t/network_bench.sh $(NETWORK_BENCH) 1
 
-.PHONY: check-hd-interactive
+.PHONY: check-hd-interactive check-uhd
 check-hd-interactive: $(HD_INTERACTIVE_BENCH) $(SCENE_HELPER)
 	$(HD_INTERACTIVE_BENCH) $(SCENE_HELPER)
+
+check-uhd: $(UHD_PASSTHROUGH_TEST)
+	sh t/network_bench.sh $(UHD_PASSTHROUGH_TEST) 0
 
 $(CLIENT_UI_TEST): $(call to_objs,t/client_ui_test.c $(CLIENT_UI_SOURCES) $(PLATFORM_BASE)) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
@@ -375,6 +379,9 @@ $(NETWORK_BENCH): $(call to_objs,t/network_bench.c $(CLIENT_RUNTIME_SOURCES) $(Q
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(HD_INTERACTIVE_BENCH): $(call to_objs,t/hd_interactive_bench.c $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+
+$(UHD_PASSTHROUGH_TEST): $(call to_objs,t/uhd_passthrough_test.c $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(QLINQ_HOST): $(call to_objs,src/host/main.c src/host/cli.c src/host/console.c src/host/tui.c $(HOST_PROVISION_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR) $(PATTERN_HELPER)

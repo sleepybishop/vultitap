@@ -42,6 +42,8 @@ typedef enum {
   VT_IPC_VIDEO_SHM,
   /* raw planar YUV420P video fallback over socket */
   VT_IPC_VIDEO_YUV,
+  /* encoded Annex B HEVC (H.265) access unit or slice passthrough */
+  VT_IPC_VIDEO_HEVC,
 } vt_ipc_kind;
 
 typedef struct {

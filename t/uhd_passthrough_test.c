@@ -1,0 +1,421 @@
+#define _GNU_SOURCE
+
+#include "client/runtime.h"
+#include "fabric/invite.h"
+#include "fabric/qlinq_session.h"
+#include "host/session.h"
+#include "ipc/record.h"
+#include "platform/platform.h"
+
+#include <arpa/inet.h>
+#include <assert.h>
+#include <inttypes.h>
+#include <netinet/in.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+typedef struct {
+  uint32_t width;
+  uint32_t height;
+  vt_video_format format;
+  unsigned idr_slices;
+  size_t idr_slice_bytes;
+  atomic_uint keyframe_requests;
+  atomic_uint bitrate_updates;
+} mock_encoded_opts;
+
+struct vt_app {
+  vt_manifest manifest;
+  vt_outputs outputs;
+  mock_encoded_opts *opts;
+  uint64_t frame_index;
+  uint64_t next_wake_ns;
+  bool started;
+  bool force_idr;
+  uint8_t *slice_buf;
+};
+
+static uint8_t pattern_byte(uint64_t frame_index, size_t offset) {
+  return (uint8_t)(((frame_index * 31u) + offset * 7u + (offset >> 8)) & 0xffu);
+}
+
+static int mock_open(const vt_config *cfg, const vt_outputs *out,
+                     vt_app **res) {
+  mock_encoded_opts *opts = cfg->options;
+  assert(opts != NULL);
+  vt_app *app = calloc(1, sizeof(*app));
+  assert(app != NULL);
+  app->opts = opts;
+  app->outputs = *out;
+  app->slice_buf = malloc(opts->idr_slice_bytes);
+  assert(app->slice_buf != NULL);
+  app->manifest = (vt_manifest){
+      .width = opts->width,
+      .height = opts->height,
+      .ticks_per_second = 60,
+      .audio_rate = 0,
+      .endpoint_count = 0,
+      .native_video_fps = 60,
+      .reconfigure = true,
+      .encoded_video = true,
+      .encoded_format = (uint8_t)opts->format,
+  };
+  snprintf(app->manifest.profile, sizeof(app->manifest.profile), "av-v1");
+  app->force_idr = true;
+  *res = app;
+  return 0;
+}
+
+static int mock_describe(vt_app *app, vt_manifest *m) {
+  *m = app->manifest;
+  return 0;
+}
+
+static bool mock_input(vt_app *app, const vt_input *in) {
+  (void)app;
+  (void)in;
+  return false;
+}
+
+static int mock_reset(vt_app *app, uint32_t seat) {
+  (void)app;
+  (void)seat;
+  return 0;
+}
+
+static bool mock_reconfigure(vt_app *app, const char *text) {
+  if (!text) {
+    return false;
+  }
+  if (strstr(text, "keyframe=1")) {
+    atomic_fetch_add(&app->opts->keyframe_requests, 1u);
+    app->force_idr = true;
+    return true;
+  }
+  if (strstr(text, "bitrate_kbps=")) {
+    atomic_fetch_add(&app->opts->bitrate_updates, 1u);
+    return true;
+  }
+  return false;
+}
+
+static int mock_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
+  if (!app->started) {
+    app->started = true;
+    app->next_wake_ns = now_ns;
+  }
+  if (now_ns >= app->next_wake_ns) {
+    uint64_t idx = app->frame_index++;
+    bool key = app->force_idr || (idx % 60 == 0);
+    app->force_idr = false;
+    if (key) {
+      size_t offset = 0;
+      for (unsigned s = 0; s < app->opts->idr_slices; s++) {
+        size_t len = app->opts->idr_slice_bytes;
+        for (size_t i = 0; i < len; i++) {
+          app->slice_buf[i] = pattern_byte(idx, offset + i);
+        }
+        /* Annex B start code at slice start */
+        app->slice_buf[0] = 0x00;
+        app->slice_buf[1] = 0x00;
+        app->slice_buf[2] = 0x00;
+        app->slice_buf[3] = 0x01;
+        app->slice_buf[4] = app->opts->format == VT_PIXFMT_HEVC ? 0x26 : 0x65;
+        vt_video f = {
+            .width = app->manifest.width,
+            .height = app->manifest.height,
+            .index = idx,
+            .pts_ns = now_ns,
+            .format = app->opts->format,
+            .encoded = app->slice_buf,
+            .encoded_size = len,
+            .keyframe = true,
+            .slice_more = (s + 1 < app->opts->idr_slices),
+        };
+        app->outputs.video(app->outputs.context, app->outputs.generation, &f);
+        offset += len;
+      }
+    } else {
+      size_t len = 16384;
+      for (size_t i = 0; i < len; i++) {
+        app->slice_buf[i] = pattern_byte(idx, i);
+      }
+      app->slice_buf[0] = 0x00;
+      app->slice_buf[1] = 0x00;
+      app->slice_buf[2] = 0x00;
+      app->slice_buf[3] = 0x01;
+      app->slice_buf[4] = app->opts->format == VT_PIXFMT_HEVC ? 0x02 : 0x41;
+      vt_video f = {
+          .width = app->manifest.width,
+          .height = app->manifest.height,
+          .index = idx,
+          .pts_ns = now_ns,
+          .format = app->opts->format,
+          .encoded = app->slice_buf,
+          .encoded_size = len,
+          .keyframe = false,
+          .slice_more = false,
+      };
+      app->outputs.video(app->outputs.context, app->outputs.generation, &f);
+    }
+    app->next_wake_ns = now_ns + UINT64_C(30000000);
+  }
+  *next_wake_ns = app->next_wake_ns;
+  return 0;
+}
+
+static void mock_close(vt_app *app) {
+  if (!app) {
+    return;
+  }
+  free(app->slice_buf);
+  free(app);
+}
+
+static const vt_app_ops_v1 mock_ops = {
+    .version = VT_APP_VERSION,
+    .open = mock_open,
+    .describe = mock_describe,
+    .input = mock_input,
+    .reset_seat = mock_reset,
+    .step = mock_step,
+    .close = mock_close,
+    .reconfigure = mock_reconfigure,
+};
+
+typedef struct {
+  vt_video_format expected_format;
+  uint32_t expected_w;
+  uint32_t expected_h;
+  unsigned expected_idr_slices;
+  size_t expected_slice_bytes;
+  uint64_t frames;
+  uint64_t keyframes;
+  uint64_t pframes;
+  size_t max_au_bytes;
+} rx_state;
+
+static bool on_encoded_cb(void *opaque, const vt_video *frame,
+                          const vt_client_video_timing *timing) {
+  rx_state *rx = opaque;
+  assert(frame->format == rx->expected_format);
+  assert(frame->width == rx->expected_w && frame->height == rx->expected_h);
+  assert(frame->encoded != NULL && frame->encoded_size > 0);
+  assert(!frame->slice_more);
+  assert(timing->payload_bytes == frame->encoded_size);
+
+  if (frame->encoded_size > rx->max_au_bytes) {
+    rx->max_au_bytes = frame->encoded_size;
+  }
+  if (frame->keyframe) {
+    size_t expected_total =
+        (size_t)rx->expected_idr_slices * rx->expected_slice_bytes;
+    assert(frame->encoded_size == expected_total);
+    /* verify byte-for-byte reassembly of every slice */
+    for (unsigned s = 0; s < rx->expected_idr_slices; s++) {
+      size_t off = (size_t)s * rx->expected_slice_bytes;
+      assert(frame->encoded[off] == 0x00 && frame->encoded[off + 1] == 0x00 &&
+             frame->encoded[off + 2] == 0x00 &&
+             frame->encoded[off + 3] == 0x01);
+      assert(frame->encoded[off + 4] ==
+             (rx->expected_format == VT_PIXFMT_HEVC ? 0x26 : 0x65));
+      for (size_t i = 5; i < rx->expected_slice_bytes; i += 257) {
+        assert(frame->encoded[off + i] == pattern_byte(frame->index, off + i));
+      }
+    }
+    rx->keyframes++;
+  } else {
+    assert(frame->encoded_size == 16384);
+    assert(frame->encoded[0] == 0x00 && frame->encoded[3] == 0x01);
+    rx->pframes++;
+  }
+  rx->frames++;
+  return true;
+}
+
+static bool on_disc_cb(void *opaque, const char *friendly, const char *detail) {
+  (void)opaque;
+  fprintf(stderr, "uhd client disconnected: %s (%s)\n", friendly,
+          detail ? detail : "");
+  return false;
+}
+
+static uint16_t pick_udp_port(void) {
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  assert(fd >= 0);
+  struct sockaddr_in addr = {
+      .sin_family = AF_INET,
+      .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+  };
+  assert(bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+  socklen_t len = sizeof(addr);
+  assert(getsockname(fd, (struct sockaddr *)&addr, &len) == 0);
+  uint16_t port = ntohs(addr.sin_port);
+  close(fd);
+  return port;
+}
+
+static void run_case(const char *cert, const char *key, const char *label,
+                     uint32_t width, uint32_t height, vt_video_format format,
+                     unsigned slices, size_t slice_bytes) {
+  assert(setenv("VULTITAP_CODECS", "0", 1) == 0);
+  mock_encoded_opts opts = {
+      .width = width,
+      .height = height,
+      .format = format,
+      .idr_slices = slices,
+      .idr_slice_bytes = slice_bytes,
+  };
+  atomic_init(&opts.keyframe_requests, 0);
+  atomic_init(&opts.bitrate_updates, 0);
+
+  vt_catalog_entry entry = {
+      .id = "uhd-app",
+      .ops = &mock_ops,
+      .config =
+          {
+              .width = width,
+              .height = height,
+              .options = &opts,
+          },
+  };
+  vt_wake wake = {-1, -1};
+  assert(vt_wake_open(&wake));
+  vt_session *session = vt_session_create(&entry, 1);
+  assert(session);
+  vt_session_use_app_thread(session, wake.write_fd);
+  assert(vt_session_select(session, "uhd-app") == VT_SELECT_OK);
+
+  uint16_t port = pick_udp_port();
+  vt_invites invites;
+  assert(vt_invites_init(&invites, "127.0.0.1", port, "127.0.0.1", cert));
+  qlinq_context_t *hctx = qlinq_context_create(NULL);
+  assert(hctx);
+  qlinq_endpoint_config_t hcfg = {
+      .bind_addresses = {"127.0.0.1"},
+      .bind_address_count = 1,
+      .port = port,
+      .idle_timeout_ms = 5000,
+      .security =
+          {
+              .certificate_file = cert,
+              .private_key_file = key,
+              .allow_insecure_peer = true,
+          },
+  };
+  vt_net_host *host = vt_net_host_open_invites(hctx, &hcfg, session, &invites);
+  assert(host);
+
+  char token[VT_INVITE_TEXT_SIZE];
+  vt_invite inv;
+  assert(vt_invites_create(&invites, "uhd-app", false, 0, "",
+                           UINT64_C(600000000000), vt_ipc_now(), token, NULL));
+  assert(vt_invite_decode(token, &inv));
+
+  rx_state rx = {
+      .expected_format = format,
+      .expected_w = width,
+      .expected_h = height,
+      .expected_idr_slices = slices,
+      .expected_slice_bytes = slice_bytes,
+  };
+  vt_client_config ccfg = {
+      .observe = true,
+      .follow = true,
+      .mute = true,
+      .raw_encoded_video = true,
+      .callbacks =
+          {
+              .opaque = &rx,
+              .on_encoded_video = on_encoded_cb,
+              .on_disconnected = on_disc_cb,
+          },
+  };
+  snprintf(ccfg.nickname, sizeof(ccfg.nickname), "UHDViewer");
+  snprintf(ccfg.bind_address, sizeof(ccfg.bind_address), "127.0.0.1");
+  vt_client_runtime *rt = vt_client_create(&ccfg);
+  assert(rt);
+  char err[160] = {0};
+  assert(vt_client_connect_invite(rt, &inv, err, sizeof(err)));
+
+  uint64_t deadline = vt_ipc_now() + UINT64_C(6000000000);
+  bool sent_explicit_key_req = false;
+  uint64_t req_seq = 100;
+  uint64_t explicit_req_at = 0;
+
+  while (vt_ipc_now() < deadline) {
+    uint64_t now = vt_ipc_now(), next = 0;
+    vt_wake_drain(wake.read_fd);
+    assert(vt_session_step(session, now, &next) == 0);
+    assert(qlinq_service(hctx, 1) >= QLINQ_STATUS_OK);
+    qlinq_event_t ev;
+    while (qlinq_next_event(hctx, &ev)) {
+      vt_net_host_event(host, &ev);
+      qlinq_event_release(&ev);
+    }
+    assert(vt_net_host_publish(host) == 0);
+    assert(vt_client_step(rt, 1));
+
+    if (!sent_explicit_key_req && rx.keyframes >= 1 && rx.pframes >= 3 &&
+        rt->requests && rt->state.generation) {
+      if (!explicit_req_at) {
+        explicit_req_at = now + UINT64_C(80000000);
+      } else if (now >= explicit_req_at) {
+        assert(vt_net_request_keyframe(rt->requests, ++req_seq,
+                                       rt->state.generation) ==
+               QLINQ_SEND_SENT);
+        sent_explicit_key_req = true;
+      }
+    }
+    if (sent_explicit_key_req && rx.keyframes >= 2 && rx.pframes >= 5 &&
+        atomic_load(&opts.keyframe_requests) >= 2) {
+      break;
+    }
+  }
+
+  unsigned kf_reqs = atomic_load(&opts.keyframe_requests);
+  printf("%-18s %4ux%-4u %-4s  stream=%-10s  max_au=%zuKB (%u slices)  "
+         "keyframes=%" PRIu64 "  pframes=%" PRIu64 "  app_kf_reqs=%u\n",
+         label, width, height, format == VT_PIXFMT_HEVC ? "HEVC" : "H264",
+         vt_client_video_stream_name(rt), rx.max_au_bytes / 1024u, slices,
+         rx.keyframes, rx.pframes, kf_reqs);
+  fflush(stdout);
+
+  assert(rx.keyframes >= 2);
+  assert(rx.pframes >= 5);
+  assert(rx.max_au_bytes == (size_t)slices * slice_bytes);
+  assert(kf_reqs >= 2);
+  assert(strcmp(vt_client_codec_label(rt),
+                format == VT_PIXFMT_HEVC ? "HEVC" : "H.264") == 0);
+
+  vt_client_destroy(rt);
+  vt_net_host_close(host);
+  qlinq_context_destroy(hctx);
+  vt_invites_clear(&invites);
+  vt_session_destroy(session);
+  vt_wake_close(&wake);
+  unsetenv("VULTITAP_CODECS");
+}
+
+int main(int argc, char **argv) {
+  if (argc != 3) {
+    fprintf(stderr, "usage: %s <cert> <key>\n", argv[0]);
+    return EXIT_FAILURE;
+  }
+  puts("--- Stage 5: 2K/4K Multi-Slice Passthrough & Feedback Test ---");
+  /* 4K HEVC: 4 x 350 KiB = 1.4 MiB (> 1 MiB FEC object ceiling!) */
+  run_case(argv[1], argv[2], "4K HEVC 1.4MiB", 3840, 2160, VT_PIXFMT_HEVC, 4,
+           350u * 1024u);
+  /* 2K H.264: 3 x 400 KiB = 1.2 MiB (> 1 MiB FEC object ceiling!) */
+  run_case(argv[1], argv[2], "2K H264 1.2MiB", 2560, 1440, VT_PIXFMT_H264, 3,
+           400u * 1024u);
+  puts("2K/4K multi-slice passthrough, HEVC track, raw client callback, and "
+       "host->app keyframe feedback passed.");
+  return EXIT_SUCCESS;
+}

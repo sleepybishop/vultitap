@@ -82,7 +82,8 @@ typedef struct {
   uint32_t native_video_fps;
   bool checkpoints;             /* true when app supports snapshot/restore */
   bool reconfigure;             /* true when app supports live reconfigure */
-  bool encoded_video;           /* true when app emits encoded H.264 AUs */
+  bool encoded_video;           /* true when app emits encoded H.264/HEVC */
+  uint8_t encoded_format;       /* VT_PIXFMT_H264 (default 0) or HEVC */
   char profile[VT_PROFILE_MAX]; /* optional presentation profile (e.g. av-v1) */
 } vt_manifest;
 
@@ -120,6 +121,7 @@ typedef enum {
   VT_PIXFMT_RGB565 = 0,
   VT_PIXFMT_YUV420P = 1,
   VT_PIXFMT_H264 = 2,
+  VT_PIXFMT_HEVC = 3,
 } vt_video_format;
 
 typedef struct {
@@ -135,9 +137,10 @@ typedef struct {
   vt_video_format format;
   const uint8_t *planes[3]; /* Y, U, V when format == VT_PIXFMT_YUV420P */
   size_t plane_pitch[3];
-  const uint8_t *encoded; /* Annex B H.264 AU when format == VT_PIXFMT_H264 */
+  const uint8_t *encoded; /* Annex B H.264/HEVC AU or slice */
   size_t encoded_size;
   bool keyframe;
+  bool slice_more; /* true if more slices follow for same index/pts_ns */
 } vt_video;
 
 typedef struct {

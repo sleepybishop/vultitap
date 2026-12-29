@@ -486,10 +486,12 @@ int main(int argc, char **argv) {
   const char *cert = argc == 4 ? argv[2] : NULL;
   const char *key = argc == 4 ? argv[3] : NULL;
 
-  puts("--- Stage 4: High-Resolution Interactive Benchmark ---");
+  puts("--- Stage 4/5: High-Resolution Interactive Benchmark ---");
   run_ipc_bench(scene_helper, 1280, 720, "yuv420p", 1000);
   run_ipc_bench(scene_helper, 1920, 1080, "yuv420p", 1000);
   run_ipc_bench(scene_helper, 1920, 1080, "rgb565", 1000);
+  run_ipc_bench(scene_helper, 2560, 1440, "yuv420p", 1000);
+  run_ipc_bench(scene_helper, 3840, 2160, "yuv420p", 1000);
 
   if (cert && key && vt_predictive_available(VT_VIDEO_H264)) {
     run_e2e_bench(scene_helper, cert, key, 1280, 720, "yuv420p", 1800);

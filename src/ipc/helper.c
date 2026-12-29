@@ -277,7 +277,8 @@ static bool write_shm_video(helper_ctx *h, uint64_t generation,
 static void on_video(void *context, uint64_t generation,
                      const vt_video *video) {
   helper_ctx *h = context;
-  if (video && video->format == VT_PIXFMT_H264) {
+  if (video &&
+      (video->format == VT_PIXFMT_H264 || video->format == VT_PIXFMT_HEVC)) {
     if (h->h264_drop_until_key) {
       if (!video->keyframe) {
         return;
@@ -286,10 +287,21 @@ static void on_video(void *context, uint64_t generation,
     }
     vt_ipc_tx *tx = vt_ipc_enqueue_ordered(&h->output);
     if (!tx) {
+      if (vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) < 0) {
+        h->failed = true;
+        return;
+      }
+      tx = vt_ipc_enqueue_ordered(&h->output);
+    }
+    if (!tx) {
       h->h264_drop_until_key = true;
       return;
     }
     if (!vt_ipc_encode_video(tx, generation, 0, video)) {
+      h->failed = true;
+      return;
+    }
+    if (vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) < 0) {
       h->failed = true;
     }
     return;

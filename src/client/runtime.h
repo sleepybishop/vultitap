@@ -60,6 +60,9 @@ typedef struct {
   void (*on_seat_claimed)(void *opaque, const vt_grant *grant);
   bool (*on_video_frame)(void *opaque, const vt_video *frame,
                          const vt_client_video_timing *timing);
+  /* optional raw Annex B H.264/HEVC callback when raw_encoded_video is set */
+  bool (*on_encoded_video)(void *opaque, const vt_video *frame,
+                           const vt_client_video_timing *timing);
   bool (*on_audio_prepare)(void *opaque);
   bool (*on_audio_block)(void *opaque, const vt_audio *block,
                          uint32_t sample_rate, bool opus, bool protected_audio,
@@ -96,6 +99,7 @@ typedef struct {
   const vt_data_schema *data_schemas;
   bool observe;
   bool prefer_yuv420p;
+  bool raw_encoded_video;
   bool follow;
   bool mute;
   bool multicast;
@@ -133,7 +137,7 @@ typedef struct {
   uint32_t seat;
   vt_video_codec codec_mode;
 
-  bool observe, prefer_yuv420p, follow, mute, multicast;
+  bool observe, prefer_yuv420p, raw_encoded_video, follow, mute, multicast;
   bool invited, joined, ready, reconnecting;
   bool can_play, have_welcome, want_any_seat;
   bool have_state, have_roster, have_video, have_latency;

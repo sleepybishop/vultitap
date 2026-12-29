@@ -12,7 +12,8 @@ typedef enum {
   VT_VIDEO_RAW,
   VT_VIDEO_H264,
   VT_VIDEO_H264_444,
-  VT_VIDEO_ZMBV
+  VT_VIDEO_ZMBV,
+  VT_VIDEO_HEVC
 } vt_video_codec;
 
 bool vt_predictive_available(vt_video_codec mode);

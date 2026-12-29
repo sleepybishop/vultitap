@@ -51,6 +51,7 @@ struct vt_app {
   AVRational vtb;
   AVRational atb;
   bool passthrough;
+  vt_video_format passthrough_format;
 
   /* active scaled destination rectangle inside letterboxed RGB565 frame */
   uint32_t dst_x, dst_y, dst_w, dst_h;
@@ -404,7 +405,7 @@ static void emit_video_frame(vt_app *app, uint64_t pts_ns, uint64_t now) {
         .height = app->manifest.height,
         .index = app->frame_index++,
         .pts_ns = pts_ns,
-        .format = VT_PIXFMT_H264,
+        .format = app->passthrough_format,
         .encoded = app->last_idr,
         .encoded_size = app->last_idr_size,
         .keyframe = true,
@@ -451,7 +452,7 @@ static void emit_passthrough_packet(vt_app *app, uint64_t pts_ns,
       .height = app->manifest.height,
       .index = app->frame_index++,
       .pts_ns = pts_ns,
-      .format = VT_PIXFMT_H264,
+      .format = app->passthrough_format,
       .encoded = app->pending_pkt->data,
       .encoded_size = size,
       .keyframe = key,
@@ -659,17 +660,21 @@ static int open_media(const vt_config *config, const vt_outputs *outputs,
     goto fail;
   }
 
-  bool can_passthrough = vs->codecpar->codec_id == AV_CODEC_ID_H264 &&
+  bool is_h264 = vs->codecpar->codec_id == AV_CODEC_ID_H264;
+  bool is_hevc = vs->codecpar->codec_id == AV_CODEC_ID_HEVC;
+  bool can_passthrough = (is_h264 || is_hevc) &&
                          vs->codecpar->video_delay == 0 && out_w == src_w &&
                          out_h == src_h && src_w >= 16 && src_h >= 16 &&
                          !(src_w & 1u) && !(src_h & 1u);
   if (passthrough_want && can_passthrough) {
-    const AVBitStreamFilter *filter = av_bsf_get_by_name("h264_mp4toannexb");
+    const char *bsf_name = is_hevc ? "hevc_mp4toannexb" : "h264_mp4toannexb";
+    const AVBitStreamFilter *filter = av_bsf_get_by_name(bsf_name);
     if (filter && av_bsf_alloc(filter, &app->bsf) == 0 &&
         avcodec_parameters_copy(app->bsf->par_in, vs->codecpar) >= 0) {
       app->bsf->time_base_in = vs->time_base;
       if (av_bsf_init(app->bsf) == 0) {
         app->passthrough = true;
+        app->passthrough_format = is_hevc ? VT_PIXFMT_HEVC : VT_PIXFMT_H264;
       } else {
         av_bsf_free(&app->bsf);
       }
@@ -678,7 +683,7 @@ static int open_media(const vt_config *config, const vt_outputs *outputs,
     }
   }
   if (passthrough_want == 1 && !app->passthrough) {
-    fputs("h264 passthrough requires non-reordered H.264 at native size\n",
+    fputs("passthrough requires non-reordered H.264 or HEVC at native size\n",
           stderr);
     goto fail;
   }
@@ -781,6 +786,7 @@ static int open_media(const vt_config *config, const vt_outputs *outputs,
       .native_video_fps = fps,
       .reconfigure = true,
       .encoded_video = app->passthrough,
+      .encoded_format = app->passthrough ? (uint8_t)app->passthrough_format : 0,
   };
   snprintf(app->manifest.profile, sizeof(app->manifest.profile), "av-v1");
 
@@ -823,6 +829,16 @@ static bool reconfigure_media(vt_app *app, const char *config_text) {
   bool changed = false;
   char val[64] = {0};
 
+  if (config_get(config_text, "keyframe", val, sizeof(val)) &&
+      (!strcmp(val, "1") || !strcmp(val, "true"))) {
+    if (app->passthrough && app->have_display && (app->paused || app->ended)) {
+      emit_video_frame(app, app->pos_ns, now);
+    }
+    changed = true;
+  }
+  if (config_get(config_text, "bitrate_kbps", val, sizeof(val))) {
+    changed = true;
+  }
   if (config_get(config_text, "loop", val, sizeof(val))) {
     app->loop = !strcmp(val, "1") || !strcmp(val, "true");
     changed = true;
@@ -873,7 +889,10 @@ static int step_media(vt_app *app, uint64_t now, uint64_t *wake) {
     char msg[128];
     snprintf(msg, sizeof(msg), "playing %.40s %ux%u%s", app->title,
              app->manifest.width, app->manifest.height,
-             app->passthrough ? " (h264 passthrough)" : "");
+             !app->passthrough ? ""
+             : app->passthrough_format == VT_PIXFMT_HEVC
+                 ? " (hevc passthrough)"
+                 : " (h264 passthrough)");
     emit_notice(app, VT_NOTICE_INFO, msg);
   }
   if (app->paused || app->ended) {

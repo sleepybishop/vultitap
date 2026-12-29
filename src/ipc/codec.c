@@ -143,9 +143,12 @@ size_t vt_ipc_encode_manifest_ex(uint8_t *bytes, size_t capacity,
     return 0;
   }
   vt_encode_session_manifest(bytes, manifest);
-  uint32_t caps = (manifest->checkpoints ? 1u : 0u) |
-                  (manifest->reconfigure ? 2u : 0u) |
-                  (manifest->encoded_video ? 4u : 0u) | (video_shm ? 8u : 0u);
+  uint32_t caps =
+      (manifest->checkpoints ? 1u : 0u) | (manifest->reconfigure ? 2u : 0u) |
+      (manifest->encoded_video ? 4u : 0u) | (video_shm ? 8u : 0u) |
+      (manifest->encoded_video && manifest->encoded_format == VT_PIXFMT_HEVC
+           ? 16u
+           : 0u);
   vt_put32(bytes + base, manifest->native_video_fps);
   vt_put32(bytes + base + 4, caps);
   vt_put16(bytes + base + 8, (uint16_t)profile_len);
@@ -183,7 +186,7 @@ bool vt_ipc_decode_manifest_ex(const uint8_t *bytes, size_t length,
   decoded.native_video_fps = vt_get32(bytes + base);
   uint32_t caps = vt_get32(bytes + base + 4);
   uint16_t profile_len = vt_get16(bytes + base + 8);
-  if (caps > 15 || profile_len >= sizeof(decoded.profile) ||
+  if (caps > 31 || profile_len >= sizeof(decoded.profile) ||
       length != base + 10 + profile_len ||
       memchr(bytes + base + 10, 0, profile_len)) {
     return false;
@@ -191,6 +194,9 @@ bool vt_ipc_decode_manifest_ex(const uint8_t *bytes, size_t length,
   decoded.checkpoints = (caps & 1u) != 0;
   decoded.reconfigure = (caps & 2u) != 0;
   decoded.encoded_video = (caps & 4u) != 0;
+  decoded.encoded_format = (caps & 16u) != 0       ? (uint8_t)VT_PIXFMT_HEVC
+                           : decoded.encoded_video ? (uint8_t)VT_PIXFMT_H264
+                                                   : 0;
   if (video_shm) {
     *video_shm = (caps & 8u) != 0;
   }
@@ -294,16 +300,18 @@ bool vt_ipc_encode_video(vt_ipc_tx *tx, uint64_t generation, uint64_t lease,
       video->echo_count > VT_MAX_ENDPOINTS) {
     return false;
   }
-  if (video->format == VT_PIXFMT_H264) {
+  if (video->format == VT_PIXFMT_H264 || video->format == VT_PIXFMT_HEVC) {
     if (lease || !video->encoded || !video->encoded_size ||
         video->encoded_size > VT_VIDEO_ENCODED_MAX ||
         video->width > VT_VIDEO_MAX_PIXELS / video->height) {
       return false;
     }
     size_t metadata = 28 + 12 * video->echo_count;
+    vt_ipc_kind kind =
+        video->format == VT_PIXFMT_HEVC ? VT_IPC_VIDEO_HEVC : VT_IPC_VIDEO_H264;
     uint8_t *bytes =
         vt_ipc_record(tx, (vt_ipc_header){
-                              VT_IPC_VIDEO_H264,
+                              kind,
                               (uint32_t)(metadata + 1 + video->encoded_size),
                               generation,
                               0,
@@ -320,7 +328,8 @@ bool vt_ipc_encode_video(vt_ipc_tx *tx, uint64_t generation, uint64_t lease,
       vt_put32(bytes + 28 + 12 * index, video->echoes[index].endpoint);
       vt_put64(bytes + 32 + 12 * index, video->echoes[index].sequence);
     }
-    bytes[metadata] = video->keyframe ? 1u : 0u;
+    bytes[metadata] =
+        (uint8_t)((video->keyframe ? 1u : 0u) | (video->slice_more ? 2u : 0u));
     memcpy(bytes + metadata + 1, video->encoded, video->encoded_size);
     return true;
   }
@@ -596,8 +605,10 @@ bool vt_ipc_decode_video_shm(const vt_ipc_rx *rx, const vt_manifest *manifest,
 bool vt_ipc_decode_video_h264(const vt_ipc_rx *rx, const vt_manifest *manifest,
                               vt_video *video) {
   if (!rx || !rx->payload || !manifest || !video ||
-      rx->header.kind != VT_IPC_VIDEO_H264 || !manifest->width ||
-      !manifest->height || manifest->width > VT_VIDEO_MAX_WIDTH ||
+      (rx->header.kind != VT_IPC_VIDEO_H264 &&
+       rx->header.kind != VT_IPC_VIDEO_HEVC) ||
+      !manifest->width || !manifest->height ||
+      manifest->width > VT_VIDEO_MAX_WIDTH ||
       manifest->height > VT_VIDEO_MAX_HEIGHT ||
       manifest->width > VT_VIDEO_MAX_PIXELS / manifest->height ||
       manifest->endpoint_count > VT_MAX_ENDPOINTS) {
@@ -619,7 +630,7 @@ bool vt_ipc_decode_video_h264(const vt_ipc_rx *rx, const vt_manifest *manifest,
     return false;
   }
   uint8_t flags = rx->payload[metadata];
-  if (flags > 1) {
+  if (flags > 3) {
     return false;
   }
   size_t encoded_size = rx->header.length - metadata - 1;
@@ -632,10 +643,12 @@ bool vt_ipc_decode_video_h264(const vt_ipc_rx *rx, const vt_manifest *manifest,
       .index = vt_get64(fields + 8),
       .pts_ns = vt_get64(fields + 16),
       .echo_count = echoes,
-      .format = VT_PIXFMT_H264,
+      .format = rx->header.kind == VT_IPC_VIDEO_HEVC ? VT_PIXFMT_HEVC
+                                                     : VT_PIXFMT_H264,
       .encoded = rx->payload + metadata + 1,
       .encoded_size = encoded_size,
-      .keyframe = flags != 0,
+      .keyframe = (flags & 1u) != 0,
+      .slice_more = (flags & 2u) != 0,
   };
   for (size_t index = 0; index < echoes; index++) {
     video->echoes[index] = (vt_input_echo){vt_get32(fields + 28 + 12 * index),

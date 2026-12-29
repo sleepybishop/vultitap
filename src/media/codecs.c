@@ -35,6 +35,9 @@ static const AVCodec *video_decoder(vt_video_codec mode) {
   if (mode == VT_VIDEO_ZMBV) {
     return avcodec_find_decoder(AV_CODEC_ID_ZMBV);
   }
+  if (mode == VT_VIDEO_HEVC) {
+    return avcodec_find_decoder(AV_CODEC_ID_HEVC);
+  }
   if (mode != VT_VIDEO_H264 && mode != VT_VIDEO_H264_444) {
     return NULL;
   }
@@ -366,8 +369,8 @@ bool vt_predictive_decode_yuv(vt_predictive **slot, vt_video_codec mode,
                               uint32_t width, uint32_t height,
                               const uint8_t *bytes, size_t size, uint8_t *yuv,
                               size_t yuv_cap) {
-  if (!slot || mode != VT_VIDEO_H264 || !bytes || !yuv || !size ||
-      size > INT_MAX ||
+  if (!slot || (mode != VT_VIDEO_H264 && mode != VT_VIDEO_HEVC) || !bytes ||
+      !yuv || !size || size > INT_MAX ||
       !vt_predictive_dimensions_supported(mode, width, height)) {
     return false;
   }

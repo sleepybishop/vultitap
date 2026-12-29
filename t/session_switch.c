@@ -685,6 +685,54 @@ int main(void) {
   CHECK(yuv_out.format == VT_PIXFMT_YUV420P && yuv_out.planes[0][0] == 0x77 &&
         yuv_out.planes[1][0] == 0x55 && yuv_out.planes[2][0] == 0xaa &&
         yuv_out.echoes[0].sequence == 77);
+
+  /* verify HEVC manifest cap bit and VT_IPC_VIDEO_HEVC multi-slice round-trip
+   */
+  vt_manifest hevc_in = {
+      .width = 3840,
+      .height = 2160,
+      .ticks_per_second = 60,
+      .audio_rate = 48000,
+      .native_video_fps = 60,
+      .reconfigure = true,
+      .encoded_video = true,
+      .encoded_format = VT_PIXFMT_HEVC,
+  };
+  size_t hmlen = vt_ipc_encode_manifest(mbuf, sizeof(mbuf), &hevc_in);
+  CHECK(hmlen > 0);
+  vt_manifest hevc_out = {0};
+  CHECK(vt_ipc_decode_manifest(mbuf, hmlen, &hevc_out));
+  CHECK(hevc_out.width == 3840 && hevc_out.height == 2160 &&
+        hevc_out.encoded_video && hevc_out.encoded_format == VT_PIXFMT_HEVC);
+
+  static const uint8_t fake_hevc[] = {0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xaf};
+  vt_video hevc_vid_in = {
+      .width = 3840,
+      .height = 2160,
+      .index = 7,
+      .pts_ns = 33333333,
+      .format = VT_PIXFMT_HEVC,
+      .encoded = fake_hevc,
+      .encoded_size = sizeof(fake_hevc),
+      .keyframe = true,
+      .slice_more = true,
+  };
+  vt_ipc_tx htx = {.bytes = vbuf, .capacity = sizeof(vbuf)};
+  CHECK(vt_ipc_encode_video(&htx, 9, 0, &hevc_vid_in));
+  vt_ipc_rx hrx = {
+      .header = {.kind = (vt_ipc_kind)vt_get16(vbuf + 6),
+                 .length = vt_get32(vbuf),
+                 .generation = vt_get64(vbuf + 8),
+                 .request = vt_get64(vbuf + 16)},
+      .payload = vbuf + VT_IPC_HEADER,
+  };
+  CHECK(hrx.header.kind == VT_IPC_VIDEO_HEVC);
+  vt_video hevc_vid_out = {0};
+  CHECK(vt_ipc_decode_video_h264(&hrx, &hevc_out, &hevc_vid_out));
+  CHECK(hevc_vid_out.format == VT_PIXFMT_HEVC && hevc_vid_out.keyframe &&
+        hevc_vid_out.slice_more &&
+        hevc_vid_out.encoded_size == sizeof(fake_hevc) &&
+        memcmp(hevc_vid_out.encoded, fake_hevc, sizeof(fake_hevc)) == 0);
   puts("Native session switch passed with held input, stale output and failed "
        "startup.");
   return EXIT_SUCCESS;
