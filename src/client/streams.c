@@ -142,12 +142,8 @@ bool vt_streams_uses_handle(const vt_client_streams *s,
 static vt_video_codec predictive(const char *codec) {
   if (!strcmp(codec, "h264"))
     return VT_VIDEO_H264;
-  if (!strcmp(codec, "h264-444"))
-    return VT_VIDEO_H264_444;
   if (!strcmp(codec, "hevc"))
     return VT_VIDEO_HEVC;
-  if (!strcmp(codec, "zmbv"))
-    return VT_VIDEO_ZMBV;
   return VT_VIDEO_RAW;
 }
 
@@ -168,7 +164,6 @@ static bool supported(const vt_client_streams *s, const vt_client_runtime *rt,
       const char *name = !strcmp(o->codec, "rgb565") ? vt_net_video_stream.name
                          : !strcmp(o->codec, "zstd")
                              ? vt_net_compact_video_stream.name
-                         : !strcmp(o->codec, "zmbv") ? vt_net_zmbv_stream.name
                          : !strcmp(o->codec, "hevc") ? vt_net_hevc_stream.name
                                                      : vt_net_h264_stream.name;
       if (strcmp(o->name, name))

@@ -471,6 +471,7 @@ static void *run_app(void *opaque) {
       if (checkpoint->ok && checkpoint->load) {
         checkpoint->restored_ns = vt_ipc_now();
         runner->video_ready = false;
+        runner->encoded_head = runner->encoded_count = 0;
         runner->audio_head = runner->audio_count = 0;
       }
       runner->checkpoint = NULL;

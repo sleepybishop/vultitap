@@ -16,7 +16,6 @@ enum { VT_NET_KEY_BYTES = 32 };
 enum {
   VT_NET_H264_KIND = 0x8002,
   VT_NET_OPUS_KIND = 0x8003,
-  VT_NET_ZMBV_KIND = 0x8004,
   VT_NET_HEVC_KIND = 0x8005
 };
 
@@ -160,8 +159,7 @@ extern const qlinq_stream_config_t vt_net_mic_stream;
 extern const qlinq_stream_config_t vt_net_video_stream,
     vt_net_compact_video_stream;
 extern const qlinq_stream_config_t vt_net_audio_stream, vt_net_h264_stream,
-    vt_net_hevc_stream, vt_net_zmbv_stream, vt_net_opus_stream,
-    vt_net_protected_audio_stream;
+    vt_net_hevc_stream, vt_net_opus_stream, vt_net_protected_audio_stream;
 
 bool vt_net_delivery_stats_snapshot(qlinq_endpoint_t *,
                                     vt_net_delivery_stats *);

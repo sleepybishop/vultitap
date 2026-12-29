@@ -244,9 +244,8 @@ bool vt_client_uses_opus(const vt_client_runtime *rt) {
 static const qlinq_stream_config_t *
 video_stream_config(const vt_client_runtime *rt) {
   if (vt_client_uses_predictive(rt)) {
-    return rt->codec_mode == VT_VIDEO_ZMBV   ? &vt_net_zmbv_stream
-           : rt->codec_mode == VT_VIDEO_HEVC ? &vt_net_hevc_stream
-                                             : &vt_net_h264_stream;
+    return rt->codec_mode == VT_VIDEO_HEVC ? &vt_net_hevc_stream
+                                           : &vt_net_h264_stream;
   }
   return rt->compact_video ? &vt_net_compact_video_stream
                            : &vt_net_video_stream;
@@ -257,13 +256,7 @@ const char *vt_client_codec_label(const vt_client_runtime *rt) {
     return "Raw";
   }
   if (vt_client_uses_predictive(rt)) {
-    if (rt->codec_mode == VT_VIDEO_ZMBV) {
-      return "ZMBV";
-    }
-    if (rt->codec_mode == VT_VIDEO_HEVC) {
-      return "HEVC";
-    }
-    return rt->codec_mode == VT_VIDEO_H264_444 ? "H.264 4:4:4" : "H.264";
+    return rt->codec_mode == VT_VIDEO_HEVC ? "HEVC" : "H.264";
   }
   return rt->compact_video ? "Zstd" : "Raw";
 }
@@ -2052,7 +2045,10 @@ static bool present_decoded_video(vt_client_runtime *rt) {
     return true;
   }
   const vt_video *frame = &decoded->frame;
-  if (rt->have_video && frame->index <= rt->video_index) {
+  if (rt->have_video &&
+      (rt->video_record_sequence
+           ? decoded->timing.sequence <= rt->video_record_sequence
+           : frame->index <= rt->video_index)) {
     return true;
   }
   uint64_t now = vt_ipc_now();
@@ -2234,7 +2230,13 @@ static bool queue_protected_audio(vt_client_runtime *rt, const uint8_t *bytes,
   }
   uint64_t first = vt_get64(bytes + VT_IPC_HEADER);
   if (p->have_audio_sample && first < p->next_audio_sample) {
-    return true;
+    if (p->next_audio_sample - first <= VT_OPUS_RATE) {
+      return true;
+    }
+    /* large backward jump indicates a checkpoint restore, seek, or loop */
+    p->audio_reorder_count = 0;
+    vt_opus_close(&p->opus_decoder);
+    p->have_audio_sample = false;
   }
   size_t count = p->audio_reorder_count;
   size_t at = 0;
@@ -2300,7 +2302,9 @@ static bool deliver_raw_encoded_video(vt_client_runtime *rt,
                                       const uint8_t *encoded,
                                       size_t encoded_size, bool key) {
   vt_client_priv *p = rt->priv;
-  if (rt->have_video && meta->index <= rt->video_index) {
+  if (rt->have_video &&
+      (rt->video_record_sequence ? sequence <= rt->video_record_sequence
+                                 : meta->index <= rt->video_index)) {
     return true;
   }
   uint64_t now = vt_ipc_now();
@@ -2389,13 +2393,9 @@ static bool receive_media(vt_client_runtime *rt, const qlinq_event_t *event) {
     uint64_t sequence = event->record.sequence;
     const uint8_t *bytes = event->record.data;
     uint16_t kind = vt_get16(bytes + 6);
-    vt_video_codec codec_mode =
-        kind == VT_NET_ZMBV_KIND   ? VT_VIDEO_ZMBV
-        : kind == VT_NET_HEVC_KIND ? VT_VIDEO_HEVC
-        : kind == VT_NET_H264_KIND
-            ? (rt->codec_mode == VT_VIDEO_H264_444 ? VT_VIDEO_H264_444
-                                                   : VT_VIDEO_H264)
-            : VT_VIDEO_RAW;
+    vt_video_codec codec_mode = kind == VT_NET_HEVC_KIND   ? VT_VIDEO_HEVC
+                                : kind == VT_NET_H264_KIND ? VT_VIDEO_H264
+                                                           : VT_VIDEO_RAW;
     vt_video probe;
     const uint8_t *payload = NULL;
     size_t payload_length = 0;
@@ -2408,7 +2408,9 @@ static bool receive_media(vt_client_runtime *rt, const qlinq_event_t *event) {
     bool is_key = valid_pred && key;
     if (sequence <= p->last_received_sequence &&
         (!is_key || sequence <= p->last_keyframe_sequence ||
-         (rt->have_video && probe.index <= rt->video_index))) {
+         (rt->have_video &&
+          (rt->video_record_sequence ? sequence <= rt->video_record_sequence
+                                     : probe.index <= rt->video_index)))) {
       return true;
     }
     /* repair can deliver a recovery key after newer unusable deltas;
@@ -2964,7 +2966,8 @@ bool vt_client_step(vt_client_runtime *rt, int service_timeout_ms) {
   pump_predictive_queue(rt);
   now = vt_ipc_now();
   if (!rt->observe && rt->ready && !rt->reconnecting && rt->video_stream &&
-      rt->audio_stream && rt->blocks && app_has_video(rt) &&
+      rt->have_state && vt_client_wants_app(rt) && app_has_video(rt) &&
+      (rt->mute || !app_has_audio(rt) || (rt->audio_stream && rt->blocks)) &&
       p->video_rx_at_ns && now - p->video_rx_at_ns >= UINT64_C(3000000000) &&
       now >= p->video_recover_at_ns) {
     qlinq_stream_close(rt->video_stream);

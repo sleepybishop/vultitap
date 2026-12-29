@@ -14,7 +14,7 @@ def main(host_binary, client_binary, mode=None):
     with tempfile.TemporaryDirectory(prefix="vultitap-client-") as directory:
         path = Path(directory)
         env = dict(loopback_env(), SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy")
-        env["VULTITAP_CODECS"] = {None: "0", "--codecs": "1", "--codecs-444": "444", "--codecs-zmbv": "zmbv"}[mode]
+        env["VULTITAP_CODECS"] = {None: "0", "--codecs": "1"}[mode]
         codecs = mode is not None
         invite = path / "watch.vti"
         trace = path / "client.jsonl"
@@ -36,8 +36,7 @@ def main(host_binary, client_binary, mode=None):
                 assert "Opus blocks" in result.stdout
                 video = [row for line in trace.read_text().splitlines()
                          if (row := json.loads(line))["event"] == "video_rx"]
-                expected = "zmbv" if mode == "--codecs-zmbv" else "h264"
-                assert len(video) == 12 and all(row["codec"] == expected for row in video)
+                assert len(video) == 12 and all(row["codec"] == "h264" for row in video)
             print(result.stdout, end="")
         if codecs:
             # The decoder can replace a decoded keyframe with a newer frame

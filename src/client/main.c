@@ -198,7 +198,7 @@ static void trace_presentation(const client *viewer,
       rt->state.generation, timing->frame, timing->sequence, timing->arrival_ns,
       timing->decode_start_ns, timing->decode_end_ns, vt_ipc_now(),
       timing->payload_bytes,
-      timing->codec_mode == VT_VIDEO_ZMBV  ? "zmbv"
+      timing->codec_mode == VT_VIDEO_HEVC  ? "hevc"
       : timing->codec_mode != VT_VIDEO_RAW ? "h264"
                                            : "rgb565",
       timing->keyframe ? "true" : "false", rt->observe ? "true" : "false",
@@ -1839,25 +1839,26 @@ static bool paint_hud_and_toasts(client *viewer, uint64_t now_ns) {
   return true;
 }
 
-static bool paint_telemetry_dashboard(client *viewer) {
+static bool paint_data_stream(client *viewer) {
   SDL_Renderer *r = viewer->renderer;
   if (!begin_ui_layer(viewer)) {
     return false;
   }
   vt_sdl_ui_box(r, (SDL_FRect){28, 36, 328, 240}, 36, 42, 54, 240);
   SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
-  SDL_RenderDebugTextFormat(r, 44, 54, "Telemetry Dashboard");
+  SDL_RenderDebugTextFormat(r, 44, 54, "%.32s",
+                            viewer->selected.label[0] ? viewer->selected.label
+                                                      : "Data Stream");
   SDL_SetRenderDrawColor(r, 180, 190, 205, 255);
   SDL_RenderDebugTextFormat(r, 44, 80, "Stream: %.32s",
                             viewer->selected.stream[0] ? viewer->selected.stream
                                                        : "waiting");
-  SDL_RenderDebugTextFormat(r, 44, 100, "Sample: #%" PRIu64,
+  SDL_RenderDebugTextFormat(r, 44, 100, "Record: #%" PRIu64,
                             viewer->data_sequence);
   SDL_SetRenderDrawColor(r, 163, 190, 140, 255);
-  vt_sdl_ui_message(r, 44, 132,
-                    viewer->have_data_sample ? viewer->data_text
-                                             : "Waiting for telemetry...",
-                    36);
+  vt_sdl_ui_message(
+      r, 44, 132,
+      viewer->have_data_sample ? viewer->data_text : "Waiting for data...", 36);
   end_ui_layer(viewer);
   return true;
 }
@@ -1879,7 +1880,7 @@ static bool present(client *viewer) {
     }
   } else {
     if (viewer->data_dashboard && viewer->have_data_sample) {
-      if (!paint_telemetry_dashboard(viewer)) {
+      if (!paint_data_stream(viewer)) {
         return false;
       }
     } else if (rt->have_video && viewer->texture) {

@@ -41,9 +41,9 @@ static const int8_t default_pad_buttons[VT_PAD_BUTTON_COUNT] = {
 };
 
 static const char *const button_labels[VT_PAD_BUTTON_COUNT] = {
-    "B (South)",  "A (East)",    "R Shoulder", "Y (West)",
-    "X (North)",  "L Shoulder",  "D-Pad Up",   "D-Pad Down",
-    "D-Pad Left", "D-Pad Right", "Start",      "Select",
+    "South",      "East",        "R Shoulder", "West",
+    "North",      "L Shoulder",  "D-Pad Up",   "D-Pad Down",
+    "D-Pad Left", "D-Pad Right", "Start",      "Back",
 };
 
 const char *vt_pad_button_label(size_t index) {

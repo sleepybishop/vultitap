@@ -18,11 +18,6 @@ enum { PEER_MAP_SIZE = 2048 };
 static const uint64_t keyframe_interval_ns = UINT64_C(50000000);
 static const uint64_t neutral_after_ns = UINT64_C(150000000);
 static const uint64_t revoke_after_ns = UINT64_C(2000000000);
-static const uint64_t audio_slack_ns = UINT64_C(6000000);
-static const uint64_t audio_encode_margin_ns = UINT64_C(6000000);
-static const uint64_t audio_runway_max_ns = UINT64_C(40000000);
-static const uint64_t video_hold_ns = UINT64_C(350000000);
-static const uint64_t video_preview_interval_ns = UINT64_C(500000000);
 
 /* subscribed peer always wants the newest snapshot on this track */
 typedef struct {
@@ -187,9 +182,6 @@ struct vt_net_host {
   uint64_t video_generation, video_interval, video_due, capped_frames;
   uint64_t video_budget_ns, video_deadline_skips, video_retry_at;
   uint64_t audio_blocks, audio_payload_bytes, audio_backpressure;
-  uint64_t audio_ready_until, audio_last_at, video_hold_until,
-      audio_video_skips;
-  uint64_t last_predictive_queue_at;
   uint64_t rate_window_start_ns, rate_frames, rate_bytes;
   double measured_fps, measured_bps;
   FILE *trace;
@@ -260,16 +252,12 @@ static vt_net_host *open_host(qlinq_context_t *context,
   host->video_budget_ns = deadline_ms * UINT64_C(1000000);
   const char *setting = getenv("VULTITAP_CODECS");
   if (setting && *setting) {
-    if (!strcmp(setting, "zmbv")) {
-      host->codec_mode = VT_VIDEO_ZMBV;
-    } else if (!strcmp(setting, "444")) {
-      host->codec_mode = VT_VIDEO_H264_444;
-    } else if (!strcmp(setting, "1")) {
+    if (!strcmp(setting, "1")) {
       host->codec_mode = VT_VIDEO_H264;
     } else if (!strcmp(setting, "0")) {
       host->codecs_explicit_off = true;
     } else {
-      fputs("VULTITAP_CODECS must be 0, 1, 444, or zmbv.\n", stderr);
+      fputs("VULTITAP_CODECS must be 0 or 1.\n", stderr);
       free(host);
       return NULL;
     }
@@ -353,9 +341,9 @@ static vt_net_host *open_host(qlinq_context_t *context,
       return NULL;
     }
   }
-  host->h264_bitrate_kbps = host->codec_mode == VT_VIDEO_H264_444 ? 2500 : 1500;
+  host->h264_bitrate_kbps = 1500;
   const char *bitrate = getenv("VULTITAP_H264_BITRATE_KBPS");
-  if (codecs && host->codec_mode != VT_VIDEO_ZMBV && bitrate && *bitrate) {
+  if (codecs && bitrate && *bitrate) {
     unsigned long kbps;
     if (!parse_range(bitrate, 100, 100000, &kbps)) {
       fputs("VULTITAP_H264_BITRATE_KBPS must be an integer from 100 to "
@@ -369,14 +357,8 @@ static vt_net_host *open_host(qlinq_context_t *context,
   }
   host->base_h264_bitrate_kbps = host->h264_bitrate_kbps;
   if (codecs && !vt_predictive_available(host->codec_mode)) {
-    fputs(host->codec_mode == VT_VIDEO_ZMBV
-              ? "VULTITAP_CODECS=zmbv requires an FFmpeg ZMBV encoder and "
-                "decoder.\n"
-          : host->codec_mode == VT_VIDEO_H264_444
-              ? "VULTITAP_CODECS=444 requires FFmpeg with libx264 and its "
-                "native H.264 decoder.\n"
-              : "VULTITAP_CODECS requires an FFmpeg OpenH264 or x264 encoder "
-                "and an H.264 decoder.\n",
+    fputs("VULTITAP_CODECS requires an FFmpeg OpenH264 or x264 encoder "
+          "and an H.264 decoder.\n",
           stderr);
     free(host);
     return NULL;
@@ -487,9 +469,7 @@ static vt_net_host *open_host(qlinq_context_t *context,
     }
     host->audio = qlinq_publish(host->listener, &vt_net_audio_stream);
     if (codecs) {
-      qlinq_stream_config_t pred = host->codec_mode == VT_VIDEO_ZMBV
-                                       ? vt_net_zmbv_stream
-                                       : vt_net_h264_stream;
+      qlinq_stream_config_t pred = vt_net_h264_stream;
       if (vpolicy.present) {
         pred.repair_policy = vpolicy;
       }
@@ -514,10 +494,7 @@ static vt_net_host *open_host(qlinq_context_t *context,
     vt_net_host_close(host);
     return NULL;
   }
-  if (host->codec_mode == VT_VIDEO_ZMBV) {
-    fprintf(stderr, "ZMBV lossless video enabled%s\n",
-            host->audio_fec ? " (protected Opus FEC)" : "");
-  } else if (codecs) {
+  if (codecs) {
     fprintf(stderr, "H.264 video target: %u kbps%s\n", host->h264_bitrate_kbps,
             host->audio_fec ? " (protected Opus FEC)" : "");
   } else if (host->audio_fec) {
@@ -1077,10 +1054,6 @@ void vt_net_host_get_info(const vt_net_host *host, vt_net_host_info *info) {
   vt_video_codec mode = active_video_codec(host, active_m);
   if (active_m && active_m->encoded_video) {
     codec = active_m->encoded_format == VT_PIXFMT_HEVC ? "HEVC" : "H.264";
-  } else if (mode == VT_VIDEO_ZMBV) {
-    codec = "ZMBV";
-  } else if (mode == VT_VIDEO_H264_444) {
-    codec = "H.264 4:4:4";
   } else if (mode == VT_VIDEO_H264) {
     codec = "H.264";
   } else if (has_subscribers(host->compact_video)) {
@@ -1088,7 +1061,7 @@ void vt_net_host_get_info(const vt_net_host *host, vt_net_host_info *info) {
   }
   snprintf(info->codec, sizeof(info->codec), "%s", codec);
   info->video_fps_cap = host->video_fps;
-  if (mode == VT_VIDEO_H264 || mode == VT_VIDEO_H264_444) {
+  if (mode == VT_VIDEO_H264) {
     info->h264_bitrate_kbps = host->h264_bitrate_kbps;
   }
   info->adapt_enabled = host->adapt_enabled;
@@ -2477,7 +2450,7 @@ static qlinq_stream_t *ensure_passthrough_video(vt_net_host *host, bool hevc) {
   if (!host || !host->listener) {
     return NULL;
   }
-  if (!hevc && host->predictive && host->codec_mode != VT_VIDEO_ZMBV) {
+  if (!hevc && host->predictive) {
     return host->predictive;
   }
   qlinq_stream_t **slot =
@@ -2556,12 +2529,7 @@ static bool reset_catalog(vt_net_host *host, vt_session_view view) {
           (void)ensure_predictive_h264(host);
         }
         if (host->predictive) {
-          if (mode == VT_VIDEO_ZMBV) {
-            add_media_offer(&base, m, &vt_net_zmbv_stream, "zmbv");
-          } else {
-            add_media_offer(&base, m, &vt_net_h264_stream,
-                            mode == VT_VIDEO_H264_444 ? "h264-444" : "h264");
-          }
+          add_media_offer(&base, m, &vt_net_h264_stream, "h264");
           added_video = true;
         }
       }
@@ -2603,9 +2571,7 @@ static uint16_t desired_codec_announcement(vt_net_host *host,
       (mode != VT_VIDEO_H264 || !ensure_predictive_h264(host))) {
     return 0;
   }
-  return mode == VT_VIDEO_ZMBV       ? CODEC_MEDIA_ZMBV
-         : mode == VT_VIDEO_H264_444 ? CODEC_MEDIA_444
-                                     : CODEC_MEDIA;
+  return CODEC_MEDIA;
 }
 
 static bool send_announcements(vt_net_host *host, participant *peer,
@@ -2839,10 +2805,8 @@ static bool encode_predictive(vt_net_host *host, const video_job *job,
    * visible */
   frame->predictive_sequence = ++host->predictive_sequence;
   uint8_t *bytes = frame->predictive;
-  write_media_header(bytes,
-                     job->codec_mode == VT_VIDEO_ZMBV ? VT_NET_ZMBV_KIND
-                                                      : VT_NET_H264_KIND,
-                     frame->predictive_size, job->generation);
+  write_media_header(bytes, VT_NET_H264_KIND, frame->predictive_size,
+                     job->generation);
   uint8_t *fields = bytes + VT_IPC_HEADER;
   vt_put32(fields, video->width);
   vt_put32(fields + 4, video->height);
@@ -2939,8 +2903,6 @@ void vt_net_host_checkpoint_loaded(vt_net_host *host, uint64_t floor_ns) {
   host->capture_floor =
       floor_ns > host->capture_floor ? floor_ns : host->capture_floor + 1;
   host->video_due = 0;
-  host->audio_ready_until = host->audio_last_at = host->video_hold_until = 0;
-  host->last_predictive_queue_at = 0;
   vt_opus_close(&host->opus_encoder);
 }
 
@@ -2948,22 +2910,6 @@ bool vt_net_host_video_pending(vt_net_host *host) {
   return (host->video_sending && !host->video_retry_at) ||
          (host->passthrough_pending && !host->passthrough_retry_at) ||
          vt_frame_worker_busy(host->encoder);
-}
-
-static void track_audio(vt_net_host *host, const vt_audio *audio, unsigned rate,
-                        uint64_t now) {
-  uint64_t duration = audio->frame_count * UINT64_C(1000000000) / rate;
-  if (!host->audio_ready_until || now - host->audio_last_at >= video_hold_ns) {
-    host->audio_ready_until = now;
-  } else if (now > host->audio_ready_until + audio_slack_ns) {
-    host->video_hold_until = now + video_hold_ns;
-    host->audio_ready_until = now;
-  }
-  host->audio_last_at = now;
-  host->audio_ready_until += duration;
-  if (host->audio_ready_until > now + audio_runway_max_ns) {
-    host->audio_ready_until = now + audio_runway_max_ns;
-  }
 }
 
 static bool flush_passthrough_pending(vt_net_host *host, uint64_t generation) {
@@ -3144,7 +3090,6 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
   bool raw = fits_raw && has_subscribers(host->video);
   bool predictive =
       mode != VT_VIDEO_RAW && has_subscribers(host->predictive) &&
-      (!is_yuv || mode != VT_VIDEO_ZMBV) &&
       vt_predictive_dimensions_supported(mode, video->width, video->height);
   if (!raw && !compact && !predictive) {
     return true;
@@ -3157,7 +3102,6 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
   if (host->video_generation != generation || !host->video_due) {
     host->video_generation = generation;
     host->video_due = now;
-    host->last_predictive_queue_at = 0;
   }
   if (now < host->video_due) {
     host->capped_frames++;
@@ -3166,18 +3110,6 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
   host->video_due += host->video_interval;
   if (host->video_due < now) {
     host->video_due = now + host->video_interval;
-  }
-  if (predictive && host->codec_mode == VT_VIDEO_ZMBV &&
-      host->last_predictive_queue_at &&
-      now - host->last_predictive_queue_at < video_preview_interval_ns &&
-      (now < host->video_hold_until ||
-       (host->audio_ready_until && now - host->audio_last_at < video_hold_ns &&
-        now + audio_encode_margin_ns > host->audio_ready_until))) {
-    host->audio_video_skips++;
-    predictive = false;
-    if (!raw && !compact) {
-      return true;
-    }
   }
   size_t need = (size_t)video->width * video->height;
   video_job *job = vt_frame_worker_input(host->encoder);
@@ -3261,9 +3193,6 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
     memcpy(job->pixels, video->pixels, video->pitch_bytes * video->height);
     job->video.pixels = job->pixels;
   }
-  if (predictive) {
-    host->last_predictive_queue_at = now;
-  }
   vt_frame_worker_submit(host->encoder);
   return true;
 }
@@ -3314,12 +3243,11 @@ static void trace_video(const vt_net_host *host, const encoded_video *frame,
           frame->predictive_size ? frame->predictive_sequence : 0,
           frame->predictive_size, predictive,
           frame->predictive_size && frame->keyframe ? "true" : "false",
-          host->capped_frames, host->audio_video_skips,
-          host->video_deadline_skips, app.video_replaced, worker.input_replaced,
-          worker.output_replaced, app.steps, app.step_ns, app.late_ns_max,
-          app.input_dropped, app.audio_dropped, host->audio_blocks,
-          host->audio_payload_bytes, host->audio_backpressure,
-          transport.publish_expired_before_wire,
+          host->capped_frames, UINT64_C(0), host->video_deadline_skips,
+          app.video_replaced, worker.input_replaced, worker.output_replaced,
+          app.steps, app.step_ns, app.late_ns_max, app.input_dropped,
+          app.audio_dropped, host->audio_blocks, host->audio_payload_bytes,
+          host->audio_backpressure, transport.publish_expired_before_wire,
           transport.proactive_source_bytes_sent,
           transport.proactive_parity_bytes_sent, transport.group_packets_sent,
           transport.group_native_packets_sent, transport.group_fallbacks,
@@ -3447,9 +3375,7 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
         .keyframe = frame->keyframe,
         .priority = frame->keyframe ? VT_NET_PRIO_HIGH : VT_NET_PRIO_DELTA,
     };
-    predictive = vt_outputs_net_media_stats(
-        host->outputs, host->codec_mode == VT_VIDEO_ZMBV ? &vt_net_zmbv_stream
-                                                         : &vt_net_h264_stream);
+    predictive = vt_outputs_net_media_stats(host->outputs, &vt_net_h264_stream);
     host->predictive_send =
         send_video(host->predictive, record, expires_ns, predictive);
   }
@@ -3575,12 +3501,6 @@ int vt_net_host_publish(vt_net_host *host) {
   bool opus_subscribed = view.manifest && view.manifest->audio_rate >= 8000 &&
                          view.manifest->audio_rate <= 192000 &&
                          has_subscribers(host->opus);
-  bool watch_audio = host->codec_mode == VT_VIDEO_ZMBV && view.manifest &&
-                     view.manifest->audio_rate &&
-                     (audio_subscribed || opus_subscribed);
-  if (host->opus_generation != view.generation || !watch_audio) {
-    host->audio_ready_until = host->audio_last_at = host->video_hold_until = 0;
-  }
   if (host->opus_generation != view.generation || !opus_subscribed) {
     vt_opus_close(&host->opus_encoder);
     host->opus_generation = view.generation;
@@ -3592,9 +3512,6 @@ int vt_net_host_publish(vt_net_host *host) {
     }
     if (generation != view.generation) {
       continue;
-    }
-    if (watch_audio) {
-      track_audio(host, audio, view.manifest->audio_rate, vt_ipc_now());
     }
     if (opus_subscribed &&
         !vt_opus_encode(&host->opus_encoder, view.manifest->audio_rate, audio,

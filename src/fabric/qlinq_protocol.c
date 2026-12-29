@@ -73,15 +73,6 @@ const qlinq_stream_config_t vt_net_hevc_stream = {
                       .reactive_repair = true,
                       .max_initial_extra_percent = VIDEO_PARITY_PERCENT},
 };
-const qlinq_stream_config_t vt_net_zmbv_stream = {
-    .name = "video/zmbv",
-    .content_type = QLINQ_CONTENT_VIDEO,
-    .delivery = QLINQ_DELIVERY_FIXEDRATE,
-    .repair_policy = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA |
-                                 QLINQ_REPAIR_REACTIVE,
-                      .reactive_repair = true,
-                      .max_initial_extra_percent = VIDEO_PARITY_PERCENT},
-};
 _Static_assert(VT_IPC_HEADER + VT_NET_VIDEO_PAYLOAD_MAX <=
                    QLINQ_MAX_FEC_OBJECT_BYTES,
                "max raw video frame must fit QLINQ FEC object limit");
@@ -424,10 +415,6 @@ vt_video_codec vt_net_advertised_codec(const qlinq_record_t *record) {
   switch (vt_get16(bytes + 2)) {
   case CODEC_MEDIA:
     return VT_VIDEO_H264;
-  case CODEC_MEDIA_444:
-    return VT_VIDEO_H264_444;
-  case CODEC_MEDIA_ZMBV:
-    return VT_VIDEO_ZMBV;
   case CODEC_MEDIA_HEVC:
     return VT_VIDEO_HEVC;
   default:
@@ -518,8 +505,7 @@ bool vt_net_media_current(const vt_net_state *state,
   return (event->content_type == QLINQ_CONTENT_VIDEO &&
           (kind == VT_IPC_VIDEO ||
            (kind == VIDEO_ZSTD_KIND && vt_compact_available()) ||
-           kind == VT_NET_H264_KIND || kind == VT_NET_HEVC_KIND ||
-           kind == VT_NET_ZMBV_KIND)) ||
+           kind == VT_NET_H264_KIND || kind == VT_NET_HEVC_KIND)) ||
          (event->content_type == QLINQ_CONTENT_AUDIO &&
           (kind == VT_IPC_AUDIO || kind == VT_NET_OPUS_KIND));
 }

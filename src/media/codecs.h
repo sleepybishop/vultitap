@@ -8,13 +8,7 @@ enum { VT_OPUS_RATE = 48000, VT_OPUS_SAMPLES = 480, VT_OPUS_PACKET_MAX = 1275 };
 typedef struct vt_predictive vt_predictive;
 typedef struct vt_opus vt_opus;
 
-typedef enum {
-  VT_VIDEO_RAW,
-  VT_VIDEO_H264,
-  VT_VIDEO_H264_444,
-  VT_VIDEO_ZMBV,
-  VT_VIDEO_HEVC
-} vt_video_codec;
+typedef enum { VT_VIDEO_RAW, VT_VIDEO_H264, VT_VIDEO_HEVC } vt_video_codec;
 
 bool vt_predictive_available(vt_video_codec mode);
 bool vt_predictive_can_decode(vt_video_codec mode);

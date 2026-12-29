@@ -92,7 +92,7 @@ static bool legacy_track(const vt_stream_offer *offer) {
       {QLINQ_CONTENT_VIDEO, "video/main"},
       {QLINQ_CONTENT_VIDEO, "video/compact"},
       {QLINQ_CONTENT_VIDEO, "video/h264"},
-      {QLINQ_CONTENT_VIDEO, "video/zmbv"},
+      {QLINQ_CONTENT_VIDEO, "video/hevc"},
       {QLINQ_CONTENT_AUDIO, "audio/main"},
       {QLINQ_CONTENT_AUDIO, "audio/opus"},
       {QLINQ_CONTENT_AUDIO, "audio/opus-fec"},
