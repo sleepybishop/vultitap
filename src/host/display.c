@@ -3,6 +3,7 @@
 #include "host/display.h"
 #include "ipc/wire.h"
 #include "platform/platform.h"
+#include "platform/text.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -469,38 +470,6 @@ void vt_display_destroy(vt_display_supervisor *sup, vt_net_host *net_host) {
   free(sup);
 }
 
-static size_t split_args(char *copy, char *out[], size_t max) {
-  size_t count = 0;
-  char *p = copy;
-  while (*p && count < max) {
-    while (*p && isspace((unsigned char)*p)) {
-      p++;
-    }
-    if (!*p) {
-      break;
-    }
-    if (*p == '\'' || *p == '"') {
-      char quote = *p++;
-      out[count++] = p;
-      while (*p && *p != quote) {
-        p++;
-      }
-      if (*p == quote) {
-        *p++ = '\0';
-      }
-    } else {
-      out[count++] = p;
-      while (*p && !isspace((unsigned char)*p)) {
-        p++;
-      }
-      if (*p) {
-        *p++ = '\0';
-      }
-    }
-  }
-  return count;
-}
-
 static bool launch_observer(vt_display_supervisor *sup,
                             const vt_observer_def *observer,
                             vt_invites *invites, vt_net_host *net_host,
@@ -526,7 +495,7 @@ static bool launch_observer(vt_display_supervisor *sup,
   size_t argc = 0;
   argv[argc++] = (char *)observer->executable;
   argv[argc++] = sup->invite_path;
-  argc += split_args(args_copy, argv + argc, 36);
+  argc += vt_split_quoted_args(args_copy, argv + argc, 36);
   argv[argc] = NULL;
 
   int efd[2] = {-1, -1};

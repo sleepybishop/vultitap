@@ -3,6 +3,7 @@
 #include "client/return_store.h"
 #include "ipc/record.h"
 #include "platform/base.h"
+#include "platform/file.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -197,37 +198,8 @@ bool vt_return_record_read_fd(int fd, vt_return_record *record) {
   }
   uint8_t buf[RETURN_MAX_BYTES];
   size_t len = 0;
-  bool ok = true;
-  bool overflow = false;
-  for (;;) {
-    size_t space = sizeof(buf) - len;
-    if (!space) {
-      uint8_t extra = 0;
-      ssize_t r = read(fd, &extra, 1);
-      if (r < 0 && errno == EINTR) {
-        continue;
-      }
-      if (r > 0) {
-        overflow = true;
-      } else if (r < 0) {
-        ok = false;
-      }
-      break;
-    }
-    ssize_t r = read(fd, buf + len, space);
-    if (r < 0 && errno == EINTR) {
-      continue;
-    }
-    if (r < 0) {
-      ok = false;
-      break;
-    }
-    if (r == 0) {
-      break;
-    }
-    len += (size_t)r;
-  }
-  bool decoded = ok && !overflow && decode_record(buf, len, record);
+  bool decoded = vt_file_read_fd_bounded(fd, buf, sizeof(buf), &len) &&
+                 decode_record(buf, len, record);
   OPENSSL_cleanse(buf, sizeof(buf));
   return decoded;
 }
@@ -264,16 +236,11 @@ bool vt_return_record_save(const char *path, const vt_return_record *record) {
 }
 
 bool vt_return_record_load(const char *path, vt_return_record *record) {
-  if (!path || !*path || !record) {
+  if (!record) {
     return false;
   }
-  int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  int fd = vt_file_open_regular_ro(path);
   if (fd < 0) {
-    return false;
-  }
-  struct stat st;
-  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-    close(fd);
     return false;
   }
   bool ok = vt_return_record_read_fd(fd, record);

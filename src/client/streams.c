@@ -375,6 +375,62 @@ bool vt_streams_playable(const vt_client_streams *s) {
   return true;
 }
 
+static bool check_binding_set(const void *next_arr, size_t next_count,
+                              const void *old_arr, size_t old_count,
+                              size_t stride, size_t binding_off,
+                              bool (*same_fn)(const void *, const void *),
+                              uint64_t previous, uint64_t *highest,
+                              size_t *matched_old) {
+  const uint8_t *nb = next_arr;
+  const uint8_t *ob = old_arr;
+  for (size_t i = 0; i < next_count; i++) {
+    const uint8_t *ne = nb + i * stride;
+    uint64_t binding = 0;
+    memcpy(&binding, ne + binding_off, sizeof(binding));
+    if (binding > *highest) {
+      *highest = binding;
+    }
+    if (matched_old) {
+      matched_old[i] = SIZE_MAX;
+    }
+    if (binding > previous) {
+      continue;
+    }
+    bool found = false;
+    for (size_t j = 0; j < old_count; j++) {
+      const uint8_t *oe = ob + j * stride;
+      uint64_t old_binding = 0;
+      memcpy(&old_binding, oe + binding_off, sizeof(old_binding));
+      if (binding == old_binding) {
+        if (!same_fn(ne, oe)) {
+          return false;
+        }
+        if (matched_old) {
+          matched_old[i] = j;
+        }
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool same_track_binding(const void *a, const void *b) {
+  return vt_offer_same_binding(a, b);
+}
+
+static bool same_input_binding(const void *a, const void *b) {
+  return vt_input_offer_same_binding(a, b);
+}
+
+static bool same_command_binding(const void *a, const void *b) {
+  return vt_command_offer_same_binding(a, b);
+}
+
 static void snapshot(vt_client_streams *s, vt_client_runtime *rt,
                      const qlinq_record_t *record) {
   vt_stream_catalog *next = calloc(1, sizeof(*next));
@@ -402,73 +458,29 @@ static void snapshot(vt_client_streams *s, vt_client_runtime *rt,
   /* move subscriptions by binding; validate whole replacement first */
   subscription keep[VT_CATALOG_TRACKS] = {0};
   bool retained[VT_CATALOG_TRACKS] = {0};
+  size_t matched[VT_CATALOG_TRACKS];
   /* binding IDs increase within a generation to catch reuse after withdrawal */
   uint64_t previous = next->generation == old->generation ? s->max_binding : 0;
   uint64_t highest = previous;
+  if (!check_binding_set(next->tracks, next->count, old->tracks, old->count,
+                         sizeof(next->tracks[0]),
+                         offsetof(vt_stream_offer, binding), same_track_binding,
+                         previous, &highest, matched) ||
+      !check_binding_set(next->inputs, next->input_count, old->inputs,
+                         old->input_count, sizeof(next->inputs[0]),
+                         offsetof(vt_input_offer, binding), same_input_binding,
+                         previous, &highest, NULL) ||
+      !check_binding_set(next->commands, next->command_count, old->commands,
+                         old->command_count, sizeof(next->commands[0]),
+                         offsetof(vt_command_offer, binding),
+                         same_command_binding, previous, &highest, NULL)) {
+    free(next);
+    goto invalid;
+  }
   for (size_t i = 0; i < next->count; i++) {
-    if (next->tracks[i].binding > highest)
-      highest = next->tracks[i].binding;
-    if (next->tracks[i].binding <= previous) {
-      bool found = false;
-      for (size_t j = 0; j < old->count; j++) {
-        if (next->tracks[i].binding == old->tracks[j].binding) {
-          if (!vt_offer_same_binding(&next->tracks[i], &old->tracks[j])) {
-            free(next);
-            goto invalid;
-          }
-          keep[i] = s->subscriptions[j];
-          retained[j] = true;
-          found = true;
-          break;
-        }
-      }
-      if (!found) {
-        free(next);
-        goto invalid;
-      }
-    }
-  }
-  for (size_t i = 0; i < next->input_count; i++) {
-    if (next->inputs[i].binding > highest)
-      highest = next->inputs[i].binding;
-    if (next->inputs[i].binding <= previous) {
-      bool found = false;
-      for (size_t j = 0; j < old->input_count; j++) {
-        if (next->inputs[i].binding == old->inputs[j].binding) {
-          if (!vt_input_offer_same_binding(&next->inputs[i], &old->inputs[j])) {
-            free(next);
-            goto invalid;
-          }
-          found = true;
-          break;
-        }
-      }
-      if (!found) {
-        free(next);
-        goto invalid;
-      }
-    }
-  }
-  for (size_t i = 0; i < next->command_count; i++) {
-    if (next->commands[i].binding > highest)
-      highest = next->commands[i].binding;
-    if (next->commands[i].binding <= previous) {
-      bool found = false;
-      for (size_t j = 0; j < old->command_count; j++) {
-        if (next->commands[i].binding == old->commands[j].binding) {
-          if (!vt_command_offer_same_binding(&next->commands[i],
-                                             &old->commands[j])) {
-            free(next);
-            goto invalid;
-          }
-          found = true;
-          break;
-        }
-      }
-      if (!found) {
-        free(next);
-        goto invalid;
-      }
+    if (matched[i] != SIZE_MAX) {
+      keep[i] = s->subscriptions[matched[i]];
+      retained[matched[i]] = true;
     }
   }
   s->max_binding = highest;

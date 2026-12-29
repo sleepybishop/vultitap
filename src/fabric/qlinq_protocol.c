@@ -113,22 +113,30 @@ void vt_net_encode_request(uint8_t bytes[VT_NET_REQUEST_SIZE],
   vt_net_put_grant(bytes + 20, &request->grant);
 }
 
+static qlinq_send_result_t send_granted_record(qlinq_stream_t *stream,
+                                               const vt_grant *grant,
+                                               uint16_t kind, uint64_t sequence,
+                                               uint8_t *bytes, size_t size) {
+  vt_put16(bytes, VERSION);
+  vt_put16(bytes + 2, kind);
+  vt_net_put_grant(bytes + 4, grant);
+  qlinq_record_t record = {
+      .sequence = sequence,
+      .group_id = grant->generation,
+      .data = bytes,
+      .size = size,
+      .priority = VT_NET_PRIO_HIGH,
+  };
+  return qlinq_stream_send(stream, &record);
+}
+
 qlinq_send_result_t vt_net_send_input(qlinq_stream_t *stream,
                                       const vt_grant *grant,
                                       const vt_input *input) {
   uint8_t bytes[VT_NET_INPUT_MAX_SIZE];
-  vt_put16(bytes, VERSION);
-  vt_put16(bytes + 2, INPUT);
-  vt_net_put_grant(bytes + 4, grant);
   size_t payload_len = vt_ipc_encode_input_ex(bytes + 24, input);
-  qlinq_record_t record = {
-      .sequence = input->sequence,
-      .group_id = grant->generation,
-      .data = bytes,
-      .size = 24 + payload_len,
-      .priority = VT_NET_PRIO_HIGH,
-  };
-  return qlinq_stream_send(stream, &record);
+  return send_granted_record(stream, grant, INPUT, input->sequence, bytes,
+                             24 + payload_len);
 }
 
 qlinq_send_result_t
@@ -139,9 +147,6 @@ vt_net_send_microphone(qlinq_stream_t *stream, const vt_grant *grant,
     return QLINQ_SEND_INVALID;
   }
   uint8_t bytes[VT_NET_MIC_HEADER + 512 * 2];
-  vt_put16(bytes, VERSION);
-  vt_put16(bytes + 2, MICROPHONE);
-  vt_net_put_grant(bytes + 4, grant);
   vt_put32(bytes + 24, sample_rate);
   vt_put64(bytes + 28, first_sample);
   vt_put16(bytes + 36, 1);
@@ -149,52 +154,28 @@ vt_net_send_microphone(qlinq_stream_t *stream, const vt_grant *grant,
   for (size_t i = 0; i < frame_count; i++) {
     vt_put16(bytes + VT_NET_MIC_HEADER + i * 2, (uint16_t)mono[i]);
   }
-  qlinq_record_t record = {
-      .sequence = first_sample + 1,
-      .group_id = grant->generation,
-      .data = bytes,
-      .size = VT_NET_MIC_HEADER + frame_count * 2,
-      .priority = VT_NET_PRIO_HIGH,
-  };
-  return qlinq_stream_send(stream, &record);
+  return send_granted_record(stream, grant, MICROPHONE, first_sample + 1, bytes,
+                             VT_NET_MIC_HEADER + frame_count * 2);
 }
 
 qlinq_send_result_t vt_net_send_refresh(qlinq_stream_t *stream,
                                         const vt_grant *grant,
                                         uint64_t sequence) {
   uint8_t bytes[REFRESH_SIZE];
-  vt_put16(bytes, VERSION);
-  vt_put16(bytes + 2, REFRESH);
-  vt_net_put_grant(bytes + 4, grant);
   vt_put64(bytes + 24, sequence);
-  qlinq_record_t record = {
-      .sequence = sequence,
-      .group_id = grant->generation,
-      .data = bytes,
-      .size = sizeof(bytes),
-      .priority = VT_NET_PRIO_HIGH,
-  };
-  return qlinq_stream_send(stream, &record);
+  return send_granted_record(stream, grant, REFRESH, sequence, bytes,
+                             sizeof(bytes));
 }
 
 qlinq_send_result_t vt_net_send_desktop_state(
     qlinq_stream_t *stream, const vt_grant *grant, uint64_t sequence,
     const uint8_t keys[VT_NET_KEY_BYTES], uint16_t buttons) {
   uint8_t bytes[DESKTOP_SIZE];
-  vt_put16(bytes, VERSION);
-  vt_put16(bytes + 2, DESKTOP_STATE);
-  vt_net_put_grant(bytes + 4, grant);
   vt_put64(bytes + 24, sequence);
   memcpy(bytes + REFRESH_SIZE, keys, VT_NET_KEY_BYTES);
   vt_put16(bytes + REFRESH_SIZE + VT_NET_KEY_BYTES, buttons);
-  qlinq_record_t record = {
-      .sequence = sequence,
-      .group_id = grant->generation,
-      .data = bytes,
-      .size = sizeof(bytes),
-      .priority = VT_NET_PRIO_HIGH,
-  };
-  return qlinq_stream_send(stream, &record);
+  return send_granted_record(stream, grant, DESKTOP_STATE, sequence, bytes,
+                             sizeof(bytes));
 }
 
 size_t vt_net_sanitize_nickname(const char *src,
@@ -331,22 +312,21 @@ size_t vt_net_encode_app_message_resp(uint8_t *buf, size_t cap,
   return APP_MESSAGE_RESP_HEADER + payload_len;
 }
 
-bool vt_net_decode_app_message_req(const qlinq_record_t *record,
-                                   uint64_t *participant, uint64_t *request_id,
-                                   uint64_t *generation,
-                                   const uint8_t **payload,
-                                   size_t *payload_len) {
+static bool
+decode_app_message_envelope(const qlinq_record_t *record, uint16_t kind,
+                            size_t header_size, size_t len_offset,
+                            uint64_t *participant, uint64_t *request_id,
+                            const uint8_t **payload, size_t *payload_len) {
   const uint8_t *bytes = record ? record->data : NULL;
-  if (!bytes || record->size < APP_MESSAGE_REQ_HEADER ||
-      vt_get16(bytes) != VERSION || vt_get16(bytes + 2) != APP_MESSAGE_REQ) {
+  if (!bytes || record->size < header_size || vt_get16(bytes) != VERSION ||
+      vt_get16(bytes + 2) != kind) {
     return false;
   }
   uint64_t pid = vt_get64(bytes + 4);
   uint64_t rid = vt_get64(bytes + 12);
-  uint64_t gen = vt_get64(bytes + 20);
-  uint32_t len = vt_get32(bytes + 28);
+  uint32_t len = vt_get32(bytes + len_offset);
   if (!pid || !rid || len > VT_APP_MSG_MAX ||
-      record->size != (size_t)APP_MESSAGE_REQ_HEADER + len) {
+      record->size != header_size + len) {
     return false;
   }
   if (participant) {
@@ -355,14 +335,27 @@ bool vt_net_decode_app_message_req(const qlinq_record_t *record,
   if (request_id) {
     *request_id = rid;
   }
-  if (generation) {
-    *generation = gen;
-  }
   if (payload) {
-    *payload = len ? bytes + APP_MESSAGE_REQ_HEADER : NULL;
+    *payload = len ? bytes + header_size : NULL;
   }
   if (payload_len) {
     *payload_len = len;
+  }
+  return true;
+}
+
+bool vt_net_decode_app_message_req(const qlinq_record_t *record,
+                                   uint64_t *participant, uint64_t *request_id,
+                                   uint64_t *generation,
+                                   const uint8_t **payload,
+                                   size_t *payload_len) {
+  if (!decode_app_message_envelope(record, APP_MESSAGE_REQ,
+                                   APP_MESSAGE_REQ_HEADER, 28, participant,
+                                   request_id, payload, payload_len)) {
+    return false;
+  }
+  if (generation) {
+    *generation = vt_get64((const uint8_t *)record->data + 20);
   }
   return true;
 }
@@ -371,33 +364,17 @@ bool vt_net_decode_app_message_resp(const qlinq_record_t *record,
                                     uint64_t *participant, uint64_t *request_id,
                                     bool *ok, const uint8_t **payload,
                                     size_t *payload_len) {
-  const uint8_t *bytes = record ? record->data : NULL;
-  if (!bytes || record->size < APP_MESSAGE_RESP_HEADER ||
-      vt_get16(bytes) != VERSION || vt_get16(bytes + 2) != APP_MESSAGE_RESP) {
+  uint32_t flag =
+      record && record->data && record->size >= APP_MESSAGE_RESP_HEADER
+          ? vt_get32((const uint8_t *)record->data + 20)
+          : 2u;
+  if (flag > 1u || !decode_app_message_envelope(
+                       record, APP_MESSAGE_RESP, APP_MESSAGE_RESP_HEADER, 24,
+                       participant, request_id, payload, payload_len)) {
     return false;
-  }
-  uint64_t pid = vt_get64(bytes + 4);
-  uint64_t rid = vt_get64(bytes + 12);
-  uint32_t flag = vt_get32(bytes + 20);
-  uint32_t len = vt_get32(bytes + 24);
-  if (!pid || !rid || flag > 1u || len > VT_APP_MSG_MAX ||
-      record->size != (size_t)APP_MESSAGE_RESP_HEADER + len) {
-    return false;
-  }
-  if (participant) {
-    *participant = pid;
-  }
-  if (request_id) {
-    *request_id = rid;
   }
   if (ok) {
     *ok = flag != 0;
-  }
-  if (payload) {
-    *payload = len ? bytes + APP_MESSAGE_RESP_HEADER : NULL;
-  }
-  if (payload_len) {
-    *payload_len = len;
   }
   return true;
 }

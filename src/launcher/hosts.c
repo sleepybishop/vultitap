@@ -339,18 +339,23 @@ const vt_known_host *vt_hosts_find_const(const vt_host_store *store,
   return vt_hosts_find((vt_host_store *)store, query);
 }
 
+static bool store_entry_path(const vt_host_store *store, bool present,
+                             const char *subdir, const char *file, char *out,
+                             size_t cap) {
+  if (!store || !present || !file || !file[0] || !out || !cap) {
+    return false;
+  }
+  if (strchr(file, '/') || strstr(file, "..")) {
+    return false;
+  }
+  int n = snprintf(out, cap, "%s/%s/%s", store->store_dir, subdir, file);
+  return n > 0 && (size_t)n < cap;
+}
+
 bool vt_hosts_profile_path(const vt_host_store *store,
                            const vt_known_host *host, char *out, size_t cap) {
-  if (!store || !host || !host->has_profile || !host->profile_file[0] || !out ||
-      !cap) {
-    return false;
-  }
-  if (strchr(host->profile_file, '/') || strstr(host->profile_file, "..")) {
-    return false;
-  }
-  int n = snprintf(out, cap, "%s/profiles/%s", store->store_dir,
-                   host->profile_file);
-  return n > 0 && (size_t)n < cap;
+  return host && store_entry_path(store, host->has_profile, "profiles",
+                                  host->profile_file, out, cap);
 }
 
 bool vt_hosts_load_profile(const vt_host_store *store,
@@ -507,16 +512,8 @@ bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
 
 bool vt_hosts_return_path(const vt_host_store *store, const vt_known_host *host,
                           char *out, size_t cap) {
-  if (!store || !host || !host->has_return || !host->return_file[0] || !out ||
-      !cap) {
-    return false;
-  }
-  if (strchr(host->return_file, '/') || strstr(host->return_file, "..")) {
-    return false;
-  }
-  int n =
-      snprintf(out, cap, "%s/returns/%s", store->store_dir, host->return_file);
-  return n > 0 && (size_t)n < cap;
+  return host && store_entry_path(store, host->has_return, "returns",
+                                  host->return_file, out, cap);
 }
 
 bool vt_hosts_prepare_return_path(vt_host_store *store, const char *label,
@@ -593,6 +590,14 @@ bool vt_hosts_record_return(vt_host_store *store, const char *slug,
   return vt_hosts_save(store, err, err_cap);
 }
 
+static void unlink_entry_file(const vt_host_store *store, bool present,
+                              const char *subdir, const char *file) {
+  char path[700];
+  if (store_entry_path(store, present, subdir, file, path, sizeof(path))) {
+    unlink(path);
+  }
+}
+
 bool vt_hosts_forget_profile(vt_host_store *store, const char *query, char *err,
                              size_t err_cap) {
   vt_known_host *h = vt_hosts_find(store, query);
@@ -600,15 +605,10 @@ bool vt_hosts_forget_profile(vt_host_store *store, const char *query, char *err,
     set_err(err, err_cap, "unknown host");
     return false;
   }
-  if (h->has_profile && h->profile_file[0]) {
-    char path[700];
-    if (vt_hosts_profile_path(store, h, path, sizeof(path))) {
-      unlink(path);
-    }
-    h->has_profile = false;
-    h->profile_file[0] = '\0';
-    h->role[0] = '\0';
-  }
+  unlink_entry_file(store, h->has_profile, "profiles", h->profile_file);
+  h->has_profile = false;
+  h->profile_file[0] = '\0';
+  h->role[0] = '\0';
   /* keep the host entry if a guest return or contact record still exists */
   compact_if_empty(store, h);
   return vt_hosts_save(store, err, err_cap);
@@ -621,12 +621,7 @@ bool vt_hosts_forget_return(vt_host_store *store, const char *query, char *err,
     set_err(err, err_cap, "no saved guest return for host");
     return false;
   }
-  if (h->return_file[0]) {
-    char path[700];
-    if (vt_hosts_return_path(store, h, path, sizeof(path))) {
-      unlink(path);
-    }
-  }
+  unlink_entry_file(store, h->has_return, "returns", h->return_file);
   h->has_return = false;
   h->return_file[0] = '\0';
   h->last_app[0] = '\0';
@@ -638,16 +633,8 @@ bool vt_hosts_forget_return(vt_host_store *store, const char *query, char *err,
 
 bool vt_hosts_contact_path(const vt_host_store *store,
                            const vt_known_host *host, char *out, size_t cap) {
-  if (!store || !host || !host->has_contact || !host->contact_file[0] || !out ||
-      !cap) {
-    return false;
-  }
-  if (strchr(host->contact_file, '/') || strstr(host->contact_file, "..")) {
-    return false;
-  }
-  int n = snprintf(out, cap, "%s/contacts/%s", store->store_dir,
-                   host->contact_file);
-  return n > 0 && (size_t)n < cap;
+  return host && store_entry_path(store, host->has_contact, "contacts",
+                                  host->contact_file, out, cap);
 }
 
 bool vt_hosts_save_contact(vt_host_store *store, const char *token_or_path,
@@ -750,12 +737,7 @@ bool vt_hosts_forget_contact(vt_host_store *store, const char *query, char *err,
     set_err(err, err_cap, "no saved host contact");
     return false;
   }
-  if (h->contact_file[0]) {
-    char path[700];
-    if (vt_hosts_contact_path(store, h, path, sizeof(path))) {
-      unlink(path);
-    }
-  }
+  unlink_entry_file(store, h->has_contact, "contacts", h->contact_file);
   h->has_contact = false;
   h->contact_file[0] = '\0';
   compact_if_empty(store, h);

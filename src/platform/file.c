@@ -205,3 +205,54 @@ bool vt_file_ensure_parent_dirs(const char *path) {
   free(dir);
   return ok;
 }
+
+bool vt_file_read_fd_bounded(int fd, void *buf, size_t cap, size_t *out_len) {
+  if (fd < 0 || !buf || !cap || !out_len) {
+    return false;
+  }
+  uint8_t *dst = buf;
+  size_t len = 0;
+  for (;;) {
+    size_t space = cap - len;
+    if (!space) {
+      uint8_t extra = 0;
+      ssize_t r = read(fd, &extra, 1);
+      if (r < 0 && errno == EINTR) {
+        continue;
+      }
+      if (r != 0) {
+        return false;
+      }
+      break;
+    }
+    ssize_t r = read(fd, dst + len, space);
+    if (r < 0 && errno == EINTR) {
+      continue;
+    }
+    if (r < 0) {
+      return false;
+    }
+    if (r == 0) {
+      break;
+    }
+    len += (size_t)r;
+  }
+  *out_len = len;
+  return true;
+}
+
+int vt_file_open_regular_ro(const char *path) {
+  if (!path || !*path) {
+    return -1;
+  }
+  int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) {
+    return -1;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}

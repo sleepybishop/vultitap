@@ -260,6 +260,76 @@ static int cmd_run(int argc, char *argv[]) {
   return EXIT_SUCCESS;
 }
 
+static int dispatch_invite_and_remember(vt_host_store *store,
+                                        const vt_invite *invite,
+                                        const char *canonical,
+                                        const char *client_override,
+                                        const char *remember_label, bool detach,
+                                        int extra_argc, char *extra_argv[]) {
+  char err[512] = {0};
+  vt_handler_registry reg;
+  vt_handlers_load(store->store_dir, &reg);
+
+  char exec_path[512];
+  char handler_name[VT_HANDLER_NAME_MAX];
+  if (!vt_handlers_select(&reg, invite->app_profile, client_override, exec_path,
+                          sizeof(exec_path), handler_name, sizeof(handler_name),
+                          err, sizeof(err))) {
+    fprintf(stderr, "%s\n", err);
+    return EXIT_FAILURE;
+  }
+
+  char rem_slug[VT_HOST_SLUG_MAX] = {0};
+  char rem_path[640] = {0};
+  char rem_file[128] = {0};
+  char rem_addr[sizeof(invite->address)] = {0};
+  char rem_tls[sizeof(invite->tls_name)] = {0};
+  char rem_app[sizeof(invite->app_id)] = {0};
+  char rem_profile[sizeof(invite->app_profile)] = {0};
+  uint16_t rem_port = 0;
+  if (remember_label && *remember_label) {
+    if (!vt_hosts_prepare_return_path(store, remember_label, rem_slug, rem_path,
+                                      err, sizeof(err))) {
+      fprintf(stderr, "%s\n", err);
+      return EXIT_FAILURE;
+    }
+    snprintf(rem_file, sizeof(rem_file), "%s.vtr", rem_slug);
+    snprintf(rem_addr, sizeof(rem_addr), "%s", invite->address);
+    snprintf(rem_tls, sizeof(rem_tls), "%s", invite->tls_name);
+    snprintf(rem_app, sizeof(rem_app), "%s", invite->app_id);
+    snprintf(rem_profile, sizeof(rem_profile), "%s", invite->app_profile);
+    rem_port = invite->port;
+    extra_argv[extra_argc++] = "--remember";
+    extra_argv[extra_argc++] = rem_path;
+  }
+
+  int exit_code = 0;
+  bool ok = vt_dispatch_spawn(exec_path, canonical, extra_argc, extra_argv,
+                              !detach, &exit_code, err, sizeof(err));
+  if (!ok) {
+    fprintf(stderr, "%s\n", err);
+    return EXIT_FAILURE;
+  }
+  if (remember_label && *remember_label) {
+    if (detach) {
+      /* index detached return record immediately; return validates .vtr */
+      (void)vt_hosts_record_return(store, rem_slug, remember_label, rem_addr,
+                                   rem_port, rem_tls, rem_app, rem_profile,
+                                   rem_file, err, sizeof(err));
+    } else {
+      vt_return_record saved;
+      if (vt_return_record_load(rem_path, &saved)) {
+        (void)vt_hosts_record_return(store, rem_slug, remember_label,
+                                     saved.address, saved.port, saved.tls_name,
+                                     saved.app_id, saved.app_profile, rem_file,
+                                     err, sizeof(err));
+        vt_return_record_cleanse(&saved);
+      }
+    }
+  }
+  return exit_code;
+}
+
 static int cmd_open(const char *config_dir, int argc, char *argv[]) {
   const char *source = NULL;
   int invite_fd = -1;
@@ -311,9 +381,6 @@ static int cmd_open(const char *config_dir, int argc, char *argv[]) {
     fprintf(stderr, "%s\n", err);
     return EXIT_FAILURE;
   }
-  vt_handler_registry reg;
-  vt_handlers_load(store.store_dir, &reg);
-
   vt_invite invite = {0};
   char canonical[VT_INVITE_TEXT_SIZE] = {0};
   bool loaded = vt_dispatch_load_invite(source, invite_fd, &invite, canonical,
@@ -325,71 +392,12 @@ static int cmd_open(const char *config_dir, int argc, char *argv[]) {
     fprintf(stderr, "%s\n", err);
     return EXIT_FAILURE;
   }
-
-  char exec_path[512];
-  char handler_name[VT_HANDLER_NAME_MAX];
-  if (!vt_handlers_select(&reg, invite.app_profile, client_override, exec_path,
-                          sizeof(exec_path), handler_name, sizeof(handler_name),
-                          err, sizeof(err))) {
-    OPENSSL_cleanse(&invite, sizeof(invite));
-    OPENSSL_cleanse(canonical, sizeof(canonical));
-    fprintf(stderr, "%s\n", err);
-    return EXIT_FAILURE;
-  }
-
-  char rem_slug[VT_HOST_SLUG_MAX] = {0};
-  char rem_path[640] = {0};
-  char rem_file[128] = {0};
-  char rem_addr[sizeof(invite.address)] = {0};
-  char rem_tls[sizeof(invite.tls_name)] = {0};
-  char rem_app[sizeof(invite.app_id)] = {0};
-  char rem_profile[sizeof(invite.app_profile)] = {0};
-  uint16_t rem_port = 0;
-  if (remember_name && *remember_name) {
-    if (!vt_hosts_prepare_return_path(&store, remember_name, rem_slug, rem_path,
-                                      err, sizeof(err))) {
-      OPENSSL_cleanse(&invite, sizeof(invite));
-      OPENSSL_cleanse(canonical, sizeof(canonical));
-      fprintf(stderr, "%s\n", err);
-      return EXIT_FAILURE;
-    }
-    snprintf(rem_file, sizeof(rem_file), "%s.vtr", rem_slug);
-    snprintf(rem_addr, sizeof(rem_addr), "%s", invite.address);
-    snprintf(rem_tls, sizeof(rem_tls), "%s", invite.tls_name);
-    snprintf(rem_app, sizeof(rem_app), "%s", invite.app_id);
-    snprintf(rem_profile, sizeof(rem_profile), "%s", invite.app_profile);
-    rem_port = invite.port;
-    extra_argv[extra_argc++] = "--remember";
-    extra_argv[extra_argc++] = rem_path;
-  }
+  int rc = dispatch_invite_and_remember(&store, &invite, canonical,
+                                        client_override, remember_name, detach,
+                                        extra_argc, extra_argv);
   OPENSSL_cleanse(&invite, sizeof(invite));
-
-  int exit_code = 0;
-  bool ok = vt_dispatch_spawn(exec_path, canonical, extra_argc, extra_argv,
-                              !detach, &exit_code, err, sizeof(err));
   OPENSSL_cleanse(canonical, sizeof(canonical));
-  if (!ok) {
-    fprintf(stderr, "%s\n", err);
-    return EXIT_FAILURE;
-  }
-  if (remember_name && *remember_name) {
-    if (detach) {
-      /* index detached return record immediately; return validates .vtr */
-      (void)vt_hosts_record_return(&store, rem_slug, remember_name, rem_addr,
-                                   rem_port, rem_tls, rem_app, rem_profile,
-                                   rem_file, err, sizeof(err));
-    } else {
-      vt_return_record saved;
-      if (vt_return_record_load(rem_path, &saved)) {
-        (void)vt_hosts_record_return(&store, rem_slug, remember_name,
-                                     saved.address, saved.port, saved.tls_name,
-                                     saved.app_id, saved.app_profile, rem_file,
-                                     err, sizeof(err));
-        vt_return_record_cleanse(&saved);
-      }
-    }
-  }
-  return exit_code;
+  return rc;
 }
 
 static int cmd_return(const char *config_dir, int argc, char *argv[]) {
@@ -978,28 +986,27 @@ static int cmd_invite(const char *config_dir, int argc, char *argv[]) {
   return EXIT_SUCCESS;
 }
 
-static int cmd_host_id_action(const char *config_dir, const char *remote_verb,
-                              int argc, char *argv[]) {
-  const char *host = NULL;
-  const char *target_id = NULL;
-  bool json_out = false;
+static bool parse_pos_json_args(int argc, char *argv[], const char **pos,
+                                int max_pos, int *pos_count, bool *json_out) {
+  int count = 0;
+  *json_out = false;
   for (int i = 0; i < argc; i++) {
     if (!strcmp(argv[i], "--json")) {
-      json_out = true;
-    } else if (argv[i][0] != '-' && !host) {
-      host = argv[i];
-    } else if (argv[i][0] != '-' && !target_id) {
-      target_id = argv[i];
+      *json_out = true;
+    } else if (argv[i][0] != '-' && count < max_pos) {
+      pos[count++] = argv[i];
     } else {
-      return report_err(json_out, "unexpected argument", false);
+      return false;
     }
   }
-  if (!host || !target_id) {
-    return report_err(json_out, "missing host or id", false);
-  }
+  *pos_count = count;
+  return true;
+}
+
+static int exec_host_cmd_print(const char *config_dir, const char *host,
+                               int cmd_argc, char *cmd_argv[], bool json_out) {
   char cmd[256];
-  char *a[2] = {(char *)remote_verb, (char *)target_id};
-  if (!vt_admin_join_args(2, a, 0, cmd, sizeof(cmd))) {
+  if (!vt_admin_join_args(cmd_argc, cmd_argv, 0, cmd, sizeof(cmd))) {
     return report_err(json_out, "command too long", false);
   }
   vt_host_store store;
@@ -1014,54 +1021,39 @@ static int cmd_host_id_action(const char *config_dir, const char *remote_verb,
   return vt_admin_reply_ok(reply) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
-static int cmd_observer(const char *config_dir, int argc, char *argv[]) {
-  const char *host = NULL;
-  const char *action = NULL;
-  const char *obs_id = NULL;
+static int cmd_host_id_action(const char *config_dir, const char *remote_verb,
+                              int argc, char *argv[]) {
+  const char *pos[2] = {0};
+  int npos = 0;
   bool json_out = false;
-  for (int i = 0; i < argc; i++) {
-    if (!strcmp(argv[i], "--json")) {
-      json_out = true;
-    } else if (argv[i][0] != '-' && !host) {
-      host = argv[i];
-    } else if (argv[i][0] != '-' && !action) {
-      action = argv[i];
-    } else if (argv[i][0] != '-' && !obs_id) {
-      obs_id = argv[i];
-    } else {
-      return report_err(
-          json_out,
-          "usage: vultitap observer <host> <attach <id>|stop> [--json]", false);
-    }
+  if (!parse_pos_json_args(argc, argv, pos, 2, &npos, &json_out)) {
+    return report_err(json_out, "unexpected argument", false);
   }
-  if (!host || !action) {
-    return report_err(
-        json_out, "usage: vultitap observer <host> <attach <id>|stop> [--json]",
-        false);
+  if (npos < 2) {
+    return report_err(json_out, "missing host or id", false);
   }
-  char cmd[256];
-  if (!strcmp(action, "stop")) {
-    snprintf(cmd, sizeof(cmd), "observer-stop");
-  } else if (!strcmp(action, "attach") && obs_id) {
-    char *a[2] = {"observer-attach", (char *)obs_id};
-    if (!vt_admin_join_args(2, a, 0, cmd, sizeof(cmd))) {
-      return report_err(json_out, "command too long", false);
-    }
-  } else {
-    return report_err(
-        json_out, "usage: vultitap observer <host> <attach <id>|stop> [--json]",
-        false);
+  char *a[2] = {(char *)remote_verb, (char *)pos[1]};
+  return exec_host_cmd_print(config_dir, pos[0], 2, a, json_out);
+}
+
+static int cmd_observer(const char *config_dir, int argc, char *argv[]) {
+  static const char *const use =
+      "usage: vultitap observer <host> <attach <id>|stop> [--json]";
+  const char *pos[3] = {0};
+  int npos = 0;
+  bool json_out = false;
+  if (!parse_pos_json_args(argc, argv, pos, 3, &npos, &json_out) || npos < 2) {
+    return report_err(json_out, use, false);
   }
-  vt_host_store store;
-  char err[512] = {0};
-  char reply[VT_ADMIN_REPLY_MAX] = {0};
-  if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
-      !vt_manage_exec(&store, host, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
-                      sizeof(reply), err, sizeof(err))) {
-    return report_err(json_out, err, false);
+  if (!strcmp(pos[1], "stop")) {
+    char *a[1] = {"observer-stop"};
+    return exec_host_cmd_print(config_dir, pos[0], 1, a, json_out);
   }
-  printf("%s\n", reply);
-  return vt_admin_reply_ok(reply) ? EXIT_SUCCESS : EXIT_FAILURE;
+  if (!strcmp(pos[1], "attach") && npos >= 3) {
+    char *a[2] = {"observer-attach", (char *)pos[2]};
+    return exec_host_cmd_print(config_dir, pos[0], 2, a, json_out);
+  }
+  return report_err(json_out, use, false);
 }
 
 static int cmd_contact(const char *config_dir, int argc, char *argv[]) {
@@ -1175,108 +1167,30 @@ static int cmd_forget_contact(const char *config_dir, int argc, char *argv[]) {
 }
 
 static int cmd_join_requests(const char *config_dir, int argc, char *argv[]) {
-  const char *host = NULL;
-  const char *toggle = NULL;
-  const char *port_str = NULL;
+  static const char *const use =
+      "usage: vultitap join-requests <host> [on [port] | off] [--json]";
+  const char *pos[3] = {0};
+  int npos = 0;
   bool json_out = false;
-  for (int i = 0; i < argc; i++) {
-    if (!strcmp(argv[i], "--json")) {
-      json_out = true;
-    } else if (argv[i][0] != '-') {
-      if (!host) {
-        host = argv[i];
-      } else if (!toggle) {
-        toggle = argv[i];
-      } else if (!port_str) {
-        port_str = argv[i];
-      } else {
-        return report_err(
-            json_out,
-            "usage: vultitap join-requests <host> [on [port] | off] [--json]",
-            false);
-      }
-    } else {
-      return report_err(
-          json_out,
-          "usage: vultitap join-requests <host> [on [port] | off] [--json]",
-          false);
-    }
+  if (!parse_pos_json_args(argc, argv, pos, 3, &npos, &json_out) || npos < 1) {
+    return report_err(json_out, use, false);
   }
-  if (!host) {
-    return report_err(
-        json_out,
-        "usage: vultitap join-requests <host> [on [port] | off] [--json]",
-        false);
-  }
-  char cmd[256];
-  char *a[3] = {"join-requests", (char *)toggle, (char *)port_str};
-  int ac = toggle ? (port_str ? 3 : 2) : 1;
-  if (!vt_admin_join_args(ac, a, 0, cmd, sizeof(cmd))) {
-    return report_err(json_out, "command too long", false);
-  }
-  vt_host_store store;
-  char err[512] = {0};
-  char reply[VT_ADMIN_REPLY_MAX] = {0};
-  if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
-      !vt_manage_exec(&store, host, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
-                      sizeof(reply), err, sizeof(err))) {
-    return report_err(json_out, err, false);
-  }
-  printf("%s\n", reply);
-  return vt_admin_reply_ok(reply) ? EXIT_SUCCESS : EXIT_FAILURE;
+  char *a[3] = {"join-requests", (char *)pos[1], (char *)pos[2]};
+  return exec_host_cmd_print(config_dir, pos[0], npos, a, json_out);
 }
 
 static int cmd_approve(const char *config_dir, int argc, char *argv[]) {
-  const char *host = NULL;
-  const char *req_id = NULL;
-  const char *role = "watch";
+  static const char *const use =
+      "usage: vultitap approve <host> <req-id> [watch|player] [--json]";
+  const char *pos[3] = {0};
+  int npos = 0;
   bool json_out = false;
-  int pos = 0;
-  for (int i = 0; i < argc; i++) {
-    if (!strcmp(argv[i], "--json")) {
-      json_out = true;
-    } else if (argv[i][0] != '-') {
-      if (pos == 0) {
-        host = argv[i];
-      } else if (pos == 1) {
-        req_id = argv[i];
-      } else if (pos == 2) {
-        role = argv[i];
-      } else {
-        return report_err(
-            json_out,
-            "usage: vultitap approve <host> <req-id> [watch|player] [--json]",
-            false);
-      }
-      pos++;
-    } else {
-      return report_err(
-          json_out,
-          "usage: vultitap approve <host> <req-id> [watch|player] [--json]",
-          false);
-    }
+  if (!parse_pos_json_args(argc, argv, pos, 3, &npos, &json_out) || npos < 2) {
+    return report_err(json_out, use, false);
   }
-  if (!host || !req_id) {
-    return report_err(
-        json_out,
-        "usage: vultitap approve <host> <req-id> [watch|player] [--json]",
-        false);
-  }
-  char cmd[256];
-  char *a[3] = {"join-approve", (char *)req_id, (char *)role};
-  if (!vt_admin_join_args(3, a, 0, cmd, sizeof(cmd))) {
-    return report_err(json_out, "command too long", false);
-  }
-  vt_host_store store;
-  char err[512] = {0};
-  char reply[VT_ADMIN_REPLY_MAX] = {0};
-  if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
-      !vt_manage_exec(&store, host, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
-                      sizeof(reply), err, sizeof(err))) {
-    return report_err(json_out, err, false);
-  }
-  printf("%s\n", reply);
-  return vt_admin_reply_ok(reply) ? EXIT_SUCCESS : EXIT_FAILURE;
+  char *a[3] = {"join-approve", (char *)pos[1],
+                (char *)(npos >= 3 ? pos[2] : "watch")};
+  return exec_host_cmd_print(config_dir, pos[0], 3, a, json_out);
 }
 
 static void on_join_pending(void *ctx, uint32_t req_id,
@@ -1376,69 +1290,12 @@ static int cmd_request_join(const char *config_dir, int argc, char *argv[]) {
     fputs("host returned an invalid approval token\n", stderr);
     return EXIT_FAILURE;
   }
-  vt_handler_registry reg;
-  vt_handlers_load(store.store_dir, &reg);
-  char exec_path[512];
-  char handler_name[VT_HANDLER_NAME_MAX];
-  if (!vt_handlers_select(&reg, invite.app_profile, client_override, exec_path,
-                          sizeof(exec_path), handler_name, sizeof(handler_name),
-                          err, sizeof(err))) {
-    OPENSSL_cleanse(&invite, sizeof(invite));
-    OPENSSL_cleanse(&res, sizeof(res));
-    fprintf(stderr, "%s\n", err);
-    return EXIT_FAILURE;
-  }
-  char rem_slug[VT_HOST_SLUG_MAX] = {0};
-  char rem_path[640] = {0};
-  char rem_file[128] = {0};
-  char rem_addr[sizeof(invite.address)] = {0};
-  char rem_tls[sizeof(invite.tls_name)] = {0};
-  char rem_app[sizeof(invite.app_id)] = {0};
-  char rem_profile[sizeof(invite.app_profile)] = {0};
-  uint16_t rem_port = 0;
-  if (remember) {
-    if (!vt_hosts_prepare_return_path(&store, label, rem_slug, rem_path, err,
-                                      sizeof(err))) {
-      OPENSSL_cleanse(&invite, sizeof(invite));
-      OPENSSL_cleanse(&res, sizeof(res));
-      fprintf(stderr, "%s\n", err);
-      return EXIT_FAILURE;
-    }
-    snprintf(rem_file, sizeof(rem_file), "%s.vtr", rem_slug);
-    snprintf(rem_addr, sizeof(rem_addr), "%s", invite.address);
-    snprintf(rem_tls, sizeof(rem_tls), "%s", invite.tls_name);
-    snprintf(rem_app, sizeof(rem_app), "%s", invite.app_id);
-    snprintf(rem_profile, sizeof(rem_profile), "%s", invite.app_profile);
-    rem_port = invite.port;
-    extra_argv[extra_argc++] = "--remember";
-    extra_argv[extra_argc++] = rem_path;
-  }
+  int rc = dispatch_invite_and_remember(
+      &store, &invite, res.token, client_override, remember ? label : NULL,
+      detach, extra_argc, extra_argv);
   OPENSSL_cleanse(&invite, sizeof(invite));
-
-  int exit_code = 0;
-  bool ok = vt_dispatch_spawn(exec_path, res.token, extra_argc, extra_argv,
-                              !detach, &exit_code, err, sizeof(err));
   OPENSSL_cleanse(&res, sizeof(res));
-  if (!ok) {
-    fprintf(stderr, "%s\n", err);
-    return EXIT_FAILURE;
-  }
-  if (remember) {
-    if (detach) {
-      (void)vt_hosts_record_return(&store, rem_slug, label, rem_addr, rem_port,
-                                   rem_tls, rem_app, rem_profile, rem_file, err,
-                                   sizeof(err));
-    } else {
-      vt_return_record saved;
-      if (vt_return_record_load(rem_path, &saved)) {
-        (void)vt_hosts_record_return(
-            &store, rem_slug, label, saved.address, saved.port, saved.tls_name,
-            saved.app_id, saved.app_profile, rem_file, err, sizeof(err));
-        vt_return_record_cleanse(&saved);
-      }
-    }
-  }
-  return exit_code;
+  return rc;
 }
 
 static int cmd_message(const char *config_dir, int argc, char **argv) {

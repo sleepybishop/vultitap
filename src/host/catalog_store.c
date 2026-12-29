@@ -8,6 +8,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -607,6 +608,30 @@ bool vt_catalog_store_stage_file(vt_catalog_store *store, const char *path,
   return ok;
 }
 
+static vt_catalog_rev *stage_begin(vt_catalog_store *store, char *err,
+                                   size_t err_cap) {
+  if (!edits_allowed(store, err, err_cap)) {
+    return NULL;
+  }
+  const vt_catalog_rev *base = store->staged ? store->staged : store->active;
+  vt_catalog_rev *cand = rev_clone(base, store->next_revision);
+  if (!cand) {
+    set_err(err, err_cap, "out of memory");
+  }
+  return cand;
+}
+
+static bool stage_commit(vt_catalog_store *store, vt_catalog_rev *cand,
+                         char *err, size_t err_cap) {
+  if (!build_rev_entries(store, cand, err, err_cap)) {
+    rev_release(cand);
+    return false;
+  }
+  rev_release(store->staged);
+  store->staged = cand;
+  return true;
+}
+
 bool vt_catalog_store_stage_upsert_app(vt_catalog_store *store,
                                        const vt_app_def *def, char *err,
                                        size_t err_cap) {
@@ -614,13 +639,8 @@ bool vt_catalog_store_stage_upsert_app(vt_catalog_store *store,
     set_err(err, err_cap, "invalid app definition");
     return false;
   }
-  if (!edits_allowed(store, err, err_cap)) {
-    return false;
-  }
-  const vt_catalog_rev *base = store->staged ? store->staged : store->active;
-  vt_catalog_rev *cand = rev_clone(base, store->next_revision);
+  vt_catalog_rev *cand = stage_begin(store, err, err_cap);
   if (!cand) {
-    set_err(err, err_cap, "out of memory");
     return false;
   }
   bool replaced = false;
@@ -639,13 +659,7 @@ bool vt_catalog_store_stage_upsert_app(vt_catalog_store *store,
     }
     cand->app_defs[cand->app_count++] = *def;
   }
-  if (!build_rev_entries(store, cand, err, err_cap)) {
-    rev_release(cand);
-    return false;
-  }
-  rev_release(store->staged);
-  store->staged = cand;
-  return true;
+  return stage_commit(store, cand, err, err_cap);
 }
 
 bool vt_catalog_store_stage_remove_app(vt_catalog_store *store, const char *id,
@@ -654,13 +668,8 @@ bool vt_catalog_store_stage_remove_app(vt_catalog_store *store, const char *id,
     set_err(err, err_cap, "invalid app id");
     return false;
   }
-  if (!edits_allowed(store, err, err_cap)) {
-    return false;
-  }
-  const vt_catalog_rev *base = store->staged ? store->staged : store->active;
-  vt_catalog_rev *cand = rev_clone(base, store->next_revision);
+  vt_catalog_rev *cand = stage_begin(store, err, err_cap);
   if (!cand) {
-    set_err(err, err_cap, "out of memory");
     return false;
   }
   bool found = false;
@@ -678,13 +687,7 @@ bool vt_catalog_store_stage_remove_app(vt_catalog_store *store, const char *id,
     set_err(err, err_cap, "app not found in catalog");
     return false;
   }
-  if (!build_rev_entries(store, cand, err, err_cap)) {
-    rev_release(cand);
-    return false;
-  }
-  rev_release(store->staged);
-  store->staged = cand;
-  return true;
+  return stage_commit(store, cand, err, err_cap);
 }
 
 bool vt_catalog_store_stage_upsert_observer(vt_catalog_store *store,
@@ -694,13 +697,8 @@ bool vt_catalog_store_stage_upsert_observer(vt_catalog_store *store,
     set_err(err, err_cap, "invalid observer definition");
     return false;
   }
-  if (!edits_allowed(store, err, err_cap)) {
-    return false;
-  }
-  const vt_catalog_rev *base = store->staged ? store->staged : store->active;
-  vt_catalog_rev *cand = rev_clone(base, store->next_revision);
+  vt_catalog_rev *cand = stage_begin(store, err, err_cap);
   if (!cand) {
-    set_err(err, err_cap, "out of memory");
     return false;
   }
   bool replaced = false;
@@ -719,13 +717,7 @@ bool vt_catalog_store_stage_upsert_observer(vt_catalog_store *store,
     }
     cand->observers[cand->observer_count++] = *def;
   }
-  if (!build_rev_entries(store, cand, err, err_cap)) {
-    rev_release(cand);
-    return false;
-  }
-  rev_release(store->staged);
-  store->staged = cand;
-  return true;
+  return stage_commit(store, cand, err, err_cap);
 }
 
 bool vt_catalog_store_stage_remove_observer(vt_catalog_store *store,
@@ -735,13 +727,8 @@ bool vt_catalog_store_stage_remove_observer(vt_catalog_store *store,
     set_err(err, err_cap, "invalid observer id");
     return false;
   }
-  if (!edits_allowed(store, err, err_cap)) {
-    return false;
-  }
-  const vt_catalog_rev *base = store->staged ? store->staged : store->active;
-  vt_catalog_rev *cand = rev_clone(base, store->next_revision);
+  vt_catalog_rev *cand = stage_begin(store, err, err_cap);
   if (!cand) {
-    set_err(err, err_cap, "out of memory");
     return false;
   }
   bool found = false;
@@ -759,13 +746,7 @@ bool vt_catalog_store_stage_remove_observer(vt_catalog_store *store,
     set_err(err, err_cap, "observer not found in catalog");
     return false;
   }
-  if (!build_rev_entries(store, cand, err, err_cap)) {
-    rev_release(cand);
-    return false;
-  }
-  rev_release(store->staged);
-  store->staged = cand;
-  return true;
+  return stage_commit(store, cand, err, err_cap);
 }
 
 static vt_select_result resolve_app(void *opaque, const char *id, bool async,
@@ -843,34 +824,33 @@ bool vt_catalog_store_artifact_error(const vt_catalog_store *store,
              def->artifact_sha256, def->artifact_bytes, err, cap);
 }
 
-int vt_catalog_store_artifact_state(const vt_catalog_store *store,
-                                    const vt_app_def *def) {
+static int artifact_state_query(const vt_catalog_store *store,
+                                const vt_app_def *def, bool install) {
   if (!store || !def || !def->artifact_sha256[0])
     return VT_ARTIFACT_MISSING;
   int fmt = vt_artifact_format_code(def->artifact_format);
   if (fmt < 0)
     return VT_ARTIFACT_UNSUPPORTED;
   if (store->checker)
-    return vt_artifact_check_fmt(store->checker, def->id, fmt,
-                                 def->artifact_sha256, def->artifact_bytes);
+    return install ? vt_artifact_check_install(store->checker, def->id, fmt,
+                                               def->artifact_sha256,
+                                               def->artifact_bytes)
+                   : vt_artifact_check_fmt(store->checker, def->id, fmt,
+                                           def->artifact_sha256,
+                                           def->artifact_bytes);
   return vt_artifact_status_fmt(&store->artifacts, def->id, fmt,
                                 def->artifact_sha256, def->artifact_bytes,
                                 NULL);
 }
 
+int vt_catalog_store_artifact_state(const vt_catalog_store *store,
+                                    const vt_app_def *def) {
+  return artifact_state_query(store, def, false);
+}
+
 int vt_catalog_store_artifact_install_async(const vt_catalog_store *store,
                                             const vt_app_def *def) {
-  if (!store || !def || !def->artifact_sha256[0])
-    return VT_ARTIFACT_MISSING;
-  int fmt = vt_artifact_format_code(def->artifact_format);
-  if (fmt < 0)
-    return VT_ARTIFACT_UNSUPPORTED;
-  if (store->checker)
-    return vt_artifact_check_install(store->checker, def->id, fmt,
-                                     def->artifact_sha256, def->artifact_bytes);
-  return vt_artifact_status_fmt(&store->artifacts, def->id, fmt,
-                                def->artifact_sha256, def->artifact_bytes,
-                                NULL);
+  return artifact_state_query(store, def, true);
 }
 
 void vt_catalog_store_set_path(vt_catalog_store *store, const char *path) {
@@ -1024,6 +1004,22 @@ bool vt_catalog_store_save_file(const vt_catalog_store *store, const char *path,
   return write_revision(store->active, path, err, err_cap);
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 4, 5)))
+#endif
+static bool rev_appendf(char *buf, size_t cap, size_t *pos, const char *fmt,
+                        ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(buf + *pos, cap - *pos, fmt, ap);
+  va_end(ap);
+  if (n < 0 || *pos + (size_t)n >= cap) {
+    return false;
+  }
+  *pos += (size_t)n;
+  return true;
+}
+
 static bool write_revision(const vt_catalog_rev *rev, const char *path,
                            char *err, size_t err_cap) {
   /* an empty catalog must also be a readable, nonempty state file */
@@ -1043,105 +1039,58 @@ static bool write_revision(const vt_catalog_rev *rev, const char *path,
   size_t pos = 0;
   for (size_t i = 0; i < rev->observer_count; i++) {
     const vt_observer_def *o = &rev->observers[i];
-    int n = snprintf(buf + pos, cap - pos, "[observer.%s]\nexecutable = %s\n",
-                     o->id, o->executable);
-    if (n < 0 || pos + (size_t)n >= cap) {
+    if (!rev_appendf(buf, cap, &pos, "[observer.%s]\nexecutable = %s\n", o->id,
+                     o->executable) ||
+        (o->args[0] && !rev_appendf(buf, cap, &pos, "args = %s\n", o->args)) ||
+        (o->profile[0] &&
+         !rev_appendf(buf, cap, &pos, "profile = %s\n", o->profile)) ||
+        !rev_appendf(buf, cap, &pos, "\n")) {
       goto overflow;
     }
-    pos += (size_t)n;
-    if (o->args[0]) {
-      n = snprintf(buf + pos, cap - pos, "args = %s\n", o->args);
-      if (n < 0 || pos + (size_t)n >= cap) {
-        goto overflow;
-      }
-      pos += (size_t)n;
-    }
-    if (o->profile[0]) {
-      n = snprintf(buf + pos, cap - pos, "profile = %s\n", o->profile);
-      if (n < 0 || pos + (size_t)n >= cap) {
-        goto overflow;
-      }
-      pos += (size_t)n;
-    }
-    if (pos + 2 >= cap) {
-      goto overflow;
-    }
-    buf[pos++] = '\n';
-    buf[pos] = '\0';
   }
   for (size_t i = 0; i < rev->app_count; i++) {
     const vt_app_def *a = &rev->app_defs[i];
-    int n = snprintf(buf + pos, cap - pos, "[app.%s]\ntype = helper\n", a->id);
-    if (n < 0 || pos + (size_t)n >= cap) {
+    if (!rev_appendf(buf, cap, &pos, "[app.%s]\ntype = helper\n", a->id)) {
       goto overflow;
     }
-    pos += (size_t)n;
     if (a->artifact_sha256[0]) {
-      if (a->artifact_format[0])
-        n = snprintf(buf + pos, cap - pos,
-                     "artifact_format = %s\nartifact_sha256 = "
-                     "%s\nartifact_bytes = %llu\n",
-                     a->artifact_format, a->artifact_sha256,
-                     (unsigned long long)a->artifact_bytes);
-      else
-        n = snprintf(buf + pos, cap - pos,
-                     "artifact_sha256 = %s\nartifact_bytes = %llu\n",
-                     a->artifact_sha256, (unsigned long long)a->artifact_bytes);
-    } else {
-      n = snprintf(buf + pos, cap - pos, "executable = %s\n", a->executable);
-    }
-    if (n < 0 || pos + (size_t)n >= cap) {
+      if ((a->artifact_format[0] &&
+           !rev_appendf(buf, cap, &pos, "artifact_format = %s\n",
+                        a->artifact_format)) ||
+          !rev_appendf(
+              buf, cap, &pos, "artifact_sha256 = %s\nartifact_bytes = %llu\n",
+              a->artifact_sha256, (unsigned long long)a->artifact_bytes)) {
+        goto overflow;
+      }
+    } else if (!rev_appendf(buf, cap, &pos, "executable = %s\n",
+                            a->executable)) {
       goto overflow;
     }
-    pos += (size_t)n;
-    if (a->profile[0]) {
-      n = snprintf(buf + pos, cap - pos, "profile = %s\n", a->profile);
-      if (n < 0 || pos + (size_t)n >= cap) {
-        goto overflow;
-      }
-      pos += (size_t)n;
-    }
-    if (a->default_observer[0]) {
-      n = snprintf(buf + pos, cap - pos, "observer = %s\n",
-                   a->default_observer);
-      if (n < 0 || pos + (size_t)n >= cap) {
-        goto overflow;
-      }
-      pos += (size_t)n;
-    }
-    if (a->save_dir[0]) {
-      n = snprintf(buf + pos, cap - pos, "save_dir = %s\n", a->save_dir);
-      if (n < 0 || pos + (size_t)n >= cap) {
-        goto overflow;
-      }
-      pos += (size_t)n;
-    }
-    if (a->width && a->height) {
-      n = snprintf(buf + pos, cap - pos, "width = %u\nheight = %u\n", a->width,
-                   a->height);
-      if (n < 0 || pos + (size_t)n >= cap) {
-        goto overflow;
-      }
-      pos += (size_t)n;
+    if ((a->profile[0] &&
+         !rev_appendf(buf, cap, &pos, "profile = %s\n", a->profile)) ||
+        (a->default_observer[0] &&
+         !rev_appendf(buf, cap, &pos, "observer = %s\n",
+                      a->default_observer)) ||
+        (a->save_dir[0] &&
+         !rev_appendf(buf, cap, &pos, "save_dir = %s\n", a->save_dir)) ||
+        (a->width && a->height &&
+         !rev_appendf(buf, cap, &pos, "width = %u\nheight = %u\n", a->width,
+                      a->height))) {
+      goto overflow;
     }
     const char *cp = a->config_text;
     while (*cp) {
       const char *nl = strchr(cp, '\n');
       size_t clen = nl ? (size_t)(nl - cp) : strlen(cp);
-      if (clen) {
-        n = snprintf(buf + pos, cap - pos, "config.%.*s\n", (int)clen, cp);
-        if (n < 0 || pos + (size_t)n >= cap) {
-          goto overflow;
-        }
-        pos += (size_t)n;
+      if (clen &&
+          !rev_appendf(buf, cap, &pos, "config.%.*s\n", (int)clen, cp)) {
+        goto overflow;
       }
       cp = nl ? nl + 1 : cp + clen;
     }
-    if (pos + 2 >= cap) {
+    if (!rev_appendf(buf, cap, &pos, "\n")) {
       goto overflow;
     }
-    buf[pos++] = '\n';
-    buf[pos] = '\0';
   }
   /* keep the persisted representation within the reader's line limit */
   for (const char *line = buf; *line;) {

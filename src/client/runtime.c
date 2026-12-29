@@ -1265,46 +1265,37 @@ void vt_client_queue_key(vt_client_runtime *rt, uint8_t scancode, bool down) {
                              .state.key = {scancode, down}});
 }
 
-void vt_client_queue_pointer(vt_client_runtime *rt, int32_t dx, int32_t dy,
-                             uint16_t buttons) {
+static void queue_pointer_input(vt_client_runtime *rt, vt_input in) {
   if (!rt || !rt->priv) {
     return;
   }
   if (vt_client_can_present(rt)) {
-    rt->priv->pointer_buttons = buttons;
+    rt->priv->pointer_buttons = in.state.pointer.buttons;
   }
-  queue_input(rt, (vt_input){.device = VT_DEVICE_POINTER,
-                             .state.pointer = {
-                                 .dx = dx, .dy = dy, .buttons = buttons}});
+  in.device = VT_DEVICE_POINTER;
+  queue_input(rt, in);
+}
+
+void vt_client_queue_pointer(vt_client_runtime *rt, int32_t dx, int32_t dy,
+                             uint16_t buttons) {
+  queue_pointer_input(
+      rt,
+      (vt_input){.state.pointer = {.dx = dx, .dy = dy, .buttons = buttons}});
 }
 
 void vt_client_queue_pointer_abs(vt_client_runtime *rt, uint16_t x, uint16_t y,
                                  uint16_t buttons) {
-  if (!rt || !rt->priv) {
-    return;
-  }
-  if (vt_client_can_present(rt)) {
-    rt->priv->pointer_buttons = buttons;
-  }
-  queue_input(
+  queue_pointer_input(
       rt,
-      (vt_input){.device = VT_DEVICE_POINTER,
-                 .state.pointer = {
+      (vt_input){.state.pointer = {
                      .buttons = buttons, .x = x, .y = y, .absolute = true}});
 }
 
 void vt_client_queue_pointer_wheel(vt_client_runtime *rt, int16_t wheel_x,
                                    int16_t wheel_y, uint16_t buttons) {
-  if (!rt || !rt->priv) {
-    return;
-  }
-  if (vt_client_can_present(rt)) {
-    rt->priv->pointer_buttons = buttons;
-  }
-  queue_input(rt, (vt_input){.device = VT_DEVICE_POINTER,
-                             .state.pointer = {.buttons = buttons,
-                                               .wheel_x = wheel_x,
-                                               .wheel_y = wheel_y}});
+  queue_pointer_input(rt, (vt_input){.state.pointer = {.buttons = buttons,
+                                                       .wheel_x = wheel_x,
+                                                       .wheel_y = wheel_y}});
 }
 
 void vt_client_set_touch(vt_client_runtime *rt, int16_t x, int16_t y,

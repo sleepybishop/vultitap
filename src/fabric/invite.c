@@ -2,6 +2,7 @@
 
 #include "fabric/invite_internal.h"
 #include "ipc/record.h"
+#include "platform/file.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -167,37 +168,8 @@ bool vt_invite_read_fd(int fd, vt_invite *invite) {
   }
   char text[VT_INVITE_TEXT_SIZE + 3];
   size_t length = 0;
-  bool overflow = false;
-  bool read_ok = true;
-  for (;;) {
-    size_t space = sizeof(text) - 1 - length;
-    if (!space) {
-      char extra = 0;
-      ssize_t r = read(fd, &extra, 1);
-      if (r < 0 && errno == EINTR) {
-        continue;
-      }
-      if (r > 0) {
-        overflow = true;
-      } else if (r < 0) {
-        read_ok = false;
-      }
-      break;
-    }
-    ssize_t r = read(fd, text + length, space);
-    if (r < 0 && errno == EINTR) {
-      continue;
-    }
-    if (r < 0) {
-      read_ok = false;
-      break;
-    }
-    if (r == 0) {
-      break;
-    }
-    length += (size_t)r;
-  }
-  bool bounded = read_ok && !overflow && !memchr(text, 0, length);
+  bool bounded = vt_file_read_fd_bounded(fd, text, sizeof(text) - 1, &length) &&
+                 !memchr(text, 0, length);
   if (length && text[length - 1] == '\n') {
     length--;
   }
@@ -211,16 +183,11 @@ bool vt_invite_read_fd(int fd, vt_invite *invite) {
 }
 
 bool vt_invite_read(const char *path, vt_invite *invite) {
-  if (!path || !*path || !invite) {
+  if (!invite) {
     return false;
   }
-  int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  int fd = vt_file_open_regular_ro(path);
   if (fd < 0) {
-    return false;
-  }
-  struct stat st;
-  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-    close(fd);
     return false;
   }
   bool ok = vt_invite_read_fd(fd, invite);

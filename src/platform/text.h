@@ -1,9 +1,45 @@
 #ifndef VULTITAP_PLATFORM_TEXT_H
 #define VULTITAP_PLATFORM_TEXT_H
 
+#include <ctype.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+/* split whitespace-delimited tokens in place, respecting single/double quotes
+ */
+static inline size_t vt_split_quoted_args(char *line, char *argv[],
+                                          size_t max_args) {
+  size_t argc = 0;
+  char *p = line;
+  while (*p && argc < max_args) {
+    while (*p && isspace((unsigned char)*p)) {
+      p++;
+    }
+    if (!*p) {
+      break;
+    }
+    if (*p == '\'' || *p == '"') {
+      char quote = *p++;
+      argv[argc++] = p;
+      while (*p && *p != quote) {
+        p++;
+      }
+      if (*p == quote) {
+        *p++ = '\0';
+      }
+    } else {
+      argv[argc++] = p;
+      while (*p && !isspace((unsigned char)*p)) {
+        p++;
+      }
+      if (*p) {
+        *p++ = '\0';
+      }
+    }
+  }
+  return argc;
+}
 
 /* strict UTF-8 text without embedded NUL bytes */
 static inline bool vt_utf8_text_valid(const uint8_t *s, size_t n) {

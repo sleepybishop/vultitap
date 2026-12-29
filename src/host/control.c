@@ -5,6 +5,7 @@
 #include "ipc/wire.h"
 #include "platform/json.h"
 #include "platform/platform.h"
+#include "platform/text.h"
 
 #if defined(__linux__) && defined(__GLIBC__)
 #include <gnu/libc-version.h>
@@ -145,37 +146,12 @@ static bool copy_field(char *dst, size_t cap, const char *src) {
   return true;
 }
 
-/* tokenize respecting single/double quotes */
-static size_t split_tokens(char *line, char *argv[], size_t max_args) {
-  size_t argc = 0;
-  char *p = line;
-  while (*p && argc < max_args) {
-    while (*p && isspace((unsigned char)*p)) {
-      p++;
-    }
-    if (!*p) {
-      break;
-    }
-    if (*p == '"' || *p == '\'') {
-      char q = *p++;
-      argv[argc++] = p;
-      while (*p && *p != q) {
-        p++;
-      }
-      if (*p == q) {
-        *p++ = '\0';
-      }
-    } else {
-      argv[argc++] = p;
-      while (*p && !isspace((unsigned char)*p)) {
-        p++;
-      }
-      if (*p) {
-        *p++ = '\0';
-      }
-    }
-  }
-  return argc;
+static void reply_catalog_revision(char *reply, size_t reply_cap,
+                                   const vt_catalog_store *catalog) {
+  json_buf jb = {.buf = reply, .cap = reply_cap};
+  jb_printf(&jb, "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
+            vt_catalog_store_revision(catalog));
+  jb_finish(&jb);
 }
 
 static void append_stream_stats(json_buf *jb, vt_stream_send_view view,
@@ -890,6 +866,578 @@ static bool parse_app_common_opt(const char *arg, vt_app_def *def, char *reply,
   return true;
 }
 
+static void handle_app_message_cmd(vt_control_env *env, size_t argc,
+                                   char *argv[], char *reply,
+                                   size_t reply_cap) {
+  if (argc < 2) {
+    reply_error(reply, reply_cap, "usage: app-message <payload>");
+    return;
+  }
+  char req[VT_APP_MSG_MAX + 1] = {0};
+  size_t req_len = 0;
+  for (size_t i = 1; i < argc; i++) {
+    size_t n = strlen(argv[i]);
+    if (req_len + (i > 1 ? 1u : 0u) + n > VT_APP_MSG_MAX) {
+      reply_error(reply, reply_cap, "app message too large");
+      return;
+    }
+    if (i > 1) {
+      req[req_len++] = ' ';
+    }
+    memcpy(req + req_len, argv[i], n);
+    req_len += n;
+  }
+  uint8_t resp[VT_APP_MSG_MAX + 1];
+  size_t resp_len = VT_APP_MSG_MAX;
+  bool ok = vt_session_message(env->session, (const uint8_t *)req, req_len,
+                               resp, &resp_len);
+  if (resp_len > VT_APP_MSG_MAX) {
+    resp_len = 0;
+  }
+  resp[resp_len] = '\0';
+  json_buf jb = {.buf = reply, .cap = reply_cap};
+  if (ok) {
+    jb_append(&jb, "{\"ok\":true,\"reply\":");
+    jb_string(&jb, (const char *)resp);
+    jb_append(&jb, "}");
+  } else {
+    jb_append(&jb, "{\"ok\":false,\"error\":");
+    jb_string(&jb, resp_len ? (const char *)resp
+                            : "active app rejected or does not support "
+                              "app-message");
+    if (resp_len) {
+      jb_append(&jb, ",\"reply\":");
+      jb_string(&jb, (const char *)resp);
+    }
+    jb_append(&jb, "}");
+  }
+  jb_finish(&jb);
+}
+
+static void handle_deploy_observer_cmd(vt_control_env *env, size_t argc,
+                                       char *argv[], char *reply,
+                                       size_t reply_cap) {
+  if (argc == 2) {
+    handle_deploy_approved(env, true, false, argv[1], reply, reply_cap);
+    return;
+  }
+  if (env->catalog && vt_catalog_store_has_staged(env->catalog)) {
+    reply_error(reply, reply_cap,
+                "activate or discard the staged catalog first");
+    return;
+  }
+  /* deploy-observer <id> <executable> [profile=<p>] [args=<a...>] */
+  if (!env->catalog || argc < 3) {
+    reply_error(reply, reply_cap,
+                "usage: deploy-observer <id> <executable> [profile=...] "
+                "[args=...]");
+    return;
+  }
+  vt_observer_def def = {0};
+  if (!copy_field(def.id, sizeof(def.id), argv[1]) ||
+      !copy_field(def.executable, sizeof(def.executable), argv[2])) {
+    reply_error(reply, reply_cap, "observer field too long");
+    return;
+  }
+  if (!parse_observer_opts(3, argc, argv, &def, false, reply, reply_cap,
+                           "unknown deploy-observer option")) {
+    return;
+  }
+  char err[256] = {0};
+  if (!vt_catalog_store_stage_upsert_observer(env->catalog, &def, err,
+                                              sizeof(err)) ||
+      !vt_catalog_store_activate(env->catalog, env->session, err,
+                                 sizeof(err))) {
+    vt_catalog_store_discard(env->catalog);
+    reply_error(reply, reply_cap, err);
+  } else {
+    reply_catalog_revision(reply, reply_cap, env->catalog);
+  }
+}
+
+static void handle_deploy_app_cmd(vt_control_env *env, size_t argc,
+                                  char *argv[], char *reply, size_t reply_cap) {
+  if (argc == 2) {
+    handle_deploy_approved(env, true, true, argv[1], reply, reply_cap);
+    return;
+  }
+  if (env->catalog && vt_catalog_store_has_staged(env->catalog)) {
+    reply_error(reply, reply_cap,
+                "activate or discard the staged catalog first");
+    return;
+  }
+  /* deploy-app <id> helper:<exec> [observer=<id>]
+   * [profile=<p>] [save_dir=<d>] [config.<k>=<v>...] */
+  if (!env->catalog || argc < 3) {
+    reply_error(reply, reply_cap,
+                "usage: deploy-app <id> helper:<exec> "
+                "[observer=...] [profile=...] [save_dir=...] "
+                "[config.k=v...]");
+    return;
+  }
+  vt_app_def def = {0};
+  if (!copy_field(def.id, sizeof(def.id), argv[1])) {
+    reply_error(reply, reply_cap, "app id too long");
+    return;
+  }
+  if (!strncmp(argv[2], "helper:", 7)) {
+    if (!copy_field(def.executable, sizeof(def.executable), argv[2] + 7)) {
+      reply_error(reply, reply_cap, "executable path too long");
+      return;
+    }
+  } else {
+    reply_error(reply, reply_cap, "target must start with helper:");
+    return;
+  }
+  for (size_t i = 3; i < argc; i++) {
+    bool handled = false;
+    if (!parse_app_common_opt(argv[i], &def, reply, reply_cap, &handled)) {
+      return;
+    }
+  }
+  char err[256] = {0};
+  if (!vt_catalog_store_stage_upsert_app(env->catalog, &def, err,
+                                         sizeof(err)) ||
+      !vt_catalog_store_activate(env->catalog, env->session, err,
+                                 sizeof(err))) {
+    vt_catalog_store_discard(env->catalog);
+    reply_error(reply, reply_cap, err);
+  } else {
+    reply_catalog_revision(reply, reply_cap, env->catalog);
+  }
+}
+
+static void handle_approve_observer_cmd(vt_control_env *env, size_t argc,
+                                        char *argv[], char *reply,
+                                        size_t reply_cap) {
+  if (argc < 3) {
+    reply_error(reply, reply_cap,
+                "usage: approve-observer <id> <executable> [profile=...] "
+                "[args=...]");
+    return;
+  }
+  vt_observer_def def = {0};
+  if (!copy_field(def.id, sizeof(def.id), argv[1]) ||
+      !copy_field(def.executable, sizeof(def.executable), argv[2])) {
+    reply_error(reply, reply_cap, "observer field too long");
+    return;
+  }
+  if (!parse_observer_opts(3, argc, argv, &def, true, reply, reply_cap,
+                           "unknown approve-observer option")) {
+    return;
+  }
+  char err[256] = {0};
+  if (!save_approval_entry(env, NULL, &def, err, sizeof(err))) {
+    reply_error(reply, reply_cap, err);
+  } else {
+    json_buf jb = {.buf = reply, .cap = reply_cap};
+    jb_append(&jb, "{\"ok\":true,\"approved_observer\":");
+    jb_string(&jb, def.id);
+    jb_append(&jb, "}");
+    jb_finish(&jb);
+  }
+}
+
+static void handle_approve_app_cmd(vt_control_env *env, size_t argc,
+                                   char *argv[], char *reply,
+                                   size_t reply_cap) {
+  if (argc < 4) {
+    reply_error(reply, reply_cap,
+                "usage: approve-app <id> sha256=<hex> bytes=<n> "
+                "[format=vtap-v1|raw] [observer=...] [width=...] "
+                "[height=...] [profile=...] [save_dir=...] [config.k=v...]");
+    return;
+  }
+  vt_app_def def = {0};
+  if (!copy_field(def.id, sizeof(def.id), argv[1])) {
+    reply_error(reply, reply_cap, "app id too long");
+    return;
+  }
+  for (size_t i = 2; i < argc; i++) {
+    bool handled = false;
+    if (!parse_app_common_opt(argv[i], &def, reply, reply_cap, &handled)) {
+      return;
+    }
+    if (handled) {
+      continue;
+    }
+    if (!strncmp(argv[i], "sha256=", 7)) {
+      if (!copy_field(def.artifact_sha256, sizeof(def.artifact_sha256),
+                      argv[i] + 7)) {
+        reply_error(reply, reply_cap, "invalid sha256");
+        return;
+      }
+    } else if (!strncmp(argv[i], "bytes=", 6)) {
+      if (!parse_u64_arg(argv[i] + 6, &def.artifact_bytes) ||
+          !def.artifact_bytes) {
+        reply_error(reply, reply_cap, "invalid bytes");
+        return;
+      }
+    } else if (!strncmp(argv[i], "format=", 7)) {
+      if (!strcmp(argv[i] + 7, "raw")) {
+        def.artifact_format[0] = '\0';
+      } else if (!copy_field(def.artifact_format, sizeof(def.artifact_format),
+                             argv[i] + 7)) {
+        reply_error(reply, reply_cap, "invalid artifact format");
+        return;
+      }
+    } else if (!strncmp(argv[i], "width=", 6)) {
+      if (!parse_u32_arg(argv[i] + 6, &def.width)) {
+        reply_error(reply, reply_cap, "invalid width");
+        return;
+      }
+    } else if (!strncmp(argv[i], "height=", 7)) {
+      if (!parse_u32_arg(argv[i] + 7, &def.height)) {
+        reply_error(reply, reply_cap, "invalid height");
+        return;
+      }
+    } else {
+      reply_error(reply, reply_cap, "unknown approve-app option");
+      return;
+    }
+  }
+  if (!def.artifact_sha256[0] || !def.artifact_bytes) {
+    reply_error(reply, reply_cap, "approve-app requires sha256 and bytes");
+    return;
+  }
+  char err[256] = {0};
+  if (!save_approval_entry(env, &def, NULL, err, sizeof(err))) {
+    reply_error(reply, reply_cap, err);
+  } else {
+    json_buf jb = {.buf = reply, .cap = reply_cap};
+    jb_append(&jb, "{\"ok\":true,\"approved\":");
+    jb_string(&jb, def.id);
+    jb_append(&jb, "}");
+    jb_finish(&jb);
+  }
+}
+
+static void handle_default_app_cmd(vt_control_env *env, size_t argc,
+                                   char *argv[], char *reply,
+                                   size_t reply_cap) {
+  if (!env->profile || argc != 2) {
+    reply_error(reply, reply_cap, "usage: default-app <app-id|none>");
+    return;
+  }
+  bool clear = !strcmp(argv[1], "none") || !strcmp(argv[1], "-");
+  if (!clear &&
+      (!env->catalog || !vt_catalog_store_find_app(env->catalog, argv[1]))) {
+    reply_error(reply, reply_cap, "unknown app");
+    return;
+  }
+  char prev[VT_INVITE_APP_SIZE];
+  snprintf(prev, sizeof(prev), "%s", env->profile->default_app);
+  if (clear) {
+    env->profile->default_app[0] = '\0';
+  } else if (!copy_field(env->profile->default_app,
+                         sizeof(env->profile->default_app), argv[1])) {
+    reply_error(reply, reply_cap, "app id too long");
+    return;
+  }
+  if (env->profile->state_dir[0]) {
+    char conf[600];
+    char err[256] = {0};
+    snprintf(conf, sizeof(conf), "%s/host.conf", env->profile->state_dir);
+    if (!vt_provision_save_profile(conf, env->profile, err, sizeof(err))) {
+      snprintf(env->profile->default_app, sizeof(env->profile->default_app),
+               "%s", prev);
+      reply_error(reply, reply_cap, err);
+      return;
+    }
+  }
+  reply_ok_msg(reply, reply_cap, clear ? "default app cleared" : argv[1]);
+}
+
+static void handle_invite_cmd(vt_control_env *env, size_t argc, char *argv[],
+                              char *reply, size_t reply_cap) {
+  if (!env->invites || !env->invites->profile.port || argc < 3) {
+    reply_error(reply, reply_cap,
+                "usage: invite watch|player <app-or-> [seat] [nick=<name>] "
+                "[ttl_s=<seconds>]");
+    return;
+  }
+  bool player = !strcmp(argv[1], "player");
+  if (!player && strcmp(argv[1], "watch") != 0) {
+    reply_error(reply, reply_cap, "role must be watch or player");
+    return;
+  }
+  const char *app = !strcmp(argv[2], "-") ? "" : argv[2];
+  if (*app) {
+    size_t cnt = 0;
+    const vt_catalog_entry *entries = vt_session_catalog(env->session, &cnt);
+    bool found = false;
+    for (size_t i = 0; i < cnt; i++) {
+      if (entries[i].id && !strcmp(entries[i].id, app)) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      reply_error(reply, reply_cap, "unknown app for invite");
+      return;
+    }
+  }
+  uint8_t seat = 0;
+  const char *nick = NULL;
+  uint32_t ttl_s = 0;
+  for (size_t i = 3; i < argc; i++) {
+    if (!strncmp(argv[i], "nick=", 5)) {
+      nick = argv[i] + 5;
+    } else if (!strncmp(argv[i], "ttl_s=", 6)) {
+      if (ttl_s || !parse_u32_arg(argv[i] + 6, &ttl_s) || !ttl_s ||
+          ttl_s > 3600) {
+        reply_error(reply, reply_cap, "invite ttl_s must be 1..3600");
+        return;
+      }
+    } else if (argv[i][0] >= '1' && argv[i][0] <= '0' + VT_MAX_ENDPOINTS &&
+               argv[i][1] == '\0') {
+      seat = (uint8_t)(argv[i][0] - '0');
+    } else {
+      reply_error(reply, reply_cap, "invalid invite option");
+      return;
+    }
+  }
+  if (seat && !player) {
+    reply_error(reply, reply_cap, "seat hint requires player role");
+    return;
+  }
+  char token[VT_INVITE_TEXT_SIZE];
+  uint32_t inv_id = 0;
+  if (!vt_invites_create(env->invites, app, player, seat, nick,
+                         ttl_s * UINT64_C(1000000000), vt_ipc_now(), token,
+                         &inv_id)) {
+    reply_error(reply, reply_cap, "could not create invite");
+    return;
+  }
+  json_buf jb = {.buf = reply, .cap = reply_cap};
+  jb_printf(&jb, "{\"ok\":true,\"id\":%" PRIu32 ",\"token\":", inv_id);
+  jb_string(&jb, token);
+  jb_append(&jb, "}");
+  jb_finish(&jb);
+  vt_secure_zero(token, sizeof(token));
+}
+
+static void handle_invites_cmd(vt_control_env *env, char *reply,
+                               size_t reply_cap) {
+  if (!env->invites || !env->invites->profile.port) {
+    reply_error(reply, reply_cap, "invites not enabled");
+    return;
+  }
+  uint64_t now = vt_ipc_now();
+  json_buf jb = {.buf = reply, .cap = reply_cap};
+  jb_append(&jb, "{\"ok\":true,\"invites\":[");
+  bool first = true;
+  for (size_t i = 0; i < VT_INVITE_CAPACITY; i++) {
+    const vt_invite_entry *e = &env->invites->entries[i];
+    if (e->expires_ns > now) {
+      if (!first) {
+        jb_append(&jb, ",");
+      }
+      first = false;
+      jb_printf(&jb,
+                "{\"id\":%" PRIu32 ",\"player\":%s,\"ttl_s\":%" PRIu64
+                ",\"seat_hint\":%u,\"app\":",
+                e->id, e->player ? "true" : "false",
+                (e->expires_ns - now) / UINT64_C(1000000000),
+                (unsigned)e->seat_hint);
+      jb_string(&jb, e->app_id);
+      jb_append(&jb, ",\"name\":");
+      jb_string(&jb, e->nickname);
+      jb_append(&jb, "}");
+    }
+  }
+  jb_append(&jb, "]}");
+  jb_finish(&jb);
+}
+
+static void handle_members_cmd(vt_control_env *env, char *reply,
+                               size_t reply_cap) {
+  if (!env->network) {
+    reply_error(reply, reply_cap, "network not active");
+    return;
+  }
+  vt_net_host_info info;
+  vt_net_host_get_info(env->network, &info);
+  json_buf jb = {reply, 0, reply_cap, false};
+  jb_append(&jb, "{\"ok\":true,\"members\":[");
+  for (size_t i = 0; i < info.roster.count; i++) {
+    const vt_net_participant *p = &info.roster.entries[i];
+    if (i) {
+      jb_append(&jb, ",");
+    }
+    jb_printf(&jb,
+              "{\"id\":%" PRIu32 ",\"online\":%s,\"player\":%s,\"seat\":%u,"
+              "\"name\":",
+              p->member_id, p->online ? "true" : "false",
+              p->player ? "true" : "false", (unsigned)p->seat);
+    jb_string(&jb, p->nickname);
+    jb_printf(&jb,
+              ",\"rtt_ms\":%" PRId32 ",\"has_quality\":%s,\"fps\":%.1f"
+              ",\"max_freeze_ms\":%u,\"freezes\":%u,\"audio_gaps\":%u"
+              ",\"video_dropped\":%u,\"quality\":\"%s\"}",
+              p->rtt_ms, p->has_quality ? "true" : "false",
+              (double)p->fps_tenths / 10.0, (unsigned)p->max_freeze_ms,
+              (unsigned)p->freeze_count, (unsigned)p->audio_gaps,
+              (unsigned)p->video_dropped, vt_net_quality_label(p));
+  }
+  jb_append(&jb, "]}");
+  jb_finish(&jb);
+}
+
+static void handle_contact_cmd(vt_control_env *env, char *reply,
+                               size_t reply_cap) {
+  if (!env->invites || !env->invites->profile.port || !env->network) {
+    reply_error(reply, reply_cap, "network listener not active");
+    return;
+  }
+  uint16_t join_port = 0;
+  bool join_on = vt_net_host_join_requests_enabled(env->network, &join_port);
+  vt_host_contact c = {
+      .port = env->invites->profile.port,
+      .join_port = join_port,
+      .trust_size = env->invites->profile.trust_size,
+  };
+  snprintf(c.address, sizeof(c.address), "%s", env->invites->profile.address);
+  snprintf(c.tls_name, sizeof(c.tls_name), "%s",
+           env->invites->profile.tls_name);
+  memcpy(c.trust, env->invites->profile.trust, c.trust_size);
+  char token[VT_INVITE_TEXT_SIZE];
+  if (!vt_contact_encode(&c, token)) {
+    reply_error(reply, reply_cap, "could not encode host contact");
+    return;
+  }
+  json_buf jb = {.buf = reply, .cap = reply_cap};
+  jb_printf(&jb,
+            "{\"ok\":true,\"join_requests\":%s,\"join_port\":%u,\"contact\":",
+            join_on ? "true" : "false", (unsigned)join_port);
+  jb_string(&jb, token);
+  jb_append(&jb, "}");
+  jb_finish(&jb);
+}
+
+static void handle_join_requests_cmd(vt_control_env *env, size_t argc,
+                                     char *argv[], char *reply,
+                                     size_t reply_cap) {
+  if (!env->network) {
+    reply_error(reply, reply_cap, "network not active");
+    return;
+  }
+  if (argc >= 2 && (!strcmp(argv[1], "on") || !strcmp(argv[1], "off"))) {
+    bool enable = !strcmp(argv[1], "on");
+    uint32_t jport = 0;
+    if (enable && argc >= 3) {
+      if (!parse_u32_arg(argv[2], &jport) || jport > 65535) {
+        reply_error(reply, reply_cap, "invalid join request port");
+        return;
+      }
+    }
+    if (!vt_net_host_set_join_requests(env->network, enable, (uint16_t)jport)) {
+      reply_error(reply, reply_cap,
+                  "could not configure join request listener");
+      return;
+    }
+    uint16_t bound = 0;
+    bool active = vt_net_host_join_requests_enabled(env->network, &bound);
+    json_buf jb = {.buf = reply, .cap = reply_cap};
+    jb_printf(&jb, "{\"ok\":true,\"join_requests\":%s,\"join_port\":%u}",
+              active ? "true" : "false", (unsigned)bound);
+    jb_finish(&jb);
+    return;
+  }
+  uint16_t bound = 0;
+  bool active = vt_net_host_join_requests_enabled(env->network, &bound);
+  vt_join_request_entry list[VT_JOIN_REQ_CAPACITY];
+  size_t count =
+      vt_net_host_list_join_requests(env->network, list, VT_JOIN_REQ_CAPACITY);
+  uint64_t now = vt_ipc_now();
+  json_buf jb = {.buf = reply, .cap = reply_cap};
+  jb_printf(&jb,
+            "{\"ok\":true,\"join_requests\":%s,\"join_port\":%u,"
+            "\"requests\":[",
+            active ? "true" : "false", (unsigned)bound);
+  for (size_t i = 0; i < count; i++) {
+    if (i) {
+      jb_append(&jb, ",");
+    }
+    uint64_t ttl_s = list[i].expires_ns > now
+                         ? (list[i].expires_ns - now) / UINT64_C(1000000000)
+                         : 0;
+    jb_printf(&jb,
+              "{\"id\":%" PRIu32 ",\"want_player\":%s,\"code\":", list[i].id,
+              list[i].want_player ? "true" : "false");
+    jb_string(&jb, list[i].code);
+    jb_append(&jb, ",\"name\":");
+    jb_string(&jb, list[i].name);
+    jb_printf(&jb, ",\"generation\":%" PRIu64 ",\"ttl_s\":%" PRIu64 "}",
+              list[i].generation, ttl_s);
+  }
+  jb_append(&jb, "]}");
+  jb_finish(&jb);
+}
+
+static void handle_pair_create_cmd(vt_control_env *env, size_t argc,
+                                   char *argv[], char *reply,
+                                   size_t reply_cap) {
+  if (!env->operators || !env->operators->profile.port) {
+    reply_error(reply, reply_cap, "operator pairing unavailable");
+    return;
+  }
+  const char *name = argc >= 2 ? argv[1] : "operator";
+  bool grant_owner = false;
+  if (argc >= 3) {
+    if (!strcmp(argv[2], "owner")) {
+      grant_owner = true;
+    } else if (strcmp(argv[2], "operator") != 0) {
+      reply_error(reply, reply_cap,
+                  "usage: pair-create [name] [operator|owner]");
+      return;
+    }
+  }
+  char token[VT_INVITE_TEXT_SIZE];
+  uint32_t pair_id = 0;
+  if (!vt_operators_create_pair_role(env->operators, name, grant_owner, 0,
+                                     vt_ipc_now(), token, &pair_id)) {
+    reply_error(reply, reply_cap, "could not create pairing token");
+    return;
+  }
+  json_buf jb = {.buf = reply, .cap = reply_cap};
+  jb_printf(&jb,
+            "{\"ok\":true,\"id\":%" PRIu32 ",\"owner\":%s,\"token\":", pair_id,
+            grant_owner ? "true" : "false");
+  jb_string(&jb, token);
+  jb_append(&jb, "}");
+  jb_finish(&jb);
+  vt_secure_zero(token, sizeof(token));
+}
+
+static void handle_operators_cmd(vt_control_env *env, char *reply,
+                                 size_t reply_cap) {
+  if (!env->operators) {
+    reply_error(reply, reply_cap, "operators unavailable");
+    return;
+  }
+  json_buf jb = {.buf = reply, .cap = reply_cap};
+  jb_append(&jb, "{\"ok\":true,\"operators\":[");
+  bool first = true;
+  for (size_t i = 0; i < VT_OPERATOR_CAPACITY; i++) {
+    const vt_operator_entry *e = &env->operators->entries[i];
+    if (!e->active) {
+      continue;
+    }
+    if (!first) {
+      jb_append(&jb, ",");
+    }
+    first = false;
+    jb_printf(&jb,
+              "{\"id\":%" PRIu32 ",\"online\":%s,\"owner\":%s,\"name\":", e->id,
+              e->peer_count ? "true" : "false", e->owner ? "true" : "false");
+    jb_string(&jb, e->name);
+    jb_append(&jb, "}");
+  }
+  jb_append(&jb, "]}");
+  jb_finish(&jb);
+}
+
 static void execute(vt_control_env *env, const char *command, char *reply,
                     size_t reply_cap, bool owner) {
   if (!env || !command || !reply || reply_cap < 32) {
@@ -902,7 +1450,7 @@ static void execute(vt_control_env *env, const char *command, char *reply,
   }
   snprintf(copy, sizeof(copy), "%s", command);
   char *argv[32];
-  size_t argc = split_tokens(copy, argv, 32);
+  size_t argc = vt_split_quoted_args(copy, argv, 32);
   if (!argc) {
     reply_error(reply, reply_cap, "empty command");
     return;
@@ -1003,49 +1551,7 @@ static void execute(vt_control_env *env, const char *command, char *reply,
       reply_ok_msg(reply, reply_cap, "reconfigured");
     }
   } else if (!strcmp(cmd, "app-message")) {
-    if (argc < 2) {
-      reply_error(reply, reply_cap, "usage: app-message <payload>");
-      return;
-    }
-    char req[VT_APP_MSG_MAX + 1] = {0};
-    size_t req_len = 0;
-    for (size_t i = 1; i < argc; i++) {
-      size_t n = strlen(argv[i]);
-      if (req_len + (i > 1 ? 1u : 0u) + n > VT_APP_MSG_MAX) {
-        reply_error(reply, reply_cap, "app message too large");
-        return;
-      }
-      if (i > 1) {
-        req[req_len++] = ' ';
-      }
-      memcpy(req + req_len, argv[i], n);
-      req_len += n;
-    }
-    uint8_t resp[VT_APP_MSG_MAX + 1];
-    size_t resp_len = VT_APP_MSG_MAX;
-    bool ok = vt_session_message(env->session, (const uint8_t *)req, req_len,
-                                 resp, &resp_len);
-    if (resp_len > VT_APP_MSG_MAX) {
-      resp_len = 0;
-    }
-    resp[resp_len] = '\0';
-    json_buf jb = {.buf = reply, .cap = reply_cap};
-    if (ok) {
-      jb_append(&jb, "{\"ok\":true,\"reply\":");
-      jb_string(&jb, (const char *)resp);
-      jb_append(&jb, "}");
-    } else {
-      jb_append(&jb, "{\"ok\":false,\"error\":");
-      jb_string(&jb, resp_len ? (const char *)resp
-                              : "active app rejected or does not support "
-                                "app-message");
-      if (resp_len) {
-        jb_append(&jb, ",\"reply\":");
-        jb_string(&jb, (const char *)resp);
-      }
-      jb_append(&jb, "}");
-    }
-    jb_finish(&jb);
+    handle_app_message_cmd(env, argc, argv, reply, reply_cap);
   } else if (!strcmp(cmd, "observer-attach")) {
     if (argc != 2) {
       reply_error(reply, reply_cap, "usage: observer-attach <observer-id>");
@@ -1080,9 +1586,8 @@ static void execute(vt_control_env *env, const char *command, char *reply,
   } else if (!strcmp(cmd, "catalog-stage")) {
     if (!env->catalog || argc != 2) {
       reply_error(reply, reply_cap, "usage: catalog-stage <file>");
-      return;
-    }
-    if (!vt_catalog_store_stage_file(env->catalog, argv[1], err, sizeof(err))) {
+    } else if (!vt_catalog_store_stage_file(env->catalog, argv[1], err,
+                                            sizeof(err))) {
       reply_error(reply, reply_cap, err);
     } else {
       reply_ok_msg(reply, reply_cap, "staged");
@@ -1090,22 +1595,18 @@ static void execute(vt_control_env *env, const char *command, char *reply,
   } else if (!strcmp(cmd, "catalog-discard")) {
     if (!vt_catalog_store_has_staged(env->catalog)) {
       reply_error(reply, reply_cap, "no staged catalog");
-      return;
+    } else {
+      vt_catalog_store_discard(env->catalog);
+      reply_ok_msg(reply, reply_cap, "discarded");
     }
-    vt_catalog_store_discard(env->catalog);
-    reply_ok_msg(reply, reply_cap, "discarded");
   } else if (!strcmp(cmd, "catalog-activate")) {
     if (!env->catalog) {
       reply_error(reply, reply_cap, "catalog store unavailable");
-      return;
-    }
-    if (!vt_catalog_store_activate(env->catalog, env->session, err,
-                                   sizeof(err))) {
+    } else if (!vt_catalog_store_activate(env->catalog, env->session, err,
+                                          sizeof(err))) {
       reply_error(reply, reply_cap, err);
     } else {
-      json_buf jb = {.buf = reply, .cap = reply_cap};
-      jb_printf(&jb, "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
-                vt_catalog_store_revision(env->catalog));
+      reply_catalog_revision(reply, reply_cap, env->catalog);
     }
   } else if (!strcmp(cmd, "catalog-reload")) {
     if (!env->catalog) {
@@ -1116,15 +1617,11 @@ static void execute(vt_control_env *env, const char *command, char *reply,
         argc >= 2 ? argv[1] : (env->profile ? env->profile->catalog_path : "");
     if (!path || !*path) {
       reply_error(reply, reply_cap, "usage: catalog-reload <file>");
-      return;
-    }
-    if (!vt_catalog_store_reload_file(env->catalog, path, env->session, err,
-                                      sizeof(err))) {
+    } else if (!vt_catalog_store_reload_file(env->catalog, path, env->session,
+                                             err, sizeof(err))) {
       reply_error(reply, reply_cap, err);
     } else {
-      json_buf jb = {.buf = reply, .cap = reply_cap};
-      jb_printf(&jb, "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
-                vt_catalog_store_revision(env->catalog));
+      reply_catalog_revision(reply, reply_cap, env->catalog);
     }
   } else if (!strcmp(cmd, "catalog-rollback")) {
     if (!env->catalog || !vt_catalog_store_rollback(env->catalog, env->session,
@@ -1132,193 +1629,16 @@ static void execute(vt_control_env *env, const char *command, char *reply,
       reply_error(reply, reply_cap,
                   err[0] ? err : "could not roll back catalog");
     } else {
-      json_buf jb = {.buf = reply, .cap = reply_cap};
-      jb_printf(&jb, "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
-                vt_catalog_store_revision(env->catalog));
+      reply_catalog_revision(reply, reply_cap, env->catalog);
     }
   } else if (!strcmp(cmd, "deploy-observer")) {
-    if (argc == 2) {
-      handle_deploy_approved(env, true, false, argv[1], reply, reply_cap);
-      return;
-    }
-    if (env->catalog && vt_catalog_store_has_staged(env->catalog)) {
-      reply_error(reply, reply_cap,
-                  "activate or discard the staged catalog first");
-      return;
-    }
-    /* deploy-observer <id> <executable> [profile=<p>] [args=<a...>] */
-    if (!env->catalog || argc < 3) {
-      reply_error(reply, reply_cap,
-                  "usage: deploy-observer <id> <executable> [profile=...] "
-                  "[args=...]");
-      return;
-    }
-    vt_observer_def def = {0};
-    if (!copy_field(def.id, sizeof(def.id), argv[1]) ||
-        !copy_field(def.executable, sizeof(def.executable), argv[2])) {
-      reply_error(reply, reply_cap, "observer field too long");
-      return;
-    }
-    if (!parse_observer_opts(3, argc, argv, &def, false, reply, reply_cap,
-                             "unknown deploy-observer option")) {
-      return;
-    }
-    if (!vt_catalog_store_stage_upsert_observer(env->catalog, &def, err,
-                                                sizeof(err)) ||
-        !vt_catalog_store_activate(env->catalog, env->session, err,
-                                   sizeof(err))) {
-      vt_catalog_store_discard(env->catalog);
-      reply_error(reply, reply_cap, err);
-    } else {
-      json_buf jb = {.buf = reply, .cap = reply_cap};
-      jb_printf(&jb, "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
-                vt_catalog_store_revision(env->catalog));
-    }
+    handle_deploy_observer_cmd(env, argc, argv, reply, reply_cap);
   } else if (!strcmp(cmd, "deploy-app")) {
-    if (argc == 2) {
-      handle_deploy_approved(env, true, true, argv[1], reply, reply_cap);
-      return;
-    }
-    if (env->catalog && vt_catalog_store_has_staged(env->catalog)) {
-      reply_error(reply, reply_cap,
-                  "activate or discard the staged catalog first");
-      return;
-    }
-    /* deploy-app <id> helper:<exec> [observer=<id>]
-     * [profile=<p>] [save_dir=<d>] [config.<k>=<v>...] */
-    if (!env->catalog || argc < 3) {
-      reply_error(reply, reply_cap,
-                  "usage: deploy-app <id> helper:<exec> "
-                  "[observer=...] [profile=...] [save_dir=...] "
-                  "[config.k=v...]");
-      return;
-    }
-    vt_app_def def = {0};
-    if (!copy_field(def.id, sizeof(def.id), argv[1])) {
-      reply_error(reply, reply_cap, "app id too long");
-      return;
-    }
-    if (!strncmp(argv[2], "helper:", 7)) {
-      if (!copy_field(def.executable, sizeof(def.executable), argv[2] + 7)) {
-        reply_error(reply, reply_cap, "executable path too long");
-        return;
-      }
-    } else {
-      reply_error(reply, reply_cap, "target must start with helper:");
-      return;
-    }
-    for (size_t i = 3; i < argc; i++) {
-      bool handled = false;
-      if (!parse_app_common_opt(argv[i], &def, reply, reply_cap, &handled)) {
-        return;
-      }
-    }
-    if (!vt_catalog_store_stage_upsert_app(env->catalog, &def, err,
-                                           sizeof(err)) ||
-        !vt_catalog_store_activate(env->catalog, env->session, err,
-                                   sizeof(err))) {
-      vt_catalog_store_discard(env->catalog);
-      reply_error(reply, reply_cap, err);
-    } else {
-      json_buf jb = {.buf = reply, .cap = reply_cap};
-      jb_printf(&jb, "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
-                vt_catalog_store_revision(env->catalog));
-    }
+    handle_deploy_app_cmd(env, argc, argv, reply, reply_cap);
   } else if (!strcmp(cmd, "approve-observer")) {
-    if (argc < 3) {
-      reply_error(reply, reply_cap,
-                  "usage: approve-observer <id> <executable> [profile=...] "
-                  "[args=...]");
-      return;
-    }
-    vt_observer_def def = {0};
-    if (!copy_field(def.id, sizeof(def.id), argv[1]) ||
-        !copy_field(def.executable, sizeof(def.executable), argv[2])) {
-      reply_error(reply, reply_cap, "observer field too long");
-      return;
-    }
-    if (!parse_observer_opts(3, argc, argv, &def, true, reply, reply_cap,
-                             "unknown approve-observer option")) {
-      return;
-    }
-    if (!save_approval_entry(env, NULL, &def, err, sizeof(err))) {
-      reply_error(reply, reply_cap, err);
-    } else {
-      json_buf jb = {.buf = reply, .cap = reply_cap};
-      jb_append(&jb, "{\"ok\":true,\"approved_observer\":");
-      jb_string(&jb, def.id);
-      jb_append(&jb, "}");
-      jb_finish(&jb);
-    }
+    handle_approve_observer_cmd(env, argc, argv, reply, reply_cap);
   } else if (!strcmp(cmd, "approve-app")) {
-    if (argc < 4) {
-      reply_error(reply, reply_cap,
-                  "usage: approve-app <id> sha256=<hex> bytes=<n> "
-                  "[format=vtap-v1|raw] [observer=...] [width=...] "
-                  "[height=...] [profile=...] [save_dir=...] [config.k=v...]");
-      return;
-    }
-    vt_app_def def = {0};
-    if (!copy_field(def.id, sizeof(def.id), argv[1])) {
-      reply_error(reply, reply_cap, "app id too long");
-      return;
-    }
-    for (size_t i = 2; i < argc; i++) {
-      bool handled = false;
-      if (!parse_app_common_opt(argv[i], &def, reply, reply_cap, &handled)) {
-        return;
-      }
-      if (handled) {
-        continue;
-      }
-      if (!strncmp(argv[i], "sha256=", 7)) {
-        if (!copy_field(def.artifact_sha256, sizeof(def.artifact_sha256),
-                        argv[i] + 7)) {
-          reply_error(reply, reply_cap, "invalid sha256");
-          return;
-        }
-      } else if (!strncmp(argv[i], "bytes=", 6)) {
-        if (!parse_u64_arg(argv[i] + 6, &def.artifact_bytes) ||
-            !def.artifact_bytes) {
-          reply_error(reply, reply_cap, "invalid bytes");
-          return;
-        }
-      } else if (!strncmp(argv[i], "format=", 7)) {
-        if (!strcmp(argv[i] + 7, "raw")) {
-          def.artifact_format[0] = '\0';
-        } else if (!copy_field(def.artifact_format, sizeof(def.artifact_format),
-                               argv[i] + 7)) {
-          reply_error(reply, reply_cap, "invalid artifact format");
-          return;
-        }
-      } else if (!strncmp(argv[i], "width=", 6)) {
-        if (!parse_u32_arg(argv[i] + 6, &def.width)) {
-          reply_error(reply, reply_cap, "invalid width");
-          return;
-        }
-      } else if (!strncmp(argv[i], "height=", 7)) {
-        if (!parse_u32_arg(argv[i] + 7, &def.height)) {
-          reply_error(reply, reply_cap, "invalid height");
-          return;
-        }
-      } else {
-        reply_error(reply, reply_cap, "unknown approve-app option");
-        return;
-      }
-    }
-    if (!def.artifact_sha256[0] || !def.artifact_bytes) {
-      reply_error(reply, reply_cap, "approve-app requires sha256 and bytes");
-      return;
-    }
-    if (!save_approval_entry(env, &def, NULL, err, sizeof(err))) {
-      reply_error(reply, reply_cap, err);
-    } else {
-      json_buf jb = {.buf = reply, .cap = reply_cap};
-      jb_append(&jb, "{\"ok\":true,\"approved\":");
-      jb_string(&jb, def.id);
-      jb_append(&jb, "}");
-      jb_finish(&jb);
-    }
+    handle_approve_app_cmd(env, argc, argv, reply, reply_cap);
   } else if (!strcmp(cmd, "remove-app") || !strcmp(cmd, "remove-observer")) {
     bool obs = !strcmp(cmd, "remove-observer");
     if (env->catalog && vt_catalog_store_has_staged(env->catalog)) {
@@ -1341,148 +1661,23 @@ static void execute(vt_control_env *env, const char *command, char *reply,
       vt_catalog_store_discard(env->catalog);
       reply_error(reply, reply_cap, err);
     } else {
-      json_buf jb = {.buf = reply, .cap = reply_cap};
-      jb_printf(&jb, "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
-                vt_catalog_store_revision(env->catalog));
+      reply_catalog_revision(reply, reply_cap, env->catalog);
     }
   } else if (!strcmp(cmd, "default-app")) {
-    if (!env->profile || argc != 2) {
-      reply_error(reply, reply_cap, "usage: default-app <app-id|none>");
-      return;
-    }
-    bool clear = !strcmp(argv[1], "none") || !strcmp(argv[1], "-");
-    if (!clear &&
-        (!env->catalog || !vt_catalog_store_find_app(env->catalog, argv[1]))) {
-      reply_error(reply, reply_cap, "unknown app");
-      return;
-    }
-    char prev[VT_INVITE_APP_SIZE];
-    snprintf(prev, sizeof(prev), "%s", env->profile->default_app);
-    if (clear) {
-      env->profile->default_app[0] = '\0';
-    } else if (!copy_field(env->profile->default_app,
-                           sizeof(env->profile->default_app), argv[1])) {
-      reply_error(reply, reply_cap, "app id too long");
-      return;
-    }
-    if (env->profile->state_dir[0]) {
-      char conf[600];
-      snprintf(conf, sizeof(conf), "%s/host.conf", env->profile->state_dir);
-      if (!vt_provision_save_profile(conf, env->profile, err, sizeof(err))) {
-        snprintf(env->profile->default_app, sizeof(env->profile->default_app),
-                 "%s", prev);
-        reply_error(reply, reply_cap, err);
-        return;
-      }
-    }
-    reply_ok_msg(reply, reply_cap, clear ? "default app cleared" : argv[1]);
+    handle_default_app_cmd(env, argc, argv, reply, reply_cap);
   } else if (!strcmp(cmd, "save-state") || !strcmp(cmd, "load-state")) {
     bool load = !strcmp(cmd, "load-state");
     if (argc < 2 || !env->start_checkpoint) {
       reply_error(reply, reply_cap, "usage: save-state|load-state <path>");
-      return;
-    }
-    if (!env->start_checkpoint(env->context, argv[1], load)) {
+    } else if (!env->start_checkpoint(env->context, argv[1], load)) {
       reply_error(reply, reply_cap, "checkpoint failed or unavailable");
     } else {
       reply_ok_msg(reply, reply_cap, load ? "loading state" : "saving state");
     }
   } else if (!strcmp(cmd, "invite")) {
-    if (!env->invites || !env->invites->profile.port || argc < 3) {
-      reply_error(reply, reply_cap,
-                  "usage: invite watch|player <app-or-> [seat] [nick=<name>] "
-                  "[ttl_s=<seconds>]");
-      return;
-    }
-    bool player = !strcmp(argv[1], "player");
-    if (!player && strcmp(argv[1], "watch") != 0) {
-      reply_error(reply, reply_cap, "role must be watch or player");
-      return;
-    }
-    const char *app = !strcmp(argv[2], "-") ? "" : argv[2];
-    if (*app) {
-      size_t cnt = 0;
-      const vt_catalog_entry *entries = vt_session_catalog(env->session, &cnt);
-      bool found = false;
-      for (size_t i = 0; i < cnt; i++) {
-        if (entries[i].id && !strcmp(entries[i].id, app)) {
-          found = true;
-          break;
-        }
-      }
-      if (!found) {
-        reply_error(reply, reply_cap, "unknown app for invite");
-        return;
-      }
-    }
-    uint8_t seat = 0;
-    const char *nick = NULL;
-    uint32_t ttl_s = 0;
-    for (size_t i = 3; i < argc; i++) {
-      if (!strncmp(argv[i], "nick=", 5)) {
-        nick = argv[i] + 5;
-      } else if (!strncmp(argv[i], "ttl_s=", 6)) {
-        if (ttl_s || !parse_u32_arg(argv[i] + 6, &ttl_s) || !ttl_s ||
-            ttl_s > 3600) {
-          reply_error(reply, reply_cap, "invite ttl_s must be 1..3600");
-          return;
-        }
-      } else if (argv[i][0] >= '1' && argv[i][0] <= '0' + VT_MAX_ENDPOINTS &&
-                 argv[i][1] == '\0') {
-        seat = (uint8_t)(argv[i][0] - '0');
-      } else {
-        reply_error(reply, reply_cap, "invalid invite option");
-        return;
-      }
-    }
-    if (seat && !player) {
-      reply_error(reply, reply_cap, "seat hint requires player role");
-      return;
-    }
-    char token[VT_INVITE_TEXT_SIZE];
-    uint32_t inv_id = 0;
-    if (!vt_invites_create(env->invites, app, player, seat, nick,
-                           ttl_s * UINT64_C(1000000000), vt_ipc_now(), token,
-                           &inv_id)) {
-      reply_error(reply, reply_cap, "could not create invite");
-      return;
-    }
-    json_buf jb = {.buf = reply, .cap = reply_cap};
-    jb_printf(&jb, "{\"ok\":true,\"id\":%" PRIu32 ",\"token\":", inv_id);
-    jb_string(&jb, token);
-    jb_append(&jb, "}");
-    jb_finish(&jb);
-    vt_secure_zero(token, sizeof(token));
+    handle_invite_cmd(env, argc, argv, reply, reply_cap);
   } else if (!strcmp(cmd, "invites")) {
-    if (!env->invites || !env->invites->profile.port) {
-      reply_error(reply, reply_cap, "invites not enabled");
-      return;
-    }
-    uint64_t now = vt_ipc_now();
-    json_buf jb = {.buf = reply, .cap = reply_cap};
-    jb_append(&jb, "{\"ok\":true,\"invites\":[");
-    bool first = true;
-    for (size_t i = 0; i < VT_INVITE_CAPACITY; i++) {
-      const vt_invite_entry *e = &env->invites->entries[i];
-      if (e->expires_ns > now) {
-        if (!first) {
-          jb_append(&jb, ",");
-        }
-        first = false;
-        jb_printf(&jb,
-                  "{\"id\":%" PRIu32 ",\"player\":%s,\"ttl_s\":%" PRIu64
-                  ",\"seat_hint\":%u,\"app\":",
-                  e->id, e->player ? "true" : "false",
-                  (e->expires_ns - now) / UINT64_C(1000000000),
-                  (unsigned)e->seat_hint);
-        jb_string(&jb, e->app_id);
-        jb_append(&jb, ",\"name\":");
-        jb_string(&jb, e->nickname);
-        jb_append(&jb, "}");
-      }
-    }
-    jb_append(&jb, "]}");
-    jb_finish(&jb);
+    handle_invites_cmd(env, reply, reply_cap);
   } else if (!strcmp(cmd, "revoke-invite-id") && argc == 2) {
     uint32_t id = 0;
     if (!env->invites || !parse_u32_arg(argv[1], &id) || !id ||
@@ -1492,36 +1687,7 @@ static void execute(vt_control_env *env, const char *command, char *reply,
       reply_ok_msg(reply, reply_cap, "invite revoked");
     }
   } else if (!strcmp(cmd, "members")) {
-    if (!env->network) {
-      reply_error(reply, reply_cap, "network not active");
-      return;
-    }
-    vt_net_host_info info;
-    vt_net_host_get_info(env->network, &info);
-    json_buf jb = {reply, 0, reply_cap, false};
-    jb_append(&jb, "{\"ok\":true,\"members\":[");
-    for (size_t i = 0; i < info.roster.count; i++) {
-      const vt_net_participant *p = &info.roster.entries[i];
-      if (i) {
-        jb_append(&jb, ",");
-      }
-      jb_printf(&jb,
-                "{\"id\":%" PRIu32 ",\"online\":%s,\"player\":%s,\"seat\":%u,"
-                "\"name\":",
-                p->member_id, p->online ? "true" : "false",
-                p->player ? "true" : "false", (unsigned)p->seat);
-      jb_string(&jb, p->nickname);
-      jb_printf(&jb,
-                ",\"rtt_ms\":%" PRId32 ",\"has_quality\":%s,\"fps\":%.1f"
-                ",\"max_freeze_ms\":%u,\"freezes\":%u,\"audio_gaps\":%u"
-                ",\"video_dropped\":%u,\"quality\":\"%s\"}",
-                p->rtt_ms, p->has_quality ? "true" : "false",
-                (double)p->fps_tenths / 10.0, (unsigned)p->max_freeze_ms,
-                (unsigned)p->freeze_count, (unsigned)p->audio_gaps,
-                (unsigned)p->video_dropped, vt_net_quality_label(p));
-    }
-    jb_append(&jb, "]}");
-    jb_finish(&jb);
+    handle_members_cmd(env, reply, reply_cap);
   } else if (!strcmp(cmd, "nickname") && argc == 3) {
     uint32_t id = 0;
     if (!env->network || !parse_u32_arg(argv[1], &id) ||
@@ -1564,90 +1730,9 @@ static void execute(vt_control_env *env, const char *command, char *reply,
       reply_ok_msg(reply, reply_cap, "video-fps updated");
     }
   } else if (!strcmp(cmd, "contact")) {
-    if (!env->invites || !env->invites->profile.port || !env->network) {
-      reply_error(reply, reply_cap, "network listener not active");
-      return;
-    }
-    uint16_t join_port = 0;
-    bool join_on = vt_net_host_join_requests_enabled(env->network, &join_port);
-    vt_host_contact c = {
-        .port = env->invites->profile.port,
-        .join_port = join_port,
-        .trust_size = env->invites->profile.trust_size,
-    };
-    snprintf(c.address, sizeof(c.address), "%s", env->invites->profile.address);
-    snprintf(c.tls_name, sizeof(c.tls_name), "%s",
-             env->invites->profile.tls_name);
-    memcpy(c.trust, env->invites->profile.trust, c.trust_size);
-    char token[VT_INVITE_TEXT_SIZE];
-    if (!vt_contact_encode(&c, token)) {
-      reply_error(reply, reply_cap, "could not encode host contact");
-      return;
-    }
-    json_buf jb = {.buf = reply, .cap = reply_cap};
-    jb_printf(&jb,
-              "{\"ok\":true,\"join_requests\":%s,\"join_port\":%u,\"contact\":",
-              join_on ? "true" : "false", (unsigned)join_port);
-    jb_string(&jb, token);
-    jb_append(&jb, "}");
-    jb_finish(&jb);
+    handle_contact_cmd(env, reply, reply_cap);
   } else if (!strcmp(cmd, "join-requests")) {
-    if (!env->network) {
-      reply_error(reply, reply_cap, "network not active");
-      return;
-    }
-    if (argc >= 2 && (!strcmp(argv[1], "on") || !strcmp(argv[1], "off"))) {
-      bool enable = !strcmp(argv[1], "on");
-      uint32_t jport = 0;
-      if (enable && argc >= 3) {
-        if (!parse_u32_arg(argv[2], &jport) || jport > 65535) {
-          reply_error(reply, reply_cap, "invalid join request port");
-          return;
-        }
-      }
-      if (!vt_net_host_set_join_requests(env->network, enable,
-                                         (uint16_t)jport)) {
-        reply_error(reply, reply_cap,
-                    "could not configure join request listener");
-        return;
-      }
-      uint16_t bound = 0;
-      bool active = vt_net_host_join_requests_enabled(env->network, &bound);
-      json_buf jb = {.buf = reply, .cap = reply_cap};
-      jb_printf(&jb, "{\"ok\":true,\"join_requests\":%s,\"join_port\":%u}",
-                active ? "true" : "false", (unsigned)bound);
-      jb_finish(&jb);
-      return;
-    }
-    uint16_t bound = 0;
-    bool active = vt_net_host_join_requests_enabled(env->network, &bound);
-    vt_join_request_entry list[VT_JOIN_REQ_CAPACITY];
-    size_t count = vt_net_host_list_join_requests(env->network, list,
-                                                  VT_JOIN_REQ_CAPACITY);
-    uint64_t now = vt_ipc_now();
-    json_buf jb = {.buf = reply, .cap = reply_cap};
-    jb_printf(&jb,
-              "{\"ok\":true,\"join_requests\":%s,\"join_port\":%u,"
-              "\"requests\":[",
-              active ? "true" : "false", (unsigned)bound);
-    for (size_t i = 0; i < count; i++) {
-      if (i) {
-        jb_append(&jb, ",");
-      }
-      uint64_t ttl_s = list[i].expires_ns > now
-                           ? (list[i].expires_ns - now) / UINT64_C(1000000000)
-                           : 0;
-      jb_printf(&jb,
-                "{\"id\":%" PRIu32 ",\"want_player\":%s,\"code\":", list[i].id,
-                list[i].want_player ? "true" : "false");
-      jb_string(&jb, list[i].code);
-      jb_append(&jb, ",\"name\":");
-      jb_string(&jb, list[i].name);
-      jb_printf(&jb, ",\"generation\":%" PRIu64 ",\"ttl_s\":%" PRIu64 "}",
-                list[i].generation, ttl_s);
-    }
-    jb_append(&jb, "]}");
-    jb_finish(&jb);
+    handle_join_requests_cmd(env, argc, argv, reply, reply_cap);
   } else if (!strcmp(cmd, "join-approve") && (argc == 2 || argc == 3)) {
     uint32_t req_id = 0;
     bool grant_player = false;
@@ -1691,60 +1776,9 @@ static void execute(vt_control_env *env, const char *command, char *reply,
     }
     handle_stats(env->network, argc == 2 ? argv[1] : NULL, reply, reply_cap);
   } else if (!strcmp(cmd, "pair-create")) {
-    if (!env->operators || !env->operators->profile.port) {
-      reply_error(reply, reply_cap, "operator pairing unavailable");
-      return;
-    }
-    const char *name = argc >= 2 ? argv[1] : "operator";
-    bool grant_owner = false;
-    if (argc >= 3) {
-      if (!strcmp(argv[2], "owner")) {
-        grant_owner = true;
-      } else if (strcmp(argv[2], "operator") != 0) {
-        reply_error(reply, reply_cap,
-                    "usage: pair-create [name] [operator|owner]");
-        return;
-      }
-    }
-    char token[VT_INVITE_TEXT_SIZE];
-    uint32_t pair_id = 0;
-    if (!vt_operators_create_pair_role(env->operators, name, grant_owner, 0,
-                                       vt_ipc_now(), token, &pair_id)) {
-      reply_error(reply, reply_cap, "could not create pairing token");
-      return;
-    }
-    json_buf jb = {.buf = reply, .cap = reply_cap};
-    jb_printf(&jb, "{\"ok\":true,\"id\":%" PRIu32 ",\"owner\":%s,\"token\":",
-              pair_id, grant_owner ? "true" : "false");
-    jb_string(&jb, token);
-    jb_append(&jb, "}");
-    jb_finish(&jb);
-    vt_secure_zero(token, sizeof(token));
+    handle_pair_create_cmd(env, argc, argv, reply, reply_cap);
   } else if (!strcmp(cmd, "operators")) {
-    if (!env->operators) {
-      reply_error(reply, reply_cap, "operators unavailable");
-      return;
-    }
-    json_buf jb = {.buf = reply, .cap = reply_cap};
-    jb_append(&jb, "{\"ok\":true,\"operators\":[");
-    bool first = true;
-    for (size_t i = 0; i < VT_OPERATOR_CAPACITY; i++) {
-      const vt_operator_entry *e = &env->operators->entries[i];
-      if (!e->active) {
-        continue;
-      }
-      if (!first) {
-        jb_append(&jb, ",");
-      }
-      first = false;
-      jb_printf(&jb, "{\"id\":%" PRIu32 ",\"online\":%s,\"owner\":%s,\"name\":",
-                e->id, e->peer_count ? "true" : "false",
-                e->owner ? "true" : "false");
-      jb_string(&jb, e->name);
-      jb_append(&jb, "}");
-    }
-    jb_append(&jb, "]}");
-    jb_finish(&jb);
+    handle_operators_cmd(env, reply, reply_cap);
   } else if (!strcmp(cmd, "operator-revoke") && argc == 2) {
     uint32_t id = 0;
     if (!env->network || !parse_u32_arg(argv[1], &id) || !id ||

@@ -418,30 +418,60 @@ static bool copy_str(const uint8_t *val, size_t len, char *dst, size_t cap) {
   return true;
 }
 
+/* advance one TLV entry and track duplicate tags in tracked_mask */
+static bool tlv_next(const uint8_t *buf, size_t len, size_t *pos,
+                     uint32_t tracked_mask, uint32_t *seen, uint8_t *tag,
+                     const uint8_t **val, uint16_t *vlen) {
+  if (len - *pos < TLV_HEADER_SIZE) {
+    return false;
+  }
+  uint8_t t = buf[*pos];
+  uint16_t vl = get16(buf + *pos + 1);
+  *pos += TLV_HEADER_SIZE;
+  if (len - *pos < vl || t == 0) {
+    return false;
+  }
+  if (t < 32 && (tracked_mask & (UINT32_C(1) << t))) {
+    uint32_t bit = UINT32_C(1) << t;
+    if (*seen & bit) {
+      return false;
+    }
+    *seen |= bit;
+  }
+  *tag = t;
+  *val = buf + *pos;
+  *vlen = vl;
+  *pos += vl;
+  return true;
+}
+
+static bool read_len_slice(const uint8_t *bytes, size_t size, size_t *pos,
+                           const uint8_t **slice, size_t *slice_len) {
+  if (size - *pos < 2) {
+    return false;
+  }
+  size_t n = get16(bytes + *pos);
+  *pos += 2;
+  if (size - *pos < n) {
+    return false;
+  }
+  *slice = bytes + *pos;
+  *slice_len = n;
+  *pos += n;
+  return true;
+}
+
 static bool decode_offer(const uint8_t *buf, size_t len, vt_stream_offer *o) {
+  const uint32_t tracked = ((UINT32_C(1) << (TAG_HEIGHT + 1)) - 2u) |
+                           (UINT32_C(1) << TAG_QUEUE_MODE);
   uint32_t seen = 0;
   size_t pos = 0;
   while (pos < len) {
-    if (len - pos < TLV_HEADER_SIZE) {
+    uint8_t tag = 0;
+    const uint8_t *val = NULL;
+    uint16_t vlen = 0;
+    if (!tlv_next(buf, len, &pos, tracked, &seen, &tag, &val, &vlen)) {
       return false;
-    }
-    uint8_t tag = buf[pos];
-    uint16_t vlen = get16(buf + pos + 1);
-    pos += TLV_HEADER_SIZE;
-    if (len - pos < vlen) {
-      return false;
-    }
-    const uint8_t *val = buf + pos;
-    pos += vlen;
-    if (tag == 0) {
-      return false;
-    }
-    if (tag <= TAG_HEIGHT || tag == TAG_QUEUE_MODE) {
-      uint32_t bit = UINT32_C(1) << tag;
-      if (seen & bit) {
-        return false;
-      }
-      seen |= bit;
     }
     switch (tag) {
     case TAG_NAME:
@@ -543,29 +573,15 @@ static bool decode_offer(const uint8_t *buf, size_t len, vt_stream_offer *o) {
 
 static bool decode_input_offer(const uint8_t *buf, size_t len,
                                vt_input_offer *in) {
+  const uint32_t tracked = (UINT32_C(1) << (ITAG_MAX_BYTES + 1)) - 2u;
   uint32_t seen = 0;
   size_t pos = 0;
   while (pos < len) {
-    if (len - pos < TLV_HEADER_SIZE) {
+    uint8_t tag = 0;
+    const uint8_t *val = NULL;
+    uint16_t vlen = 0;
+    if (!tlv_next(buf, len, &pos, tracked, &seen, &tag, &val, &vlen)) {
       return false;
-    }
-    uint8_t tag = buf[pos];
-    uint16_t vlen = get16(buf + pos + 1);
-    pos += TLV_HEADER_SIZE;
-    if (len - pos < vlen) {
-      return false;
-    }
-    const uint8_t *val = buf + pos;
-    pos += vlen;
-    if (tag == 0) {
-      return false;
-    }
-    if (tag <= ITAG_MAX_BYTES) {
-      uint32_t bit = UINT32_C(1) << tag;
-      if (seen & bit) {
-        return false;
-      }
-      seen |= bit;
     }
     switch (tag) {
     case ITAG_NAME:
@@ -632,29 +648,15 @@ static bool decode_input_offer(const uint8_t *buf, size_t len,
 
 static bool decode_command_offer(const uint8_t *buf, size_t len,
                                  vt_command_offer *cmd) {
+  const uint32_t tracked = (UINT32_C(1) << (CTAG_RESP_SCHEMA + 1)) - 2u;
   uint32_t seen = 0;
   size_t pos = 0;
   while (pos < len) {
-    if (len - pos < TLV_HEADER_SIZE) {
+    uint8_t tag = 0;
+    const uint8_t *val = NULL;
+    uint16_t vlen = 0;
+    if (!tlv_next(buf, len, &pos, tracked, &seen, &tag, &val, &vlen)) {
       return false;
-    }
-    uint8_t tag = buf[pos];
-    uint16_t vlen = get16(buf + pos + 1);
-    pos += TLV_HEADER_SIZE;
-    if (len - pos < vlen) {
-      return false;
-    }
-    const uint8_t *val = buf + pos;
-    pos += vlen;
-    if (tag == 0) {
-      return false;
-    }
-    if (tag <= CTAG_RESP_SCHEMA) {
-      uint32_t bit = UINT32_C(1) << tag;
-      if (seen & bit) {
-        return false;
-      }
-      seen |= bit;
     }
     switch (tag) {
     case CTAG_NAME:
@@ -721,18 +723,10 @@ bool vt_catalog_decode(const uint8_t *bytes, size_t size,
   size_t pos = CATALOG_HEADER_SIZE;
   bool ok = true;
   for (size_t i = 0; ok && i < count; ++i) {
-    if (size - pos < 2) {
-      ok = false;
-      break;
-    }
-    size_t track_len = get16(bytes + pos);
-    pos += 2;
-    if (size - pos < track_len ||
-        !decode_offer(bytes + pos, track_len, &candidate->tracks[i])) {
-      ok = false;
-      break;
-    }
-    pos += track_len;
+    const uint8_t *slice = NULL;
+    size_t slice_len = 0;
+    ok = read_len_slice(bytes, size, &pos, &slice, &slice_len) &&
+         decode_offer(slice, slice_len, &candidate->tracks[i]);
   }
   if (ok && (flags & CATALOG_FLAG_EXTENSIONS) != 0) {
     if (size - pos < 4) {
@@ -748,34 +742,16 @@ bool vt_catalog_decode(const uint8_t *bytes, size_t size,
         candidate->input_count = input_count;
         candidate->command_count = command_count;
         for (size_t i = 0; ok && i < input_count; ++i) {
-          if (size - pos < 2) {
-            ok = false;
-            break;
-          }
-          size_t entry_len = get16(bytes + pos);
-          pos += 2;
-          if (size - pos < entry_len ||
-              !decode_input_offer(bytes + pos, entry_len,
-                                  &candidate->inputs[i])) {
-            ok = false;
-            break;
-          }
-          pos += entry_len;
+          const uint8_t *slice = NULL;
+          size_t slice_len = 0;
+          ok = read_len_slice(bytes, size, &pos, &slice, &slice_len) &&
+               decode_input_offer(slice, slice_len, &candidate->inputs[i]);
         }
         for (size_t i = 0; ok && i < command_count; ++i) {
-          if (size - pos < 2) {
-            ok = false;
-            break;
-          }
-          size_t entry_len = get16(bytes + pos);
-          pos += 2;
-          if (size - pos < entry_len ||
-              !decode_command_offer(bytes + pos, entry_len,
-                                    &candidate->commands[i])) {
-            ok = false;
-            break;
-          }
-          pos += entry_len;
+          const uint8_t *slice = NULL;
+          size_t slice_len = 0;
+          ok = read_len_slice(bytes, size, &pos, &slice, &slice_len) &&
+               decode_command_offer(slice, slice_len, &candidate->commands[i]);
         }
       }
     }

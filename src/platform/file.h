@@ -27,4 +27,10 @@ bool vt_file_write(const char *path, const void *data, size_t size);
 bool vt_file_mkdir_p(const char *dir);
 bool vt_file_ensure_parent_dirs(const char *path);
 
+/* read all remaining bytes from fd up to cap; fails on I/O error or overflow */
+bool vt_file_read_fd_bounded(int fd, void *buf, size_t cap, size_t *out_len);
+
+/* open an existing regular file read-only with O_NONBLOCK and O_CLOEXEC */
+int vt_file_open_regular_ro(const char *path);
+
 #endif
