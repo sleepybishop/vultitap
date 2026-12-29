@@ -360,8 +360,8 @@ static int receive_media(uds_app *app, bool allow_eof, unsigned limit) {
           app->pixels = grown;
           app->pixels_cap = need;
         }
-        if (!vt_ipc_decode_video_ex(rx, &app->manifest, app->pixels,
-                                    app->pixels_cap, &video)) {
+        if (!vt_ipc_decode_video(rx, &app->manifest, app->pixels,
+                                 app->pixels_cap, &video)) {
           return -1;
         }
       }
@@ -420,8 +420,7 @@ static int receive_media(uds_app *app, bool allow_eof, unsigned limit) {
         app->outputs.audio(app->outputs.context, app->outputs.generation,
                            &audio);
       }
-    } else if (rx->header.kind == VT_IPC_STREAMS_DECLARE ||
-               rx->header.kind == VT_IPC_STREAMS_DECLARE_ORDERED) {
+    } else if (rx->header.kind == VT_IPC_STREAMS_DECLARE) {
       if (app->streams &&
           !vt_stream_source_declare_vtc1(app->streams, app->outputs.generation,
                                          rx->payload, rx->header.length)) {
@@ -763,9 +762,9 @@ static int uds_describe(vt_app *opaque, vt_manifest *manifest) {
   }
   bool helper_shm = false;
   reason = "helper returned invalid manifest";
-  if (!vt_ipc_decode_manifest_ex(app->control_rx.payload + 4,
-                                 app->control_rx.header.length - 4,
-                                 &app->manifest, &helper_shm)) {
+  if (!vt_ipc_decode_manifest(app->control_rx.payload + 4,
+                              app->control_rx.header.length - 4, &app->manifest,
+                              &helper_shm)) {
     goto fail;
   }
   free(app->pixels);
@@ -829,7 +828,7 @@ static bool uds_input(vt_app *opaque, const vt_input *input) {
     app->input_deadline = vt_ipc_deadline();
   }
   uint8_t encoded[VT_IPC_INPUT_MAX];
-  size_t payload_len = vt_ipc_encode_input_ex(encoded, input);
+  size_t payload_len = vt_ipc_encode_input(encoded, input);
   vt_ipc_tx record = {.bytes = queue->bytes + queue->length,
                       .capacity = INPUT_RECORD};
   vt_ipc_header header = {VT_IPC_INPUT, (uint32_t)payload_len,

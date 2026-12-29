@@ -252,9 +252,6 @@ bool vt_net_decode_state(const qlinq_record_t *, vt_net_state *);
 bool vt_net_media_current(const vt_net_state *, const qlinq_event_t *);
 bool vt_net_decode_video(const vt_net_state *, const qlinq_event_t *,
                          uint8_t scratch[VT_NET_VIDEO_PAYLOAD_MAX], uint16_t *,
-                         vt_video *);
-bool vt_net_decode_video_ex(const vt_net_state *, const qlinq_event_t *,
-                            uint8_t scratch[VT_NET_VIDEO_PAYLOAD_MAX],
-                            uint16_t *, size_t pixels_cap, vt_video *);
+                         size_t pixels_cap, vt_video *);
 
 #endif

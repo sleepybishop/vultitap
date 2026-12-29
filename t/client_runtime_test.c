@@ -1382,7 +1382,8 @@ static void test_dual_screen_touch_mic(const char *cert, const char *key) {
       if (!dropped_release && ev.type == QLINQ_EVENT_RECORD && ev.record.data &&
           ev.record.size == VT_NET_INPUT_SIZE) {
         vt_input dec;
-        if (vt_ipc_decode_input((const uint8_t *)ev.record.data + 24, &dec) &&
+        if (vt_ipc_decode_input((const uint8_t *)ev.record.data + 24,
+                                ev.record.size - 24, &dec) &&
             dec.device == VT_DEVICE_TOUCH && !dec.state.touch.pressed) {
           dropped_release = true;
           drop = true;
@@ -1417,7 +1418,8 @@ static void test_dual_screen_touch_mic(const char *cert, const char *key) {
       if (ev.type == QLINQ_EVENT_RECORD && ev.record.data &&
           ev.record.size == VT_NET_INPUT_SIZE) {
         vt_input dec;
-        if (vt_ipc_decode_input((const uint8_t *)ev.record.data + 24, &dec) &&
+        if (vt_ipc_decode_input((const uint8_t *)ev.record.data + 24,
+                                ev.record.size - 24, &dec) &&
             dec.device == VT_DEVICE_TOUCH) {
           if (!saw_tap_press) {
             if (dec.state.touch.pressed && dec.state.touch.x == 16383 &&

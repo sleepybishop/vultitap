@@ -579,10 +579,10 @@ int main(void) {
   };
   snprintf(enc_in.profile, sizeof(enc_in.profile), "av-v1");
   uint8_t mbuf[VT_IPC_MANIFEST_MAX];
-  size_t mlen = vt_ipc_encode_manifest(mbuf, sizeof(mbuf), &enc_in);
+  size_t mlen = vt_ipc_encode_manifest(mbuf, sizeof(mbuf), &enc_in, false);
   CHECK(mlen > 0);
   vt_manifest enc_out = {0};
-  CHECK(vt_ipc_decode_manifest(mbuf, mlen, &enc_out));
+  CHECK(vt_ipc_decode_manifest(mbuf, mlen, &enc_out, NULL));
   CHECK(enc_out.width == 1920 && enc_out.height == 1080 &&
         enc_out.encoded_video && enc_out.reconfigure);
 
@@ -624,11 +624,11 @@ int main(void) {
       .endpoint_count = 1,
       .endpoints = {{1, 1, VT_DEVICE_GAMEPAD}},
   };
-  size_t shm_mlen = vt_ipc_encode_manifest_ex(mbuf, sizeof(mbuf), &yuv_m, true);
+  size_t shm_mlen = vt_ipc_encode_manifest(mbuf, sizeof(mbuf), &yuv_m, true);
   CHECK(shm_mlen > 0);
   vt_manifest shm_out = {0};
   bool has_shm = false;
-  CHECK(vt_ipc_decode_manifest_ex(mbuf, shm_mlen, &shm_out, &has_shm));
+  CHECK(vt_ipc_decode_manifest(mbuf, shm_mlen, &shm_out, &has_shm));
   CHECK(has_shm && shm_out.width == 16 && shm_out.height == 16);
 
   uint8_t y_plane[16 * 16];
@@ -695,10 +695,10 @@ int main(void) {
       .encoded_video = true,
       .encoded_format = VT_PIXFMT_HEVC,
   };
-  size_t hmlen = vt_ipc_encode_manifest(mbuf, sizeof(mbuf), &hevc_in);
+  size_t hmlen = vt_ipc_encode_manifest(mbuf, sizeof(mbuf), &hevc_in, false);
   CHECK(hmlen > 0);
   vt_manifest hevc_out = {0};
-  CHECK(vt_ipc_decode_manifest(mbuf, hmlen, &hevc_out));
+  CHECK(vt_ipc_decode_manifest(mbuf, hmlen, &hevc_out, NULL));
   CHECK(hevc_out.width == 3840 && hevc_out.height == 2160 &&
         hevc_out.encoded_video && hevc_out.encoded_format == VT_PIXFMT_HEVC);
 

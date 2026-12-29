@@ -136,7 +136,7 @@ static void handle_peer_event(harness *h, test_peer *peer,
       if (event->content_type == QLINQ_CONTENT_VIDEO) {
         vt_video video;
         CHECK(vt_net_decode_video(&peer->state, event, h->scratch, h->pixels,
-                                  &video));
+                                  VT_VIDEO_PIXELS, &video));
         CHECK(video.width == h->catalog[0].config.width &&
               video.height == h->catalog[0].config.height);
         peer->frames_received++;

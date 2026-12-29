@@ -668,9 +668,9 @@ static bool decode_video(void *opaque, const void *input, void *output) {
         decoded->pixels = grown;
         decoded->pixels_cap = need;
       }
-      ok = vt_net_decode_video_ex(&record->state, &event, p->video_scratch,
-                                  decoded->pixels, decoded->pixels_cap,
-                                  &decoded->frame);
+      ok = vt_net_decode_video(&record->state, &event, p->video_scratch,
+                               decoded->pixels, decoded->pixels_cap,
+                               &decoded->frame);
       if (ok) {
         decoded->frame.format = VT_PIXFMT_RGB565;
       }

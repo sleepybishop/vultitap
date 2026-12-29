@@ -609,8 +609,8 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
       return true;
     if (!ensure_pixels_buf(s, VT_VIDEO_PIXELS))
       return false;
-    if (!vt_net_decode_video_ex(&rt->state, event, scratch, s->pixels,
-                                s->pixels_cap, &frame))
+    if (!vt_net_decode_video(&rt->state, event, scratch, s->pixels,
+                             s->pixels_cap, &frame))
       return true;
   } else {
     if (sample.sequence <= sub->last_sequence)

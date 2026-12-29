@@ -96,7 +96,8 @@ static void check_framing(void) {
   vt_manifest manifest = {.width = 640, .height = 360};
   vt_video decoded;
   uint16_t *out = calloc(640 * 360, sizeof(*out));
-  CHECK(out && vt_ipc_decode_video(&media_rx, &manifest, out, &decoded) &&
+  CHECK(out &&
+        vt_ipc_decode_video(&media_rx, &manifest, out, 640 * 360, &decoded) &&
         out[0] == 0x1111);
   free(out);
   free(pixels);
@@ -115,8 +116,8 @@ static void check_framing(void) {
       .state.touch = {.x = -12345, .y = 23456, .pressed = true},
   };
   vt_input touch_out = {0};
-  CHECK(vt_ipc_encode_input_ex(raw_input, &touch_in) == VT_IPC_INPUT_SIZE);
-  CHECK(vt_ipc_decode_input(raw_input, &touch_out));
+  CHECK(vt_ipc_encode_input(raw_input, &touch_in) == VT_IPC_INPUT_SIZE);
+  CHECK(vt_ipc_decode_input(raw_input, VT_IPC_INPUT_SIZE, &touch_out));
   CHECK(touch_out.seat == 1 && touch_out.endpoint == 2 &&
         touch_out.device == VT_DEVICE_TOUCH && touch_out.sequence == 77 &&
         touch_out.state.touch.x == -12345 && touch_out.state.touch.y == 23456 &&
@@ -131,8 +132,8 @@ static void check_framing(void) {
       .state.pointer = {.dx = -15, .dy = 22, .buttons = 3},
   };
   vt_input ptr_out = {0};
-  CHECK(vt_ipc_encode_input_ex(raw_input, &rel_ptr) == VT_IPC_INPUT_SIZE);
-  CHECK(vt_ipc_decode_input_ex(raw_input, VT_IPC_INPUT_SIZE, &ptr_out));
+  CHECK(vt_ipc_encode_input(raw_input, &rel_ptr) == VT_IPC_INPUT_SIZE);
+  CHECK(vt_ipc_decode_input(raw_input, VT_IPC_INPUT_SIZE, &ptr_out));
   CHECK(ptr_out.device == VT_DEVICE_POINTER &&
         ptr_out.state.pointer.dx == -15 && ptr_out.state.pointer.dy == 22 &&
         ptr_out.state.pointer.buttons == 3 && !ptr_out.state.pointer.absolute &&
@@ -151,8 +152,8 @@ static void check_framing(void) {
                         .y = 65535,
                         .absolute = true},
   };
-  CHECK(vt_ipc_encode_input_ex(raw_input, &abs_ptr) == VT_IPC_INPUT_MAX);
-  CHECK(vt_ipc_decode_input_ex(raw_input, VT_IPC_INPUT_MAX, &ptr_out));
+  CHECK(vt_ipc_encode_input(raw_input, &abs_ptr) == VT_IPC_INPUT_MAX);
+  CHECK(vt_ipc_decode_input(raw_input, VT_IPC_INPUT_MAX, &ptr_out));
   CHECK(ptr_out.device == VT_DEVICE_POINTER && ptr_out.sequence == 79 &&
         ptr_out.state.pointer.buttons == 1 &&
         ptr_out.state.pointer.wheel_x == -120 &&
@@ -161,14 +162,15 @@ static void check_framing(void) {
         ptr_out.state.pointer.absolute);
   /* reserved pointer flags must fail decode */
   raw_input[38] = 2;
-  CHECK(!vt_ipc_decode_input_ex(raw_input, VT_IPC_INPUT_MAX, &ptr_out));
+  CHECK(!vt_ipc_decode_input(raw_input, VT_IPC_INPUT_MAX, &ptr_out));
 }
 
 static void compare_manifest(const vt_manifest *native,
                              const vt_manifest *child) {
   uint8_t first[VT_IPC_MANIFEST_MAX], second[VT_IPC_MANIFEST_MAX];
-  size_t length = vt_ipc_encode_manifest(first, sizeof(first), native);
-  CHECK(vt_ipc_encode_manifest(second, sizeof(second), child) == length &&
+  size_t length = vt_ipc_encode_manifest(first, sizeof(first), native, false);
+  CHECK(vt_ipc_encode_manifest(second, sizeof(second), child, false) ==
+            length &&
         memcmp(first, second, length) == 0);
 }
 
@@ -570,7 +572,7 @@ static void fake_peer(const char *name) {
                           .endpoint_count = 1,
                           .endpoints = {{1, 1, VT_DEVICE_GAMEPAD}}};
   size_t length =
-      vt_ipc_encode_manifest(bytes + 4, sizeof(bytes) - 4, &manifest);
+      vt_ipc_encode_manifest(bytes + 4, sizeof(bytes) - 4, &manifest, false);
   CHECK(length);
   if (strstr(name, "early-pcm")) {
     /* make the first audio block readable before the host can consume
@@ -701,37 +703,37 @@ static void check_optional_media_manifests(void) {
 
   /* no video, no audio, no tick rate */
   vt_manifest empty = {0};
-  size_t len = vt_ipc_encode_manifest(bytes, sizeof(bytes), &empty);
-  CHECK(vt_ipc_decode_manifest(bytes, len, &out));
+  size_t len = vt_ipc_encode_manifest(bytes, sizeof(bytes), &empty, false);
+  CHECK(vt_ipc_decode_manifest(bytes, len, &out, NULL));
   CHECK(!out.width && !out.height && !out.ticks_per_second && !out.audio_rate &&
         !out.endpoint_count);
 
   /* video only (no audio) */
   vt_manifest video_only = {
       .width = 256, .height = 224, .ticks_per_second = 60};
-  len = vt_ipc_encode_manifest(bytes, sizeof(bytes), &video_only);
-  CHECK(vt_ipc_decode_manifest(bytes, len, &out));
+  len = vt_ipc_encode_manifest(bytes, sizeof(bytes), &video_only, false);
+  CHECK(vt_ipc_decode_manifest(bytes, len, &out, NULL));
   CHECK(out.width == 256 && out.height == 224 && out.audio_rate == 0);
 
   /* audio only (no video) */
   vt_manifest audio_only = {.audio_rate = 48000};
-  len = vt_ipc_encode_manifest(bytes, sizeof(bytes), &audio_only);
-  CHECK(vt_ipc_decode_manifest(bytes, len, &out));
+  len = vt_ipc_encode_manifest(bytes, sizeof(bytes), &audio_only, false);
+  CHECK(vt_ipc_decode_manifest(bytes, len, &out, NULL));
   CHECK(!out.width && !out.height && out.audio_rate == 48000);
 
   /* half-specified video dimensions must fail */
   vt_manifest half = {.width = 256, .height = 0};
-  len = vt_ipc_encode_manifest(bytes, sizeof(bytes), &half);
-  CHECK(!vt_ipc_decode_manifest(bytes, len, &out));
+  len = vt_ipc_encode_manifest(bytes, sizeof(bytes), &half, false);
+  CHECK(!vt_ipc_decode_manifest(bytes, len, &out, NULL));
 
   /* camera without video and microphone without audio must fail */
   vt_manifest bad_cam = {.camera = true};
-  len = vt_ipc_encode_manifest(bytes, sizeof(bytes), &bad_cam);
-  CHECK(!vt_ipc_decode_manifest(bytes, len, &out));
+  len = vt_ipc_encode_manifest(bytes, sizeof(bytes), &bad_cam, false);
+  CHECK(!vt_ipc_decode_manifest(bytes, len, &out, NULL));
 
   vt_manifest bad_mic = {.microphone = true};
-  len = vt_ipc_encode_manifest(bytes, sizeof(bytes), &bad_mic);
-  CHECK(!vt_ipc_decode_manifest(bytes, len, &out));
+  len = vt_ipc_encode_manifest(bytes, sizeof(bytes), &bad_mic, false);
+  CHECK(!vt_ipc_decode_manifest(bytes, len, &out, NULL));
 }
 
 static void check_codec(void) {
@@ -763,11 +765,11 @@ static void check_codec(void) {
       .microphone = true,
       .profile = "dual-screen-v1",
   };
-  size_t mlen = vt_ipc_encode_manifest(buf, sizeof(buf), &m);
+  size_t mlen = vt_ipc_encode_manifest(buf, sizeof(buf), &m, false);
   CHECK(mlen > 24);
   vt_manifest mout = {0};
-  CHECK(!vt_ipc_decode_manifest(buf, 24, &mout));
-  CHECK(vt_ipc_decode_manifest(buf, mlen, &mout));
+  CHECK(!vt_ipc_decode_manifest(buf, 24, &mout, NULL));
+  CHECK(vt_ipc_decode_manifest(buf, mlen, &mout, NULL));
   CHECK(mout.native_video_fps == 30 && mout.checkpoints && mout.reconfigure &&
         !strcmp(mout.profile, "dual-screen-v1"));
 
@@ -783,8 +785,7 @@ static void check_codec(void) {
   CHECK(vt_ipc_flush(fd[0], &q) == 1);
 
   vt_ipc_rx rx = {0};
-  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_STREAMS_DECLARE_ORDERED) ==
-        1);
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_VIDEO_HEVC) == 1);
   CHECK(rx.header.kind == VT_IPC_NOTICE);
   vt_notice_level lvl = VT_NOTICE_INFO;
   char msg[64] = {0};
@@ -792,8 +793,7 @@ static void check_codec(void) {
   CHECK(lvl == VT_NOTICE_WARN && !strcmp(msg, "disk space low"));
   vt_ipc_consume(&rx);
 
-  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_STREAMS_DECLARE_ORDERED) ==
-        1);
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_VIDEO_HEVC) == 1);
   CHECK(rx.header.kind == VT_IPC_STREAM_SAMPLE);
   uint32_t slot = 9;
   uint64_t seq = 0, pts = 0;
@@ -829,7 +829,12 @@ static void check_ordered_queue(void) {
   CHECK(!vt_ipc_enqueue_stream_ordered(&q, VT_IPC_HEADER + 32));
 
   /* a redeclaration follows every sample already accepted under old slots */
-  vt_stream_offer ord = {
+  vt_stream_catalog *cat = calloc(1, sizeof(*cat));
+  CHECK(cat);
+  cat->generation = 5;
+  cat->revision = 1;
+  cat->count = 1;
+  cat->tracks[0] = (vt_stream_offer){
       .name = "events/log",
       .stream = "events/main",
       .label = "Events",
@@ -840,13 +845,12 @@ static void check_ordered_queue(void) {
       .queue_mode = VT_STREAM_QUEUE_ORDERED,
   };
   vt_ipc_tx *decl = vt_ipc_enqueue_ordered(&q);
-  CHECK(decl && vt_ipc_encode_streams_declare(decl, 5, &ord, 1));
+  CHECK(decl && vt_ipc_encode_catalog_declare(decl, 5, cat));
   CHECK(vt_ipc_flush(fd[0], &q) == 1);
 
   vt_ipc_rx rx = {0};
   for (uint64_t seq = 1; seq <= VT_IPC_STREAM_ORDERED_SLOTS; seq++) {
-    CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO,
-                      VT_IPC_STREAMS_DECLARE_ORDERED) == 1);
+    CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_VIDEO_HEVC) == 1);
     CHECK(rx.header.kind == VT_IPC_STREAM_SAMPLE);
     uint32_t slot = 9;
     uint64_t got_seq = 0, pts = 0;
@@ -860,11 +864,8 @@ static void check_ordered_queue(void) {
     vt_ipc_consume(&rx);
   }
 
-  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_STREAMS_DECLARE_ORDERED) ==
-        1);
-  CHECK(rx.header.kind == VT_IPC_STREAMS_DECLARE_ORDERED);
-  /* the old host's accepted range must reject this required contract */
-  CHECK(!vt_ipc_prepare_payload(&rx, VT_IPC_VIDEO, VT_IPC_NOTICE));
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_VIDEO_HEVC) == 1);
+  CHECK(rx.header.kind == VT_IPC_STREAMS_DECLARE);
   vt_ipc_consume(&rx);
   CHECK(!q.active.capacity);
   for (size_t i = 0; i < VT_IPC_STREAM_ORDERED_SLOTS; i++) {
@@ -879,16 +880,15 @@ static void check_ordered_queue(void) {
                              "kept"));
   vt_ipc_drop_streams(&q);
   CHECK(vt_ipc_flush(fd[0], &q) == 1);
-  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_STREAMS_DECLARE_ORDERED) ==
-        1);
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_VIDEO_HEVC) == 1);
   CHECK(rx.header.kind == VT_IPC_NOTICE);
   vt_ipc_consume(&rx);
-  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_STREAMS_DECLARE_ORDERED) ==
-        0);
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_VIDEO_HEVC) == 0);
 
-  ord.queue_mode = VT_STREAM_QUEUE_LATEST;
+  cat->tracks[0].queue_mode = VT_STREAM_QUEUE_LATEST;
   decl = vt_ipc_enqueue_ordered(&q);
-  CHECK(decl && vt_ipc_encode_streams_declare(decl, 5, &ord, 1));
+  CHECK(decl && vt_ipc_encode_catalog_declare(decl, 5, cat));
+  free(cat);
   CHECK(vt_ipc_flush(fd[0], &q) == 1);
   CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_NOTICE) == 1);
   CHECK(rx.header.kind == VT_IPC_STREAMS_DECLARE);
@@ -916,8 +916,7 @@ static void check_ordered_fairness(void) {
   unsigned media = 0;
   uint64_t sequence = 0;
   for (unsigned i = 0; i < 35; i++) {
-    CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO,
-                      VT_IPC_STREAMS_DECLARE_ORDERED) == 1);
+    CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_VIDEO_HEVC) == 1);
     if (rx.header.kind == VT_IPC_NOTICE) {
       media++;
       CHECK(i <= 26);

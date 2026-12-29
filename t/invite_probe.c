@@ -171,7 +171,8 @@ static vt_grant play_seat_two(connection conn, vt_grant old_grant) {
         } else if (event.content_type == QLINQ_CONTENT_VIDEO &&
                    vt_net_media_current(&state, &event)) {
           vt_video video;
-          CHECK(vt_net_decode_video(&state, &event, scratch, pixels, &video));
+          CHECK(vt_net_decode_video(&state, &event, scratch, pixels,
+                                    VT_VIDEO_PIXELS, &video));
           CHECK(video.width == 256 && video.height == 224);
           for (size_t i = 0; i < video.echo_count; i++) {
             if (video.echoes[i].endpoint == 2) {

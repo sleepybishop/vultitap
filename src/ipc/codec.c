@@ -5,8 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-void vt_ipc_encode_input(uint8_t bytes[32], const vt_input *input) {
-  memset(bytes, 0, 32);
+size_t vt_ipc_encode_input(uint8_t bytes[VT_IPC_INPUT_MAX],
+                           const vt_input *input) {
+  memset(bytes, 0, VT_IPC_INPUT_SIZE);
   vt_put32(bytes, input->seat);
   vt_put32(bytes + 4, input->endpoint);
   vt_put32(bytes + 8, input->device);
@@ -23,6 +24,16 @@ void vt_ipc_encode_input(uint8_t bytes[32], const vt_input *input) {
     vt_put32(bytes + 20, (uint32_t)input->state.pointer.dx);
     vt_put32(bytes + 24, (uint32_t)input->state.pointer.dy);
     vt_put16(bytes + 28, input->state.pointer.buttons);
+    if (input->state.pointer.absolute || input->state.pointer.wheel_x ||
+        input->state.pointer.wheel_y) {
+      memset(bytes + 30, 0, VT_IPC_INPUT_MAX - 30);
+      vt_put16(bytes + 30, (uint16_t)input->state.pointer.wheel_x);
+      vt_put16(bytes + 32, (uint16_t)input->state.pointer.wheel_y);
+      vt_put16(bytes + 34, input->state.pointer.x);
+      vt_put16(bytes + 36, input->state.pointer.y);
+      bytes[38] = input->state.pointer.absolute ? 1 : 0;
+      return VT_IPC_INPUT_MAX;
+    }
     break;
   case VT_DEVICE_TOUCH:
     vt_put16(bytes + 20, (uint16_t)input->state.touch.x);
@@ -30,26 +41,10 @@ void vt_ipc_encode_input(uint8_t bytes[32], const vt_input *input) {
     bytes[24] = input->state.touch.pressed ? 1 : 0;
     break;
   }
-}
-
-size_t vt_ipc_encode_input_ex(uint8_t bytes[VT_IPC_INPUT_MAX],
-                              const vt_input *input) {
-  vt_ipc_encode_input(bytes, input);
-  if (input->device == VT_DEVICE_POINTER &&
-      (input->state.pointer.absolute || input->state.pointer.wheel_x ||
-       input->state.pointer.wheel_y)) {
-    memset(bytes + 30, 0, VT_IPC_INPUT_MAX - 30);
-    vt_put16(bytes + 30, (uint16_t)input->state.pointer.wheel_x);
-    vt_put16(bytes + 32, (uint16_t)input->state.pointer.wheel_y);
-    vt_put16(bytes + 34, input->state.pointer.x);
-    vt_put16(bytes + 36, input->state.pointer.y);
-    bytes[38] = input->state.pointer.absolute ? 1 : 0;
-    return VT_IPC_INPUT_MAX;
-  }
   return VT_IPC_INPUT_SIZE;
 }
 
-bool vt_ipc_decode_input_ex(const uint8_t *bytes, size_t len, vt_input *input) {
+bool vt_ipc_decode_input(const uint8_t *bytes, size_t len, vt_input *input) {
   if (!bytes || !input ||
       (len != VT_IPC_INPUT_SIZE && len != VT_IPC_INPUT_MAX)) {
     return false;
@@ -91,10 +86,6 @@ bool vt_ipc_decode_input_ex(const uint8_t *bytes, size_t len, vt_input *input) {
     return bytes[24] <= 1;
   }
   return false;
-}
-
-bool vt_ipc_decode_input(const uint8_t bytes[32], vt_input *input) {
-  return vt_ipc_decode_input_ex(bytes, VT_IPC_INPUT_SIZE, input);
 }
 
 size_t vt_encode_session_manifest(uint8_t *bytes, const vt_manifest *manifest) {
@@ -165,8 +156,8 @@ bool vt_decode_session_manifest(const uint8_t *bytes, size_t length,
   return true;
 }
 
-size_t vt_ipc_encode_manifest_ex(uint8_t *bytes, size_t capacity,
-                                 const vt_manifest *manifest, bool video_shm) {
+size_t vt_ipc_encode_manifest(uint8_t *bytes, size_t capacity,
+                              const vt_manifest *manifest, bool video_shm) {
   if (!bytes || !manifest || manifest->endpoint_count > VT_MAX_ENDPOINTS) {
     return 0;
   }
@@ -196,13 +187,8 @@ size_t vt_ipc_encode_manifest_ex(uint8_t *bytes, size_t capacity,
   return total;
 }
 
-size_t vt_ipc_encode_manifest(uint8_t *bytes, size_t capacity,
-                              const vt_manifest *manifest) {
-  return vt_ipc_encode_manifest_ex(bytes, capacity, manifest, false);
-}
-
-bool vt_ipc_decode_manifest_ex(const uint8_t *bytes, size_t length,
-                               vt_manifest *manifest, bool *video_shm) {
+bool vt_ipc_decode_manifest(const uint8_t *bytes, size_t length,
+                            vt_manifest *manifest, bool *video_shm) {
   if (video_shm) {
     *video_shm = false;
   }
@@ -245,11 +231,6 @@ bool vt_ipc_decode_manifest_ex(const uint8_t *bytes, size_t length,
   }
   *manifest = decoded;
   return true;
-}
-
-bool vt_ipc_decode_manifest(const uint8_t *bytes, size_t length,
-                            vt_manifest *manifest) {
-  return vt_ipc_decode_manifest_ex(bytes, length, manifest, NULL);
 }
 
 size_t vt_ipc_encode_open(uint8_t *bytes, size_t capacity,
@@ -459,9 +440,8 @@ bool vt_ipc_encode_video_shm(vt_ipc_tx *tx, uint64_t generation, uint32_t slot,
   return true;
 }
 
-bool vt_ipc_decode_video_ex(const vt_ipc_rx *rx, const vt_manifest *manifest,
-                            uint16_t *pixels, size_t pixels_cap,
-                            vt_video *video) {
+bool vt_ipc_decode_video(const vt_ipc_rx *rx, const vt_manifest *manifest,
+                         uint16_t *pixels, size_t pixels_cap, vt_video *video) {
   if (!rx || !rx->payload || !manifest || !pixels || !video ||
       (rx->header.kind != VT_IPC_VIDEO && rx->header.kind != VT_IPC_CAMERA) ||
       !manifest->width || !manifest->height ||
@@ -517,18 +497,6 @@ bool vt_ipc_decode_video_ex(const vt_ipc_rx *rx, const vt_manifest *manifest,
     pixels[index] = vt_get16(rx->payload + metadata + 2 * index);
   }
   return true;
-}
-
-bool vt_ipc_decode_video(const vt_ipc_rx *rx, const vt_manifest *manifest,
-                         uint16_t *pixels, vt_video *video) {
-  if (!manifest || !manifest->width || !manifest->height ||
-      manifest->width > VT_VIDEO_MAX_WIDTH ||
-      manifest->height > VT_VIDEO_MAX_HEIGHT ||
-      manifest->width > VT_VIDEO_MAX_PIXELS / manifest->height) {
-    return false;
-  }
-  return vt_ipc_decode_video_ex(
-      rx, manifest, pixels, (size_t)manifest->width * manifest->height, video);
 }
 
 bool vt_ipc_decode_video_yuv(const vt_ipc_rx *rx, const vt_manifest *manifest,
@@ -778,19 +746,14 @@ bool vt_ipc_encode_catalog_declare(vt_ipc_tx *tx, uint64_t generation,
     }
   }
   size_t length = vt_catalog_encode(catalog, encoded, VT_CATALOG_BYTES);
-  vt_ipc_kind kind = VT_IPC_STREAMS_DECLARE;
-  for (size_t i = 0; i < catalog->count; i++) {
-    if (catalog->tracks[i].queue_mode == VT_STREAM_QUEUE_ORDERED) {
-      kind = VT_IPC_STREAMS_DECLARE_ORDERED;
-    }
-  }
   free(catalog);
   if (!length) {
     free(encoded);
     return false;
   }
   uint8_t *dst =
-      vt_ipc_record(tx, (vt_ipc_header){kind, (uint32_t)length, generation, 0});
+      vt_ipc_record(tx, (vt_ipc_header){VT_IPC_STREAMS_DECLARE,
+                                        (uint32_t)length, generation, 0});
   if (!dst) {
     free(encoded);
     return false;
@@ -798,30 +761,6 @@ bool vt_ipc_encode_catalog_declare(vt_ipc_tx *tx, uint64_t generation,
   memcpy(dst, encoded, length);
   free(encoded);
   return true;
-}
-
-bool vt_ipc_encode_streams_declare(vt_ipc_tx *tx, uint64_t generation,
-                                   const vt_stream_offer *offers,
-                                   size_t count) {
-  if (!tx || !generation || count > VT_CATALOG_TRACKS || (count && !offers)) {
-    return false;
-  }
-  vt_stream_catalog *catalog = calloc(1, sizeof(*catalog));
-  if (!catalog) {
-    return false;
-  }
-  catalog->generation = generation;
-  catalog->revision = 1;
-  catalog->count = count;
-  for (size_t i = 0; i < count; i++) {
-    catalog->tracks[i] = offers[i];
-    if (!catalog->tracks[i].binding) {
-      catalog->tracks[i].binding = i + 1;
-    }
-  }
-  bool ok = vt_ipc_encode_catalog_declare(tx, generation, catalog);
-  free(catalog);
-  return ok;
 }
 
 bool vt_ipc_encode_stream_sample(vt_ipc_tx *tx, uint64_t generation,

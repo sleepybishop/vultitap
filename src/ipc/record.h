@@ -34,10 +34,8 @@ typedef enum {
   VT_IPC_STREAMS_DECLARE,
   VT_IPC_STREAM_SAMPLE,
   VT_IPC_NOTICE,
-  /* required ordered delivery: unknown to hosts predating ordered support */
-  VT_IPC_STREAMS_DECLARE_ORDERED,
-  /* encoded Annex B H.264 access unit passthrough */
-  VT_IPC_VIDEO_H264,
+  /* encoded Annex B H.264 access unit passthrough (value 20 retired) */
+  VT_IPC_VIDEO_H264 = 21,
   /* shared-memory raw video ring setup (control) and frame handoff (media) */
   VT_IPC_VIDEO_SHM_INIT,
   VT_IPC_VIDEO_SHM,

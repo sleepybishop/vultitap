@@ -134,7 +134,7 @@ qlinq_send_result_t vt_net_send_input(qlinq_stream_t *stream,
                                       const vt_grant *grant,
                                       const vt_input *input) {
   uint8_t bytes[VT_NET_INPUT_MAX_SIZE];
-  size_t payload_len = vt_ipc_encode_input_ex(bytes + 24, input);
+  size_t payload_len = vt_ipc_encode_input(bytes + 24, input);
   return send_granted_record(stream, grant, INPUT, input->sequence, bytes,
                              24 + payload_len);
 }
@@ -792,11 +792,9 @@ bool vt_net_media_current(const vt_net_state *state,
           (kind == VT_IPC_AUDIO || kind == VT_NET_OPUS_KIND));
 }
 
-bool vt_net_decode_video_ex(const vt_net_state *state,
-                            const qlinq_event_t *event,
-                            uint8_t scratch[VT_NET_VIDEO_PAYLOAD_MAX],
-                            uint16_t *pixels, size_t pixels_cap,
-                            vt_video *frame) {
+bool vt_net_decode_video(const vt_net_state *state, const qlinq_event_t *event,
+                         uint8_t scratch[VT_NET_VIDEO_PAYLOAD_MAX],
+                         uint16_t *pixels, size_t pixels_cap, vt_video *frame) {
   const vt_manifest *manifest = &state->manifest;
   if (event->content_type != QLINQ_CONTENT_VIDEO ||
       !vt_net_media_current(state, event) || !manifest->width ||
@@ -831,20 +829,7 @@ bool vt_net_decode_video_ex(const vt_net_state *state,
   }
   size_t expected = 28 + 12 * manifest->endpoint_count + 2 * (size_t)w * h;
   return rx.header.length == expected &&
-         vt_ipc_decode_video_ex(&rx, manifest, pixels, pixels_cap, frame);
-}
-
-bool vt_net_decode_video(const vt_net_state *state, const qlinq_event_t *event,
-                         uint8_t scratch[VT_NET_VIDEO_PAYLOAD_MAX],
-                         uint16_t *pixels, vt_video *frame) {
-  const vt_manifest *manifest = &state->manifest;
-  if (!manifest->width || !manifest->height ||
-      manifest->width > VT_VIDEO_PIXELS / manifest->height) {
-    return false;
-  }
-  return vt_net_decode_video_ex(state, event, scratch, pixels,
-                                (size_t)manifest->width * manifest->height,
-                                frame);
+         vt_ipc_decode_video(&rx, manifest, pixels, pixels_cap, frame);
 }
 
 bool vt_net_predictive_payload_ex(const vt_net_state *state,

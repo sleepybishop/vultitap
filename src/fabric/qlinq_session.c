@@ -1445,7 +1445,7 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
   if (kind != INPUT ||
       (event->record.size != VT_NET_INPUT_SIZE &&
        event->record.size != VT_NET_INPUT_MAX_SIZE) ||
-      !vt_ipc_decode_input_ex(bytes + 24, event->record.size - 24, &input)) {
+      !vt_ipc_decode_input(bytes + 24, event->record.size - 24, &input)) {
     return;
   }
   bool state_input =

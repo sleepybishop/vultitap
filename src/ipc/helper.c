@@ -575,6 +575,7 @@ static int receive_media(helper_ctx *h, bool *got_any) {
         h->ops->media) {
       vt_media_input input = {.endpoint = VT_MEDIA_CAMERA};
       if (!vt_ipc_decode_video(rx, &h->manifest, h->pixels,
+                               (size_t)h->manifest.width * h->manifest.height,
                                &input.data.video) ||
           !h->ops->media(h->app, lease, &input)) {
         return -1;
@@ -725,7 +726,7 @@ static int handle_control(helper_ctx *h, const vt_ipc_rx *rx) {
   if (rx->header.kind == VT_IPC_INPUT) {
     vt_input input;
     if (!h->running || id ||
-        !vt_ipc_decode_input_ex(payload, rx->header.length, &input)) {
+        !vt_ipc_decode_input(payload, rx->header.length, &input)) {
       return -1;
     }
     return h->ops->input(h->app, &input) ? 0 : -1;
@@ -745,8 +746,8 @@ static int handle_control(helper_ctx *h, const vt_ipc_rx *rx) {
 #else
       bool shm_ok = false;
 #endif
-      size_t mlen = vt_ipc_encode_manifest_ex(small + 4, sizeof(small) - 4,
-                                              &h->manifest, shm_ok);
+      size_t mlen = vt_ipc_encode_manifest(small + 4, sizeof(small) - 4,
+                                           &h->manifest, shm_ok);
       if (mlen) {
         length += (uint32_t)mlen;
         h->running = true;
