@@ -933,11 +933,53 @@ static void check_ordered_fairness(void) {
   close(fd[1]);
 }
 
+static void check_helper_utils(void) {
+  const char *cfg = "# comment\n"
+                    "  # pause\n"
+                    "small = 42\n"
+                    "big = 18446744073709551615\n"
+                    "overflow = 18446744073709551616\n"
+                    "neg = -5\n"
+                    "bad = 12abc\n"
+                    "paused = 1\n"
+                    "  resume   reset\r\n";
+  uint64_t v64 = 0;
+  uint32_t v32 = 0;
+  CHECK(vt_app_config_u64(cfg, "small", &v64) && v64 == 42);
+  CHECK(vt_app_config_u64(cfg, "big", &v64) && v64 == UINT64_MAX);
+  CHECK(!vt_app_config_u64(cfg, "overflow", &v64));
+  CHECK(!vt_app_config_u64(cfg, "neg", &v64));
+  CHECK(!vt_app_config_u64(cfg, "bad", &v64));
+  CHECK(!vt_app_config_u64(cfg, "missing", &v64));
+  CHECK(vt_app_config_u32(cfg, "small", &v32) && v32 == 42);
+  CHECK(!vt_app_config_u32(cfg, "big", &v32));
+
+  CHECK(!vt_app_config_has_word(cfg, "pause"));
+  CHECK(!vt_app_config_has_word(cfg, "paused"));
+  CHECK(vt_app_config_has_word(cfg, "resume"));
+  CHECK(vt_app_config_has_word(cfg, "reset"));
+  CHECK(!vt_app_config_has_word(cfg, "res"));
+  CHECK(!vt_app_config_has_word(cfg, ""));
+  CHECK(!vt_app_config_has_word(NULL, "resume"));
+
+  char out[PATH_MAX];
+  CHECK(!vt_app_bundle_path(NULL, out, sizeof(out)));
+  CHECK(!vt_app_bundle_path("", out, sizeof(out)));
+  CHECK(!vt_app_bundle_path("/etc/passwd", out, sizeof(out)));
+  CHECK(!vt_app_bundle_path("../Makefile", out, sizeof(out)));
+  CHECK(!vt_app_bundle_path("assets/../../etc/passwd", out, sizeof(out)));
+  CHECK(!vt_app_bundle_path("definitely-missing-file", out, sizeof(out)));
+  /* ipc-test sits in BUILD_DIR alongside vultitap-test-app */
+  CHECK(vt_app_bundle_path("vultitap-test-app", out, sizeof(out)));
+  CHECK(access(out, R_OK) == 0);
+}
+
 int main(int argc, char **argv) {
   if (argc == 1) {
     fake_peer(argv[0]);
     return 0;
   }
+  check_helper_utils();
   check_framing();
   check_optional_media_manifests();
   check_codec();

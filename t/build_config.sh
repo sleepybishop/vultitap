@@ -116,6 +116,14 @@ stage_sdk
 [ -f "$scratch/old/keep" ]
 [ -f "$stage.tmp/keep" ]
 [ -f "$stage/include/vultitap/client/runtime.h" ]
+[ -f "$stage/lib/pkgconfig/vultitap-app.pc" ]
+[ -f "$stage/lib/pkgconfig/vultitap-client.pc" ]
+grep -q 'prefix=\${pcfiledir}/\.\./\.\.' "$stage/lib/pkgconfig/vultitap-app.pc"
+grep -q 'prefix=\${pcfiledir}/\.\./\.\.' "$stage/lib/pkgconfig/vultitap-client.pc"
+if command -v pkg-config >/dev/null 2>&1; then
+    PKG_CONFIG_PATH="$stage/lib/pkgconfig" pkg-config --cflags --libs vultitap-app | grep -q -- '-lvultitap-app'
+    PKG_CONFIG_PATH="$stage/lib/pkgconfig" pkg-config --cflags --libs vultitap-client | grep -q -- '-lvultitap-client -lqlinq'
+fi
 [ ! -e "$stage/bin/vultitap-pack" ]
 if stage_sdk SDK_PUBLIC_HEADERS='missing.h apps/app.h' 2>/dev/null; then exit 1; fi
 [ -f "$stage/include/vultitap/client/runtime.h" ]

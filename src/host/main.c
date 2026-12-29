@@ -233,6 +233,12 @@ static int run(vt_host_runtime *host) {
                         result);
       host->checkpoint_path[0] = '\0';
     }
+    uint64_t cur_gen = vt_session_status(session).generation;
+    if (cur_gen != host->notice_generation) {
+      host->notice_generation = cur_gen;
+      host->control_env.last_notice[0] = '\0';
+      host->control_env.last_notice_level = VT_NOTICE_INFO;
+    }
     vt_notice_level nlevel;
     char notice[VT_NOTICE_MAX + 1];
     while (vt_session_take_notice(session, &nlevel, notice, sizeof(notice))) {

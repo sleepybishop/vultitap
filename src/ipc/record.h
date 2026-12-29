@@ -11,6 +11,7 @@ enum {
   VT_IPC_SAMPLE_MAX = 1024 * 1024,
   VT_IPC_TIMEOUT_MS = 500,
   VT_IPC_SLOW_TIMEOUT_MS = 5000,
+  VT_IPC_OPEN_TIMEOUT_MS = 15000,
 };
 
 typedef enum {

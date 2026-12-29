@@ -6,8 +6,10 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -113,19 +115,122 @@ bool vt_app_config_bool(const char *config_text, const char *key,
   return fallback;
 }
 
-bool vt_app_config_u32(const char *config_text, const char *key,
-                       uint32_t *out) {
+bool vt_app_config_u64(const char *config_text, const char *key,
+                       uint64_t *out) {
   char buf[32];
   if (!out || !vt_app_config_get(config_text, key, buf, sizeof(buf)) ||
       !isdigit((unsigned char)buf[0])) {
     return false;
   }
+  errno = 0;
   char *end = NULL;
-  unsigned long val = strtoul(buf, &end, 10);
-  if (!end || *end || val > UINT32_MAX) {
+  unsigned long long val = strtoull(buf, &end, 10);
+  if (errno != 0 || !end || *end || val > UINT64_MAX) {
+    return false;
+  }
+  *out = (uint64_t)val;
+  return true;
+}
+
+bool vt_app_config_u32(const char *config_text, const char *key,
+                       uint32_t *out) {
+  uint64_t val = 0;
+  if (!out || !vt_app_config_u64(config_text, key, &val) || val > UINT32_MAX) {
     return false;
   }
   *out = (uint32_t)val;
+  return true;
+}
+
+bool vt_app_config_has_word(const char *config_text, const char *word) {
+  if (!config_text || !word || !*word) {
+    return false;
+  }
+  size_t wlen = strlen(word);
+  const char *p = config_text;
+  while (*p) {
+    const char *line = p;
+    const char *nl = strchr(p, '\n');
+    size_t len = nl ? (size_t)(nl - line) : strlen(line);
+    p = nl ? nl + 1 : line + len;
+    const char *end = line + len;
+    while (line < end && (*line == ' ' || *line == '\t' || *line == '\r')) {
+      line++;
+    }
+    if (line >= end || *line == '#' ||
+        memchr(line, '=', (size_t)(end - line))) {
+      continue;
+    }
+    while (line < end) {
+      while (line < end && (*line == ' ' || *line == '\t' || *line == '\r')) {
+        line++;
+      }
+      const char *tok = line;
+      while (line < end && *line != ' ' && *line != '\t' && *line != '\r') {
+        line++;
+      }
+      if ((size_t)(line - tok) == wlen && memcmp(tok, word, wlen) == 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool safe_bundle_rel(const char *rel_path) {
+  if (!rel_path || !*rel_path || rel_path[0] == '/') {
+    return false;
+  }
+  const char *p = rel_path;
+  while (*p) {
+    const char *slash = strchr(p, '/');
+    size_t len = slash ? (size_t)(slash - p) : strlen(p);
+    if (len == 2 && p[0] == '.' && p[1] == '.') {
+      return false;
+    }
+    if (!slash) {
+      break;
+    }
+    p = slash + 1;
+  }
+  return true;
+}
+
+bool vt_app_bundle_path(const char *rel_path, char *out, size_t capacity) {
+  if (!out || !capacity) {
+    return false;
+  }
+  out[0] = '\0';
+  if (!safe_bundle_rel(rel_path)) {
+    return false;
+  }
+  char exe[PATH_MAX];
+  if (!vt_executable_path(exe, sizeof(exe))) {
+    return false;
+  }
+  char *slash = strrchr(exe, '/');
+  if (!slash) {
+    return false;
+  }
+  *slash = '\0';
+  char *parent = strrchr(exe, '/');
+  if (parent && strcmp(parent, "/bin") == 0) {
+    if (parent == exe) {
+      exe[1] = '\0';
+    } else {
+      *parent = '\0';
+    }
+  } else if (!exe[0]) {
+    exe[0] = '/';
+    exe[1] = '\0';
+  }
+  int n = strcmp(exe, "/") == 0
+              ? snprintf(out, capacity, "/%s", rel_path)
+              : snprintf(out, capacity, "%s/%s", exe, rel_path);
+  if (n <= 0 || (size_t)n >= capacity || access(out, R_OK) != 0) {
+    out[0] = '\0';
+    return false;
+  }
   return true;
 }
 

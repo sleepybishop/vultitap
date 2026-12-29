@@ -579,7 +579,7 @@ static int uds_open(const vt_config *config, const vt_outputs *outputs,
   reason = "helper rejected open";
   size_t open_len = vt_ipc_encode_open(open_buf, VT_IPC_CONTROL_MAX, config);
   int rc = open_len ? request_ex(app, VT_IPC_OPEN, open_buf, (uint32_t)open_len,
-                                 4, VT_IPC_SLOW_TIMEOUT_MS, false)
+                                 4, VT_IPC_OPEN_TIMEOUT_MS, false)
                     : -1;
   free(open_buf);
   if (rc != 0) {
@@ -680,16 +680,16 @@ static bool setup_video_shm(uds_app *app) {
 
 static int uds_describe(vt_app *opaque, vt_manifest *manifest) {
   uds_app *app = (uds_app *)opaque;
+  const char *reason = "helper describe failed";
   if (request(app, VT_IPC_DESCRIBE, NULL, 0, 0) != 0) {
-    app->failed = true;
-    return -1;
+    goto fail;
   }
   bool helper_shm = false;
+  reason = "helper returned invalid manifest";
   if (!vt_ipc_decode_manifest_ex(app->control_rx.payload + 4,
                                  app->control_rx.header.length - 4,
                                  &app->manifest, &helper_shm)) {
-    app->failed = true;
-    return -1;
+    goto fail;
   }
   free(app->pixels);
   app->pixels = NULL;
@@ -702,23 +702,34 @@ static int uds_describe(vt_app *opaque, vt_manifest *manifest) {
   if (app->manifest.width && app->manifest.height &&
       !app->manifest.encoded_video) {
     if (helper_shm) {
+      reason = "video shm setup failed";
       (void)setup_video_shm(app);
       if (app->failed) {
-        return -1;
+        goto fail;
       }
     }
     if (!app->shm_base) {
+      reason = "out of memory for video buffer";
       size_t need = (size_t)app->manifest.width * app->manifest.height;
       app->pixels = malloc(need * sizeof(*app->pixels));
       if (!app->pixels) {
-        app->failed = true;
-        return -1;
+        goto fail;
       }
       app->pixels_cap = need;
     }
   }
   *manifest = app->manifest;
   return 0;
+
+fail:
+  app->failed = true;
+  drain_stderr(app);
+  if (app->outputs.notice) {
+    app->outputs.notice(app->outputs.context, app->outputs.generation,
+                        VT_NOTICE_ERROR,
+                        app->start_err[0] ? app->start_err : reason);
+  }
+  return -1;
 }
 
 static bool uds_input(vt_app *opaque, const vt_input *input) {
@@ -900,7 +911,7 @@ static bool uds_reconfigure(vt_app *opaque, const char *config_text) {
     return false;
   }
   return request_ex(app, VT_IPC_CONFIGURE, (const uint8_t *)config_text,
-                    (uint32_t)len, 4, VT_IPC_TIMEOUT_MS, true) == 0;
+                    (uint32_t)len, 4, VT_IPC_SLOW_TIMEOUT_MS, true) == 0;
 }
 
 static void uds_close(vt_app *opaque) { close_app((uds_app *)opaque); }

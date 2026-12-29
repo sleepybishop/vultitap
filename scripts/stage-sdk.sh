@@ -34,7 +34,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-mkdir -p "$stage/bin" "$stage/include/vultitap" "$stage/lib" "$stage/share"
+mkdir -p "$stage/bin" "$stage/include/vultitap" "$stage/lib/pkgconfig" "$stage/share"
 while [ "$1" != -- ]; do
     cp "$1" "$stage/include/"
     shift
@@ -46,6 +46,36 @@ for h do
 done
 cp "$build/libvultitap-app.a" "$build/libvultitap-client.a" \
    "$build/vultitap-client.libs" "$qlinq" "$stage/lib/"
+qlinq_ldlibs=${QLINQ_LDLIBS:-"-lpthread -lrt -ldl -lm -lssl -lcrypto"}
+client_extra_libs=$(tr '\n' ' ' < "$build/vultitap-client.libs" | sed 's/^ *//;s/ *$//')
+client_libs="-lvultitap-client -lqlinq $qlinq_ldlibs"
+if [ -n "$client_extra_libs" ]; then
+    client_libs="$client_libs $client_extra_libs"
+fi
+cat > "$stage/lib/pkgconfig/vultitap-app.pc" <<'EOF'
+prefix=${pcfiledir}/../..
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: vultitap-app
+Description: Vultitap out-of-process application helper SDK
+Version: 1
+Cflags: -I${includedir}/vultitap -I${includedir}
+Libs: -L${libdir} -lvultitap-app -pthread
+EOF
+cat > "$stage/lib/pkgconfig/vultitap-client.pc" <<EOF
+prefix=\${pcfiledir}/../..
+exec_prefix=\${prefix}
+libdir=\${exec_prefix}/lib
+includedir=\${prefix}/include
+
+Name: vultitap-client
+Description: Vultitap client runtime SDK
+Version: 1
+Cflags: -I\${includedir}/vultitap -I\${includedir}
+Libs: -L\${libdir} $client_libs
+EOF
 cp src/client/sdl_common.c "$stage/share/"
 if [ "$pack" = 1 ]; then cp "$build/vultitap-pack" "$stage/bin/"; fi
 touch "$stage/$marker"

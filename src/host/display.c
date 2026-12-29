@@ -49,6 +49,8 @@ struct vt_display_supervisor {
   unsigned waiting_crash_count;
   pid_t observer_pid;
   int observer_ready_fd;
+  int observer_err_fd;
+  char observer_err[128];
   char invite_path[600];
   uint64_t ready_count;
   uint64_t crash_count;
@@ -140,8 +142,53 @@ static bool resolve_waiting_bin(const vt_display_config *cfg, char *out,
   return n > 0 && (size_t)n < cap && access(out, X_OK) == 0;
 }
 
+static void drain_observer_stderr(vt_display_supervisor *sup) {
+  if (!sup || sup->observer_err_fd < 0) {
+    return;
+  }
+  char buf[512];
+  for (;;) {
+    ssize_t n = read(sup->observer_err_fd, buf, sizeof(buf));
+    if (n <= 0) {
+      if (n == 0 ||
+          (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+        close_fd(&sup->observer_err_fd);
+      }
+      break;
+    }
+    /* keep the last non-empty printable line */
+    const char *p = buf;
+    const char *end = buf + n;
+    while (p < end) {
+      const char *nl = memchr(p, '\n', (size_t)(end - p));
+      const char *line_end = nl ? nl : end;
+      while (p < line_end && (*p == ' ' || *p == '\t' || *p == '\r')) {
+        p++;
+      }
+      while (line_end > p && (line_end[-1] == ' ' || line_end[-1] == '\t' ||
+                              line_end[-1] == '\r')) {
+        line_end--;
+      }
+      if (line_end > p) {
+        size_t out = 0;
+        for (const char *c = p;
+             c < line_end && out + 1 < sizeof(sup->observer_err); c++) {
+          unsigned char ch = (unsigned char)*c;
+          sup->observer_err[out++] = (ch >= 32 && ch < 127) ? (char)ch : ' ';
+        }
+        while (out > 0 && sup->observer_err[out - 1] == ' ') {
+          out--;
+        }
+        sup->observer_err[out] = '\0';
+      }
+      p = nl ? nl + 1 : end;
+    }
+  }
+}
+
 static pid_t spawn_display_child(vt_display_supervisor *sup, char *const argv[],
-                                 int ready_write_fd, const char *display_driver,
+                                 int ready_write_fd, int err_write_fd,
+                                 const char *display_driver,
                                  bool local_observer) {
   display_child *child = calloc(1, sizeof(*child));
   if (!child)
@@ -158,7 +205,15 @@ static pid_t spawn_display_child(vt_display_supervisor *sup, char *const argv[],
     return -1;
   }
   int child_ready_fd = fcntl(ready_write_fd, F_DUPFD_CLOEXEC, 10);
-  if (child_ready_fd < 0) {
+  int child_err_fd =
+      err_write_fd >= 0 ? fcntl(err_write_fd, F_DUPFD_CLOEXEC, 10) : -1;
+  if (child_ready_fd < 0 || (err_write_fd >= 0 && child_err_fd < 0)) {
+    if (child_ready_fd >= 0) {
+      close(child_ready_fd);
+    }
+    if (child_err_fd >= 0) {
+      close(child_err_fd);
+    }
     posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
     free(child);
@@ -178,6 +233,9 @@ static pid_t spawn_display_child(vt_display_supervisor *sup, char *const argv[],
   char **envp = malloc((env_total + 4) * sizeof(*envp));
   if (!envp) {
     close(child_ready_fd);
+    if (child_err_fd >= 0) {
+      close(child_err_fd);
+    }
     posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
     free(child);
@@ -212,6 +270,7 @@ static pid_t spawn_display_child(vt_display_supervisor *sup, char *const argv[],
   envp[envc] = NULL;
 
   pid_t pid = -1;
+  int stderr_src = child_err_fd >= 0 ? child_err_fd : STDIN_FILENO;
   if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP |
                                           POSIX_SPAWN_SETSIGMASK |
                                           POSIX_SPAWN_SETSIGDEF) == 0 &&
@@ -222,7 +281,7 @@ static pid_t spawn_display_child(vt_display_supervisor *sup, char *const argv[],
                                        O_RDWR, 0) == 0 &&
       posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDOUT_FILENO) ==
           0 &&
-      posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDERR_FILENO) ==
+      posix_spawn_file_actions_adddup2(&actions, stderr_src, STDERR_FILENO) ==
           0 &&
       posix_spawn_file_actions_adddup2(&actions, child_ready_fd, 5) == 0 &&
       vt_spawn_configure_close(&attr, &actions, 6) &&
@@ -231,6 +290,9 @@ static pid_t spawn_display_child(vt_display_supervisor *sup, char *const argv[],
   }
   free(envp);
   close(child_ready_fd);
+  if (child_err_fd >= 0) {
+    close(child_err_fd);
+  }
   posix_spawnattr_destroy(&attr);
   posix_spawn_file_actions_destroy(&actions);
   if (pid > 0) {
@@ -267,8 +329,8 @@ static void start_waiting_screen(vt_display_supervisor *sup) {
   (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
   (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
   char *argv[] = {bin, "--waiting-screen", NULL};
-  pid_t pid =
-      spawn_display_child(sup, argv, pfd[1], sup->config.display_driver, false);
+  pid_t pid = spawn_display_child(sup, argv, pfd[1], -1,
+                                  sup->config.display_driver, false);
   close(pfd[1]);
   if (pid <= 0) {
     close(pfd[0]);
@@ -310,6 +372,8 @@ static void cleanup_observer_locked(vt_display_supervisor *sup,
   sup->observer_pending = false;
   sup->pending_invites = NULL;
   close_fd(&sup->observer_ready_fd);
+  close_fd(&sup->observer_err_fd);
+  sup->observer_err[0] = '\0';
   retire_child(sup, &sup->observer_pid);
   if (sup->invite_path[0]) {
     unlink(sup->invite_path);
@@ -332,6 +396,7 @@ vt_display_supervisor *vt_display_create(const vt_display_config *config) {
   sup->observer_pid = -1;
   sup->waiting_ready_fd = -1;
   sup->observer_ready_fd = -1;
+  sup->observer_err_fd = -1;
   sup->state = sup->config.enabled ? VT_DISPLAY_WAITING : VT_DISPLAY_DISABLED;
   if (sup->config.enabled) {
     start_waiting_screen(sup);
@@ -464,11 +529,24 @@ static bool launch_observer(vt_display_supervisor *sup,
   argc += split_args(args_copy, argv + argc, 36);
   argv[argc] = NULL;
 
-  pid_t pid =
-      spawn_display_child(sup, argv, pfd[1], sup->config.display_driver, true);
+  int efd[2] = {-1, -1};
+  if (pipe(efd) == 0) {
+    (void)fcntl(efd[0], F_SETFL, O_NONBLOCK);
+    (void)fcntl(efd[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(efd[1], F_SETFD, FD_CLOEXEC);
+  }
+  sup->observer_err[0] = '\0';
+  pid_t pid = spawn_display_child(sup, argv, pfd[1], efd[1],
+                                  sup->config.display_driver, true);
   close(pfd[1]);
+  if (efd[1] >= 0) {
+    close(efd[1]);
+  }
   if (pid <= 0) {
     close(pfd[0]);
+    if (efd[0] >= 0) {
+      close(efd[0]);
+    }
     unlink(sup->invite_path);
     sup->invite_path[0] = '\0';
     revoke_local_observer_auth(invites, net_host);
@@ -481,6 +559,7 @@ static bool launch_observer(vt_display_supervisor *sup,
 
   sup->observer_pid = pid;
   sup->observer_ready_fd = pfd[0];
+  sup->observer_err_fd = efd[0];
   sup->observer_pending = false;
   sup->start_deadline_ns = vt_ipc_now() + observer_ready_timeout_ns;
   return true;
@@ -697,6 +776,7 @@ uint64_t vt_display_poll(vt_display_supervisor *sup, vt_net_host *net_host,
   }
 
   if (sup->observer_pid > 0) {
+    drain_observer_stderr(sup);
     bool eof = false;
     if (sup->state == VT_DISPLAY_STARTING &&
         poll_ready_pipe(&sup->observer_ready_fd, &eof)) {
@@ -708,11 +788,18 @@ uint64_t vt_display_poll(vt_display_supervisor *sup, vt_net_host *net_host,
     int status = 0;
     pid_t res = waitpid(sup->observer_pid, &status, WNOHANG);
     if (res > 0 || (res < 0 && errno == ECHILD)) {
+      drain_observer_stderr(sup);
       forget_child(sup, sup->observer_pid);
       sup->observer_pid = -1;
       sup->crash_count++;
-      snprintf(sup->last_error, sizeof(sup->last_error),
-               "local observer %s exited unexpectedly", sup->observer_id);
+      if (sup->observer_err[0]) {
+        snprintf(sup->last_error, sizeof(sup->last_error),
+                 "local observer %s exited unexpectedly: %s", sup->observer_id,
+                 sup->observer_err);
+      } else {
+        snprintf(sup->last_error, sizeof(sup->last_error),
+                 "local observer %s exited unexpectedly", sup->observer_id);
+      }
       cleanup_observer_locked(sup, net_host);
       if (sup->state != VT_DISPLAY_UNAVAILABLE) {
         sup->state = VT_DISPLAY_WAITING;
@@ -720,10 +807,17 @@ uint64_t vt_display_poll(vt_display_supervisor *sup, vt_net_host *net_host,
       }
     } else if (sup->state == VT_DISPLAY_STARTING && sup->start_deadline_ns &&
                now_ns >= sup->start_deadline_ns) {
+      drain_observer_stderr(sup);
       sup->crash_count++;
-      snprintf(sup->last_error, sizeof(sup->last_error),
-               "local observer %s timed out waiting for first frame",
-               sup->observer_id);
+      if (sup->observer_err[0]) {
+        snprintf(sup->last_error, sizeof(sup->last_error),
+                 "local observer %s timed out waiting for first frame: %s",
+                 sup->observer_id, sup->observer_err);
+      } else {
+        snprintf(sup->last_error, sizeof(sup->last_error),
+                 "local observer %s timed out waiting for first frame",
+                 sup->observer_id);
+      }
       cleanup_observer_locked(sup, net_host);
       if (sup->state != VT_DISPLAY_UNAVAILABLE) {
         sup->state = VT_DISPLAY_WAITING;

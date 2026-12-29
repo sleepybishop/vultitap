@@ -21,6 +21,7 @@ typedef struct vt_host_runtime {
   char fatal_error[160];
   bool checkpoint_load;
   bool pending_observer_set;
+  uint64_t notice_generation;
   vt_observer_def pending_observer;
   vt_host_profile profile;
   qlinq_context_t *context;

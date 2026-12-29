@@ -261,7 +261,7 @@ VTAP_TEST = $(BUILD_DIR)/vtap-test
 sdk: $(APP_SDK_LIB) $(CLIENT_SDK_LIB)
 
 sdk-stage: $(APP_SDK_LIB) $(CLIENT_SDK_LIB) $(QLINQ_LIB) $(if $(filter 1,$(VTAP)),$(VTAP_PACK))
-	@sh scripts/stage-sdk.sh $(call quote,$(SDK_DIR)) $(call quote,$(BUILD_DIR)) \
+	@QLINQ_LDLIBS=$(call quote,$(QLINQ_LDLIBS)) sh scripts/stage-sdk.sh $(call quote,$(SDK_DIR)) $(call quote,$(BUILD_DIR)) \
 		$(call quote,$(QLINQ_LIB)) $(VTAP) $(QLINQ_HEADERS) -- $(SDK_PUBLIC_HEADERS)
 
 .PHONY: check-sdk-headers
