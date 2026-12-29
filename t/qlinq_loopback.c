@@ -975,7 +975,7 @@ int main(int argc, char **argv) {
                       .endpoint = 2,
                       .device = VT_DEVICE_POINTER,
                       .sequence = 11,
-                      .state.pointer = {3, -2, 1}};
+                      .state.pointer = {.dx = 3, .dy = -2, .buttons = 1}};
   CHECK(vt_net_send_input(player->events, &granted.grant, &key) ==
         QLINQ_SEND_SENT);
   CHECK(vt_net_send_input(player->events, &granted.grant, &pointer) ==

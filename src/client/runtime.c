@@ -1450,7 +1450,7 @@ void vt_client_neutralize_input(vt_client_runtime *rt) {
     }
     if (p->pointer_buttons) {
       queue_input_raw(rt, (vt_input){.device = VT_DEVICE_POINTER,
-                                     .state.pointer = {0, 0, 0}});
+                                     .state.pointer = {.dx = 0, .dy = 0}});
     }
   } else {
     p->input_count = 0;

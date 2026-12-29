@@ -1,8 +1,10 @@
 #!/bin/sh
 set -eu
 
-# Never inherit a developer device profile into a test host.
-unset VULTITAP_STATE_DIR
+# Never inherit a developer device profile or env overrides into a test host.
+for v in $(env | sed -n 's/^\(VULTITAP_[^=]*\)=.*/\1/p'); do
+    unset "$v"
+done
 
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM

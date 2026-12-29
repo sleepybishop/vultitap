@@ -794,11 +794,11 @@ uint64_t vt_display_poll(vt_display_supervisor *sup, vt_net_host *net_host,
       sup->crash_count++;
       if (sup->observer_err[0]) {
         snprintf(sup->last_error, sizeof(sup->last_error),
-                 "local observer %s exited unexpectedly: %s", sup->observer_id,
-                 sup->observer_err);
+                 "local observer %.32s exited unexpectedly: %.96s",
+                 sup->observer_id, sup->observer_err);
       } else {
         snprintf(sup->last_error, sizeof(sup->last_error),
-                 "local observer %s exited unexpectedly", sup->observer_id);
+                 "local observer %.64s exited unexpectedly", sup->observer_id);
       }
       cleanup_observer_locked(sup, net_host);
       if (sup->state != VT_DISPLAY_UNAVAILABLE) {
@@ -810,12 +810,13 @@ uint64_t vt_display_poll(vt_display_supervisor *sup, vt_net_host *net_host,
       drain_observer_stderr(sup);
       sup->crash_count++;
       if (sup->observer_err[0]) {
-        snprintf(sup->last_error, sizeof(sup->last_error),
-                 "local observer %s timed out waiting for first frame: %s",
-                 sup->observer_id, sup->observer_err);
+        snprintf(
+            sup->last_error, sizeof(sup->last_error),
+            "local observer %.32s timed out waiting for first frame: %.80s",
+            sup->observer_id, sup->observer_err);
       } else {
         snprintf(sup->last_error, sizeof(sup->last_error),
-                 "local observer %s timed out waiting for first frame",
+                 "local observer %.64s timed out waiting for first frame",
                  sup->observer_id);
       }
       cleanup_observer_locked(sup, net_host);

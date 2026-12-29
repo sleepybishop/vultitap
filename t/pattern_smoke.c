@@ -186,13 +186,14 @@ static void check_pattern(vt_config config, uint64_t start_ns,
     CHECK(manifest.endpoints[1].seat == 1);
     keyboard_input(app, true, 1);
     pad_input(app, 1, 1, 2, 0); /* wrong device for endpoint 1 */
-    ops->input(app, &(vt_input){
-                        .seat = 1,
-                        .endpoint = 2,
-                        .device = VT_DEVICE_POINTER,
-                        .sequence = 3,
-                        .state.pointer = {INT32_MAX, 100, 1},
-                    });
+    ops->input(app,
+               &(vt_input){
+                   .seat = 1,
+                   .endpoint = 2,
+                   .device = VT_DEVICE_POINTER,
+                   .sequence = 3,
+                   .state.pointer = {.dx = INT32_MAX, .dy = 100, .buttons = 1},
+               });
   }
   CHECK(ops->step(app, start_ns, &next_wake_ns) == 0);
   CHECK(capture.frame_count == 1 && capture.sample_count == 800);
@@ -289,13 +290,15 @@ static void check_invalid_and_clamp(void) {
   uint64_t next_wake_ns;
 
   CHECK(vt_test_app_ops.open(&config, &outputs, &app) == 0);
-  vt_test_app_ops.input(app, &(vt_input){
-                                 .seat = 1,
-                                 .endpoint = 2,
-                                 .device = VT_DEVICE_POINTER,
-                                 .sequence = 1,
-                                 .state.pointer = {INT32_MIN, INT32_MIN, 0},
-                             });
+  vt_test_app_ops.input(
+      app,
+      &(vt_input){
+          .seat = 1,
+          .endpoint = 2,
+          .device = VT_DEVICE_POINTER,
+          .sequence = 1,
+          .state.pointer = {.dx = INT32_MIN, .dy = INT32_MIN, .buttons = 0},
+      });
   CHECK(vt_test_app_ops.step(app, 0, &next_wake_ns) == 0);
   CHECK(capture.seat_one_pixel == 0xffe0);
   vt_test_app_ops.close(app);

@@ -299,7 +299,7 @@ static void check_replay(vt_config config) {
                            .endpoint = 2,
                            .device = VT_DEVICE_POINTER,
                            .sequence = 2,
-                           .state.pointer = {35, -8, 1}};
+                           .state.pointer = {.dx = 35, .dy = -8, .buttons = 1}};
         other_owner = 1;
       }
       if (tick == 1) {

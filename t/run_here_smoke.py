@@ -10,10 +10,15 @@ import tempfile
 from pathlib import Path
 
 
+def clean_env():
+    return {k: v for k, v in os.environ.items() if not k.startswith("VULTITAP_")}
+
+
 def run_json(cmd, cwd=None, expect_ok=True):
     proc = subprocess.run(
         cmd,
         cwd=cwd,
+        env=clean_env(),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,

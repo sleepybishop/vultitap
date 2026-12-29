@@ -13,12 +13,12 @@ for file do
             name = $NF
             sub(/^_/, "", name)
             sub(/@.*/, "", name)
-            if (name ~ /^vt_(net_host_|session_|router_|invites_|invite_write_file$|operators_|transfer_|app_runner_|outputs_net_|stream_source_|wake_|spawn_|ipc_(read|write|send|flush|drop|latest|enqueue|pending|queue_free))/ ||
+            if (name ~ /^vt_(net_host_|session_|router_|invites_|invite_write_file$|operators_|transfer_|app_runner_|outputs_net_|stream_source_|wake_|spawn_|provision_|catalog_store_|artifact_|vtap_|display_|control_|join_requests_|admin_|upload_|ipc_(read|write|send|flush|drop|latest|enqueue|pending|queue_free))/ ||
                 name ~ /^(posix_spawn.*|waitpid|socketpair|eventfd.*|pipe2)$/) {
                 print file ": unexpected host dependency " name
                 failed = 1
             }
-            if (is_archive && name ~ /^vt_(client_prefs_|pad_button_|sdl_)/) {
+            if (is_archive && name ~ /^vt_(client_prefs_|pad_button_|sdl_|av_sync_)/) {
                 print file ": unexpected viewer UI dependency " name
                 failed = 1
             }

@@ -367,7 +367,7 @@ int main(void) {
                   .endpoint = 2,
                   .device = VT_DEVICE_POINTER,
                   .sequence = 1,
-                  .state.pointer = {10, 20, 1}};
+                  .state.pointer = {.dx = 10, .dy = 20, .buttons = 1}};
   CHECK(vt_session_claim(session, player, 1, &fresh));
   CHECK(fresh.generation == 2);
   CHECK(!vt_session_input(session, player, &old, &key));

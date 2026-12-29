@@ -1,10 +1,12 @@
 /build/
-/build-san/
-/build-zstd/
+/build-*/
 /saves/
 /scratch/
-/CONVO.md
+__pycache__/
+*.pyc
 *.vti
+*.vtp
+*.vtap
 /deps/*
 !/deps/qlinq
 *.o

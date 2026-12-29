@@ -19,8 +19,15 @@ def free_udp_port():
         return s.getsockname()[1]
 
 
+def clean_env(extra=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("VULTITAP_")}
+    if extra:
+        env.update(extra)
+    return env
+
+
 def run_cmd(args, check=True, env=None):
-    res = subprocess.run(args, capture_output=True, text=True, env=env)
+    res = subprocess.run(args, capture_output=True, text=True, env=env if env is not None else clean_env())
     if check and res.returncode != 0:
         raise RuntimeError(
             f"command failed ({res.returncode}): {' '.join(args)}\n"
@@ -30,7 +37,7 @@ def run_cmd(args, check=True, env=None):
 
 
 def admin_json(admin_bin, args, expect_ok=True):
-    res = subprocess.run([admin_bin] + args, capture_output=True, text=True)
+    res = subprocess.run([admin_bin] + args, capture_output=True, text=True, env=clean_env())
     text = res.stdout.strip()
     data = json.loads(text) if text else {}
     if expect_ok and (res.returncode != 0 or not data.get("ok")):
@@ -54,6 +61,7 @@ def start_host(host_bin, state_dir, port, cwd):
             "--no-local-display",
         ],
         cwd=cwd,
+        env=clean_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -102,11 +110,13 @@ def build_bundle(pack_bin, workdir, name, app_id, lib_tag, asset_text, cc,
         "-o",
         lib_path,
     ])
+    san_flags = os.environ.get("VT_SANITIZE_FLAGS", "").split()
     bin_path = os.path.join(src_dir, "bin", "app")
     run_cmd([
         cc,
         "-std=c11",
         "-O2",
+        *san_flags,
         "-pthread",
         "-Isrc",
         "-isystem",

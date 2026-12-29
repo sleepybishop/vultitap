@@ -33,7 +33,7 @@ jobs:
 
       - name: Build host and SDKs without graphical or codec dependencies
         run: |
-          make CODECS=0 portable sdk check-sdk-headers
+          make CODECS=0 portable sdk check-sdk-deps check-sdk-headers
           if nm -u build/libvultitap-*.a | grep -E ' (SDL|ZSTD)_'; then exit 1; fi
 
       - name: Install SDL and optional codec dependencies
@@ -52,6 +52,7 @@ jobs:
           make check-build-config
           make check
           make check-qlinq
+          make check-uhd
           make check-client
           make check-invite
           make check-provision
@@ -62,8 +63,8 @@ jobs:
       - name: Test compact video and mixed client and host builds
         run: |
           make BUILD_DIR=build-zstd ZSTD=1 sdk check-qlinq check-invite check-multicast check-network
-          python3 t/client_smoke.py build-zstd/vultitap-host build/vultitap-client
-          python3 t/client_smoke.py build/vultitap-host build-zstd/vultitap-client
+          python3 -B t/client_smoke.py build-zstd/vultitap-host build/vultitap-client
+          python3 -B t/client_smoke.py build/vultitap-host build-zstd/vultitap-client
           rm -rf build-zstd
 
       - name: Test vtap bundles and staged SDK
@@ -73,7 +74,7 @@ jobs:
 
       - name: Run sanitizer test suites
         run: |
-          make SANITIZE=1 BUILD_DIR=build-san check check-qlinq check-provision check-multicast check-vtap
+          make SANITIZE=1 BUILD_DIR=build-san check check-qlinq check-uhd check-provision check-multicast check-vtap
           rm -rf build-san
 
   macos:
@@ -108,6 +109,7 @@ jobs:
           make all qlinq client sdk check-sdk-headers LDFLAGS="-Wl,-rpath,/tmp/sdl3-install/lib"
           make check
           make check-qlinq
+          make check-uhd
           make check-client
           make check-invite
           make check-provision

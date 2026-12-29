@@ -9,10 +9,10 @@ UNAME_S := $(shell uname -s)
 CFLAGS ?= -O2 -g
 ifeq ($(SANITIZE),1)
 SANITIZE_FLAGS = -fsanitize=address,undefined -fno-omit-frame-pointer
-CFLAGS := -O1 -g $(SANITIZE_FLAGS)
-LDFLAGS += $(SANITIZE_FLAGS)
+override CFLAGS := -O1 -g $(SANITIZE_FLAGS) $(filter-out -O2,$(CFLAGS))
+override LDFLAGS += $(SANITIZE_FLAGS)
 endif
-VULTITAP_CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -pthread
+VULTITAP_CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -Wstrict-prototypes -Wshadow -Wundef -Wformat=2 -Wvla -pthread
 
 QLINQ_DIR ?= deps/qlinq
 QLINQ_LIB ?= $(QLINQ_DIR)/libqlinq.a
@@ -169,7 +169,7 @@ $(VTAP_STAMP): FORCE | $(BUILD_DIR)
 # Let each object track its own headers so client builds are independent of
 # host and helper headers. QLINQ uses -isystem and is tracked explicitly.
 DEP_DIRS = $(addprefix $(BUILD_DIR)/,obj codec sdl)
--include $(foreach d,$(DEP_DIRS),$(wildcard $(d)/t/*.d $(d)/src/*/*.d $(d)/src/*/*/*.d $(d)/src/*/*/*/*.d))
+-include $(foreach d,$(DEP_DIRS),$(wildcard $(d)/t/*.d $(d)/src/*/*.d $(d)/src/*/*/*.d $(d)/src/*/*/*/*.d)) $(wildcard $(BUILD_DIR)/output-pacing-wire.d)
 
 $(BUILD_DIR)/obj/src/optional/zstd.o: private override CPPFLAGS += $(COMPACT_CFLAGS)
 $(BUILD_DIR)/obj/src/vtap/%.o: private override CPPFLAGS += $(VTAP_ZSTD_CFLAGS)
@@ -188,7 +188,7 @@ $(BUILD_DIR)/sdl/%.o: %.c Makefile $(CONFIG_STAMP) $(SDL_STAMP) $(QLINQ_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(SDL_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
 
-.PHONY: all check clean indent sdk
+.PHONY: all check clean indent
 all: $(TEST_APP_HELPER) $(PATTERN_SMOKE) $(SESSION_TEST) $(IPC_TEST)
 
 check: all $(APP_RUNNER_TEST) $(AV_SYNC_TEST) check-output-pacing
@@ -252,7 +252,6 @@ SDK_PUBLIC_HEADERS = \
 	media/codecs.h \
 	platform/base.h \
 	platform/file.h \
-	platform/json.h \
 	platform/platform.h
 
 VTAP_PACK = $(BUILD_DIR)/vultitap-pack
@@ -267,9 +266,15 @@ sdk-stage: $(APP_SDK_LIB) $(CLIENT_SDK_LIB) $(QLINQ_LIB) $(if $(filter 1,$(VTAP)
 
 .PHONY: check-sdk-headers
 check-sdk-headers:
-	@for std in c++17 c++20; do \
-		printf '%s\n' 'extern "C" {' '#include "client/runtime.h"' '}' | \
-		$(CXX) $(CPPFLAGS) -Isrc $(QLINQ_INC) -std=$$std -x c++ -fsyntax-only - || exit 1; \
+	@tmp=$$(mktemp -d) && trap 'rm -rf -- "$$tmp"' EXIT && \
+	mkdir -p "$$tmp/include/vultitap" && \
+	for h in $(QLINQ_HEADERS); do cp "$$h" "$$tmp/include/"; done && \
+	for h in $(SDK_PUBLIC_HEADERS); do mkdir -p "$$tmp/include/vultitap/$$(dirname "$$h")" && cp "src/$$h" "$$tmp/include/vultitap/$$h"; done && \
+	for h in $(SDK_PUBLIC_HEADERS); do \
+		printf '#include "%s"\n' "$$h" | $(CC) $(CPPFLAGS) -I"$$tmp/include/vultitap" -isystem "$$tmp/include" -std=c11 -Wall -Wextra -Wpedantic -x c -fsyntax-only - || exit 1; \
+		for std in c++17 c++20; do \
+			printf 'extern "C" {\n#include "%s"\n}\n' "$$h" | $(CXX) $(CPPFLAGS) -I"$$tmp/include/vultitap" -isystem "$$tmp/include" -std=$$std -x c++ -fsyntax-only - || exit 1; \
+		done; \
 	done
 
 $(APP_SDK_LIB): $(APP_SDK_OBJS)
@@ -287,17 +292,18 @@ $(CLIENT_SDK_LIB): $(CLIENT_SDK_OBJS) $(CLIENT_SDK_LIBS)
 	$(AR) rcs $@.tmp $(filter %.o,$^)
 	@mv -f $@.tmp $@
 
-.PHONY: host qlinq launcher check-qlinq check-network check-network-codecs check-provision check-run-here check-launcher check-join-requests
+.PHONY: host admin qlinq launcher check-qlinq check-network check-network-codecs check-provision check-run-here check-launcher check-join-requests
 host: $(QLINQ_HOST)
+admin: $(ADMIN_CLI)
 launcher: $(LAUNCHER_CLI)
 qlinq: $(QLINQ_HOST) $(ADMIN_CLI) $(LAUNCHER_CLI) $(QLINQ_LOOPBACK) $(TEST_APP_HELPER)
 
 .PHONY: portable
 portable: override CODEC_TARGET = portable
-portable: $(QLINQ_HOST) $(ADMIN_CLI) $(TEST_APP_HELPER)
+portable: $(QLINQ_HOST) $(ADMIN_CLI) $(LAUNCHER_CLI) $(TEST_APP_HELPER)
 
 OUTPUT_PACING_WIRE = $(BUILD_DIR)/output-pacing-wire.o
-$(OUTPUT_PACING_WIRE): src/ipc/record.c src/ipc/record.h src/apps/app.h $(CONFIG_STAMP) | $(BUILD_DIR)
+$(OUTPUT_PACING_WIRE): src/ipc/record.c src/ipc/record.h src/apps/app.h Makefile $(CONFIG_STAMP) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Dvt_ipc_now=vt_wire_ipc_now -Isrc $(QLINQ_INC) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
 
 OUTPUT_PACING_TEST = $(BUILD_DIR)/output-pacing-test
@@ -318,7 +324,7 @@ check-passthrough-pacing: $(PASSTHROUGH_PACING_TEST)
 $(DISCOVERY_TEST): $(call to_objs,t/discovery.c src/fabric/discovery.c) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-check-qlinq: qlinq check-passthrough-pacing $(BUILD_DIR)/client-recovery-test $(DISCOVERY_TEST) $(IPC_TEST) $(CLIENT_UI_TEST) $(CLIENT_RUNTIME_TEST) $(TEST_APP_HELPER)
+check-qlinq: qlinq check-intent-cli check-passthrough-pacing $(BUILD_DIR)/client-recovery-test $(DISCOVERY_TEST) $(IPC_TEST) $(CLIENT_UI_TEST) $(CLIENT_RUNTIME_TEST)
 	python3 -B t/host_startup.py $(QLINQ_HOST) $(ADMIN_CLI)
 	$(DISCOVERY_TEST)
 	$(CLIENT_UI_TEST)
@@ -346,7 +352,7 @@ $(CLIENT_UI_TEST): $(call to_objs,t/client_ui_test.c $(CLIENT_UI_SOURCES) $(PLAT
 $(CLIENT_RUNTIME_TEST): $(call to_objs,src/ipc/helper.c t/client_runtime_test.c $(TEST_APP_SOURCE) $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
-$(BUILD_DIR)/client-recovery-test: $(call to_objs,t/client_recovery.c) $(CLIENT_SDK_LIB) $(QLINQ_LIB) | $(BUILD_DIR)
+$(BUILD_DIR)/client-recovery-test: $(call to_objs,t/client_recovery.c $(filter-out src/client/runtime.c,$(CLIENT_SDK_SRCS))) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(NETWORK_BENCH): $(call to_objs,t/network_bench.c $(TEST_APP_SOURCE) $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
@@ -378,7 +384,10 @@ client: $(QLINQ_CLIENT)
 $(QLINQ_CLIENT): $(call to_objs,$(CLIENT_SOURCES)) $(CLIENT_SDK_LIB) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(SDL_LIBS) $(LDLIBS)
 
-.PHONY: check-client check-client-deps check-client-codecs
+.PHONY: check-client check-client-deps check-sdk-deps check-client-codecs
+check-sdk-deps: $(CLIENT_SDK_LIB)
+	sh t/client_deps.sh "$(NM)" $(CLIENT_SDK_LIB)
+
 check-client-deps: $(QLINQ_CLIENT) $(CLIENT_SDK_LIB)
 	sh t/client_deps.sh "$(NM)" $(QLINQ_CLIENT) $(CLIENT_SDK_LIB)
 
@@ -470,8 +479,9 @@ check-vtap: $(VTAP_PACK) $(VTAP_TEST)
 
 .PHONY: check-vtap-smoke
 check-vtap-smoke: $(VTAP_PACK) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER) $(APP_SDK_LIB)
+	@test "$(VTAP)" = "1" || { echo "check-vtap-smoke requires VTAP=1" >&2; exit 1; }
 	$(MAKE) BUILD_DIR=$(BUILD_DIR)/vtap-lean VTAP=0 $(BUILD_DIR)/vtap-lean/vultitap-host
-	python3 -B t/vtap_smoke.py $(QLINQ_HOST) $(BUILD_DIR)/vtap-lean/vultitap-host $(ADMIN_CLI) $(QLINQ_CLIENT) $(VTAP_PACK) $(APP_SDK_LIB)
+	CC=$(call quote,$(CC)) VT_SANITIZE_FLAGS=$(call quote,$(SANITIZE_FLAGS)) python3 -B t/vtap_smoke.py $(QLINQ_HOST) $(BUILD_DIR)/vtap-lean/vultitap-host $(ADMIN_CLI) $(QLINQ_CLIENT) $(VTAP_PACK) $(APP_SDK_LIB)
 
 .PHONY: check-build-config
 check-build-config:
@@ -483,7 +493,7 @@ $(CLI_EMIT_TEST): $(call to_objs,t/intent_cli_emit.c src/client/intent_cli.c $(P
 
 .PHONY: check-intent-cli
 check-intent-cli: $(CLI_EMIT_TEST)
-	python3 t/intent_cli_json.py $(CLI_EMIT_TEST)
+	python3 -B t/intent_cli_json.py $(CLI_EMIT_TEST)
 
 INSTALL_BINS = $(QLINQ_HOST) $(QLINQ_CLIENT) $(ADMIN_CLI) $(LAUNCHER_CLI) $(VTAP_PACK)
 
@@ -513,6 +523,4 @@ install-strip:
 			$(STRIP) -o "$(DESTDIR)$(BINDIR)/$$name.tmp" "$$b" && chmod 0755 "$(DESTDIR)$(BINDIR)/$$name.tmp" && mv -f "$(DESTDIR)$(BINDIR)/$$name.tmp" "$(DESTDIR)$(BINDIR)/$$name" || exit 1; \
 		fi; \
 	done; \
-	if [ "$$found" -eq 0 ]; then echo "no built binaries found in $(BUILD_DIR); build host, client, admin, or pack first" >&2; exit 1; fi
-
-check-qlinq: check-intent-cli
+	if [ "$$found" -eq 0 ]; then echo "no built binaries found in $(BUILD_DIR); build host, client, admin, launcher, or pack first" >&2; exit 1; fi
