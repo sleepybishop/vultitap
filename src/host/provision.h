@@ -85,10 +85,6 @@ bool vt_provision_save_profile(const char *path, const vt_host_profile *profile,
 bool vt_operators_init(vt_operators *, const char *store_path,
                        const char *address, uint16_t port, const char *tls_name,
                        const char *trust_file);
-bool vt_operators_create_pair(vt_operators *, const char *name,
-                              uint64_t lifetime_ns, uint64_t now_ns,
-                              char text[VT_INVITE_TEXT_SIZE],
-                              uint32_t *pair_id);
 bool vt_operators_create_pair_role(vt_operators *, const char *name, bool owner,
                                    uint64_t lifetime_ns, uint64_t now_ns,
                                    char text[VT_INVITE_TEXT_SIZE],

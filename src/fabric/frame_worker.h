@@ -14,8 +14,6 @@ typedef struct {
 } vt_frame_worker_stats;
 
 /* one running job and one pending job; new input replaces the pending job */
-vt_frame_worker *vt_frame_worker_open(size_t input_size, size_t output_size,
-                                      vt_frame_transform, void *context);
 vt_frame_worker *vt_frame_worker_open_ex(size_t input_size, size_t output_size,
                                          vt_frame_transform,
                                          void (*free_input)(void *),

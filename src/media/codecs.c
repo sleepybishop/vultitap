@@ -241,11 +241,13 @@ size_t vt_predictive_encode(vt_predictive **slot, vt_video_codec mode,
   return size;
 }
 
-vt_decode_result vt_predictive_decode_ex(vt_predictive **slot,
-                                         vt_video_codec mode, uint32_t width,
-                                         uint32_t height, const uint8_t *bytes,
-                                         size_t size, uint16_t *pixels) {
-  if (!slot || !bytes || !pixels || !size || size > INT_MAX ||
+static vt_decode_result decode_video_frame(vt_predictive **slot,
+                                           vt_video_codec mode, uint32_t width,
+                                           uint32_t height,
+                                           const uint8_t *bytes, size_t size,
+                                           AVFrame **frame_out) {
+  if (!slot || (mode != VT_VIDEO_H264 && mode != VT_VIDEO_HEVC) || !bytes ||
+      !size || size > INT_MAX ||
       !vt_predictive_dimensions_supported(mode, width, height)) {
     return VT_DECODE_ERROR;
   }
@@ -278,6 +280,32 @@ vt_decode_result vt_predictive_decode_ex(vt_predictive **slot,
     avcodec_flush_buffers(codec->context);
     return VT_DECODE_ERROR;
   }
+  *frame_out = picture;
+  return VT_DECODE_OK;
+}
+
+static void drain_video_frames(vt_predictive *codec, AVFrame *picture) {
+  av_frame_unref(picture);
+  /* drain any trailing frames from multi-frame access units */
+  while (avcodec_receive_frame(codec->context, picture) == 0) {
+    av_frame_unref(picture);
+  }
+}
+
+vt_decode_result vt_predictive_decode_ex(vt_predictive **slot,
+                                         vt_video_codec mode, uint32_t width,
+                                         uint32_t height, const uint8_t *bytes,
+                                         size_t size, uint16_t *pixels) {
+  if (!pixels) {
+    return VT_DECODE_ERROR;
+  }
+  AVFrame *picture = NULL;
+  vt_decode_result res =
+      decode_video_frame(slot, mode, width, height, bytes, size, &picture);
+  if (res != VT_DECODE_OK) {
+    return res;
+  }
+  vt_predictive *codec = *slot;
   codec->scale = sws_getCachedContext(
       codec->scale, picture->width, picture->height, picture->format,
       picture->width, picture->height, AV_PIX_FMT_RGB565,
@@ -288,19 +316,8 @@ vt_decode_result vt_predictive_decode_ex(vt_predictive **slot,
                  sws_scale(codec->scale, (const uint8_t *const *)picture->data,
                            picture->linesize, 0, (int)height, target,
                            stride) == (int)height;
-  av_frame_unref(picture);
-  /* drain any trailing frames from multi-frame access units */
-  while (avcodec_receive_frame(codec->context, picture) == 0) {
-    av_frame_unref(picture);
-  }
+  drain_video_frames(codec, picture);
   return decoded ? VT_DECODE_OK : VT_DECODE_ERROR;
-}
-
-bool vt_predictive_decode(vt_predictive **slot, vt_video_codec mode,
-                          uint32_t width, uint32_t height, const uint8_t *bytes,
-                          size_t size, uint16_t *pixels) {
-  return vt_predictive_decode_ex(slot, mode, width, height, bytes, size,
-                                 pixels) == VT_DECODE_OK;
 }
 
 static void copy_plane(uint8_t *dst, const uint8_t *src, int src_stride,
@@ -315,9 +332,7 @@ vt_decode_result vt_predictive_decode_yuv_ex(vt_predictive **slot,
                                              uint32_t width, uint32_t height,
                                              const uint8_t *bytes, size_t size,
                                              uint8_t *yuv, size_t yuv_cap) {
-  if (!slot || (mode != VT_VIDEO_H264 && mode != VT_VIDEO_HEVC) || !bytes ||
-      !yuv || !size || size > INT_MAX ||
-      !vt_predictive_dimensions_supported(mode, width, height)) {
+  if (!yuv) {
     return VT_DECODE_ERROR;
   }
   size_t y_size = (size_t)width * height;
@@ -325,35 +340,13 @@ vt_decode_result vt_predictive_decode_yuv_ex(vt_predictive **slot,
   if (yuv_cap < y_size + 2 * uv_size) {
     return VT_DECODE_ERROR;
   }
-  if (*slot && (*slot)->mode != mode) {
-    vt_predictive_close(slot);
-  }
-  if (!*slot) {
-    *slot = open_video_codec(video_decoder(mode), mode, width, height, 0, 0);
+  AVFrame *picture = NULL;
+  vt_decode_result res =
+      decode_video_frame(slot, mode, width, height, bytes, size, &picture);
+  if (res != VT_DECODE_OK) {
+    return res;
   }
   vt_predictive *codec = *slot;
-  if (!codec || av_new_packet(codec->packet, (int)size) < 0) {
-    return VT_DECODE_ERROR;
-  }
-  memcpy(codec->packet->data, bytes, size);
-  int result = avcodec_send_packet(codec->context, codec->packet);
-  av_packet_unref(codec->packet);
-  if (result < 0) {
-    avcodec_flush_buffers(codec->context);
-    return VT_DECODE_ERROR;
-  }
-  AVFrame *picture = codec->frame;
-  int recv = avcodec_receive_frame(codec->context, picture);
-  if (recv == AVERROR(EAGAIN)) {
-    return VT_DECODE_BUFFERED;
-  }
-  if (recv < 0 || picture->width != (int)width ||
-      picture->height != (int)height ||
-      (picture->flags & AV_FRAME_FLAG_CORRUPT)) {
-    av_frame_unref(picture);
-    avcodec_flush_buffers(codec->context);
-    return VT_DECODE_ERROR;
-  }
   uint8_t *dst_y = yuv;
   uint8_t *dst_u = dst_y + y_size;
   uint8_t *dst_v = dst_u + uv_size;
@@ -378,19 +371,8 @@ vt_decode_result vt_predictive_decode_yuv_ex(vt_predictive **slot,
                         picture->linesize, 0, (int)height, target,
                         stride) == (int)height;
   }
-  av_frame_unref(picture);
-  while (avcodec_receive_frame(codec->context, picture) == 0) {
-    av_frame_unref(picture);
-  }
+  drain_video_frames(codec, picture);
   return decoded ? VT_DECODE_OK : VT_DECODE_ERROR;
-}
-
-bool vt_predictive_decode_yuv(vt_predictive **slot, vt_video_codec mode,
-                              uint32_t width, uint32_t height,
-                              const uint8_t *bytes, size_t size, uint8_t *yuv,
-                              size_t yuv_cap) {
-  return vt_predictive_decode_yuv_ex(slot, mode, width, height, bytes, size,
-                                     yuv, yuv_cap) == VT_DECODE_OK;
 }
 
 struct vt_opus {
@@ -562,13 +544,6 @@ vt_decode_result vt_predictive_decode_ex(vt_predictive **codec,
   return VT_DECODE_ERROR;
 }
 
-bool vt_predictive_decode(vt_predictive **codec, vt_video_codec mode,
-                          uint32_t width, uint32_t height, const uint8_t *bytes,
-                          size_t size, uint16_t *pixels) {
-  return vt_predictive_decode_ex(codec, mode, width, height, bytes, size,
-                                 pixels) == VT_DECODE_OK;
-}
-
 vt_decode_result vt_predictive_decode_yuv_ex(vt_predictive **codec,
                                              vt_video_codec mode,
                                              uint32_t width, uint32_t height,
@@ -583,14 +558,6 @@ vt_decode_result vt_predictive_decode_yuv_ex(vt_predictive **codec,
   (void)yuv;
   (void)yuv_cap;
   return VT_DECODE_ERROR;
-}
-
-bool vt_predictive_decode_yuv(vt_predictive **codec, vt_video_codec mode,
-                              uint32_t width, uint32_t height,
-                              const uint8_t *bytes, size_t size, uint8_t *yuv,
-                              size_t yuv_cap) {
-  return vt_predictive_decode_yuv_ex(codec, mode, width, height, bytes, size,
-                                     yuv, yuv_cap) == VT_DECODE_OK;
 }
 
 void vt_opus_close(vt_opus **codec) { (void)codec; }

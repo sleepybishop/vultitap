@@ -40,7 +40,6 @@ typedef enum {
 } vt_net_delivery_mode;
 
 typedef enum {
-  VT_NET_ERR_NONE = 0,
   VT_NET_ERR_MEMBERSHIP_REMOVED = 0x56540001,
   VT_NET_ERR_MEMBERSHIP_REATTACHED = 0x56540002,
   VT_NET_ERR_HOST_SHUTDOWN = 0x56540003

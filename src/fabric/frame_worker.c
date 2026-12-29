@@ -119,13 +119,6 @@ vt_frame_worker *vt_frame_worker_open_ex(size_t input_size, size_t output_size,
   return worker;
 }
 
-vt_frame_worker *vt_frame_worker_open(size_t input_size, size_t output_size,
-                                      vt_frame_transform transform,
-                                      void *context) {
-  return vt_frame_worker_open_ex(input_size, output_size, transform, NULL, NULL,
-                                 context);
-}
-
 void vt_frame_worker_close(vt_frame_worker *worker) {
   if (worker) {
     pthread_mutex_lock(&worker->lock);

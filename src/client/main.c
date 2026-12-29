@@ -2,6 +2,7 @@
 
 #include "client/av_sync.h"
 #include "client/intent_cli.h"
+#include "client/launch_args.h"
 #include "client/prefs.h"
 #include "client/runtime.h"
 #include "client/sdl_common.h"
@@ -23,11 +24,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
-enum {
-  UI_CANVAS_W = 768,
-  UI_CANVAS_H = 672,
-};
 
 typedef enum {
   OVERLAY_NONE = 0,
@@ -64,7 +60,6 @@ typedef struct {
   bool new_frame, dirty;
   bool pixel_art, abs_pointer;
   bool from_launch, in_launch, launch_settings, return_to_launch;
-  bool cli_mute_override, cli_pixel_override;
   char launch_error[160];
   int launch_cursor;
 
@@ -389,7 +384,7 @@ static bool on_rt_playback_refresh(void *opaque, bool wants_app,
     if (!reconnecting) {
       clear_texture(viewer);
       return SDL_SetRenderLogicalPresentation(
-          viewer->renderer, UI_CANVAS_W, UI_CANVAS_H,
+          viewer->renderer, VT_SDL_UI_CANVAS_W, VT_SDL_UI_CANVAS_H,
           SDL_LOGICAL_PRESENTATION_LETTERBOX);
     }
     return true;
@@ -1437,15 +1432,9 @@ static bool local_events(client *viewer, bool *quit) {
 }
 
 static bool begin_ui_layer(client *viewer) {
-  int w = 0, h = 0;
-  SDL_GetRenderOutputSize(viewer->renderer, &w, &h);
-  if (w < 320 || h < 240) {
-    w = UI_CANVAS_W;
-    h = UI_CANVAS_H;
-  }
   return SDL_SetRenderDrawBlendMode(viewer->renderer, SDL_BLENDMODE_BLEND) &&
-         SDL_SetRenderLogicalPresentation(viewer->renderer, UI_CANVAS_W,
-                                          UI_CANVAS_H,
+         SDL_SetRenderLogicalPresentation(viewer->renderer, VT_SDL_UI_CANVAS_W,
+                                          VT_SDL_UI_CANVAS_H,
                                           SDL_LOGICAL_PRESENTATION_LETTERBOX) &&
          SDL_SetRenderScale(viewer->renderer, 2.0f, 2.0f);
 }
@@ -1636,7 +1625,8 @@ static bool paint_overlay(client *viewer) {
   if (!begin_ui_layer(viewer)) {
     return false;
   }
-  SDL_FRect backdrop = {0, 0, UI_CANVAS_W / 2.0f, UI_CANVAS_H / 2.0f};
+  SDL_FRect backdrop = {0, 0, VT_SDL_UI_CANVAS_W / 2.0f,
+                        VT_SDL_UI_CANVAS_H / 2.0f};
   SDL_SetRenderDrawColor(r, 18, 22, 28, viewer->in_launch ? 255 : 165);
   SDL_RenderFillRect(r, &backdrop);
 
@@ -2162,17 +2152,6 @@ static unsigned long number(const char *text) {
   return parse_u64_arg(text, &value) ? value : 0;
 }
 
-static bool looks_like_vti_path(const char *arg) {
-  if (!arg || !*arg || arg[0] == '-') {
-    return false;
-  }
-  size_t len = strlen(arg);
-  if (len >= 4 && !strcmp(arg + len - 4, ".vti")) {
-    return true;
-  }
-  return access(arg, R_OK) == 0;
-}
-
 static SDL_Texture *load_waiting_logo(SDL_Renderer *renderer) {
 #if SDL_VERSION_ATLEAST(3, 4, 0)
   if (SDL_GetVersion() < SDL_VERSIONNUM(3, 4, 0)) {
@@ -2317,111 +2296,25 @@ static int run_waiting_screen(void) {
   return EXIT_SUCCESS;
 }
 
-static bool parse_fd_arg(const char *text, int *out) {
-  if (!text || !*text || !out) {
-    return false;
-  }
-  for (const char *p = text; *p; p++) {
-    if (*p < '0' || *p > '9') {
-      return false;
-    }
-  }
-  errno = 0;
-  char *end = NULL;
-  unsigned long val = strtoul(text, &end, 10);
-  if (errno != 0 || !end || *end != '\0' || val > 65535) {
-    return false;
-  }
-  *out = (int)val;
-  return true;
-}
-
 int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "--waiting-screen")) {
     return run_waiting_screen();
   }
-  vt_invite invite = {0};
-  vt_return_record ret_rec = {0};
-  int options = 1;
-  bool from_file = argc > 1 && !strcmp(argv[1], "--invite-file");
-  bool from_fd = argc > 1 && !strcmp(argv[1], "--invite-fd");
-  bool from_return_file = argc > 1 && !strcmp(argv[1], "--return-file");
-  bool from_return_fd = argc > 1 && !strcmp(argv[1], "--return-fd");
-  bool using_return = from_return_file || from_return_fd;
-  bool launch_screen = argc == 1 || (argv[1][0] == '-' && !from_file &&
-                                     !from_fd && !using_return);
-  bool from_token = !launch_screen && argc > 1 && !strncmp(argv[1], "VT1-", 4);
-  bool from_bare_file = !launch_screen && !from_file && !from_fd &&
-                        !using_return && !from_token &&
-                        (argc == 2 || (argc > 2 && argv[2][0] == '-')) &&
-                        looks_like_vti_path(argv[1]);
-  bool invited =
-      from_file || from_fd || from_token || from_bare_file || using_return;
-  const char *return_file_path = NULL;
   const char *bind_address = getenv("VULTITAP_BIND_ADDRESS");
   if (bind_address && *bind_address && !vt_net_valid_ip_address(bind_address)) {
     fprintf(stderr, "Invalid VULTITAP_BIND_ADDRESS: %s\n", bind_address);
     return EXIT_FAILURE;
   }
-  const char *remote_addr = NULL;
-  if (launch_screen) {
-    options = 1;
-  } else if (using_return) {
-    bool parsed = false;
-    if (from_return_file) {
-      return_file_path = argc > 2 ? argv[2] : NULL;
-      parsed =
-          return_file_path && vt_return_record_load(return_file_path, &ret_rec);
-    } else {
-      int rfd = -1;
-      if (argc > 2 && parse_fd_arg(argv[2], &rfd)) {
-        parsed = vt_return_record_read_fd(rfd, &ret_rec);
-        if (rfd > 2) {
-          close(rfd);
-        }
-      }
-    }
-    if (!parsed) {
-      vt_return_record_cleanse(&ret_rec);
-      fputs("Invalid saved return record.\n", stderr);
-      return EXIT_FAILURE;
-    }
-    options = 3;
-    remote_addr = ret_rec.address;
-  } else if (invited) {
-    bool parsed = false;
-    if (from_file) {
-      parsed = argc > 2 && vt_invite_read(argv[2], &invite);
-    } else if (from_fd) {
-      int invite_fd = -1;
-      if (argc > 2 && parse_fd_arg(argv[2], &invite_fd)) {
-        parsed = vt_invite_read_fd(invite_fd, &invite);
-        if (invite_fd > 2) {
-          close(invite_fd);
-        }
-      }
-    } else if (from_bare_file) {
-      parsed = vt_invite_read(argv[1], &invite);
-    } else {
-      parsed = vt_invite_decode(argv[1], &invite);
-    }
-    if (!parsed) {
-      fputs("Invalid VT1 invite.\n", stderr);
-      return EXIT_FAILURE;
-    }
-    options = (from_file || from_fd) ? 3 : 2;
-    remote_addr = invite.address;
-  } else {
-    goto usage;
-  }
 
+  vt_launch_target launch = {0};
   uint64_t frame_limit = 0;
   bool list_streams = false;
   vt_stream_intent intents[VT_MAX_INTENTS];
   size_t intent_count = 0;
   vt_data_schema data_schemas[VT_MAX_DATA_SCHEMAS];
   size_t data_schema_count = 0;
-  uint32_t seat = invite.seat_hint;
+  uint32_t seat = 0;
+  bool cli_seat = false;
   bool mute = false, observe = false, follow = false, pixel_art = false;
   bool abs_pointer = false;
   bool local_observer = getenv("VULTITAP_LOCAL_OBSERVER") != NULL;
@@ -2450,9 +2343,20 @@ int main(int argc, char **argv) {
   unsigned long sample_hz = 0;
   unsigned long playout_ms = 0;
   const char *sample_file = NULL;
-  const char *remember_path = NULL;
   const char *cli_name = NULL;
-  for (int i = options; i < argc; i++) {
+  const char *positional = NULL;
+  for (int i = 1; i < argc; i++) {
+    char launch_err[160] = {0};
+    int launch_rc = vt_launch_parse_option(argc, argv, &i, &launch, launch_err,
+                                           sizeof(launch_err));
+    if (launch_rc < 0) {
+      fprintf(stderr, "%s\n", launch_err[0] ? launch_err : "Invalid option.");
+      vt_launch_target_cleanse(&launch);
+      return EXIT_FAILURE;
+    }
+    if (launch_rc > 0) {
+      continue;
+    }
     if (!strcmp(argv[i], "--observe")) {
       observe = true;
     } else if (!strcmp(argv[i], "--local-observer")) {
@@ -2504,8 +2408,6 @@ int main(int argc, char **argv) {
       }
     } else if (!strcmp(argv[i], "--sample-file") && i + 1 < argc) {
       sample_file = argv[++i];
-    } else if (!strcmp(argv[i], "--remember") && i + 1 < argc) {
-      remember_path = argv[++i];
     } else if (!strcmp(argv[i], "--sample-hz") && i + 1 < argc) {
       sample_hz = number(argv[++i]);
       if (!sample_hz || sample_hz > 60) {
@@ -2518,6 +2420,7 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[i], "--seat") && i + 1 < argc) {
       unsigned long choice = number(argv[++i]);
       seat = choice <= VT_MAX_ENDPOINTS ? (uint32_t)choice : 0;
+      cli_seat = true;
       if (!seat) {
         goto usage;
       }
@@ -2526,9 +2429,31 @@ int main(int argc, char **argv) {
       if (!frame_limit) {
         goto usage;
       }
+    } else if (argv[i][0] != '-' && !positional &&
+               launch.kind == VT_LAUNCH_NONE) {
+      positional = argv[i];
     } else {
       goto usage;
     }
+  }
+  if (positional) {
+    char launch_err[160] = {0};
+    if (!vt_launch_load_positional(positional, &launch, launch_err,
+                                   sizeof(launch_err))) {
+      fprintf(stderr, "%s\n", launch_err[0] ? launch_err : "Invalid invite.");
+      vt_launch_target_cleanse(&launch);
+      return EXIT_FAILURE;
+    }
+  }
+  bool using_return = launch.kind == VT_LAUNCH_RETURN;
+  bool invited = launch.kind != VT_LAUNCH_NONE;
+  bool launch_screen = !invited;
+  const char *remote_addr =
+      launch.kind == VT_LAUNCH_RETURN   ? launch.return_rec.address
+      : launch.kind == VT_LAUNCH_INVITE ? launch.invite.address
+                                        : NULL;
+  if (!cli_seat && launch.kind == VT_LAUNCH_INVITE) {
+    seat = launch.invite.seat_hint;
   }
   bool discover = list_streams || intent_count;
   bool single_video = intent_count == 1 && !intents[0].all &&
@@ -2583,8 +2508,7 @@ int main(int argc, char **argv) {
   }
   client *viewer = calloc(1, sizeof(*viewer));
   if (!viewer) {
-    vt_secure_zero(&invite, sizeof(invite));
-    vt_return_record_cleanse(&ret_rec);
+    vt_launch_target_cleanse(&launch);
     return EXIT_FAILURE;
   }
   vt_client_prefs_defaults(&viewer->prefs);
@@ -2663,33 +2587,29 @@ int main(int argc, char **argv) {
   viewer->discovery_limit = discover ? frame_limit : 0;
   viewer->observe_limit = (!discover && observe) ? frame_limit : 0;
   viewer->rt = vt_client_create(&rt_cfg);
-  if (invited && !using_return && !launch_screen && viewer->rt) {
+  if (launch.kind == VT_LAUNCH_INVITE && viewer->rt) {
     char err[160] = {0};
-    if (!invite_compatible(viewer, &invite, err, sizeof(err))) {
+    if (!invite_compatible(viewer, &launch.invite, err, sizeof(err))) {
       fprintf(stderr, "%s\n", err);
-      vt_secure_zero(&invite, sizeof(invite));
-      vt_return_record_cleanse(&ret_rec);
+      vt_launch_target_cleanse(&launch);
       vt_client_destroy(viewer->rt);
       free(viewer);
       return EXIT_FAILURE;
     }
   }
-  viewer->remember_path = local_observer ? NULL : remember_path;
-  viewer->return_file = return_file_path;
+  viewer->remember_path = local_observer ? NULL : launch.remember_path;
+  viewer->return_file = launch.return_file;
   viewer->pixel_art = pixel_art;
   viewer->abs_pointer = abs_pointer;
   if (playout_ms && !observe) {
     viewer->av_sync = vt_av_sync_create((uint32_t)playout_ms);
     if (!viewer->av_sync) {
-      vt_secure_zero(&invite, sizeof(invite));
-      vt_return_record_cleanse(&ret_rec);
+      vt_launch_target_cleanse(&launch);
       vt_client_destroy(viewer->rt);
       free(viewer);
       return EXIT_FAILURE;
     }
   }
-  viewer->cli_mute_override = cli_mute;
-  viewer->cli_pixel_override = cli_pixel;
   viewer->from_launch = launch_screen;
   viewer->in_launch = launch_screen;
   viewer->rebind_slot = -1;
@@ -2714,8 +2634,8 @@ int main(int argc, char **argv) {
             sigaction(SIGTERM, &action, NULL) == 0 &&
             (observe || (SDL_Init(sdl_flags) &&
                          SDL_CreateWindowAndRenderer(
-                             "Vultitap", UI_CANVAS_W, UI_CANVAS_H, win_flags,
-                             &viewer->window, &viewer->renderer)));
+                             "Vultitap", VT_SDL_UI_CANVAS_W, VT_SDL_UI_CANVAS_H,
+                             win_flags, &viewer->window, &viewer->renderer)));
   if (ok && !observe) {
     if (local_observer) {
       SDL_HideCursor();
@@ -2742,15 +2662,12 @@ int main(int argc, char **argv) {
   }
   if (ok && !launch_screen) {
     char err[160] = {0};
-    ok = using_return
-             ? vt_client_connect_return(viewer->rt, &ret_rec, err, sizeof(err))
-             : vt_client_connect_invite(viewer->rt, &invite, err, sizeof(err));
+    ok = vt_launch_connect(viewer->rt, &launch, err, sizeof(err));
     if (!ok && err[0]) {
       fprintf(stderr, "%s\n", err);
     }
   }
-  vt_secure_zero(&invite, sizeof(invite));
-  vt_return_record_cleanse(&ret_rec);
+  vt_launch_target_cleanse(&launch);
   const char *trace = getenv("VULTITAP_TRACE_FILE");
   if (ok && trace && *trace) {
     int trace_fd = open(trace, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -2803,8 +2720,7 @@ int main(int argc, char **argv) {
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 
 usage:
-  vt_secure_zero(&invite, sizeof(invite));
-  vt_return_record_cleanse(&ret_rec);
+  vt_launch_target_cleanse(&launch);
   fprintf(
       stderr,
       "usage: %s [VT1-... | <file.vti> | --invite-file <path> | --invite-fd "

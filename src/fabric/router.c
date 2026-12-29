@@ -1,4 +1,5 @@
 #include "fabric/router.h"
+#include "fabric/discovery.h"
 
 #include <string.h>
 
@@ -174,13 +175,6 @@ static vt_input_slot *find_input_slot(vt_router *router, uint64_t binding) {
   return NULL;
 }
 
-static bool same_input_binding(const vt_input_offer *a,
-                               const vt_input_offer *b) {
-  return a->contract == b->contract && a->expiry_ms == b->expiry_ms &&
-         a->max_bytes == b->max_bytes && !strcmp(a->name, b->name) &&
-         !strcmp(a->purpose, b->purpose) && !strcmp(a->schema, b->schema);
-}
-
 void vt_router_sync_inputs(vt_router *router, const vt_input_offer *inputs,
                            size_t count, vt_input_revoked_fn on_removed,
                            void *context) {
@@ -194,7 +188,8 @@ void vt_router_sync_inputs(vt_router *router, const vt_input_offer *inputs,
     next[i].offer = inputs[i];
     for (size_t j = 0; j < router->input_slot_count; j++) {
       if (router->input_slots[j].offer.binding == inputs[i].binding &&
-          same_input_binding(&router->input_slots[j].offer, &inputs[i])) {
+          vt_input_offer_same_binding(&router->input_slots[j].offer,
+                                      &inputs[i])) {
         next[i] = router->input_slots[j];
         next[i].offer = inputs[i];
         retained[j] = true;
@@ -345,18 +340,6 @@ void vt_router_commit_input_data(vt_router *router, uint64_t owner,
     slot->updated_ns = now_ns;
     slot->has_data = true;
   }
-}
-
-bool vt_router_input_data(vt_router *router, uint64_t owner,
-                          const vt_binding_grant *grant, uint64_t sequence,
-                          size_t size, uint64_t now_ns,
-                          vt_input_offer *offer_out) {
-  if (!vt_router_validate_input_data(router, owner, grant, sequence, size,
-                                     offer_out)) {
-    return false;
-  }
-  vt_router_commit_input_data(router, owner, grant, sequence, now_ns, true);
-  return true;
 }
 
 bool vt_router_find_input(const vt_router *router, uint64_t binding,

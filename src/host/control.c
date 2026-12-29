@@ -1775,11 +1775,6 @@ static void execute(vt_control_env *env, const char *command, char *reply,
   }
 }
 
-static void vt_control_execute(vt_control_env *env, const char *command,
-                               char *reply, size_t reply_cap) {
-  execute(env, command, reply, reply_cap, true);
-}
-
 void vt_control_execute_operator(vt_control_env *env, const char *command,
                                  char *reply, size_t reply_cap) {
   execute(env, command, reply, reply_cap, false);
@@ -1969,7 +1964,7 @@ static bool dispatch_pending_line(ctl_client *c, vt_control_env *env) {
   }
   *nl = '\0';
   char reply[CTL_REPLY_MAX];
-  vt_control_execute(env, c->in_buf, reply, sizeof(reply));
+  vt_control_execute_owner(env, c->in_buf, reply, sizeof(reply));
   int out_n = snprintf(c->out_buf, sizeof(c->out_buf), "%s\n", reply);
   if (out_n <= 0 || (size_t)out_n >= sizeof(c->out_buf)) {
     out_n = snprintf(c->out_buf, sizeof(c->out_buf),

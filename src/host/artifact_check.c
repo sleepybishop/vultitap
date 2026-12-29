@@ -192,10 +192,6 @@ int vt_artifact_check_fmt(vt_artifact_checker *c, const char *app_id,
   return state;
 }
 
-int vt_artifact_check(vt_artifact_checker *c, const char *sha, uint64_t bytes) {
-  return vt_artifact_check_fmt(c, "", VT_ARTIFACT_FMT_RAW, sha, bytes);
-}
-
 int vt_artifact_check_install(vt_artifact_checker *c, const char *app_id,
                               int format, const char *sha, uint64_t bytes) {
   int state = vt_artifact_probe_fmt(&c->store, app_id, format, sha, bytes);

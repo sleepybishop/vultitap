@@ -937,6 +937,40 @@ bool vt_client_connect_config(vt_client_runtime *rt,
                            0, err, err_cap);
 }
 
+static qlinq_endpoint_config_t
+build_endpoint_config(const vt_client_runtime *rt, const char *address,
+                      uint16_t port, const char *tls_name, const uint8_t *trust,
+                      size_t trust_size, const uint8_t *auth,
+                      size_t auth_size) {
+  const char *bind = rt->bind_address[0] ? rt->bind_address
+                     : vt_net_same_address_family(address, "::1") ? "::"
+                                                                  : "0.0.0.0";
+  qlinq_endpoint_config_t config = {
+      .bind_addresses = {bind},
+      .bind_address_count = 1,
+      .remote_addresses = {address},
+      .remote_address_count = 1,
+      .port = port,
+      .reconnect_enabled = true,
+      .idle_timeout_ms = 5000,
+      .security =
+          {
+              .trust_store_pem = {trust, trust_size},
+              .tls_server_name = tls_name,
+              .verify_peer = true,
+              .shared_secret = auth,
+              .shared_secret_size = auth_size,
+          },
+  };
+  if (rt->multicast) {
+    config.group_delivery.enabled = true;
+    if (rt->multicast_interface[0]) {
+      config.group_delivery.interface_address = rt->multicast_interface;
+    }
+  }
+  return config;
+}
+
 bool vt_client_connect_invite(vt_client_runtime *rt, const vt_invite *invite,
                               char *err, size_t err_cap) {
   if (!rt || !invite) {
@@ -952,33 +986,9 @@ bool vt_client_connect_invite(vt_client_runtime *rt, const vt_invite *invite,
     }
     return false;
   }
-  const char *bind = rt->bind_address[0] ? rt->bind_address
-                     : vt_net_same_address_family(invite->address, "::1")
-                         ? "::"
-                         : "0.0.0.0";
-  qlinq_endpoint_config_t config = {
-      .bind_addresses = {bind},
-      .bind_address_count = 1,
-      .remote_addresses = {invite->address},
-      .remote_address_count = 1,
-      .port = invite->port,
-      .reconnect_enabled = true,
-      .idle_timeout_ms = 5000,
-      .security =
-          {
-              .trust_store_pem = {invite->trust, invite->trust_size},
-              .tls_server_name = invite->tls_name,
-              .verify_peer = true,
-              .shared_secret = authorization,
-              .shared_secret_size = sizeof(authorization),
-          },
-  };
-  if (rt->multicast) {
-    config.group_delivery.enabled = true;
-    if (rt->multicast_interface[0]) {
-      config.group_delivery.interface_address = rt->multicast_interface;
-    }
-  }
+  qlinq_endpoint_config_t config = build_endpoint_config(
+      rt, invite->address, invite->port, invite->tls_name, invite->trust,
+      invite->trust_size, authorization, sizeof(authorization));
   uint32_t seat = rt->observe
                       ? 0
                       : (rt->priv->configured_seat ? rt->priv->configured_seat
@@ -1019,35 +1029,11 @@ bool vt_client_connect_return(vt_client_runtime *rt,
   uint8_t authorization[VT_INVITE_AUTH_SIZE] = {0};
   memcpy(authorization + VT_INVITE_KEY_SIZE, record->credential,
          VT_INVITE_KEY_SIZE);
-  const char *bind = rt->bind_address[0] ? rt->bind_address
-                     : vt_net_same_address_family(record->address, "::1")
-                         ? "::"
-                         : "0.0.0.0";
-  qlinq_endpoint_config_t config = {
-      .bind_addresses = {bind},
-      .bind_address_count = 1,
-      .remote_addresses = {record->address},
-      .remote_address_count = 1,
-      .port = record->port,
-      .reconnect_enabled = true,
-      .idle_timeout_ms = 5000,
-      .security =
-          {
-              .trust_store_pem = {record->trust, record->trust_size},
-              .tls_server_name = record->tls_name,
-              .verify_peer = true,
-              .shared_secret = authorization,
-              .shared_secret_size = sizeof(authorization),
-          },
-  };
-  if (rt->multicast) {
-    config.group_delivery.enabled = true;
-    if (rt->multicast_interface[0]) {
-      config.group_delivery.interface_address = rt->multicast_interface;
-    }
-  }
+  qlinq_endpoint_config_t config = build_endpoint_config(
+      rt, record->address, record->port, record->tls_name, record->trust,
+      record->trust_size, authorization, sizeof(authorization));
   /* returning never switches the host app; follow the live session instead */
-  uint32_t seat = rt->observe ? 0 : rt->seat;
+  uint32_t seat = rt->observe ? 0 : rt->priv->configured_seat;
   bool want_any = !rt->observe && seat == 0;
   bool ok = connect_config_ex(rt, &config, "", true, seat, want_any,
                               record->participant, err, err_cap);
@@ -1499,7 +1485,7 @@ void vt_client_note_stream_video(vt_client_runtime *rt, uint64_t sequence,
     if (gap_ms > rt->max_freeze_ms) {
       rt->max_freeze_ms = gap_ms > UINT32_MAX ? UINT32_MAX : (uint32_t)gap_ms;
     }
-    if (gap_ms >= 100) {
+    if (gap_ms > 50) {
       rt->freeze_count++;
     }
   }
@@ -2669,7 +2655,7 @@ static bool on_qlinq_record(void *opaque, const qlinq_event_t *event) {
     if (control && normal_count >= VT_CLIENT_CTRL_QUEUE)
       return false;
     if (control && size > VT_CATALOG_BYTES)
-      size = 0;
+      return true;
     uint8_t *copy = malloc(size ? size : 1);
     if (!copy)
       return false;

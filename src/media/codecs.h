@@ -25,18 +25,11 @@ typedef enum {
   VT_DECODE_BUFFERED = 2,
 } vt_decode_result;
 
-bool vt_predictive_decode(vt_predictive **codec, vt_video_codec mode,
-                          uint32_t width, uint32_t height, const uint8_t *bytes,
-                          size_t size, uint16_t *pixels);
 vt_decode_result vt_predictive_decode_ex(vt_predictive **codec,
                                          vt_video_codec mode, uint32_t width,
                                          uint32_t height, const uint8_t *bytes,
                                          size_t size, uint16_t *pixels);
 /* decode directly into tightly packed I420 (w*h*3/2 bytes) without sws_scale */
-bool vt_predictive_decode_yuv(vt_predictive **codec, vt_video_codec mode,
-                              uint32_t width, uint32_t height,
-                              const uint8_t *bytes, size_t size, uint8_t *yuv,
-                              size_t yuv_cap);
 vt_decode_result vt_predictive_decode_yuv_ex(vt_predictive **codec,
                                              vt_video_codec mode,
                                              uint32_t width, uint32_t height,

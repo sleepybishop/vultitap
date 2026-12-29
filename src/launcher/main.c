@@ -471,7 +471,11 @@ static int cmd_return(const char *config_dir, int argc, char *argv[]) {
   return exit_code;
 }
 
-static int cmd_forget_return(const char *config_dir, int argc, char *argv[]) {
+typedef bool (*forget_host_fn)(vt_host_store *, const char *, char *, size_t);
+
+static int cmd_forget_entry(const char *config_dir, int argc, char *argv[],
+                            const char *usage_msg, const char *ok_prefix,
+                            forget_host_fn fn) {
   const char *host = NULL;
   bool json_out = false;
   for (int i = 0; i < argc; i++) {
@@ -480,26 +484,30 @@ static int cmd_forget_return(const char *config_dir, int argc, char *argv[]) {
     } else if (argv[i][0] != '-' && !host) {
       host = argv[i];
     } else {
-      return report_err(json_out,
-                        "usage: vultitap forget-return <host> [--json]", false);
+      return report_err(json_out, usage_msg, false);
     }
   }
   if (!host) {
-    return report_err(json_out, "usage: vultitap forget-return <host> [--json]",
-                      false);
+    return report_err(json_out, usage_msg, false);
   }
   vt_host_store store;
   char err[512] = {0};
   if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
-      !vt_hosts_forget_return(&store, host, err, sizeof(err))) {
+      !fn(&store, host, err, sizeof(err))) {
     return report_err(json_out, err, false);
   }
   if (json_out) {
     puts("{\"ok\":true}");
   } else {
-    printf("Forgot saved guest return for '%s'\n", host);
+    printf("%s '%s'\n", ok_prefix, host);
   }
   return EXIT_SUCCESS;
+}
+
+static int cmd_forget_return(const char *config_dir, int argc, char *argv[]) {
+  return cmd_forget_entry(
+      config_dir, argc, argv, "usage: vultitap forget-return <host> [--json]",
+      "Forgot saved guest return for", vt_hosts_forget_return);
 }
 
 static int cmd_pair(const char *config_dir, int argc, char *argv[]) {
@@ -651,34 +659,9 @@ static int cmd_hosts(const char *config_dir, int argc, char *argv[]) {
 }
 
 static int cmd_forget(const char *config_dir, int argc, char *argv[]) {
-  const char *host = NULL;
-  bool json_out = false;
-  for (int i = 0; i < argc; i++) {
-    if (!strcmp(argv[i], "--json")) {
-      json_out = true;
-    } else if (argv[i][0] != '-' && !host) {
-      host = argv[i];
-    } else {
-      return report_err(json_out, "usage: vultitap forget <host> [--json]",
-                        false);
-    }
-  }
-  if (!host) {
-    return report_err(json_out, "usage: vultitap forget <host> [--json]",
-                      false);
-  }
-  vt_host_store store;
-  char err[512] = {0};
-  if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
-      !vt_hosts_forget_profile(&store, host, err, sizeof(err))) {
-    return report_err(json_out, err, false);
-  }
-  if (json_out) {
-    puts("{\"ok\":true}");
-  } else {
-    printf("Forgot host '%s'\n", host);
-  }
-  return EXIT_SUCCESS;
+  return cmd_forget_entry(config_dir, argc, argv,
+                          "usage: vultitap forget <host> [--json]",
+                          "Forgot host", vt_hosts_forget_profile);
 }
 
 static int cmd_simple_host(const char *config_dir, const char *remote_cmd,
@@ -1186,34 +1169,9 @@ static int cmd_contact_add(const char *config_dir, int argc, char *argv[]) {
 }
 
 static int cmd_forget_contact(const char *config_dir, int argc, char *argv[]) {
-  const char *host = NULL;
-  bool json_out = false;
-  for (int i = 0; i < argc; i++) {
-    if (!strcmp(argv[i], "--json")) {
-      json_out = true;
-    } else if (argv[i][0] != '-' && !host) {
-      host = argv[i];
-    } else {
-      return report_err(
-          json_out, "usage: vultitap forget-contact <host> [--json]", false);
-    }
-  }
-  if (!host) {
-    return report_err(json_out,
-                      "usage: vultitap forget-contact <host> [--json]", false);
-  }
-  vt_host_store store;
-  char err[512] = {0};
-  if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
-      !vt_hosts_forget_contact(&store, host, err, sizeof(err))) {
-    return report_err(json_out, err, false);
-  }
-  if (json_out) {
-    puts("{\"ok\":true}");
-  } else {
-    printf("Forgot contact for '%s'\n", host);
-  }
-  return EXIT_SUCCESS;
+  return cmd_forget_entry(config_dir, argc, argv,
+                          "usage: vultitap forget-contact <host> [--json]",
+                          "Forgot contact for", vt_hosts_forget_contact);
 }
 
 static int cmd_join_requests(const char *config_dir, int argc, char *argv[]) {

@@ -34,13 +34,10 @@ bool vt_sdl_audio_push(vt_sdl_audio *audio, const vt_audio *block,
                        bool concealed, uint64_t missing_samples, int volume_pct,
                        bool muted, FILE *trace, uint64_t generation);
 
-SDL_Gamepad *vt_sdl_pad_open_first(void);
 uint16_t vt_sdl_pad_poll_held(SDL_Gamepad *pad, const vt_client_prefs *prefs);
 
 bool vt_sdl_apply_texture_scale(SDL_Texture *texture, SDL_Renderer *renderer,
                                 bool pixel_art);
-bool vt_sdl_load_invite_arg(const char *arg, bool force_file, vt_invite *out,
-                            char *err, size_t err_cap);
 
 bool vt_sdl_ui_box(SDL_Renderer *r, SDL_FRect rect, uint8_t br, uint8_t bg,
                    uint8_t bb, uint8_t ba);

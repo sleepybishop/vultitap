@@ -71,9 +71,6 @@ bool vt_router_validate_input_data(const vt_router *, uint64_t owner,
 void vt_router_commit_input_data(vt_router *, uint64_t owner,
                                  const vt_binding_grant *, uint64_t sequence,
                                  uint64_t now_ns, bool accepted);
-bool vt_router_input_data(vt_router *, uint64_t owner, const vt_binding_grant *,
-                          uint64_t sequence, size_t size, uint64_t now_ns,
-                          vt_input_offer *offer_out);
 bool vt_router_find_input(const vt_router *, uint64_t binding,
                           vt_input_offer *offer_out);
 uint64_t vt_router_expire_inputs(vt_router *, uint64_t now_ns,

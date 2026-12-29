@@ -3,6 +3,8 @@
 #include "launcher/hosts.h"
 #include "admin/client.h"
 #include "launcher/json_read.h"
+#include "platform/base.h"
+#include "platform/file.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -21,15 +23,7 @@ static void set_err(char *err, size_t cap, const char *msg) {
 }
 
 static bool copy_str(char *dst, size_t cap, const char *src) {
-  if (!dst || !cap || !src) {
-    return false;
-  }
-  size_t len = strlen(src);
-  if (len >= cap) {
-    return false;
-  }
-  memcpy(dst, src, len + 1);
-  return true;
+  return vt_str_copy(dst, cap, src);
 }
 
 static char *trim_ws(char *s) {
@@ -45,23 +39,19 @@ static char *trim_ws(char *s) {
 }
 
 static bool mkdir_p(const char *path, mode_t mode) {
-  if (!path || !*path) {
-    return false;
-  }
-  char tmp[512];
-  if (!copy_str(tmp, sizeof(tmp), path)) {
-    return false;
-  }
-  for (char *p = tmp + 1; *p; p++) {
-    if (*p == '/') {
-      *p = '\0';
-      if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
-        return false;
-      }
-      *p = '/';
+  (void)mode;
+  return vt_file_mkdir_p(path);
+}
+
+static void compact_if_empty(vt_host_store *store, vt_known_host *h) {
+  if (!h->has_profile && !h->has_return && !h->has_contact) {
+    size_t idx = (size_t)(h - store->entries);
+    if (idx + 1 < store->count) {
+      memmove(&store->entries[idx], &store->entries[idx + 1],
+              (store->count - idx - 1) * sizeof(*h));
     }
+    store->count--;
   }
-  return mkdir(tmp, mode) == 0 || errno == EEXIST;
 }
 
 static void make_slug(const char *src, char out[VT_HOST_SLUG_MAX]) {
@@ -620,14 +610,7 @@ bool vt_hosts_forget_profile(vt_host_store *store, const char *query, char *err,
     h->role[0] = '\0';
   }
   /* keep the host entry if a guest return or contact record still exists */
-  if (!h->has_return && !h->has_contact) {
-    size_t idx = (size_t)(h - store->entries);
-    if (idx + 1 < store->count) {
-      memmove(&store->entries[idx], &store->entries[idx + 1],
-              (store->count - idx - 1) * sizeof(*h));
-    }
-    store->count--;
-  }
+  compact_if_empty(store, h);
   return vt_hosts_save(store, err, err_cap);
 }
 
@@ -649,14 +632,7 @@ bool vt_hosts_forget_return(vt_host_store *store, const char *query, char *err,
   h->last_app[0] = '\0';
   h->last_profile[0] = '\0';
   /* keep the host entry if a management profile or contact still exists */
-  if (!h->has_profile && !h->has_contact) {
-    size_t idx = (size_t)(h - store->entries);
-    if (idx + 1 < store->count) {
-      memmove(&store->entries[idx], &store->entries[idx + 1],
-              (store->count - idx - 1) * sizeof(*h));
-    }
-    store->count--;
-  }
+  compact_if_empty(store, h);
   return vt_hosts_save(store, err, err_cap);
 }
 
@@ -782,13 +758,6 @@ bool vt_hosts_forget_contact(vt_host_store *store, const char *query, char *err,
   }
   h->has_contact = false;
   h->contact_file[0] = '\0';
-  if (!h->has_profile && !h->has_return) {
-    size_t idx = (size_t)(h - store->entries);
-    if (idx + 1 < store->count) {
-      memmove(&store->entries[idx], &store->entries[idx + 1],
-              (store->count - idx - 1) * sizeof(*h));
-    }
-    store->count--;
-  }
+  compact_if_empty(store, h);
   return vt_hosts_save(store, err, err_cap);
 }

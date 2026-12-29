@@ -36,12 +36,7 @@ static inline uint64_t vt_transfer_limit(uint64_t size, uint64_t written,
 /* called serially on a private worker. OFFER: 1 accepted, 2 staged, 3
  * installed. DATA/FINISH: 1 success. CANCEL cleans partial state. no QLINQ
  * calls here; return a negative ERROR reason for a rejected operation. */
-enum {
-  VT_XFER_FAILED = 0,
-  VT_XFER_OK = 1,
-  VT_XFER_STAGED = 2,
-  VT_XFER_INSTALLED = 3
-};
+enum { VT_XFER_OK = 1, VT_XFER_STAGED = 2, VT_XFER_INSTALLED = 3 };
 /* path-free reason in the offset field of an ERROR response */
 enum {
   VT_XFER_REJECTED = 1,

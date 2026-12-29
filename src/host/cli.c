@@ -74,7 +74,7 @@ bool vt_host_cli_parse(int argc, char *argv[], vt_host_cli_options *opts,
         opts->catalog_path = argv[argument + 1];
         argument += 2;
       } else if (strcmp(argv[argument], "--empty-catalog") == 0) {
-        opts->empty_catalog = true;
+        /* accepted for compatibility; idle empty catalog is already default */
         argument++;
       } else if (strcmp(argv[argument], "--service") == 0) {
         /* existing service units spell out the default */

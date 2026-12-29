@@ -828,14 +828,6 @@ bool vt_operators_create_pair_role(vt_operators *ops, const char *name,
   return true;
 }
 
-bool vt_operators_create_pair(vt_operators *ops, const char *name,
-                              uint64_t lifetime_ns, uint64_t now_ns,
-                              char text[VT_INVITE_TEXT_SIZE],
-                              uint32_t *pair_id) {
-  return vt_operators_create_pair_role(ops, name, false, lifetime_ns, now_ns,
-                                       text, pair_id);
-}
-
 bool vt_operators_is_owner(const vt_operators *ops, uint32_t operator_id) {
   if (!ops || !operator_id) {
     return false;

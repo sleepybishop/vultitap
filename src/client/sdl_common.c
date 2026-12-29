@@ -153,17 +153,6 @@ bool vt_sdl_audio_push(vt_sdl_audio *audio, const vt_audio *block,
   return true;
 }
 
-SDL_Gamepad *vt_sdl_pad_open_first(void) {
-  int count = 0;
-  SDL_JoystickID *ids = SDL_GetGamepads(&count);
-  SDL_Gamepad *pad = NULL;
-  for (int i = 0; i < count && !pad; i++) {
-    pad = SDL_OpenGamepad(ids[i]);
-  }
-  SDL_free(ids);
-  return pad;
-}
-
 uint16_t vt_sdl_pad_poll_held(SDL_Gamepad *pad, const vt_client_prefs *prefs) {
   const bool *keyboard = SDL_GetKeyboardState(NULL);
   uint16_t held = 0;
@@ -201,23 +190,6 @@ bool vt_sdl_apply_texture_scale(SDL_Texture *texture, SDL_Renderer *renderer,
     fflush(stdout);
   }
   return true;
-}
-
-bool vt_sdl_load_invite_arg(const char *arg, bool force_file, vt_invite *out,
-                            char *err, size_t err_cap) {
-  if (!arg || !*arg || !out) {
-    if (err && err_cap) {
-      snprintf(err, err_cap, "Missing invitation token or file.");
-    }
-    return false;
-  }
-  bool ok = (!force_file && strncmp(arg, "VT1-", 4) == 0)
-                ? vt_invite_decode(arg, out)
-                : vt_invite_read(arg, out);
-  if (!ok && err && err_cap) {
-    snprintf(err, err_cap, "Invalid VT1 invite: %s", arg);
-  }
-  return ok;
 }
 
 bool vt_sdl_ui_box(SDL_Renderer *r, SDL_FRect rect, uint8_t br, uint8_t bg,

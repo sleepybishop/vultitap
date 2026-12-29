@@ -49,9 +49,6 @@ bool vt_stream_source_declare_catalog(
     const vt_command_offer *commands, size_t command_count);
 bool vt_stream_source_declare_vtc1(vt_stream_source *, uint64_t generation,
                                    const uint8_t *bytes, size_t size);
-bool vt_stream_source_find_input_binding(vt_stream_source *,
-                                         uint64_t generation, const char *name,
-                                         uint64_t *binding_out);
 vt_stream_post_result vt_stream_source_post_ex(vt_stream_source *,
                                                uint64_t generation, size_t slot,
                                                uint64_t sequence,

@@ -297,6 +297,77 @@ bool vt_dispatch_load_invite(const char *token_or_path, int fd,
   return true;
 }
 
+static bool spawn_with_fd(const char *exec_path, const char *flag, int read_fd,
+                          int extra_argc, char *const extra_argv[],
+                          bool wait_exit, int *exit_code_out, char *err,
+                          size_t err_cap) {
+  /* ensure read end is inherited cleanly (no FD_CLOEXEC) */
+  int flags = fcntl(read_fd, F_GETFD);
+  if (flags >= 0) {
+    (void)fcntl(read_fd, F_SETFD, flags & ~FD_CLOEXEC);
+  }
+  char fd_str[16];
+  snprintf(fd_str, sizeof(fd_str), "%d", read_fd);
+  size_t total_args = 3 + (extra_argc > 0 ? (size_t)extra_argc : 0);
+  char **argv = calloc(total_args + 1, sizeof(*argv));
+  if (!argv) {
+    close(read_fd);
+    set_err(err, err_cap, "out of memory");
+    return false;
+  }
+  argv[0] = (char *)exec_path;
+  argv[1] = (char *)flag;
+  argv[2] = fd_str;
+  for (int i = 0; i < extra_argc; i++) {
+    argv[3 + i] = extra_argv[i];
+  }
+  argv[total_args] = NULL;
+
+  posix_spawnattr_t attr;
+  int rc = -1;
+  pid_t pid = -1;
+  if (posix_spawnattr_init(&attr) == 0) {
+    sigset_t empty;
+    sigemptyset(&empty);
+    short sflags = POSIX_SPAWN_SETSIGMASK;
+    if (!wait_exit) {
+      sflags |= POSIX_SPAWN_SETPGROUP;
+      (void)posix_spawnattr_setpgroup(&attr, 0);
+    }
+    if (posix_spawnattr_setflags(&attr, sflags) == 0 &&
+        posix_spawnattr_setsigmask(&attr, &empty) == 0) {
+      rc = posix_spawnp(&pid, exec_path, NULL, &attr, argv, environ);
+    }
+    posix_spawnattr_destroy(&attr);
+  }
+  free(argv);
+  close(read_fd);
+  if (rc != 0 || pid <= 0) {
+    if (err && err_cap) {
+      snprintf(err, err_cap, "could not launch %s: %s", exec_path,
+               strerror(rc > 0 ? rc : errno));
+    }
+    return false;
+  }
+  if (wait_exit) {
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (exit_code_out) {
+      if (WIFEXITED(status)) {
+        *exit_code_out = WEXITSTATUS(status);
+      } else if (WIFSIGNALED(status)) {
+        *exit_code_out = 128 + WTERMSIG(status);
+      } else {
+        *exit_code_out = 1;
+      }
+    }
+  } else if (exit_code_out) {
+    *exit_code_out = 0;
+  }
+  return true;
+}
+
 bool vt_dispatch_spawn(const char *exec_path, const char *canonical_token,
                        int extra_argc, char *const extra_argv[], bool wait_exit,
                        int *exit_code_out, char *err, size_t err_cap) {
@@ -341,73 +412,8 @@ bool vt_dispatch_spawn(const char *exec_path, const char *canonical_token,
     set_err(err, err_cap, "could not write invite to pipe");
     return false;
   }
-
-  /* ensure read end is inherited cleanly (no FD_CLOEXEC) */
-  int flags = fcntl(pfd[0], F_GETFD);
-  if (flags >= 0) {
-    (void)fcntl(pfd[0], F_SETFD, flags & ~FD_CLOEXEC);
-  }
-
-  char fd_str[16];
-  snprintf(fd_str, sizeof(fd_str), "%d", pfd[0]);
-  size_t total_args = 3 + (extra_argc > 0 ? (size_t)extra_argc : 0);
-  char **argv = calloc(total_args + 1, sizeof(*argv));
-  if (!argv) {
-    close(pfd[0]);
-    set_err(err, err_cap, "out of memory");
-    return false;
-  }
-  argv[0] = (char *)exec_path;
-  argv[1] = "--invite-fd";
-  argv[2] = fd_str;
-  for (int i = 0; i < extra_argc; i++) {
-    argv[3 + i] = extra_argv[i];
-  }
-  argv[total_args] = NULL;
-
-  posix_spawnattr_t attr;
-  int rc = -1;
-  pid_t pid = -1;
-  if (posix_spawnattr_init(&attr) == 0) {
-    sigset_t empty;
-    sigemptyset(&empty);
-    short sflags = POSIX_SPAWN_SETSIGMASK;
-    if (!wait_exit) {
-      sflags |= POSIX_SPAWN_SETPGROUP;
-      (void)posix_spawnattr_setpgroup(&attr, 0);
-    }
-    if (posix_spawnattr_setflags(&attr, sflags) == 0 &&
-        posix_spawnattr_setsigmask(&attr, &empty) == 0) {
-      rc = posix_spawnp(&pid, exec_path, NULL, &attr, argv, environ);
-    }
-    posix_spawnattr_destroy(&attr);
-  }
-  free(argv);
-  close(pfd[0]);
-  if (rc != 0 || pid <= 0) {
-    if (err && err_cap) {
-      snprintf(err, err_cap, "could not launch %s: %s", exec_path,
-               strerror(rc > 0 ? rc : errno));
-    }
-    return false;
-  }
-  if (wait_exit) {
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    if (exit_code_out) {
-      if (WIFEXITED(status)) {
-        *exit_code_out = WEXITSTATUS(status);
-      } else if (WIFSIGNALED(status)) {
-        *exit_code_out = 128 + WTERMSIG(status);
-      } else {
-        *exit_code_out = 1;
-      }
-    }
-  } else if (exit_code_out) {
-    *exit_code_out = 0;
-  }
-  return true;
+  return spawn_with_fd(exec_path, "--invite-fd", pfd[0], extra_argc, extra_argv,
+                       wait_exit, exit_code_out, err, err_cap);
 }
 
 bool vt_dispatch_spawn_return(const char *exec_path,
@@ -431,69 +437,6 @@ bool vt_dispatch_spawn_return(const char *exec_path,
     set_err(err, err_cap, "could not write return record to pipe");
     return false;
   }
-  int flags = fcntl(pfd[0], F_GETFD);
-  if (flags >= 0) {
-    (void)fcntl(pfd[0], F_SETFD, flags & ~FD_CLOEXEC);
-  }
-
-  char fd_str[16];
-  snprintf(fd_str, sizeof(fd_str), "%d", pfd[0]);
-  size_t total_args = 3 + (extra_argc > 0 ? (size_t)extra_argc : 0);
-  char **argv = calloc(total_args + 1, sizeof(*argv));
-  if (!argv) {
-    close(pfd[0]);
-    set_err(err, err_cap, "out of memory");
-    return false;
-  }
-  argv[0] = (char *)exec_path;
-  argv[1] = "--return-fd";
-  argv[2] = fd_str;
-  for (int i = 0; i < extra_argc; i++) {
-    argv[3 + i] = extra_argv[i];
-  }
-  argv[total_args] = NULL;
-
-  posix_spawnattr_t attr;
-  int rc = -1;
-  pid_t pid = -1;
-  if (posix_spawnattr_init(&attr) == 0) {
-    sigset_t empty;
-    sigemptyset(&empty);
-    short sflags = POSIX_SPAWN_SETSIGMASK;
-    if (!wait_exit) {
-      sflags |= POSIX_SPAWN_SETPGROUP;
-      (void)posix_spawnattr_setpgroup(&attr, 0);
-    }
-    if (posix_spawnattr_setflags(&attr, sflags) == 0 &&
-        posix_spawnattr_setsigmask(&attr, &empty) == 0) {
-      rc = posix_spawnp(&pid, exec_path, NULL, &attr, argv, environ);
-    }
-    posix_spawnattr_destroy(&attr);
-  }
-  free(argv);
-  close(pfd[0]);
-  if (rc != 0 || pid <= 0) {
-    if (err && err_cap) {
-      snprintf(err, err_cap, "could not launch %s: %s", exec_path,
-               strerror(rc > 0 ? rc : errno));
-    }
-    return false;
-  }
-  if (wait_exit) {
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    if (exit_code_out) {
-      if (WIFEXITED(status)) {
-        *exit_code_out = WEXITSTATUS(status);
-      } else if (WIFSIGNALED(status)) {
-        *exit_code_out = 128 + WTERMSIG(status);
-      } else {
-        *exit_code_out = 1;
-      }
-    }
-  } else if (exit_code_out) {
-    *exit_code_out = 0;
-  }
-  return true;
+  return spawn_with_fd(exec_path, "--return-fd", pfd[0], extra_argc, extra_argv,
+                       wait_exit, exit_code_out, err, err_cap);
 }

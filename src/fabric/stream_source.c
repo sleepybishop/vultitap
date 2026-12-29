@@ -265,27 +265,6 @@ bool vt_stream_source_declare_vtc1(vt_stream_source *s, uint64_t generation,
   return ok;
 }
 
-bool vt_stream_source_find_input_binding(vt_stream_source *s,
-                                         uint64_t generation, const char *name,
-                                         uint64_t *binding_out) {
-  if (!s || !generation || !name || !*name || !binding_out) {
-    return false;
-  }
-  pthread_mutex_lock(&s->lock);
-  bool found = false;
-  if (s->declared.generation == generation) {
-    for (size_t i = 0; i < s->declared.input_count; i++) {
-      if (!strcmp(s->declared.inputs[i].name, name)) {
-        *binding_out = s->declared.inputs[i].binding;
-        found = true;
-        break;
-      }
-    }
-  }
-  pthread_mutex_unlock(&s->lock);
-  return found;
-}
-
 vt_stream_post_result vt_stream_source_post_ex(vt_stream_source *s,
                                                uint64_t generation, size_t slot,
                                                uint64_t sequence,
