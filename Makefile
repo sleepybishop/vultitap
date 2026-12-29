@@ -100,17 +100,9 @@ endif
 SDL_CFLAGS ?= $(shell pkg-config --cflags sdl3 2>/dev/null)
 SDL_LIBS ?= $(shell pkg-config --libs sdl3 2>/dev/null)
 
-MEDIA_PACKAGES = libavformat libavcodec libavutil libswscale libswresample
-MEDIA_CFLAGS ?= $(shell pkg-config --cflags $(MEDIA_PACKAGES) 2>/dev/null)
-MEDIA_LDLIBS ?= $(shell pkg-config --libs $(MEDIA_PACKAGES) 2>/dev/null)
-
 PATTERN_SMOKE = $(BUILD_DIR)/pattern-smoke
 PATTERN_SOURCE = src/apps/pattern/pattern.c
 PATTERN_HELPER = $(BUILD_DIR)/vultitap-pattern
-SCENE_SOURCE = src/apps/scene/scene.c
-SCENE_HELPER = $(BUILD_DIR)/vultitap-scene
-MEDIA_SOURCE = src/apps/media/media.c
-MEDIA_HELPER = $(BUILD_DIR)/vultitap-media
 RECORD_SOURCES = src/ipc/record.c src/ipc/codec.c src/fabric/discovery.c
 IPC_SOURCES = $(RECORD_SOURCES) src/ipc/wire.c src/fabric/stream_source.c $(PLATFORM_SOURCES)
 HELPER_SDK_SOURCES = src/ipc/helper.c src/apps/checkpoint.c $(IPC_SOURCES)
@@ -173,12 +165,6 @@ $(VTAP_STAMP): FORCE | $(BUILD_DIR)
 	@printf '%s\n' $(call quote,VTAP_ZSTD_CFLAGS=$(VTAP_ZSTD_CFLAGS)) $(call quote,VTAP_ZSTD_LDLIBS=$(VTAP_ZSTD_LDLIBS)) > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@
 
-# Keep libavformat discovery local to the optional headless media player.
-MEDIA_STAMP = $(BUILD_DIR)/.media-config
-$(MEDIA_STAMP): FORCE | $(BUILD_DIR)
-	@printf '%s\n' $(call quote,MEDIA_CFLAGS=$(MEDIA_CFLAGS)) $(call quote,MEDIA_LDLIBS=$(MEDIA_LDLIBS)) > $@.tmp
-	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@
-
 # Let each object track its own headers so client builds are independent of
 # host and helper headers. QLINQ uses -isystem and is tracked explicitly.
 DEP_DIRS = $(addprefix $(BUILD_DIR)/,obj codec sdl)
@@ -189,8 +175,6 @@ $(BUILD_DIR)/obj/src/vtap/%.o: private override CPPFLAGS += $(VTAP_ZSTD_CFLAGS)
 $(BUILD_DIR)/obj/src/host/vtap_store.o: private override CPPFLAGS += $(VTAP_ZSTD_CFLAGS)
 $(BUILD_DIR)/obj/t/vtap_test.o: private override CPPFLAGS += $(VTAP_ZSTD_CFLAGS)
 $(call to_objs,src/vtap/pack_main.c $(VTAP_SOURCES) src/host/vtap_store.c t/vtap_test.c): $(VTAP_STAMP)
-$(BUILD_DIR)/obj/src/apps/media/%.o: private override CPPFLAGS += $(MEDIA_CFLAGS)
-$(call to_objs,$(MEDIA_SOURCE)): $(MEDIA_STAMP)
 $(BUILD_DIR)/obj/%.o: %.c Makefile $(CONFIG_STAMP) $(QLINQ_HEADERS) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
@@ -204,7 +188,7 @@ $(BUILD_DIR)/sdl/%.o: %.c Makefile $(CONFIG_STAMP) $(SDL_STAMP) $(QLINQ_HEADERS)
 	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(SDL_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
 
 .PHONY: all check clean indent sdk
-all: $(PATTERN_HELPER) $(SCENE_HELPER) $(PATTERN_SMOKE) $(SESSION_TEST) $(IPC_TEST)
+all: $(PATTERN_HELPER) $(PATTERN_SMOKE) $(SESSION_TEST) $(IPC_TEST)
 
 check: all $(APP_RUNNER_TEST) $(AV_SYNC_TEST) check-output-pacing
 	$(APP_RUNNER_TEST)
@@ -226,18 +210,6 @@ $(PATTERN_SMOKE): $(call to_objs,$(PATTERN_SOURCE) t/pattern_smoke.c) | $(BUILD_
 
 $(PATTERN_HELPER): $(call to_objs,src/ipc/pattern_main.c $(PATTERN_SOURCE) $(HELPER_SDK_SOURCES)) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
-
-.PHONY: scene
-scene: $(SCENE_HELPER)
-
-$(SCENE_HELPER): $(call to_objs,src/ipc/scene_main.c $(SCENE_SOURCE) $(HELPER_SDK_SOURCES)) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
-
-.PHONY: media
-media: $(MEDIA_HELPER)
-
-$(MEDIA_HELPER): $(call to_objs,src/ipc/media_main.c $(MEDIA_SOURCE) $(HELPER_SDK_SOURCES)) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(MEDIA_LDLIBS) $(LDLIBS)
 
 $(APP_RUNNER_TEST): $(call to_objs,t/app_runner_test.c src/host/app_runner.c src/ipc/record.c $(PLATFORM_SOURCES)) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
@@ -360,7 +332,8 @@ check-network-codecs: $(NETWORK_BENCH)
 	sh t/network_bench.sh $(NETWORK_BENCH) 1
 
 .PHONY: check-hd-interactive check-uhd
-check-hd-interactive: $(HD_INTERACTIVE_BENCH) $(SCENE_HELPER)
+check-hd-interactive: $(HD_INTERACTIVE_BENCH)
+	@test -n "$(SCENE_HELPER)" || { echo "set SCENE_HELPER=/path/to/vultitap-scene" >&2; exit 1; }
 	$(HD_INTERACTIVE_BENCH) $(SCENE_HELPER)
 
 check-uhd: $(UHD_PASSTHROUGH_TEST)
@@ -488,7 +461,7 @@ $(CLI_EMIT_TEST): $(call to_objs,t/intent_cli_emit.c src/client/intent_cli.c $(P
 check-intent-cli: $(CLI_EMIT_TEST)
 	python3 t/intent_cli_json.py $(CLI_EMIT_TEST)
 
-INSTALL_BINS = $(QLINQ_HOST) $(QLINQ_CLIENT) $(ADMIN_CLI) $(VTAP_PACK) $(PATTERN_HELPER) $(SCENE_HELPER) $(MEDIA_HELPER)
+INSTALL_BINS = $(QLINQ_HOST) $(QLINQ_CLIENT) $(ADMIN_CLI) $(VTAP_PACK) $(PATTERN_HELPER)
 
 .PHONY: strip install install-strip
 strip:
