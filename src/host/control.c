@@ -1,9 +1,14 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "host/control.h"
+#include "host/vtap_store.h"
 #include "ipc/wire.h"
 #include "platform/json.h"
 #include "platform/platform.h"
+
+#if defined(__linux__) && defined(__GLIBC__)
+#include <gnu/libc-version.h>
+#endif
 
 #include <ctype.h>
 #include <errno.h>
@@ -260,13 +265,60 @@ static void handle_stats(vt_net_host *network, const char *track, char *reply,
   jb_finish(&jb);
 }
 
-static void handle_status(vt_control_env *env, char *reply, size_t cap) {
+static void append_host_target(json_buf *jb) {
+#if defined(__linux__)
+  const char *os = "linux";
+#elif defined(__APPLE__)
+  const char *os = "macos";
+#else
+  const char *os = "unknown";
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+  const char *arch = "x86_64";
+#elif defined(__aarch64__) || defined(__arm64__)
+  const char *arch = "aarch64";
+#elif defined(__arm__)
+  const char *arch = "arm";
+#else
+  const char *arch = "unknown";
+#endif
+#if defined(__linux__) && defined(__GLIBC__)
+  const char *abi = "glibc";
+  const char *abi_version = gnu_get_libc_version();
+#elif defined(__linux__)
+  const char *abi = "musl";
+  const char *abi_version = "";
+#elif defined(__APPLE__)
+  const char *abi = "darwin";
+  const char *abi_version = "";
+#else
+  const char *abi = "";
+  const char *abi_version = "";
+#endif
+  jb_append(jb, ",\"target\":{\"os\":");
+  jb_string(jb, os);
+  jb_append(jb, ",\"arch\":");
+  jb_string(jb, arch);
+  jb_append(jb, ",\"abi\":");
+  jb_string(jb, abi);
+  jb_append(jb, ",\"abi_version\":");
+  jb_string(jb, abi_version ? abi_version : "");
+  jb_printf(jb, ",\"ipc_version\":%u,\"artifact_formats\":[\"%s\"%s]}",
+            (unsigned)VT_IPC_VERSION, "raw",
+            vt_vtap_store_supported() ? ",\"vtap-v1\"" : "");
+}
+
+static void handle_status(vt_control_env *env, bool owner, char *reply,
+                          size_t cap) {
   vt_session_view view = vt_session_status(env->session);
   vt_display_status disp;
   vt_display_get_status(env->display, &disp);
   json_buf jb = {.buf = reply, .cap = cap};
-  jb_append(&jb, "{\"ok\":true,\"device_id\":");
+  jb_append(&jb, "{\"ok\":true,\"role\":");
+  jb_string(&jb, owner ? "owner" : "operator");
+  jb_append(&jb, ",\"device_id\":");
   jb_string(&jb, env->profile ? env->profile->device_id : "");
+  append_host_target(&jb);
   jb_printf(&jb, ",\"idle\":%s,\"switching\":%s,\"app\":",
             view.app_id ? "false" : "true", view.switching ? "true" : "false");
   jb_string(&jb, view.app_id ? view.app_id : "");
@@ -811,7 +863,7 @@ static void execute(vt_control_env *env, const char *command, char *reply,
   }
 
   if (!strcmp(cmd, "status")) {
-    handle_status(env, reply, reply_cap);
+    handle_status(env, owner, reply, reply_cap);
   } else if (!strcmp(cmd, "list")) {
     handle_list(env, env->catalog, owner, true, reply, reply_cap);
   } else if (!strcmp(cmd, "list-approved")) {

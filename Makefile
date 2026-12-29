@@ -359,7 +359,8 @@ $(UHD_PASSTHROUGH_TEST): $(call to_objs,t/uhd_passthrough_test.c $(CLIENT_RUNTIM
 $(QLINQ_HOST): $(call to_objs,src/host/main.c src/host/cli.c $(HOST_PROVISION_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
-$(ADMIN_CLI): $(call to_objs,src/admin/main.c src/admin/push_app.c $(TRANSFER_SOURCES) src/host/provision.c src/fabric/invite.c src/fabric/invite_host.c src/ipc/record.c $(PLATFORM_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
+ADMIN_CLIENT_SOURCES = src/admin/client.c
+$(ADMIN_CLI): $(call to_objs,src/admin/main.c $(ADMIN_CLIENT_SOURCES) src/admin/push_app.c $(TRANSFER_SOURCES) src/host/provision.c src/fabric/invite.c src/fabric/invite_host.c src/ipc/record.c $(PLATFORM_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(LDLIBS)
 
 $(QLINQ_LOOPBACK): $(call to_objs,t/qlinq_loopback.c $(TEST_APP_SOURCE) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR) $(IPC_TEST) $(TEST_APP_HELPER)

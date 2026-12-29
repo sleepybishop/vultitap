@@ -37,6 +37,7 @@ typedef struct {
 bool vt_invite_encode(const vt_invite *, char text[VT_INVITE_TEXT_SIZE]);
 bool vt_invite_decode(const char *text, vt_invite *);
 bool vt_invite_read(const char *path, vt_invite *);
+bool vt_invite_read_fd(int fd, vt_invite *);
 bool vt_invite_valid_endpoint(const char *host, const char *tls_name);
 
 #endif

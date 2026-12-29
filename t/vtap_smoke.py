@@ -269,6 +269,9 @@ def main():
                 expect_ok=False,
             )
             assert not push.get("ok")
+            lean_st = admin_json(admin_bin, ["--profile", lean_prof, "status"])
+            assert lean_st["role"] == "operator"
+            assert lean_st["target"]["artifact_formats"] == ["raw"], lean_st
             dep = admin_json(
                 admin_bin,
                 ["--profile", lean_prof, "deploy-app", "bundle-fx"],
@@ -361,6 +364,10 @@ def main():
             # Active app and generation stayed intact through push + deploy.
             st1 = admin_json(admin_bin, ["--profile", prof, "status"])
             assert st1["app"] == "quad-pad" and st1["generation"] == gen0
+            assert st1["role"] == "operator"
+            assert st1["target"]["artifact_formats"] == ["raw", "vtap-v1"], st1
+            st_owner = admin_json(admin_bin, ["--socket", sock, "status"])
+            assert st_owner["role"] == "owner"
 
             # Launch v1 and verify private lib + asset + save counter = 1.
             admin_json(admin_bin, ["--profile", prof, "select", "bundle-fx", "none"])

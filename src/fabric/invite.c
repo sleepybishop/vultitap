@@ -4,6 +4,7 @@
 #include "ipc/record.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
 #include <stdio.h>
@@ -160,6 +161,55 @@ bool vt_invite_decode(const char *text, vt_invite *invite) {
   return ok;
 }
 
+bool vt_invite_read_fd(int fd, vt_invite *invite) {
+  if (fd < 0 || !invite) {
+    return false;
+  }
+  char text[VT_INVITE_TEXT_SIZE + 3];
+  size_t length = 0;
+  bool overflow = false;
+  bool read_ok = true;
+  for (;;) {
+    size_t space = sizeof(text) - 1 - length;
+    if (!space) {
+      char extra = 0;
+      ssize_t r = read(fd, &extra, 1);
+      if (r < 0 && errno == EINTR) {
+        continue;
+      }
+      if (r > 0) {
+        overflow = true;
+      } else if (r < 0) {
+        read_ok = false;
+      }
+      break;
+    }
+    ssize_t r = read(fd, text + length, space);
+    if (r < 0 && errno == EINTR) {
+      continue;
+    }
+    if (r < 0) {
+      read_ok = false;
+      break;
+    }
+    if (r == 0) {
+      break;
+    }
+    length += (size_t)r;
+  }
+  bool bounded = read_ok && !overflow && !memchr(text, 0, length);
+  if (length && text[length - 1] == '\n') {
+    length--;
+  }
+  if (length && text[length - 1] == '\r') {
+    length--;
+  }
+  text[length] = '\0';
+  bool ok = bounded && vt_invite_decode(text, invite);
+  OPENSSL_cleanse(text, sizeof(text));
+  return ok;
+}
+
 bool vt_invite_read(const char *path, vt_invite *invite) {
   if (!path || !*path || !invite) {
     return false;
@@ -173,23 +223,7 @@ bool vt_invite_read(const char *path, vt_invite *invite) {
     close(fd);
     return false;
   }
-  FILE *file = fdopen(fd, "rb");
-  if (!file) {
-    close(fd);
-    return false;
-  }
-  char text[VT_INVITE_TEXT_SIZE + 3];
-  size_t length = fread(text, 1, sizeof(text) - 1, file);
-  bool bounded = feof(file) && !ferror(file) && !memchr(text, 0, length);
-  fclose(file);
-  if (length && text[length - 1] == '\n') {
-    length--;
-  }
-  if (length && text[length - 1] == '\r') {
-    length--;
-  }
-  text[length] = '\0';
-  bool ok = bounded && vt_invite_decode(text, invite);
-  OPENSSL_cleanse(text, sizeof(text));
+  bool ok = vt_invite_read_fd(fd, invite);
+  close(fd);
   return ok;
 }

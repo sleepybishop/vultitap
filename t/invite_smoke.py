@@ -260,6 +260,30 @@ def run_test(host_binary, client_binary, probe, test_app=None, zstd="0"):
             print(result.stdout, end="")
             subprocess.run([probe, "reject", str(invite_file)], env=env, check=True, timeout=10)
 
+            # Deliver a fresh VT1 privately over an inherited pipe fd.
+            fd_invite = issue("fd.vti").read_text().strip()
+            rfd, wfd = os.pipe()
+            try:
+                os.write(wfd, (fd_invite + "\n").encode("ascii"))
+                os.close(wfd)
+                wfd = -1
+                fd_res = subprocess.run(
+                    [client_binary, "--invite-fd", str(rfd), "--frames", "12"],
+                    env=env,
+                    pass_fds=(rfd,),
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+            finally:
+                if wfd >= 0:
+                    os.close(wfd)
+                os.close(rfd)
+            assert fd_res.returncode == 0, fd_res.stdout + fd_res.stderr
+            assert "Presented 12 frames and received" in fd_res.stdout
+            bad_fd = playback(["--invite-fd", "notanumber"])
+            assert bad_fd.returncode and "Invalid VT1 invite" in bad_fd.stderr
+
             admin("video-fps", "10")
             stats = admin("stats")
             assert stats["video_fps_cap"] == 10 and stats["generation"] == 1

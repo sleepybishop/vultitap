@@ -2283,21 +2283,41 @@ static int run_waiting_screen(void) {
   return EXIT_SUCCESS;
 }
 
+static bool parse_fd_arg(const char *text, int *out) {
+  if (!text || !*text || !out) {
+    return false;
+  }
+  for (const char *p = text; *p; p++) {
+    if (*p < '0' || *p > '9') {
+      return false;
+    }
+  }
+  errno = 0;
+  char *end = NULL;
+  unsigned long val = strtoul(text, &end, 10);
+  if (errno != 0 || !end || *end != '\0' || val > 65535) {
+    return false;
+  }
+  *out = (int)val;
+  return true;
+}
+
 int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "--waiting-screen")) {
     return run_waiting_screen();
   }
   vt_invite invite = {0};
   int options = 1;
+  bool from_file = argc > 1 && !strcmp(argv[1], "--invite-file");
+  bool from_fd = argc > 1 && !strcmp(argv[1], "--invite-fd");
   bool launch_screen =
-      argc == 1 || (argv[1][0] == '-' && strcmp(argv[1], "--invite-file") != 0);
-  bool from_file =
-      !launch_screen && argc > 1 && !strcmp(argv[1], "--invite-file");
+      argc == 1 || (argv[1][0] == '-' && !from_file && !from_fd);
   bool from_token = !launch_screen && argc > 1 && !strncmp(argv[1], "VT1-", 4);
-  bool from_bare_file = !launch_screen && !from_file && !from_token &&
+  bool from_bare_file = !launch_screen && !from_file && !from_fd &&
+                        !from_token &&
                         (argc == 2 || (argc > 2 && argv[2][0] == '-')) &&
                         looks_like_vti_path(argv[1]);
-  bool invited = from_file || from_token || from_bare_file;
+  bool invited = from_file || from_fd || from_token || from_bare_file;
   const char *bind_address = getenv("VULTITAP_BIND_ADDRESS");
   if (bind_address && *bind_address && !vt_net_valid_ip_address(bind_address)) {
     fprintf(stderr, "Invalid VULTITAP_BIND_ADDRESS: %s\n", bind_address);
@@ -2307,14 +2327,27 @@ int main(int argc, char **argv) {
   if (launch_screen) {
     options = 1;
   } else if (invited) {
-    bool parsed = from_file ? argc > 2 && vt_invite_read(argv[2], &invite)
-                  : from_bare_file ? vt_invite_read(argv[1], &invite)
-                                   : vt_invite_decode(argv[1], &invite);
+    bool parsed = false;
+    if (from_file) {
+      parsed = argc > 2 && vt_invite_read(argv[2], &invite);
+    } else if (from_fd) {
+      int invite_fd = -1;
+      if (argc > 2 && parse_fd_arg(argv[2], &invite_fd)) {
+        parsed = vt_invite_read_fd(invite_fd, &invite);
+        if (invite_fd > 2) {
+          close(invite_fd);
+        }
+      }
+    } else if (from_bare_file) {
+      parsed = vt_invite_read(argv[1], &invite);
+    } else {
+      parsed = vt_invite_decode(argv[1], &invite);
+    }
     if (!parsed) {
       fputs("Invalid VT1 invite.\n", stderr);
       return EXIT_FAILURE;
     }
-    options = from_file ? 3 : 2;
+    options = (from_file || from_fd) ? 3 : 2;
     remote_addr = invite.address;
   } else {
     goto usage;
@@ -2687,26 +2720,28 @@ int main(int argc, char **argv) {
 
 usage:
   vt_secure_zero(&invite, sizeof(invite));
-  fprintf(stderr,
-          "usage: %s [VT1-... | <file.vti> | --invite-file <path>] [--name "
-          "<nick>] [--seat 1..4] [--mute] [--follow] [--multicast] "
-          "[--multicast-interface <ip>] [--pixel-art] [--playout-ms N] "
-          "[--frames N]\n"
-          "watch a single video with --intent "
-          "type=video,purpose=camera,facing=aft\n"
-          "observer: use a watch invite with --observe [--multicast] "
-          "[--multicast-interface <ip>] [--sample-hz N] [--sample-file PATH] "
-          "[--frames N]\n"
-          "  In --observe, --frames N counts emitted samples or records.\n"
-          "  --list-streams watches catalog snapshots. Add --frames 1 to list "
-          "once.\n"
-          "  --intent type=video|audio|data[,select=one|all][,stream=ID]"
-          "[,purpose=P][,facing=F][,aggregation=A][,schema=S][,prefer=C1|C2]\n"
-          "  --data-schema SCHEMA[:CODEC] opts into custom DATA schemas.\n"
-          "  Repeat --intent for several views. Quote codec lists. "
-          "--frames N counts records across views.\n"
-          "  Try --intent type=video,purpose=display or "
-          "--intent type=data,purpose=telemetry,aggregation=combined\n",
-          argv[0]);
+  fprintf(
+      stderr,
+      "usage: %s [VT1-... | <file.vti> | --invite-file <path> | --invite-fd "
+      "<fd>] [--name "
+      "<nick>] [--seat 1..4] [--mute] [--follow] [--multicast] "
+      "[--multicast-interface <ip>] [--pixel-art] [--playout-ms N] "
+      "[--frames N]\n"
+      "watch a single video with --intent "
+      "type=video,purpose=camera,facing=aft\n"
+      "observer: use a watch invite with --observe [--multicast] "
+      "[--multicast-interface <ip>] [--sample-hz N] [--sample-file PATH] "
+      "[--frames N]\n"
+      "  In --observe, --frames N counts emitted samples or records.\n"
+      "  --list-streams watches catalog snapshots. Add --frames 1 to list "
+      "once.\n"
+      "  --intent type=video|audio|data[,select=one|all][,stream=ID]"
+      "[,purpose=P][,facing=F][,aggregation=A][,schema=S][,prefer=C1|C2]\n"
+      "  --data-schema SCHEMA[:CODEC] opts into custom DATA schemas.\n"
+      "  Repeat --intent for several views. Quote codec lists. "
+      "--frames N counts records across views.\n"
+      "  Try --intent type=video,purpose=display or "
+      "--intent type=data,purpose=telemetry,aggregation=combined\n",
+      argv[0]);
   return EXIT_FAILURE;
 }

@@ -639,7 +639,12 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
                 reply = run_admin(admin_bin, remote + command, env, expect_ok=False)
                 assert reply.get("error") == "owner authorization required", (command, reply)
             assert host.poll() is None and not (root / "guest.state").exists()
-            run_admin(admin_bin, ["--profile", str(admin2_profile), "status"], env)
+            owner_st = run_admin(admin_bin, local + ["status"], env)
+            op_st = run_admin(admin_bin, ["--profile", str(admin2_profile), "status"], env)
+            assert owner_st["role"] == "owner" and op_st["role"] == "operator"
+            tgt = op_st["target"]
+            assert tgt["os"] in ("linux", "macos") and tgt["arch"] in ("x86_64", "aarch64", "arm")
+            assert tgt["ipc_version"] == 2 and "raw" in tgt["artifact_formats"]
             run_admin(admin_bin, local + ["operator-revoke", str(op2_id)], env)
             run_admin(admin_bin, ["--profile", str(admin2_profile), "status"], env, expect_ok=False)
 
