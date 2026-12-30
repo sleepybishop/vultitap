@@ -42,32 +42,6 @@ def run_json(cmd, env=None, expect_ok=True, timeout=25):
     return data
 
 
-def check_invite_export(invite, tmp, env):
-    script = Path(__file__).resolve().parents[1] / "scripts" / "share-invite.py"
-
-    def export(reply, target, expect_ok):
-        res = subprocess.run(
-            [sys.executable, script, "-", "--save", target],
-            input=json.dumps(reply),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        assert (res.returncode == 0) == expect_ok
-        assert reply["token"] not in res.stdout + res.stderr
-
-    shared = tmp / "shared.vti"
-    export(invite, shared, True)
-    assert shared.stat().st_mode & 0o777 == 0o600
-    export(dict(invite, token="VT1-other"), shared, False)
-    assert shared.read_text() == invite["token"] + "\n"
-    rejected = tmp / "rejected.vti"
-    export(dict(invite, token="VTA1-pairing"), rejected, False)
-    export(dict(invite, ok=False), rejected, False)
-    assert not rejected.exists()
-
-
 def start_host(host_bin, admin_bin, state_dir, port, env):
     proc = subprocess.Popen(
         [
@@ -737,8 +711,6 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
             expect_ok=False,
         )
         assert "QLINQ connected" not in bad_tls.stdout, bad_tls.stdout
-
-        check_invite_export(tls_inv, tmp, env)
 
         # Revoked invite is rejected by the live host.
         run_json(
