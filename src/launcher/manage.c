@@ -110,6 +110,10 @@ static bool reply_find_app(const vt_admin_reply *reply, const char *app_id,
     }
     if (available_out) {
       (void)vt_mp_get_bool(app, "available", available_out);
+      char state[24] = {0};
+      if (vt_mp_get_str(app, "artifact_state", state, sizeof(state)) &&
+          !strcmp(state, "checking"))
+        *available_out = true; /* select waits only for this app */
     }
     if (obs_out && obs_cap) {
       (void)vt_mp_get_str(app, "observer", obs_out, obs_cap);

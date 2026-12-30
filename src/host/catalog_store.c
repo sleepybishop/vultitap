@@ -39,6 +39,7 @@ struct vt_catalog_store {
   vt_artifact_checker *checker;
   bool allow_missing_observers;
   bool recovery_required;
+  bool durability_pending;
   uint64_t next_revision;
   vt_catalog_rev *active;
   vt_catalog_rev *previous;
@@ -737,8 +738,9 @@ static vt_select_result resolve_app(void *opaque, const char *id, bool async,
     /* startup can verify before the event loop starts; interactive requests
      * leave the live generation intact until verification completes */
     if (async && rev->checker) {
-      int state = vt_artifact_check_fmt(rev->checker, a->id, fmt,
-                                        a->artifact_sha256, a->artifact_bytes);
+      int state =
+          vt_artifact_check_select(rev->checker, a->id, fmt, a->artifact_sha256,
+                                   a->artifact_bytes, true);
       if (state == VT_ARTIFACT_CHECKING)
         return VT_SELECT_VERIFYING;
       return state == VT_ARTIFACT_INSTALLED ? VT_SELECT_OK : VT_SELECT_INVALID;
@@ -801,7 +803,7 @@ static int artifact_state_query(const vt_catalog_store *store,
   if (!store || !def || !def->artifact_sha256[0])
     return VT_ARTIFACT_MISSING;
   int fmt = vt_artifact_format_code(def->artifact_format);
-  if (fmt < 0)
+  if (fmt < 0 || !vt_artifact_format_supported(fmt))
     return VT_ARTIFACT_UNSUPPORTED;
   if (store->checker)
     return install ? vt_artifact_check_install(store->checker, def->id, fmt,
@@ -815,23 +817,45 @@ static int artifact_state_query(const vt_catalog_store *store,
                                 NULL);
 }
 
+int vt_catalog_store_artifact_select(const vt_catalog_store *store,
+                                     const vt_app_def *def) {
+  int fmt = vt_artifact_format_code(def->artifact_format);
+  if (fmt < 0 || !vt_artifact_format_supported(fmt))
+    return VT_ARTIFACT_UNSUPPORTED;
+  return store->checker ? vt_artifact_check_select(store->checker, def->id, fmt,
+                                                   def->artifact_sha256,
+                                                   def->artifact_bytes, false)
+                        : vt_catalog_store_artifact_state(store, def);
+}
+
+int vt_catalog_store_artifact_fresh(const vt_catalog_store *store,
+                                    const vt_app_def *def, uint64_t *since) {
+  int fmt = vt_artifact_format_code(def->artifact_format);
+  if (fmt < 0 || !vt_artifact_format_supported(fmt))
+    return VT_ARTIFACT_UNSUPPORTED;
+  return store->checker ? vt_artifact_check_fresh(store->checker, def->id, fmt,
+                                                  def->artifact_sha256,
+                                                  def->artifact_bytes, since)
+                        : vt_catalog_store_artifact_state(store, def);
+}
+
 int vt_catalog_store_artifact_state(const vt_catalog_store *store,
                                     const vt_app_def *def) {
   return artifact_state_query(store, def, false);
 }
 
-bool vt_catalog_store_list_state(const vt_catalog_store *store,
-                                 const vt_app_def *def, uint64_t *since,
-                                 int *state) {
+int vt_catalog_store_list_state(const vt_catalog_store *store,
+                                const vt_app_def *def) {
   if (store->checker && def->artifact_sha256[0] &&
       vt_artifact_format_code(def->artifact_format) ==
           VT_ARTIFACT_FMT_VTAP_V1 &&
-      vt_artifact_format_supported(VT_ARTIFACT_FMT_VTAP_V1))
-    return vt_artifact_list_bundle(store->checker, def->id,
-                                   def->artifact_sha256, def->artifact_bytes,
-                                   since, state);
-  *state = vt_catalog_store_artifact_state(store, def);
-  return true;
+      vt_artifact_format_supported(VT_ARTIFACT_FMT_VTAP_V1)) {
+    int state;
+    vt_artifact_list_bundle(store->checker, def->id, def->artifact_sha256,
+                            def->artifact_bytes, &state);
+    return state;
+  }
+  return vt_catalog_store_artifact_state(store, def);
 }
 
 int vt_catalog_store_artifact_install_async(const vt_catalog_store *store,
@@ -842,6 +866,9 @@ int vt_catalog_store_artifact_install_async(const vt_catalog_store *store,
 void vt_catalog_store_set_path(vt_catalog_store *store, const char *path) {
   snprintf(store->persist_path, sizeof(store->persist_path), "%s",
            path ? path : "");
+  /* After a restart, the visible catalog may be a rename whose parent the
+   * previous process never synced. Confirm it on the first unchanged deploy. */
+  store->durability_pending = store->persist_path[0] != '\0';
 }
 
 static vt_write_result write_revision(const vt_catalog_rev *rev,
@@ -909,8 +936,20 @@ static vt_write_result activate_revision(vt_catalog_store *store,
   }
   store->active = next;
   store->recovery_required = false;
+  store->durability_pending = result == VT_WRITE_UNCONFIRMED;
   vt_catalog_store_bind_session(store, session);
   return result;
+}
+
+bool vt_catalog_store_confirm(vt_catalog_store *store, char *err, size_t cap) {
+  if (!store || !store->durability_pending)
+    return true;
+  if (!vt_file_sync_parent(store->persist_path)) {
+    set_err(err, cap, "catalog published; directory sync failed");
+    return false;
+  }
+  store->durability_pending = false;
+  return true;
 }
 
 bool vt_catalog_store_activate(vt_catalog_store *store, vt_session *session,
@@ -965,6 +1004,7 @@ bool vt_catalog_store_rollback(vt_catalog_store *store, vt_session *session,
   vt_write_result result = persist_revision(store, target, err, err_cap);
   if (result == VT_WRITE_FAILED)
     return false;
+  store->durability_pending = result == VT_WRITE_UNCONFIRMED;
   store->previous = store->active;
   store->active = target;
   rev_release(store->staged);

@@ -19,7 +19,10 @@ typedef struct {
   vt_catalog_store *catalog;
   /* owner-maintained definitions, reloaded strictly for each remote deploy */
   vt_catalog_store *approved;
-  uint64_t catalog_list_since, approved_list_since;
+  struct {
+    uint64_t since;
+    char key[256];
+  } deploy_artifacts[2 * VT_CATALOG_MAX_APPS];
   vt_artifact_store *artifacts;
   const char *approved_path;
   vt_host_profile *profile;

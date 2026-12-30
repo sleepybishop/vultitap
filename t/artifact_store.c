@@ -149,6 +149,11 @@ static void test_cold_cache(void) {
   assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_CHECKING);
   assert(vt_artifact_status(&store, sha, 3, NULL) == VT_ARTIFACT_INVALID);
   assert(vt_artifact_probe(&store, sha, 3) == VT_ARTIFACT_INVALID);
+  vt_artifact_checker *raw_checker = vt_artifact_checker_open(&store);
+  assert(raw_checker);
+  assert(vt_artifact_check_fmt(raw_checker, "raw", VT_ARTIFACT_FMT_RAW, sha,
+                               3) == VT_ARTIFACT_INVALID);
+  vt_artifact_checker_close(raw_checker);
   seal("abc");
   assert(!rename(tmp, staged));
   unsigned count = sync_count;
@@ -256,6 +261,16 @@ static void test_gc(void) {
   assert(!fail_after && st.removed == 1 && st.reclaimed_bytes == 3);
 
   assert(!unlink(partial_keep) && !unlink(junk));
+}
+
+static const char *publish_from[3], *publish_to[3];
+static bool publish_during_observation;
+void vt_test_artifact_check_observed(void) {
+  if (!publish_during_observation)
+    return;
+  publish_during_observation = false;
+  for (unsigned i = 0; i < 3; ++i)
+    assert(!rename(publish_from[i], publish_to[i]));
 }
 
 static void wait_checker(vt_artifact_checker *checker) {
@@ -440,13 +455,110 @@ static void test_extraction_retry(void) {
   assert(vt_artifact_check_fmt(checker, "retry", VT_ARTIFACT_FMT_VTAP_V1,
                                inv.archive_sha256,
                                inv.archive_bytes) == VT_ARTIFACT_INSTALLED);
-  uint64_t listing = 0;
+  /* Every selection gets a worker observation newer than its own boundary;
+   * preflight peeks and the session resolver consumes the same result. */
+  assert(vt_artifact_check_select(checker, "retry", VT_ARTIFACT_FMT_VTAP_V1,
+                                  inv.archive_sha256, inv.archive_bytes,
+                                  false) == VT_ARTIFACT_CHECKING);
+  wait_checker(checker);
+  assert(vt_artifact_check_select(checker, "retry", VT_ARTIFACT_FMT_VTAP_V1,
+                                  inv.archive_sha256, inv.archive_bytes,
+                                  false) == VT_ARTIFACT_INSTALLED);
+  assert(vt_artifact_check_select(checker, "retry", VT_ARTIFACT_FMT_VTAP_V1,
+                                  inv.archive_sha256, inv.archive_bytes,
+                                  true) == VT_ARTIFACT_INSTALLED);
+  assert(vt_artifact_check_select(checker, "retry", VT_ARTIFACT_FMT_VTAP_V1,
+                                  inv.archive_sha256, inv.archive_bytes,
+                                  true) == VT_ARTIFACT_CHECKING);
+  wait_checker(checker);
+  /* Independent deploy polls must not reset one another's boundary. */
+  uint64_t deploy_a = 0, deploy_b = 0;
+  assert(vt_artifact_check_fresh(checker, "retry", VT_ARTIFACT_FMT_VTAP_V1,
+                                 inv.archive_sha256, inv.archive_bytes,
+                                 &deploy_a) == VT_ARTIFACT_CHECKING);
+  assert(vt_artifact_check_fresh(checker, "other", VT_ARTIFACT_FMT_VTAP_V1,
+                                 inv.archive_sha256, inv.archive_bytes,
+                                 &deploy_b) == VT_ARTIFACT_CHECKING);
+  wait_checker(checker);
+  assert(vt_artifact_check_fresh(checker, "retry", VT_ARTIFACT_FMT_VTAP_V1,
+                                 inv.archive_sha256, inv.archive_bytes,
+                                 &deploy_a) != VT_ARTIFACT_CHECKING);
+  assert(vt_artifact_check_fresh(checker, "other", VT_ARTIFACT_FMT_VTAP_V1,
+                                 inv.archive_sha256, inv.archive_bytes,
+                                 &deploy_b) != VT_ARTIFACT_CHECKING);
+  extern void vt_test_artifact_checker_expire(vt_artifact_checker *);
+  vt_test_artifact_checker_expire(checker);
+  assert(vt_artifact_check_fresh(checker, "retry", VT_ARTIFACT_FMT_VTAP_V1,
+                                 inv.archive_sha256, inv.archive_bytes,
+                                 &deploy_a) == VT_ARTIFACT_CHECKING);
+  assert(vt_artifact_check_select(checker, "retry", VT_ARTIFACT_FMT_VTAP_V1,
+                                  inv.archive_sha256, inv.archive_bytes,
+                                  true) == VT_ARTIFACT_CHECKING);
+  wait_checker(checker);
   int listed_state = VT_ARTIFACT_MISSING;
-  assert(!vt_artifact_list_bundle(checker, "retry", inv.archive_sha256,
-                                  inv.archive_bytes, &listing, &listed_state));
+  assert(vt_artifact_list_bundle(checker, "retry", inv.archive_sha256,
+                                 inv.archive_bytes, &listed_state));
   wait_checker(checker);
   assert(vt_artifact_list_bundle(checker, "retry", inv.archive_sha256,
-                                 inv.archive_bytes, &listing, &listed_state));
+                                 inv.archive_bytes, &listed_state));
+  assert(listed_state == VT_ARTIFACT_INSTALLED);
+  /* An abandoned caller's missing observation cannot survive publication. */
+  char archive_name[1024], bundle_name[1024], saved_archive[1050],
+      saved_bundle[1050];
+  char staged_name[1024], saved_staged[1050];
+  assert(vt_artifact_path(&store, inv.archive_sha256, true, staged_name,
+                          sizeof staged_name));
+  snprintf(saved_staged, sizeof saved_staged, "%s.saved", staged_name);
+  snprintf(archive_name, sizeof archive_name, "%s/archives/%s", store.root,
+           inv.archive_sha256);
+  snprintf(bundle_name, sizeof bundle_name, "%s/bundles/%s", store.root,
+           inv.archive_sha256);
+  snprintf(saved_archive, sizeof saved_archive, "%s.saved", archive_name);
+  snprintf(saved_bundle, sizeof saved_bundle, "%s.saved", bundle_name);
+  wait_checker(checker);
+  assert(!rename(archive_name, saved_archive));
+  assert(!rename(bundle_name, saved_bundle));
+  assert(!rename(staged_name, saved_staged));
+  assert(!vt_artifact_list_bundle(checker, "retry", inv.archive_sha256,
+                                  inv.archive_bytes, &listed_state));
+  wait_checker(checker);
+  assert(vt_artifact_list_bundle(checker, "retry", inv.archive_sha256,
+                                 inv.archive_bytes, &listed_state));
+  assert(listed_state == VT_ARTIFACT_MISSING);
+  wait_checker(checker);
+  assert(!rename(saved_archive, archive_name));
+  assert(!rename(saved_bundle, bundle_name));
+  assert(!rename(saved_staged, staged_name));
+  assert(!vt_artifact_list_bundle(checker, "retry", inv.archive_sha256,
+                                  inv.archive_bytes, &listed_state));
+  assert(listed_state == VT_ARTIFACT_CHECKING);
+  wait_checker(checker);
+  assert(vt_artifact_list_bundle(checker, "retry", inv.archive_sha256,
+                                 inv.archive_bytes, &listed_state));
+  assert(listed_state == VT_ARTIFACT_INSTALLED);
+  wait_checker(checker);
+  assert(!rename(archive_name, saved_archive));
+  assert(!rename(bundle_name, saved_bundle));
+  assert(!rename(staged_name, saved_staged));
+  publish_from[0] = saved_archive;
+  publish_from[1] = saved_bundle;
+  publish_from[2] = saved_staged;
+  publish_to[0] = archive_name;
+  publish_to[1] = bundle_name;
+  publish_to[2] = staged_name;
+  publish_during_observation = true;
+  assert(!vt_artifact_list_bundle(checker, "retry", inv.archive_sha256,
+                                  inv.archive_bytes, &listed_state));
+  wait_checker(checker);
+  assert(!publish_during_observation);
+  /* The publication happened after MISSING was read: it must not be returned
+   * as a stable observation bearing the newly published archive's metadata. */
+  assert(!vt_artifact_list_bundle(checker, "retry", inv.archive_sha256,
+                                  inv.archive_bytes, &listed_state));
+  assert(listed_state == VT_ARTIFACT_CHECKING);
+  wait_checker(checker);
+  assert(vt_artifact_list_bundle(checker, "retry", inv.archive_sha256,
+                                 inv.archive_bytes, &listed_state));
   assert(listed_state == VT_ARTIFACT_INSTALLED);
   assert(!vt_artifact_checker_error(checker, "retry", VT_ARTIFACT_FMT_VTAP_V1,
                                     inv.archive_sha256, inv.archive_bytes, msg,

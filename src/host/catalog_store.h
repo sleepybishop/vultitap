@@ -63,15 +63,19 @@ void vt_catalog_store_set_storage_root(vt_catalog_store *, const char *root);
 void vt_catalog_store_set_artifacts(vt_catalog_store *,
                                     const vt_artifact_store *);
 void vt_catalog_store_set_checker(vt_catalog_store *, vt_artifact_checker *);
+int vt_catalog_store_artifact_select(const vt_catalog_store *,
+                                     const vt_app_def *);
+int vt_catalog_store_artifact_fresh(const vt_catalog_store *,
+                                    const vt_app_def *, uint64_t *since);
 int vt_catalog_store_artifact_state(const vt_catalog_store *,
                                     const vt_app_def *);
-bool vt_catalog_store_list_state(const vt_catalog_store *, const vt_app_def *,
-                                 uint64_t *since, int *state);
+int vt_catalog_store_list_state(const vt_catalog_store *, const vt_app_def *);
 int vt_catalog_store_artifact_install_async(const vt_catalog_store *,
                                             const vt_app_def *);
 void vt_catalog_store_set_path(vt_catalog_store *, const char *path);
 
 /* activate staged revision (preserving active as previous for rollback) */
+bool vt_catalog_store_confirm(vt_catalog_store *, char *err, size_t cap);
 bool vt_catalog_store_activate(vt_catalog_store *, vt_session *session,
                                char *err, size_t err_cap);
 void vt_catalog_store_discard(vt_catalog_store *);

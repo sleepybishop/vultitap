@@ -330,6 +330,14 @@ def main():
             # Mismatched manifest id vs approved app id must fail deploy.
             write_approved(state_dir, "wrong-id", v1_sha, v1_bytes)
             admin_json(admin_bin, ["--profile", prof, "push-app", "wrong-id", v1_path])
+            # Listing a cold unrelated bundle returns its own checking state,
+            # leaving an available app selectable immediately.
+            cold_choices = admin_json(admin_bin, ["--profile", prof, "list-approved"])
+            assert cold_choices["ok"] and any(
+                a["id"] == "wrong-id" for a in cold_choices["apps"]
+            ), cold_choices
+            admin_json(admin_bin, ["--profile", prof, "select", "quad-pad", "none"])
+            gen0 = wait_selected(admin_bin, prof, "quad-pad")["generation"]
             bad = admin_json(
                 admin_bin,
                 ["--profile", prof, "deploy-app", "wrong-id"],
@@ -408,12 +416,15 @@ def main():
             # select must detect modification and refuse to launch v2.
             tamper_dir = os.path.join(state_dir, "artifacts", "bundles", v2_sha, "lib")
             tamper_lib = os.path.join(tamper_dir, "libvtap_fixture.so.1")
+            bundle_root = os.path.dirname(tamper_dir)
+            root_stat = os.stat(bundle_root)
             os.chmod(tamper_dir, 0o700)
             os.chmod(tamper_lib, 0o600)
             with open(tamper_lib, "ab") as f:
                 f.write(b"X")
             os.chmod(tamper_lib, 0o400)
             os.chmod(tamper_dir, 0o500)
+            assert os.stat(bundle_root).st_mtime_ns == root_stat.st_mtime_ns
 
             sel_bad = admin_json(
                 admin_bin,

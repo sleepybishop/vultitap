@@ -763,6 +763,27 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
             assert changed > before
             approved.write_text(allowed)
             assert run_admin(admin_bin, deploy_viewer, env)["catalog_revision"] > changed
+            # A published but unsynced approved revision must remain a failed
+            # retry until its parent directory can be synced again.
+            approved.write_text(allowed.replace("--local-observer --mute", "--local-observer", 1))
+            mode = state_dir.stat().st_mode & 0o777
+            state_dir.chmod(0o300)
+            tested_sync_retry = False
+            try:
+                if not os.access(state_dir, os.R_OK):
+                    tested_sync_retry = True
+                    first = run_admin(admin_bin, deploy_viewer, env, expect_ok=False)
+                    published = run_admin(admin_bin, remote + ["status"], env)["catalog_revision"]
+                    second = run_admin(admin_bin, deploy_viewer, env, expect_ok=False)
+                    assert "directory sync failed" in first["error"], first
+                    assert "directory sync failed" in second["error"], second
+                    assert run_admin(admin_bin, remote + ["status"], env)["catalog_revision"] == published
+            finally:
+                state_dir.chmod(mode)
+            before_retry = run_admin(admin_bin, remote + ["status"], env)["catalog_revision"]
+            if tested_sync_retry:
+                assert run_admin(admin_bin, deploy_viewer, env)["catalog_revision"] == before_retry
+            approved.write_text(allowed)
             # Removing approval stops redeployment immediately without changing active entries.
             approved.write_text(allowed + "[observer.too-long]\nexecutable = " + client_bin +
                                 "\nargs = " + "a" * 512 + "\n")

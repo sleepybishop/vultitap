@@ -414,21 +414,6 @@ static void handle_list(vt_control_env *env, const vt_catalog_store *catalog,
                         size_t cap) {
   vt_session_view view = vt_session_status(env->session);
   const char *active = view.app_id;
-  int states[VT_CATALOG_MAX_APPS];
-  size_t app_count = catalog ? vt_catalog_store_app_count(catalog) : 0;
-  uint64_t *since =
-      include_revision ? &env->catalog_list_since : &env->approved_list_since;
-  bool ready = true;
-  for (size_t i = 0; i < app_count; ++i) {
-    const vt_app_def *a = vt_catalog_store_app_at(catalog, i);
-    if (!vt_catalog_store_list_state(catalog, a, since, &states[i]))
-      ready = false;
-  }
-  if (!ready) {
-    reply_checking(reply, cap);
-    return;
-  }
-  *since = 0;
   reply_mp r;
   if (!reply_begin(&r, reply, cap, true)) {
     return;
@@ -439,6 +424,7 @@ static void handle_list(vt_control_env *env, const vt_catalog_store *catalog,
   }
   cmsgpack *apps = vt_mp_add_array(r.root, "apps");
   if (catalog) {
+    size_t app_count = vt_catalog_store_app_count(catalog);
     for (size_t i = 0; apps && i < app_count; i++) {
       const vt_app_def *a = vt_catalog_store_app_at(catalog, i);
       cmsgpack *entry = cmsgpack_create_map();
@@ -450,7 +436,7 @@ static void handle_list(vt_control_env *env, const vt_catalog_store *catalog,
       vt_mp_add_str(entry, "type", "helper");
       vt_mp_add_bool(entry, "active", running);
       vt_mp_add_str(entry, "profile", a->profile);
-      int status = states[i];
+      int status = vt_catalog_store_list_state(catalog, a);
       bool available = a->artifact_sha256[0]
                            ? status == VT_ARTIFACT_INSTALLED
                            : vt_catalog_store_app_available(catalog, a->id);
@@ -519,6 +505,33 @@ static void reply_checking(char *reply, size_t cap) {
   reply_end(&r);
 }
 
+static int fresh_artifact(vt_control_env *env, const vt_catalog_store *catalog,
+                          const vt_app_def *def) {
+  char key[256];
+  snprintf(key, sizeof(key), "%s:%s:%s:%llu", def->id, def->artifact_format,
+           def->artifact_sha256, (unsigned long long)def->artifact_bytes);
+  size_t slot = 0;
+  for (size_t i = 0; i < 2 * VT_CATALOG_MAX_APPS; ++i) {
+    if (!strcmp(env->deploy_artifacts[i].key, key)) {
+      slot = i;
+      break;
+    }
+    if (!env->deploy_artifacts[i].key[0] ||
+        env->deploy_artifacts[i].since < env->deploy_artifacts[slot].since)
+      slot = i;
+  }
+  char *saved = env->deploy_artifacts[slot].key;
+  uint64_t *since = &env->deploy_artifacts[slot].since;
+  if (strcmp(key, saved)) {
+    vt_str_copy(saved, 256, key);
+    *since = 0;
+  }
+  int state = vt_catalog_store_artifact_fresh(catalog, def, since);
+  if (state != VT_ARTIFACT_CHECKING)
+    *since = 0;
+  return state;
+}
+
 static void handle_select(vt_control_env *env, const char *app_id,
                           const char *observer_override, char *reply,
                           size_t cap) {
@@ -539,15 +552,16 @@ static void handle_select(vt_control_env *env, const char *app_id,
   const vt_app_def *def =
       env->catalog ? vt_catalog_store_find_app(env->catalog, app_id) : NULL;
   if (def && def->artifact_sha256[0]) {
+    int state = vt_catalog_store_artifact_select(env->catalog, def);
     char worker_error[160] = {0};
-    if (vt_catalog_store_artifact_error(env->catalog, def, worker_error,
+    if (state == VT_ARTIFACT_INVALID &&
+        vt_catalog_store_artifact_error(env->catalog, def, worker_error,
                                         sizeof(worker_error))) {
       vt_session_selection_rejected(env->session, app_id, VT_SELECT_INVALID,
                                     worker_error);
       reply_error(reply, cap, worker_error);
       return;
     }
-    int state = vt_catalog_store_artifact_state(env->catalog, def);
     if (state == VT_ARTIFACT_CHECKING) {
       vt_session_selection_rejected(env->session, app_id, VT_SELECT_VERIFYING,
                                     NULL);
@@ -561,7 +575,7 @@ static void handle_select(vt_control_env *env, const char *app_id,
       if (state == VT_ARTIFACT_UNSUPPORTED) {
         error = "bundle format vtap-v1 is not supported by this host";
       } else if (state == VT_ARTIFACT_INVALID) {
-        if (env->artifacts &&
+        if (fmt != VT_ARTIFACT_FMT_VTAP_V1 && env->artifacts &&
             vt_artifact_last_error(env->artifacts, def->id, fmt,
                                    def->artifact_sha256, def->artifact_bytes,
                                    detail, sizeof(detail)) &&
@@ -708,7 +722,7 @@ static void reply_artifact_error(vt_control_env *env, const vt_app_def *def,
                                  int fmt, const char *fallback, char *reply,
                                  size_t reply_cap) {
   char detail[160] = {0};
-  if (env->artifacts &&
+  if (fmt != VT_ARTIFACT_FMT_VTAP_V1 && env->artifacts &&
       vt_artifact_last_error(env->artifacts, def->id, fmt, def->artifact_sha256,
                              def->artifact_bytes, detail, sizeof(detail)) &&
       detail[0]) {
@@ -734,13 +748,13 @@ static void handle_deploy_approved(vt_control_env *env, bool owner, bool is_app,
     const vt_app_def *def = vt_catalog_store_find_app(env->approved, id);
     if (def && def->artifact_sha256[0]) {
       int fmt = vt_artifact_format_code(def->artifact_format);
+      int state = fresh_artifact(env, env->approved, def);
       char worker_error[160] = {0};
       if (vt_catalog_store_artifact_error(env->approved, def, worker_error,
                                           sizeof(worker_error))) {
         reply_error(reply, reply_cap, worker_error);
         return;
       }
-      int state = vt_catalog_store_artifact_state(env->approved, def);
       if (state == VT_ARTIFACT_UNSUPPORTED) {
         reply_error(reply, reply_cap,
                     "bundle format vtap-v1 is not supported by this host");
@@ -791,7 +805,10 @@ static void handle_deploy_approved(vt_control_env *env, bool owner, bool is_app,
      * first so re-delivery of a missing binary can still repair the app */
     if (def && !vt_catalog_store_needs_recovery(env->catalog) &&
         vt_app_def_equal(def, vt_catalog_store_find_app(env->catalog, id))) {
-      reply_catalog_revision(reply, reply_cap, env->catalog);
+      if (vt_catalog_store_confirm(env->catalog, err, sizeof(err)))
+        reply_catalog_revision(reply, reply_cap, env->catalog);
+      else
+        reply_error(reply, reply_cap, err);
       return;
     }
     if (def)
@@ -811,7 +828,10 @@ static void handle_deploy_approved(vt_control_env *env, bool owner, bool is_app,
         !strcmp(def->executable, active->executable) &&
         !strcmp(def->args, active->args) &&
         !strcmp(def->profile, active->profile)) {
-      reply_catalog_revision(reply, reply_cap, env->catalog);
+      if (vt_catalog_store_confirm(env->catalog, err, sizeof(err)))
+        reply_catalog_revision(reply, reply_cap, env->catalog);
+      else
+        reply_error(reply, reply_cap, err);
       return;
     }
     if (def)

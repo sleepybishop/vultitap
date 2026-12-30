@@ -3,10 +3,14 @@
 #include "host/catalog_store.h"
 #include "platform/base.h"
 
+#include "host/vtap_store.h"
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 
 /* one device, one worker; jobs copy only object identities so a reload or
  * rollback can free the original catalog while verification or extraction
@@ -18,7 +22,45 @@ typedef struct {
   uint64_t bytes;
   int format;
   bool install;
+  uint64_t sequence;
 } check_job;
+
+typedef struct {
+  struct stat archive, bundle, staged, raw;
+  bool has_archive, has_bundle, has_staged, has_raw;
+} object_stamp;
+
+static object_stamp stamp(const vt_artifact_store *store,
+                          const check_job *job) {
+  object_stamp st = {0};
+  char p[1024];
+  snprintf(p, sizeof(p), "%s/archives/%s", store->root, job->sha);
+  st.has_archive = !lstat(p, &st.archive);
+  snprintf(p, sizeof(p), "%s/bundles/%s", store->root, job->sha);
+  st.has_bundle = !lstat(p, &st.bundle);
+  if (vt_artifact_path(store, job->sha, false, p, sizeof(p)))
+    st.has_staged = !lstat(p, &st.staged);
+  if (vt_artifact_path(store, job->sha, true, p, sizeof(p)))
+    st.has_raw = !lstat(p, &st.raw);
+  return st;
+}
+
+static bool same_stamp(const object_stamp *a, const object_stamp *b) {
+  return a->has_archive == b->has_archive && a->has_bundle == b->has_bundle &&
+         a->has_staged == b->has_staged && a->has_raw == b->has_raw &&
+         (!a->has_raw || vt_artifact_same_stat(&a->raw, &b->raw)) &&
+         (!a->has_staged || vt_artifact_same_stat(&a->staged, &b->staged)) &&
+         (!a->has_archive || vt_artifact_same_stat(&a->archive, &b->archive)) &&
+         (!a->has_bundle || vt_artifact_same_stat(&a->bundle, &b->bundle));
+}
+
+/* A completed polling handoff expires after the active admin retry window. */
+#define HANDOFF_NS UINT64_C(1000000000)
+static uint64_t monotonic_ns(void) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+}
 
 struct vt_artifact_checker {
   vt_artifact_store store;
@@ -36,6 +78,9 @@ struct vt_artifact_checker {
     check_job job;
     uint64_t sequence;
     int state;
+    object_stamp stamp;
+    uint64_t select_since;
+    uint64_t completed_at;
   } observed[QUEUE_SIZE];
   uint64_t sequence;
 };
@@ -56,6 +101,7 @@ static void *check_files(void *arg) {
       break;
     check_job job = c->queue[c->head];
     pthread_mutex_unlock(&c->lock);
+    object_stamp before = stamp(&c->store, &job);
     char err[160] = {0};
     bool ok = true;
     int state = VT_ARTIFACT_CHECKING;
@@ -72,8 +118,20 @@ static void *check_files(void *arg) {
                                          job.sha, job.bytes, err, sizeof(err)))
         vt_str_copy(err, sizeof(err), "artifact check failed, retry");
     }
+#ifdef VT_ARTIFACT_TEST_HOOKS
+    extern void vt_test_artifact_check_observed(void);
+    vt_test_artifact_check_observed();
+#endif
+    object_stamp completed_stamp = stamp(&c->store, &job);
+    if (!job.install && !same_stamp(&before, &completed_stamp)) {
+      /* Never pair newly published metadata with an older observation. */
+      state = VT_ARTIFACT_CHECKING;
+      ok = true;
+    }
+    if (job.install && ok)
+      state = VT_ARTIFACT_INSTALLED;
     pthread_mutex_lock(&c->lock);
-    if (!job.install && job.format == VT_ARTIFACT_FMT_VTAP_V1) {
+    {
       unsigned slot = 0;
       for (unsigned i = 0; i < QUEUE_SIZE; ++i) {
         if (same_object(&c->observed[i].job, job.app_id, job.format, job.sha,
@@ -84,9 +142,14 @@ static void *check_files(void *arg) {
         if (c->observed[i].sequence < c->observed[slot].sequence)
           slot = i;
       }
+      if (!same_object(&c->observed[slot].job, job.app_id, job.format, job.sha,
+                       job.bytes))
+        c->observed[slot].select_since = 0;
       c->observed[slot].job = job;
       c->observed[slot].state = state;
-      c->observed[slot].sequence = ++c->sequence;
+      c->observed[slot].stamp = completed_stamp;
+      c->observed[slot].sequence = job.sequence;
+      c->observed[slot].completed_at = monotonic_ns();
     }
     /* a completed retry supersedes every previous outcome for this identity */
     for (unsigned i = 0; i < QUEUE_SIZE; ++i) {
@@ -143,11 +206,16 @@ void vt_artifact_checker_close(vt_artifact_checker *c) {
 }
 
 static bool enqueue_job(vt_artifact_checker *c, const char *app_id, int format,
-                        const char *sha, uint64_t bytes, bool install) {
+                        const char *sha, uint64_t bytes, bool install,
+                        uint64_t minimum) {
   pthread_mutex_lock(&c->lock);
   for (unsigned i = 0; i < c->count; ++i) {
     check_job *job = &c->queue[(c->head + i) % QUEUE_SIZE];
-    if (same_object(job, app_id, format, sha, bytes)) {
+    if (job->sequence >= minimum &&
+        same_object(job, app_id, format, sha, bytes)) {
+      /* A running check cannot be upgraded: queue installation after it. */
+      if (install && i == 0 && !job->install)
+        continue;
       /* upgrade a queued check to install if it has not started yet */
       if (install && i > 0)
         job->install = true;
@@ -158,7 +226,10 @@ static bool enqueue_job(vt_artifact_checker *c, const char *app_id, int format,
   bool queued = false;
   if (c->count < QUEUE_SIZE) {
     check_job *job = &c->queue[(c->head + c->count++) % QUEUE_SIZE];
-    *job = (check_job){.bytes = bytes, .format = format, .install = install};
+    *job = (check_job){.bytes = bytes,
+                       .format = format,
+                       .install = install,
+                       .sequence = ++c->sequence};
     vt_str_copy(job->app_id, sizeof(job->app_id), app_id ? app_id : "");
     vt_str_copy(job->sha, sizeof(job->sha), sha);
     pthread_cond_signal(&c->ready);
@@ -168,40 +239,127 @@ static bool enqueue_job(vt_artifact_checker *c, const char *app_id, int format,
   return queued;
 }
 
-bool vt_artifact_list_bundle(vt_artifact_checker *c, const char *app_id,
-                             const char *sha, uint64_t bytes, uint64_t *since,
-                             int *state) {
+int vt_artifact_check_select(vt_artifact_checker *c, const char *app_id,
+                             int format, const char *sha, uint64_t bytes,
+                             bool consume) {
+  pthread_mutex_lock(&c->lock);
+  unsigned slot = QUEUE_SIZE;
+  for (unsigned i = 0; i < QUEUE_SIZE; ++i)
+    if (same_object(&c->observed[i].job, app_id, format, sha, bytes)) {
+      slot = i;
+      break;
+    }
+  if (slot == QUEUE_SIZE) {
+    for (unsigned i = 0; i < QUEUE_SIZE; ++i)
+      if (!c->observed[i].sequence && !c->observed[i].select_since) {
+        slot = i;
+        c->observed[i].job = (check_job){.bytes = bytes, .format = format};
+        vt_str_copy(c->observed[i].job.app_id,
+                    sizeof(c->observed[i].job.app_id), app_id);
+        vt_str_copy(c->observed[i].job.sha, sizeof(c->observed[i].job.sha),
+                    sha);
+        break;
+      }
+  }
+  if (slot == QUEUE_SIZE) {
+    slot = 0;
+    for (unsigned i = 1; i < QUEUE_SIZE; ++i)
+      if (c->observed[i].sequence < c->observed[slot].sequence)
+        slot = i;
+    c->observed[slot].sequence = 0;
+    c->observed[slot].select_since = 0;
+    c->observed[slot].job = (check_job){.bytes = bytes, .format = format};
+    vt_str_copy(c->observed[slot].job.app_id,
+                sizeof(c->observed[slot].job.app_id), app_id);
+    vt_str_copy(c->observed[slot].job.sha, sizeof(c->observed[slot].job.sha),
+                sha);
+  }
+  if (!c->observed[slot].select_since)
+    c->observed[slot].select_since = c->sequence + 1;
+  uint64_t since = c->observed[slot].select_since;
+  if (c->observed[slot].sequence >= since &&
+      monotonic_ns() - c->observed[slot].completed_at > HANDOFF_NS) {
+    since = c->observed[slot].select_since = c->sequence + 1;
+  }
+  if (c->observed[slot].sequence >= since) {
+    int state = c->observed[slot].state;
+    if (consume || state != VT_ARTIFACT_INSTALLED)
+      c->observed[slot].select_since = 0;
+    pthread_mutex_unlock(&c->lock);
+    return state;
+  }
+  pthread_mutex_unlock(&c->lock);
+  (void)enqueue_job(c, app_id, format, sha, bytes, false, since);
+  return VT_ARTIFACT_CHECKING;
+}
+
+int vt_artifact_check_fresh(vt_artifact_checker *c, const char *app_id,
+                            int format, const char *sha, uint64_t bytes,
+                            uint64_t *since) {
   pthread_mutex_lock(&c->lock);
   if (!*since)
     *since = c->sequence + 1;
-  for (unsigned i = 0; i < QUEUE_SIZE; ++i) {
+  for (unsigned i = 0; i < QUEUE_SIZE; ++i)
     if (c->observed[i].sequence >= *since &&
-        same_object(&c->observed[i].job, app_id, VT_ARTIFACT_FMT_VTAP_V1, sha,
-                    bytes)) {
-      *state = c->observed[i].state;
-      pthread_mutex_unlock(&c->lock);
-      return true;
+        same_object(&c->observed[i].job, app_id, format, sha, bytes)) {
+      if (monotonic_ns() - c->observed[i].completed_at > HANDOFF_NS) {
+        *since = c->sequence + 1;
+        break;
+      }
+      int state = c->observed[i].state;
+      if (state != VT_ARTIFACT_CHECKING) {
+        pthread_mutex_unlock(&c->lock);
+        return state;
+      }
+      break;
     }
-  }
   pthread_mutex_unlock(&c->lock);
-  (void)enqueue_job(c, app_id, VT_ARTIFACT_FMT_VTAP_V1, sha, bytes, false);
-  return false;
+  (void)enqueue_job(c, app_id, format, sha, bytes, false, *since);
+  return VT_ARTIFACT_CHECKING;
+}
+
+bool vt_artifact_list_bundle(vt_artifact_checker *c, const char *app_id,
+                             const char *sha, uint64_t bytes, int *state) {
+  *state = VT_ARTIFACT_CHECKING;
+  check_job job = {.bytes = bytes, .format = VT_ARTIFACT_FMT_VTAP_V1};
+  vt_str_copy(job.sha, sizeof(job.sha), sha);
+  object_stamp current = stamp(&c->store, &job);
+  pthread_mutex_lock(&c->lock);
+  for (unsigned i = 0; i < QUEUE_SIZE; ++i)
+    if (c->observed[i].sequence &&
+        same_object(&c->observed[i].job, app_id, job.format, sha, bytes) &&
+        same_stamp(&current, &c->observed[i].stamp)) {
+      *state = c->observed[i].state;
+      break;
+    }
+  pthread_mutex_unlock(&c->lock);
+  /* Each entry is independently pending. Refresh on the worker for subsequent
+   * listings; never retain a request cursor from a disconnected caller. */
+  (void)enqueue_job(c, app_id, VT_ARTIFACT_FMT_VTAP_V1, sha, bytes, false, 0);
+  return *state != VT_ARTIFACT_CHECKING;
 }
 
 bool vt_artifact_checker_error(vt_artifact_checker *c, const char *app_id,
                                int format, const char *sha, uint64_t bytes,
                                char *err, size_t cap) {
-  int probe = vt_artifact_probe_fmt(&c->store, app_id, format, sha, bytes);
-  bool still_failed =
-      probe == VT_ARTIFACT_CHECKING || probe == VT_ARTIFACT_INVALID;
+  check_job identity = {.bytes = bytes, .format = format};
+  vt_str_copy(identity.sha, sizeof(identity.sha), sha);
+  object_stamp current = stamp(&c->store, &identity);
   bool found = false;
   pthread_mutex_lock(&c->lock);
   for (unsigned i = 0; i < QUEUE_SIZE; ++i) {
     check_job *j = &c->failed[i];
     if (c->errors[i][0] && j->bytes == bytes && j->format == format &&
         !strcmp(j->sha, sha) && !strcmp(j->app_id, app_id ? app_id : "")) {
-      /* extraction can fail while its verified archive remains staged */
-      if (still_failed || (j->install && probe == VT_ARTIFACT_STAGED)) {
+      bool current_error = true;
+      if (format == VT_ARTIFACT_FMT_VTAP_V1)
+        for (unsigned k = 0; k < QUEUE_SIZE; ++k)
+          if (c->observed[k].sequence &&
+              same_object(&c->observed[k].job, app_id, format, sha, bytes)) {
+            current_error = same_stamp(&current, &c->observed[k].stamp);
+            break;
+          }
+      if (current_error) {
         vt_str_copy(err, cap, c->errors[i]);
         found = true;
       }
@@ -215,9 +373,23 @@ bool vt_artifact_checker_error(vt_artifact_checker *c, const char *app_id,
 
 int vt_artifact_check_fmt(vt_artifact_checker *c, const char *app_id,
                           int format, const char *sha, uint64_t bytes) {
-  int state = vt_artifact_probe_fmt(&c->store, app_id, format, sha, bytes);
-  if (state != VT_ARTIFACT_CHECKING)
+  int state = VT_ARTIFACT_CHECKING;
+  if (format != VT_ARTIFACT_FMT_VTAP_V1)
+    state = vt_artifact_probe_fmt(&c->store, app_id, format, sha, bytes);
+  else {
+    pthread_mutex_lock(&c->lock);
+    for (unsigned i = 0; i < QUEUE_SIZE; ++i)
+      if (c->observed[i].sequence &&
+          same_object(&c->observed[i].job, app_id, format, sha, bytes)) {
+        state = c->observed[i].state;
+        break;
+      }
+    pthread_mutex_unlock(&c->lock);
+  }
+  if (state != VT_ARTIFACT_CHECKING &&
+      (format != VT_ARTIFACT_FMT_VTAP_V1 || state != VT_ARTIFACT_INVALID))
     return state;
+  state = VT_ARTIFACT_CHECKING;
   /* surface a completed failure once, while keeping its detail available
    * for select/deploy; later probes can retry, including after an upload */
   pthread_mutex_lock(&c->lock);
@@ -235,21 +407,28 @@ int vt_artifact_check_fmt(vt_artifact_checker *c, const char *app_id,
   pthread_mutex_unlock(&c->lock);
   if (failed)
     return VT_ARTIFACT_INVALID;
-  (void)enqueue_job(c, app_id, format, sha, bytes, false);
+  (void)enqueue_job(c, app_id, format, sha, bytes, false, 0);
   return state;
 }
 
 int vt_artifact_check_install(vt_artifact_checker *c, const char *app_id,
                               int format, const char *sha, uint64_t bytes) {
-  int state = vt_artifact_probe_fmt(&c->store, app_id, format, sha, bytes);
+  int state = vt_artifact_check_fmt(c, app_id, format, sha, bytes);
   if (state == VT_ARTIFACT_STAGED || state == VT_ARTIFACT_CHECKING) {
-    if (enqueue_job(c, app_id, format, sha, bytes, true))
+    if (enqueue_job(c, app_id, format, sha, bytes, true, 0))
       return VT_ARTIFACT_CHECKING;
   }
   return state;
 }
 
 #ifdef VT_ARTIFACT_TEST_HOOKS
+void vt_test_artifact_checker_expire(vt_artifact_checker *c) {
+  pthread_mutex_lock(&c->lock);
+  for (unsigned i = 0; i < QUEUE_SIZE; ++i)
+    c->observed[i].completed_at = 0;
+  pthread_mutex_unlock(&c->lock);
+}
+
 bool vt_test_artifact_checker_idle(vt_artifact_checker *c) {
   pthread_mutex_lock(&c->lock);
   bool idle = c->count == 0;
