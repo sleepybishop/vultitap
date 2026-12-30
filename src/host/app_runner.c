@@ -27,7 +27,9 @@ typedef struct {
   int16_t samples[VT_AUDIO_FRAMES * 2];
 } sound;
 
-typedef struct {
+typedef struct app_call {
+  struct app_call *next;
+  bool owned;
   uint64_t lease;
   vt_media_endpoint endpoint;
   const vt_media_input *input;
@@ -78,7 +80,8 @@ struct vt_app_runner {
   vt_picture encoded_video[ENCODED_VIDEO_SLOTS];
   vt_picture encoded_borrowed;
   size_t encoded_head, encoded_count;
-  bool encoded_drop_until_key;
+  bool encoded_drop_until_key, encoded_input_more;
+  uint64_t encoded_input_index, encoded_input_pts;
   sound audio[AUDIO_SLOTS], borrowed_audio;
   size_t audio_head, audio_count;
   vt_input inputs[INPUT_SLOTS];
@@ -96,6 +99,8 @@ struct vt_app_runner {
   app_notice notices[NOTICE_SLOTS];
   size_t notice_head, notice_count;
   app_call *control;
+  app_call *deferred_head, *deferred_tail;
+  size_t deferred_count;
   app_call message_call;
   uint8_t message_request[VT_APP_MSG_MAX], message_reply[VT_APP_MSG_MAX];
   size_t message_length;
@@ -125,7 +130,16 @@ static void output_video(void *context, uint64_t generation,
       frame->format == VT_PIXFMT_H264 || frame->format == VT_PIXFMT_HEVC;
   pthread_mutex_lock(&runner->lock);
   bool full = runner->encoded_count == ENCODED_VIDEO_SLOTS;
-  if (encoded && !frame->keyframe && (runner->encoded_drop_until_key || full)) {
+  bool first = !runner->encoded_input_more ||
+               runner->encoded_input_index != frame->index ||
+               runner->encoded_input_pts != frame->pts_ns;
+  if (encoded) {
+    runner->encoded_input_more = frame->slice_more;
+    runner->encoded_input_index = frame->index;
+    runner->encoded_input_pts = frame->pts_ns;
+  }
+  if (encoded && (runner->encoded_drop_until_key || full) &&
+      !(frame->keyframe && first)) {
     runner->encoded_drop_until_key = true;
     runner->stats.video_replaced++;
     pthread_mutex_unlock(&runner->lock);
@@ -315,8 +329,8 @@ static void *run_app(void *opaque) {
     uint64_t now = vt_ipc_now();
     int app_fd = ops->wait_fd ? ops->wait_fd(runner->app) : -1;
     if (!fd_ready && !runner->reset_count && !runner->input_count &&
-        !runner->control && !runner->checkpoint && !runner->media_count &&
-        !runner->mic_bind_pending && now < deadline) {
+        !runner->control && !runner->deferred_head && !runner->checkpoint &&
+        !runner->media_count && !runner->mic_bind_pending && now < deadline) {
       if (app_fd >= 0 && runner->thread_wake.read_fd >= 0) {
         vt_wake_drain(runner->thread_wake.read_fd);
         pthread_mutex_unlock(&runner->lock);
@@ -378,6 +392,13 @@ static void *run_app(void *opaque) {
       pthread_mutex_lock(&runner->lock);
     }
     app_call *call = runner->control;
+    if (runner->deferred_head && (!call || call == &runner->message_call)) {
+      call = runner->deferred_head;
+      runner->deferred_head = call->next;
+      if (!runner->deferred_head)
+        runner->deferred_tail = NULL;
+      runner->deferred_count--;
+    }
     app_checkpoint *checkpoint = runner->checkpoint;
     pthread_mutex_unlock(&runner->lock);
 
@@ -404,6 +425,8 @@ static void *run_app(void *opaque) {
         checkpoint->restored_ns = vt_ipc_now();
         runner->video_ready = false;
         runner->encoded_head = runner->encoded_count = 0;
+        runner->encoded_input_more = false;
+        runner->encoded_drop_until_key = true;
         runner->audio_head = runner->audio_count = 0;
       }
       runner->checkpoint = NULL;
@@ -431,7 +454,10 @@ static void *run_app(void *opaque) {
         runner->message_done = true;
         notify(runner);
       }
-      runner->control = NULL;
+      if (runner->control == call)
+        runner->control = NULL;
+      if (call->owned)
+        free(call);
       vt_cond_broadcast(runner->wake);
     }
     if (step) {
@@ -555,6 +581,11 @@ void vt_app_runner_close_notices(vt_app_runner *runner,
     free(runner->encoded_video[i].bytes);
   }
   free(runner->encoded_borrowed.bytes);
+  while (runner->deferred_head) {
+    app_call *next = runner->deferred_head->next;
+    free(runner->deferred_head);
+    runner->deferred_head = next;
+  }
   free(runner);
 }
 
@@ -612,12 +643,58 @@ static bool call_app(vt_app_runner *runner, app_call *call) {
   return call->ok;
 }
 
+/* Own all arguments until the worker finishes; transport callbacks never wait
+ * for the app's control slot. Keep admission bounded for a stalled helper. */
+static bool defer_app(vt_app_runner *r, app_call call) {
+  const char *text = call.input_name ? call.input_name : call.reconfig_text;
+  size_t n = strlen(text) + 1;
+  app_call *queued = malloc(sizeof(*queued) + n + call.input_size);
+  if (!queued)
+    return false;
+  *queued = call;
+  queued->owned = true;
+  queued->next = NULL;
+  char *copy = (char *)(queued + 1);
+  memcpy(copy, text, n);
+  if (call.input_name)
+    queued->input_name = copy;
+  else
+    queued->reconfig_text = copy;
+  if (call.input_size) {
+    memcpy(copy + n, call.input_bytes, call.input_size);
+    queued->input_bytes = (const uint8_t *)copy + n;
+  }
+  pthread_mutex_lock(&r->lock);
+  /* Reserve room for lease-revocation resets after data admission fills up. */
+  size_t limit = call.is_input_reset ? INPUT_SLOTS * 2 : INPUT_SLOTS;
+  bool ok = !r->failed && !r->stopping && r->deferred_count < limit;
+  if (ok) {
+    if (r->deferred_tail)
+      r->deferred_tail->next = queued;
+    else
+      r->deferred_head = queued;
+    r->deferred_tail = queued;
+    r->deferred_count++;
+    wake_app(r);
+  }
+  pthread_mutex_unlock(&r->lock);
+  if (!ok)
+    free(queued);
+  return ok;
+}
+
 bool vt_app_runner_reconfigure(vt_app_runner *runner, const char *config_text) {
   if (!runner || !config_text) {
     return false;
   }
   app_call call = {.reconfig_text = config_text};
   return call_app(runner, &call);
+}
+
+bool vt_app_runner_reconfigure_defer(vt_app_runner *runner, const char *text) {
+  if (!runner || !text)
+    return false;
+  return defer_app(runner, (app_call){.reconfig_text = text});
 }
 
 bool vt_app_runner_message(vt_app_runner *runner, const uint8_t *request,
@@ -649,7 +726,8 @@ bool vt_app_runner_message_start(vt_app_runner *r, const uint8_t *req,
   if (!r || len > VT_APP_MSG_MAX || (len && !req))
     return false;
   pthread_mutex_lock(&r->lock);
-  bool ready = !r->failed && !r->stopping && !r->control && !r->message_pending;
+  bool ready = !r->failed && !r->stopping && !r->control &&
+               !r->message_pending && !r->deferred_head;
   if (ready) {
     if (len)
       memcpy(r->message_request, req, len);
@@ -703,7 +781,7 @@ bool vt_app_runner_input_data(vt_app_runner *runner, const char *name,
       .input_size = size,
       .is_input_data = true,
   };
-  return call_app(runner, &call);
+  return defer_app(runner, call);
 }
 
 bool vt_app_runner_input_reset(vt_app_runner *runner, const char *name,
@@ -716,7 +794,7 @@ bool vt_app_runner_input_reset(vt_app_runner *runner, const char *name,
       .input_binding = binding,
       .is_input_reset = true,
   };
-  return call_app(runner, &call);
+  return defer_app(runner, call);
 }
 
 bool vt_app_runner_take_notice(vt_app_runner *runner, vt_notice_level *level,

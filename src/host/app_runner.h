@@ -31,6 +31,7 @@ bool vt_app_runner_media(vt_app_runner *, uint64_t lease,
 bool vt_app_runner_checkpoint(vt_app_runner *, void **data, size_t *length,
                               bool load, uint64_t *restored_ns);
 bool vt_app_runner_reconfigure(vt_app_runner *, const char *config_text);
+bool vt_app_runner_reconfigure_defer(vt_app_runner *, const char *config_text);
 bool vt_app_runner_message(vt_app_runner *, const uint8_t *request,
                            size_t request_len, uint8_t *reply,
                            size_t *reply_len);

@@ -678,6 +678,16 @@ bool vt_session_reconfigure(vt_session *session, const char *config_text) {
   return session->entry->ops->reconfigure(session->app, config_text);
 }
 
+bool vt_session_reconfigure_defer(vt_session *session, const char *text) {
+  if (!session || !text || !session->entry || session->checkpoint_path ||
+      session->transition.entry || !session->router.manifest.reconfigure ||
+      !session->entry->ops->reconfigure)
+    return false;
+  return session->runner
+             ? vt_app_runner_reconfigure_defer(session->runner, text)
+             : session->entry->ops->reconfigure(session->app, text);
+}
+
 bool vt_session_message(vt_session *session, const uint8_t *request,
                         size_t request_len, uint8_t *reply, size_t *reply_len) {
   size_t cap = reply_len ? *reply_len : 0;

@@ -191,6 +191,31 @@ static bool message(vt_app *a, const uint8_t *req, size_t len, uint8_t *reply,
   *reply_len = len;
   return false; /* Error payloads still belong to the caller. */
 }
+static unsigned deferred_stage;
+static bool declared_input(vt_app *a, const char *name, uint64_t binding,
+                           uint64_t sequence, const uint8_t *bytes,
+                           size_t size) {
+  (void)a;
+  assert(!strcmp(name, "buttons") && binding == 1 && sequence == 1);
+  assert(size == 2 && bytes[0] == 10 && bytes[1] == 20);
+  assert(deferred_stage++ == 0);
+  return true;
+}
+static void declared_reset(vt_app *a, const char *name, uint64_t binding) {
+  (void)a;
+  assert(!strcmp(name, "buttons") && binding == 1);
+  assert(deferred_stage++ == 1);
+}
+static bool deferred_config(vt_app *a, const char *text) {
+  (void)a;
+  if (strcmp(text, "keyframe=1\n"))
+    return false;
+  pthread_mutex_lock(&lock);
+  assert(deferred_stage++ == 2);
+  pthread_cond_broadcast(&wake);
+  pthread_mutex_unlock(&lock);
+  return true;
+}
 static int failed_step(vt_app *a, uint64_t now, uint64_t *next) {
   (void)a;
   (void)now;
@@ -227,7 +252,10 @@ int main(void) {
                              .bind_media = bind,
                              .media = media,
                              .close = close_app,
-                             .message = message};
+                             .message = message,
+                             .input_data = declared_input,
+                             .input_reset = declared_reset,
+                             .reconfigure = deferred_config};
   const vt_catalog_entry entry = {.ops = &ops};
   vt_manifest manifest;
   vt_app_runner *runner = vt_app_runner_open(&entry, 1, -1, NULL, &manifest);
@@ -248,6 +276,11 @@ int main(void) {
   size_t reply_len = sizeof(reply);
   bool message_ok = true;
   assert(vt_app_runner_message_start(runner, req, sizeof(req)));
+  /* A pending control call must never make transport input or a keyframe
+   * callback wait on the worker. The test's alarm catches that deadlock. */
+  assert(vt_app_runner_input_data(runner, "buttons", 1, 1, req, sizeof(req)));
+  assert(vt_app_runner_input_reset(runner, "buttons", 1));
+  assert(vt_app_runner_reconfigure_defer(runner, "keyframe=1\n"));
   req[0] = 99;
   assert(!vt_app_runner_message_take(runner, reply, &reply_len, &message_ok));
   pcm[0] = 999;
@@ -267,6 +300,11 @@ int main(void) {
   while (!vt_app_runner_message_take(runner, reply, &reply_len, &message_ok))
     poll(NULL, 0, 1);
   assert(!message_ok && reply_len == 2 && reply[0] == 10 && reply[1] == 20);
+  pthread_mutex_lock(&lock);
+  while (deferred_stage < 3)
+    pthread_cond_wait(&wake, &lock);
+  pthread_mutex_unlock(&lock);
+  assert(!vt_app_runner_reconfigure(runner, "bitrate_kbps=123\n"));
   vt_app_runner_close(runner);
   check_failed_message();
   check_wait_fd_wakeup();
