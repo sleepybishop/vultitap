@@ -277,7 +277,53 @@ static void v4l2_encoder_close(vt_v4l2_enc **slot) {
   *slot = NULL;
 }
 
-static bool v4l2_apply_bitrate(int fd, unsigned bitrate_kbps) {
+static void v4l2_apply_qp(int fd, uint32_t width, uint32_t height, unsigned fps,
+                          unsigned bitrate_kbps) {
+  uint64_t pps = (uint64_t)width * height * (fps ? fps : 1u);
+  uint64_t bpp_milli =
+      pps ? ((uint64_t)bitrate_kbps * UINT64_C(1000000)) / pps : 0;
+  int32_t i_qp, p_qp, min_qp, max_qp;
+  if (bpp_milli >= 250u) {
+    i_qp = 12;
+    p_qp = 14;
+    min_qp = 1;
+    max_qp = 20;
+  } else if (bpp_milli >= 80u) {
+    i_qp = 16;
+    p_qp = 18;
+    min_qp = 6;
+    max_qp = 28;
+  } else if (bpp_milli >= 40u) {
+    i_qp = 18;
+    p_qp = 20;
+    min_qp = 10;
+    max_qp = 32;
+  } else {
+    i_qp = 24;
+    p_qp = 26;
+    min_qp = 14;
+    max_qp = 42;
+  }
+  (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP, i_qp);
+  (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP, p_qp);
+  (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_MIN_QP, min_qp);
+  (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, max_qp);
+#ifdef V4L2_CID_MPEG_VIDEO_H264_I_FRAME_MIN_QP
+  (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_I_FRAME_MIN_QP, min_qp);
+#endif
+#ifdef V4L2_CID_MPEG_VIDEO_H264_I_FRAME_MAX_QP
+  (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_I_FRAME_MAX_QP, max_qp);
+#endif
+#ifdef V4L2_CID_MPEG_VIDEO_H264_P_FRAME_MIN_QP
+  (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_P_FRAME_MIN_QP, min_qp);
+#endif
+#ifdef V4L2_CID_MPEG_VIDEO_H264_P_FRAME_MAX_QP
+  (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_P_FRAME_MAX_QP, max_qp);
+#endif
+}
+
+static bool v4l2_apply_bitrate(int fd, uint32_t width, uint32_t height,
+                               unsigned fps, unsigned bitrate_kbps) {
   int64_t bps = (int64_t)bitrate_kbps * 1000;
   if (bps > INT32_MAX) {
     bps = INT32_MAX;
@@ -292,6 +338,7 @@ static bool v4l2_apply_bitrate(int fd, unsigned bitrate_kbps) {
 #else
   (void)peak;
 #endif
+  v4l2_apply_qp(fd, width, height, fps, bitrate_kbps);
   return ok;
 }
 
@@ -408,8 +455,7 @@ static vt_v4l2_enc *v4l2_encoder_open(unsigned width, unsigned height,
   parm.parm.output.timeperframe.denominator = fps;
   (void)v4l2_xioctl(fd, VIDIOC_S_PARM, &parm);
 
-  int32_t gop =
-      pixels > 640u * 360u ? (int32_t)(fps * 4u) : (int32_t)((fps + 3u) / 4u);
+  int32_t gop = pixels > 640u * 360u ? (int32_t)(fps * 4u) : (int32_t)fps;
   if (gop < 1) {
     gop = 1;
   }
@@ -427,12 +473,16 @@ static vt_v4l2_enc *v4l2_encoder_open(unsigned width, unsigned height,
   }
   (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_LEVEL,
                       v4l2_pick_h264_level(width, height, fps));
+#ifdef V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_MODE
+  (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_MODE,
+                      V4L2_MPEG_VIDEO_H264_LOOP_FILTER_MODE_ENABLED);
+#endif
   (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
                       V4L2_MPEG_VIDEO_BITRATE_MODE_VBR);
 #ifdef V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE
   (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1);
 #endif
-  (void)v4l2_apply_bitrate(fd, bitrate_kbps);
+  (void)v4l2_apply_bitrate(fd, width, height, fps, bitrate_kbps);
 
   int32_t min_out = 4;
   (void)v4l2_get_ctrl(fd, V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, &min_out);
@@ -631,7 +681,8 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
                                   unsigned bitrate_kbps, bool force_key,
                                   uint8_t *bytes, size_t capacity, bool *key) {
   if (enc->bitrate_kbps != bitrate_kbps) {
-    if (v4l2_apply_bitrate(enc->fd, bitrate_kbps)) {
+    if (v4l2_apply_bitrate(enc->fd, enc->width, enc->height, enc->fps,
+                           bitrate_kbps)) {
       enc->bitrate_kbps = bitrate_kbps;
     }
   }
@@ -670,10 +721,13 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
       }
     }
   } else {
+    int sws_flags = (size_t)frame->width * frame->height <= 640u * 360u
+                        ? (SWS_POINT | SWS_ACCURATE_RND)
+                        : (SWS_BILINEAR | SWS_ACCURATE_RND);
     *scale = sws_getCachedContext(*scale, (int)frame->width, (int)frame->height,
                                   AV_PIX_FMT_RGB565, (int)frame->width,
                                   (int)frame->height, AV_PIX_FMT_NV12,
-                                  SWS_BILINEAR, NULL, NULL, NULL);
+                                  sws_flags, NULL, NULL, NULL);
     const uint8_t *source[4] = {(const uint8_t *)frame->pixels};
     int src_stride[4] = {(int)frame->pitch_bytes};
     uint8_t *target[4] = {dst_y, dst_uv, NULL, NULL};
@@ -697,7 +751,9 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
   out_buf.index = out_idx;
   out_buf.m.planes = out_planes;
   out_buf.length = enc->out_num_planes;
-  int64_t ts = (*pts)++;
+  int64_t frame_num = (*pts)++;
+  int64_t ts =
+      (frame_num * INT64_C(1000000)) / (int64_t)(enc->fps ? enc->fps : 1u);
   out_buf.timestamp.tv_sec = (time_t)(ts / 1000000);
   out_buf.timestamp.tv_usec = (suseconds_t)(ts % 1000000);
   for (uint32_t pl = 0; pl < enc->out_num_planes; pl++) {
