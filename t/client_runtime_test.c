@@ -880,6 +880,53 @@ static void test_stream_discovery(const char *cert, const char *key) {
 
 /* Use a small publisher so we can send records deliberately out of order
  * and exercise cases that a conforming host never produces. */
+static bool incompatible_limit(void *opaque, const char *reason,
+                               const char *detail) {
+  (void)detail;
+  bool *called = opaque;
+  assert(strstr(reason, "reliable-record limit") && strstr(reason, "8192"));
+  *called = true;
+  return false;
+}
+
+static void test_small_record_limit(const char *cert, const char *key) {
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  qlinq_endpoint_config_t cfg = {.bind_addresses = {"127.0.0.1"},
+                                 .bind_address_count = 1,
+                                 .port = pick_udp_port(),
+                                 .security = {.certificate_file = cert,
+                                              .private_key_file = key,
+                                              .trust_store_file = cert,
+                                              .verify_peer = true,
+                                              .shared_secret = "test",
+                                              .shared_secret_size = 4},
+                                 .limits = {.max_reliable_record_bytes = 8192}};
+  assert(qlinq_listen(ctx, &cfg));
+  bool called = false;
+  vt_client_config config = {
+      .observe = true,
+      .callbacks = {.opaque = &called, .on_disconnected = incompatible_limit}};
+  vt_client_runtime *rt = vt_client_create(&config);
+  cfg.remote_addresses[0] = "127.0.0.1";
+  cfg.remote_address_count = 1;
+  assert(rt &&
+         vt_client_connect_config(rt, &cfg, NULL, false, 0, false, NULL, 0));
+  uint64_t deadline = vt_ipc_now() + UINT64_C(3000000000);
+  while (!called) {
+    assert(vt_ipc_now() < deadline);
+    assert(qlinq_service(ctx, 1) >= 0);
+    qlinq_event_t event;
+    while (qlinq_next_event(ctx, &event))
+      qlinq_event_release(&event);
+    bool ok = vt_client_step(rt, 1);
+    assert(ok || called);
+  }
+  assert(!rt->ready && !rt->joined);
+  vt_client_destroy(rt);
+  qlinq_context_destroy(ctx);
+  puts("Incompatible 8 KiB playback record limit reported.");
+}
+
 static void test_catalog_recovery(const char *cert, const char *key) {
   qlinq_context_t *ctx = qlinq_context_create(NULL);
   qlinq_endpoint_config_t cfg = {.bind_addresses = {"127.0.0.1"},
@@ -944,10 +991,7 @@ static void test_catalog_recovery(const char *cert, const char *key) {
                                                      .data = (ptr),            \
                                                      .size = (n)}) ==          \
          QLINQ_SEND_SENT)
-  DRIVE_UNTIL(state_joins);
-  const uint8_t announcement[] = {0, 1, 0, 17};
-  SEND(state, announcement, sizeof(announcement));
-  DRIVE_UNTIL(catalog_joins);
+  DRIVE_UNTIL(state_joins && catalog_joins);
   vt_stream_catalog list = {.generation = 1,
                             .revision = 1,
                             .count = 1,
@@ -2118,6 +2162,7 @@ typedef struct {
   test_client client;
   unsigned video_frames;
   unsigned audio_records;
+  uint32_t audio_rate;
 } shared_audio_probe;
 
 static bool on_shared_video(void *opaque, const vt_stream_offer *offer,
@@ -2155,8 +2200,151 @@ static bool on_shared_audio_block(void *opaque, const vt_audio *block,
   (void)missing_samples;
   (void)wire_bytes;
   shared_audio_probe *p = opaque;
+  p->audio_rate = sample_rate;
   p->client.audio_blocks++;
   return true;
+}
+
+/* explicit observation preserves contracts stereo playback cannot use */
+static void test_audio_contract_observation(const char *cert, const char *key) {
+  static const struct {
+    const char *codec;
+    unsigned channels;
+    uint32_t offer_rate, manifest_rate, playback_rate;
+  } audio_cases[] = {
+      {"pcm16", 1, 48000, 0, 0},   /* mono remains raw-only */
+      {"opus", 2, 32000, 0, 0},    /* decoder clock differs */
+      {"pcm16", 2, 0, 0, 0},       /* missing fallback clock */
+      {"pcm16", 2, 0, 200000, 0},  /* unsupported fallback clock */
+      {"pcm16", 2, 0, 4000, 4000}, /* valid legacy fallback */
+  };
+  for (size_t case_index = 0;
+       case_index < sizeof(audio_cases) / sizeof(audio_cases[0]);
+       case_index++) {
+    qlinq_context_t *ctx = qlinq_context_create(NULL);
+    qlinq_endpoint_config_t cfg = {.bind_addresses = {"127.0.0.1"},
+                                   .bind_address_count = 1,
+                                   .port = pick_udp_port(),
+                                   .security = {.certificate_file = cert,
+                                                .private_key_file = key,
+                                                .trust_store_file = cert,
+                                                .verify_peer = true,
+                                                .shared_secret = "test",
+                                                .shared_secret_size = 4}};
+    qlinq_endpoint_t *listener = qlinq_listen(ctx, &cfg);
+    assert(listener);
+    qlinq_stream_t *state = qlinq_publish(listener, &vt_net_state_stream);
+    qlinq_stream_t *catalog = qlinq_publish(listener, &vt_net_catalog_stream);
+    qlinq_stream_t *audio = qlinq_publish(
+        listener,
+        &(qlinq_stream_config_t){.name = "contract-audio",
+                                 .content_type = QLINQ_CONTENT_AUDIO,
+                                 .delivery = QLINQ_DELIVERY_RELIABLE});
+    assert(state && catalog && audio);
+    vt_stream_intent intent = {.type = QLINQ_CONTENT_AUDIO, .purpose = "sound"};
+    shared_audio_probe probe = {0};
+    vt_client_config client_config = {
+        .discover = true,
+        .allow_play = true,
+        .follow = true,
+        .mute = false,
+        .intents = &intent,
+        .intent_count = 1,
+        .callbacks = {.opaque = &probe,
+                      .on_stream_record = on_shared_record,
+                      .on_audio_block = on_shared_audio_block}};
+    vt_client_runtime *rt = probe.client.rt = vt_client_create(&client_config);
+    cfg.remote_addresses[0] = "127.0.0.1";
+    cfg.remote_address_count = 1;
+    assert(rt &&
+           vt_client_connect_config(rt, &cfg, NULL, false, 0, false, NULL, 0));
+    bool state_joined = false, catalog_joined = false, audio_joined = false;
+    uint64_t deadline = vt_ipc_now() + UINT64_C(3000000000);
+#define AUDIO_DRIVE_UNTIL(condition)                                           \
+  do {                                                                         \
+    while (!(condition)) {                                                     \
+      assert(vt_ipc_now() < deadline);                                         \
+      assert(qlinq_service(ctx, 1) >= 0);                                      \
+      qlinq_event_t event;                                                     \
+      while (qlinq_next_event(ctx, &event)) {                                  \
+        if (event.type == QLINQ_EVENT_SUBSCRIBER_JOINED) {                     \
+          state_joined |= event.stream == state;                               \
+          catalog_joined |= event.stream == catalog;                           \
+          audio_joined |= event.stream == audio;                               \
+        }                                                                      \
+        qlinq_event_release(&event);                                           \
+      }                                                                        \
+      assert(vt_client_step(rt, 1));                                           \
+    }                                                                          \
+  } while (0)
+    AUDIO_DRIVE_UNTIL(state_joined && catalog_joined);
+    uint8_t wire[VT_CATALOG_BYTES];
+    vt_stream_catalog list = {
+        .generation = 1,
+        .revision = 1,
+        .count = 1,
+        .tracks = {{.name = "contract-audio",
+                    .stream = "audio/main",
+                    .label = "Contract audio",
+                    .purpose = "sound",
+                    .schema = "audio-v1",
+                    .codec = "pcm16",
+                    .type = QLINQ_CONTENT_AUDIO,
+                    .delivery = QLINQ_DELIVERY_RELIABLE,
+                    .binding = 1,
+                    .channels = audio_cases[case_index].channels,
+                    .sample_rate = audio_cases[case_index].offer_rate}}};
+    strcpy(list.tracks[0].codec, audio_cases[case_index].codec);
+    size_t n = vt_catalog_encode(&list, wire, sizeof(wire));
+    assert(n && qlinq_stream_send(catalog, &(qlinq_record_t){.sequence = 1,
+                                                             .data = wire,
+                                                             .size = n}) ==
+                    QLINQ_SEND_SENT);
+    memset(wire, 0, sizeof(wire));
+    vt_put16(wire, 1);
+    vt_put16(wire + 2, 1);
+    vt_put64(wire + 4, 1);
+    vt_put64(wire + 12, 1);
+    wire[20] = 1;
+    n = 21 + 8 * VT_MAX_ENDPOINTS;
+    wire[n++] = 'x';
+    n += vt_encode_session_manifest(
+        wire + n,
+        &(vt_manifest){.ticks_per_second = 10,
+                       .audio_rate = audio_cases[case_index].manifest_rate});
+    assert(
+        qlinq_stream_send(
+            state, &(qlinq_record_t){.sequence = 1, .data = wire, .size = n}) ==
+        QLINQ_SEND_SENT);
+    AUDIO_DRIVE_UNTIL(audio_joined);
+    assert((rt->audio_stream != NULL) ==
+           (audio_cases[case_index].playback_rate != 0));
+    int16_t pcm[2] = {0};
+    vt_audio block = {.samples = pcm, .frame_count = 1};
+    n = vt_audio_v1_encode_pcm(wire, sizeof(wire), 1, 1, 1, &block);
+    if (audio_cases[case_index].channels == 1)
+      n -= 2; /* one mono PCM16 frame */
+    if (!strcmp(audio_cases[case_index].codec, "opus")) {
+      const uint8_t packet[] = {0xf8, 0xff, 0xfe};
+      n = vt_audio_v1_encode_opus(wire, sizeof(wire), 1, 1, 1, 0, 0, packet,
+                                  sizeof(packet));
+    }
+    assert(n && qlinq_stream_send(audio, &(qlinq_record_t){.sequence = 1,
+                                                           .data = wire,
+                                                           .size = n}) ==
+                    QLINQ_SEND_SENT);
+    AUDIO_DRIVE_UNTIL(probe.audio_records == 1);
+    if (!audio_cases[case_index].playback_rate) {
+      assert(!probe.client.audio_blocks && !rt->audio_stream);
+    } else {
+      assert(probe.client.audio_blocks == 1 &&
+             probe.audio_rate == audio_cases[case_index].playback_rate);
+    }
+    vt_client_destroy(rt);
+    qlinq_context_destroy(ctx);
+#undef AUDIO_DRIVE_UNTIL
+  }
+  puts("Unsupported audio contracts remain observable and bypass playback.");
 }
 
 static void test_shared_audio_discovery(const char *cert, const char *key) {
@@ -2731,10 +2919,188 @@ static void test_symmetric_inputs_over_qlinq(const char *cert,
   puts("Symmetric catalog and per-binding input grants over QLINQ passed.");
 }
 
+static bool raw_kf_cb(void *opaque, const vt_video *frame,
+                      const vt_client_video_timing *timing) {
+  (void)frame;
+  (void)timing;
+  unsigned *count = opaque;
+  (*count)++;
+  return true;
+}
+
+static void test_per_binding_keyframe_request(const char *cert,
+                                              const char *key) {
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  assert(ctx);
+  qlinq_endpoint_config_t cfg = {
+      .bind_addresses = {"127.0.0.1"},
+      .bind_address_count = 1,
+      .port = pick_udp_port(),
+      .security = {.certificate_file = cert,
+                   .private_key_file = key,
+                   .trust_store_file = cert,
+                   .verify_peer = true,
+                   .shared_secret = "test",
+                   .shared_secret_size = 4},
+  };
+  qlinq_endpoint_t *listener = qlinq_listen(ctx, &cfg);
+  assert(listener);
+  qlinq_stream_t *state = qlinq_publish(listener, &vt_net_state_stream);
+  qlinq_stream_t *catalog = qlinq_publish(listener, &vt_net_catalog_stream);
+  qlinq_stream_t *req_sub = qlinq_subscribe(listener, &vt_net_request_stream);
+  qlinq_stream_t *cam = qlinq_publish(
+      listener, &(qlinq_stream_config_t){.name = "video/h264",
+                                         .content_type = QLINQ_CONTENT_VIDEO,
+                                         .delivery = QLINQ_DELIVERY_FIXEDRATE});
+  assert(state && catalog && req_sub && cam);
+  bool use_discover = vt_predictive_can_decode(VT_VIDEO_H264);
+  vt_stream_intent intent = {.type = QLINQ_CONTENT_VIDEO,
+                             .purpose = "display",
+                             .schema = "video-v1",
+                             .codecs = {"h264"}};
+  discovery_probe p = {0};
+  unsigned raw_frames = 0;
+  vt_client_config c =
+      use_discover
+          ? (vt_client_config){.observe = true,
+                               .discover = true,
+                               .intent_count = 1,
+                               .intents = &intent,
+                               .callbacks = {.opaque = &p,
+                                             .on_discovery = selected}}
+          : (vt_client_config){.observe = true,
+                               .raw_encoded_video = true,
+                               .callbacks = {.opaque = &raw_frames,
+                                             .on_encoded_video = raw_kf_cb}};
+  vt_client_runtime *rt = p.client.rt = vt_client_create(&c);
+  cfg.remote_addresses[0] = "127.0.0.1";
+  cfg.remote_address_count = 1;
+  assert(rt &&
+         vt_client_connect_config(rt, &cfg, NULL, false, 0, false, NULL, 0));
+  unsigned state_joins = 0, catalog_joins = 0, cam_joins = 0;
+  uint64_t kf_gen = 0, kf_binding = 0;
+  uint64_t seq = 0;
+  uint64_t deadline = vt_ipc_now() + UINT64_C(3000000000);
+  while (!(state_joins && catalog_joins)) {
+    assert(vt_ipc_now() < deadline);
+    assert(qlinq_service(ctx, 1) >= 0);
+    qlinq_event_t e;
+    while (qlinq_next_event(ctx, &e)) {
+      if (e.type == QLINQ_EVENT_SUBSCRIBER_JOINED) {
+        state_joins += e.stream == state;
+        catalog_joins += e.stream == catalog;
+      }
+      qlinq_event_release(&e);
+    }
+    assert(vt_client_step(rt, 1));
+  }
+  vt_stream_catalog list = {
+      .generation = 1,
+      .revision = 1,
+      .count = 1,
+      .tracks = {{.name = "video/h264",
+                  .stream = "video/main",
+                  .label = "Main",
+                  .binding = 42,
+                  .type = QLINQ_CONTENT_VIDEO,
+                  .delivery = QLINQ_DELIVERY_FIXEDRATE,
+                  .purpose = "display",
+                  .schema = "video-v1",
+                  .codec = "h264",
+                  .width = 640,
+                  .height = 360}},
+  };
+  uint8_t cbytes[VT_CATALOG_BYTES];
+  size_t cn = vt_catalog_encode(&list, cbytes, sizeof(cbytes));
+  assert(cn && qlinq_stream_send(catalog, &(qlinq_record_t){.sequence = ++seq,
+                                                            .data = cbytes,
+                                                            .size = cn}) ==
+                   QLINQ_SEND_SENT);
+  uint8_t control[160] = {0};
+  vt_put16(control, 1);
+  vt_put16(control + 2, 1);
+  vt_put64(control + 4, 1);
+  vt_put64(control + 12, 1);
+  control[20] = 1;
+  size_t clen = 21 + 8 * VT_MAX_ENDPOINTS;
+  control[clen++] = 'x';
+  clen += vt_encode_session_manifest(
+      control + clen,
+      &(vt_manifest){.width = 640, .height = 360, .ticks_per_second = 30});
+  assert(qlinq_stream_send(state, &(qlinq_record_t){.sequence = ++seq,
+                                                    .data = control,
+                                                    .size = clen}) ==
+         QLINQ_SEND_SENT);
+  deadline = vt_ipc_now() + UINT64_C(3000000000);
+  while (!((!use_discover || p.selected == 1) && cam_joins)) {
+    assert(vt_ipc_now() < deadline);
+    assert(qlinq_service(ctx, 1) >= 0);
+    qlinq_event_t e;
+    while (qlinq_next_event(ctx, &e)) {
+      if (e.type == QLINQ_EVENT_SUBSCRIBER_JOINED) {
+        cam_joins += e.stream == cam;
+      }
+      qlinq_event_release(&e);
+    }
+    assert(vt_client_step(rt, 1));
+  }
+  /* send a keyframe at seq 1, then a gap to delta seq 3 so assembly reports
+   * discontinuity and requests a keyframe specifically for binding 42 */
+  uint8_t sample_wire[64];
+  vt_stream_sample_meta km = {
+      .keyframe = true, .has_frame_index = true, .frame_index = 1};
+  size_t hdr = vt_stream_sample_write_header(sample_wire, sizeof(sample_wire),
+                                             1, 42, 1, 0, &km);
+  sample_wire[hdr] = 0x00;
+  sample_wire[hdr + 1] = 0x00;
+  sample_wire[hdr + 2] = 0x00;
+  sample_wire[hdr + 3] = 0x01;
+  sample_wire[hdr + 4] = 0x65;
+  assert(qlinq_stream_send(
+             cam, &(qlinq_record_t){.sequence = 1,
+                                    .group_id = VT_NET_VIDEO_FRAMED | 1,
+                                    .priority = VT_NET_VIDEO_FIRST,
+                                    .data = sample_wire,
+                                    .size = hdr + 5}) == QLINQ_SEND_SENT);
+  vt_stream_sample_meta dm = {.has_frame_index = true, .frame_index = 3};
+  hdr = vt_stream_sample_write_header(sample_wire, sizeof(sample_wire), 1, 42,
+                                      3, 0, &dm);
+  sample_wire[hdr + 4] = 0x41;
+  assert(qlinq_stream_send(
+             cam, &(qlinq_record_t){.sequence = 3,
+                                    .group_id = VT_NET_VIDEO_FRAMED | 1,
+                                    .priority = VT_NET_VIDEO_FIRST,
+                                    .data = sample_wire,
+                                    .size = hdr + 5}) == QLINQ_SEND_SENT);
+  deadline = vt_ipc_now() + UINT64_C(3000000000);
+  while (!kf_binding) {
+    assert(vt_ipc_now() < deadline);
+    assert(qlinq_service(ctx, 1) >= 0);
+    qlinq_event_t e;
+    while (qlinq_next_event(ctx, &e)) {
+      if (e.type == QLINQ_EVENT_RECORD && e.stream == req_sub) {
+        uint64_t g = 0, b = 0;
+        if (vt_net_decode_keyframe_request(&e.record, &g, &b)) {
+          kf_gen = g;
+          kf_binding = b;
+        }
+      }
+      qlinq_event_release(&e);
+    }
+    assert(vt_client_step(rt, 1));
+  }
+  assert(kf_gen == 1 && kf_binding == 42);
+  vt_client_destroy(rt);
+  qlinq_context_destroy(ctx);
+  puts("Per-binding keyframe request passed.");
+}
+
 static void test_data_contracts(const char *cert, const char *key,
                                 const char *self_exe) {
+  test_per_binding_keyframe_request(cert, key);
   test_app_messages_over_qlinq(cert, key);
   test_symmetric_inputs_over_qlinq(cert, key);
+  test_audio_contract_observation(cert, key);
   test_shared_audio_discovery(cert, key);
   run_data_contracts_case(cert, key, false, self_exe);
   run_data_contracts_case(cert, key, true, self_exe);
@@ -2765,6 +3131,7 @@ int main(int argc, char **argv) {
   assert(!vt_predictive_dimensions_supported(VT_VIDEO_H264, 4096, 2160));
   assert(!vt_predictive_dimensions_supported(VT_VIDEO_RAW, 1280, 720));
   test_data_contracts(argv[1], argv[2], self_exe);
+  test_small_record_limit(argv[1], argv[2]);
   test_catalog_recovery(argv[1], argv[2]);
   test_stream_discovery(argv[1], argv[2]);
   test_dual_screen_touch_mic(argv[1], argv[2]);

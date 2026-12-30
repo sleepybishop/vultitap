@@ -5,6 +5,7 @@
 #include "fabric/qlinq_session.h"
 #include "host/session.h"
 #include "ipc/record.h"
+#include "media/codecs.h"
 #include "platform/platform.h"
 
 #include <arpa/inet.h>
@@ -299,11 +300,9 @@ static bool on_audio_cb(void *opaque, const vt_audio *audio, uint32_t rate,
   (void)missing;
   (void)wire_bytes;
   assert(rate == 48000 && audio->frame_count && audio->samples);
-#ifndef VT_WITH_CODECS
-  assert(!opus);
-#else
-  (void)opus;
-#endif
+  if (!vt_opus_available()) {
+    assert(!opus);
+  }
   ((rx_state *)opaque)->audio_blocks++;
   return true;
 }
@@ -437,9 +436,12 @@ static void run_case(const char *cert, const char *key, const char *label,
       if (!explicit_req_at) {
         explicit_req_at = now + UINT64_C(80000000);
       } else if (now >= explicit_req_at) {
-        assert(vt_net_request_keyframe(rt->requests, ++req_seq,
-                                       rt->state.generation) ==
-               QLINQ_SEND_SENT);
+        vt_stream_send_view v =
+            vt_outputs_net_send_view(vt_net_host_outputs(host));
+        assert(v.catalog && v.catalog->count >= 1);
+        assert(vt_net_request_keyframe(
+                   rt->requests, ++req_seq, rt->state.generation,
+                   v.catalog->tracks[0].binding) == QLINQ_SEND_SENT);
         sent_explicit_key_req = true;
       }
     }
@@ -466,11 +468,18 @@ static void run_case(const char *cert, const char *key, const char *label,
 
   /* each keyframe is delivered in several records on one encoded track */
   vt_stream_send_view tx = vt_outputs_net_send_view(vt_net_host_outputs(host));
-  assert(tx.catalog && tx.catalog->count == 2);
-  assert(!strcmp(tx.catalog->tracks[0].name, vt_client_video_stream_name(rt)));
-  assert(tx.tracks[0].sent + tx.tracks[0].partial >=
+  assert(tx.catalog);
+  size_t video_track = tx.catalog->count;
+  for (size_t i = 0; i < tx.catalog->count; ++i) {
+    if (!strcmp(tx.catalog->tracks[i].name, vt_client_video_stream_name(rt))) {
+      video_track = i;
+      break;
+    }
+  }
+  assert(video_track < tx.catalog->count);
+  assert(tx.tracks[video_track].sent + tx.tracks[video_track].partial >=
          rx.keyframes * slices + rx.pframes);
-  assert(!tx.tracks[0].failed);
+  assert(!tx.tracks[video_track].failed);
 
   vt_client_destroy(rt);
   vt_net_host_close(host);

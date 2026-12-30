@@ -12,6 +12,7 @@ typedef enum { VT_VIDEO_RAW, VT_VIDEO_H264, VT_VIDEO_HEVC } vt_video_codec;
 
 bool vt_predictive_available(vt_video_codec mode);
 bool vt_predictive_can_decode(vt_video_codec mode);
+bool vt_opus_available(void);
 bool vt_predictive_dimensions_supported(vt_video_codec mode, uint32_t width,
                                         uint32_t height);
 void vt_predictive_close(vt_predictive **codec);

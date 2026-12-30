@@ -54,6 +54,8 @@ bool vt_predictive_can_decode(vt_video_codec mode) {
   return video_decoder(mode) != NULL;
 }
 
+bool vt_opus_available(void) { return true; }
+
 void vt_predictive_close(vt_predictive **slot) {
   if (!slot) {
     return;
@@ -511,6 +513,8 @@ bool vt_predictive_can_decode(vt_video_codec mode) {
   (void)mode;
   return false;
 }
+
+bool vt_opus_available(void) { return false; }
 
 void vt_predictive_close(vt_predictive **codec) { (void)codec; }
 

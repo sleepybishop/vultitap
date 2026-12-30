@@ -22,6 +22,15 @@ typedef struct {
 vt_stream_send_view vt_outputs_net_send_view(const vt_outputs_net *);
 vt_track_send_stats *vt_outputs_net_media_stats(vt_outputs_net *,
                                                 const qlinq_stream_config_t *);
+uint64_t vt_outputs_net_media_binding(const vt_outputs_net *,
+                                      const qlinq_stream_config_t *);
+const vt_stream_offer *
+vt_outputs_net_media_offer(const vt_outputs_net *,
+                           const qlinq_stream_config_t *);
+bool vt_outputs_net_declared_slot(const vt_outputs_net *, uint64_t binding,
+                                  size_t *slot);
+qlinq_stream_t *vt_outputs_net_binding_publisher(const vt_outputs_net *,
+                                                 uint64_t binding);
 void vt_track_note_send(vt_track_send_stats *, qlinq_send_result_t);
 
 /* host network thread only; base catalog describes legacy A/V */

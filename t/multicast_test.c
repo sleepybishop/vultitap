@@ -39,11 +39,14 @@ typedef struct {
   uint8_t simulated_loss;
 
   qlinq_endpoint_t *endpoint;
-  qlinq_stream_t *request, *pad, *video, *audio;
+  qlinq_stream_t *request, *pad, *catalog, *video, *audio;
   uint64_t id, next_request, send_sequence;
   uint32_t ready_peer;
   uint32_t member_id;
   vt_net_state state;
+  uint64_t catalog_gen;
+  vt_stream_offer video_offer;
+  vt_stream_offer audio_offer;
   vt_net_decision decision;
   vt_net_welcome welcome;
   bool have_welcome;
@@ -105,15 +108,28 @@ static void handle_peer_event(harness *h, test_peer *peer,
   } else if (event->type == QLINQ_EVENT_PEER_DISCONNECTED) {
     peer->disconnected = true;
   } else if (event->type == QLINQ_EVENT_RECORD) {
-    if (event->content_type == QLINQ_CONTENT_DATA) {
+    if (peer->catalog && event->stream == peer->catalog) {
+      vt_stream_catalog c;
+      CHECK(vt_catalog_decode(event->record.data, event->record.size, &c));
+      peer->catalog_gen = c.generation;
+      peer->video_offer = (vt_stream_offer){0};
+      peer->audio_offer = (vt_stream_offer){0};
+      const char *want_v = vt_compact_available() ? "zstd" : "rgb565";
+      for (size_t i = 0; i < c.count; i++) {
+        const vt_stream_offer *o = &c.tracks[i];
+        if (o->type == QLINQ_CONTENT_VIDEO && !strcmp(o->codec, want_v)) {
+          peer->video_offer = *o;
+        } else if (o->type == QLINQ_CONTENT_AUDIO &&
+                   !strcmp(o->codec, "pcm16")) {
+          peer->audio_offer = *o;
+        }
+      }
+    } else if (event->content_type == QLINQ_CONTENT_DATA) {
       vt_net_state state;
       vt_net_decision decision;
       vt_net_welcome welcome;
       vt_net_roster roster;
-      if (vt_net_advertises_catalog(&event->record) ||
-          vt_net_advertises_compact_video(&event->record) ||
-          vt_net_advertises_protected_audio(&event->record) ||
-          vt_net_decode_roster(&event->record, &roster)) {
+      if (vt_net_decode_roster(&event->record, &roster)) {
         return;
       }
       if (vt_net_decode_state(&event->record, &state)) {
@@ -132,35 +148,57 @@ static void handle_peer_event(harness *h, test_peer *peer,
           peer->decision = decision;
         }
       }
-    } else if (vt_net_media_current(&peer->state, event)) {
-      if (event->content_type == QLINQ_CONTENT_VIDEO) {
-        vt_video video;
-        CHECK(vt_net_decode_video(&peer->state, event, h->scratch, h->pixels,
-                                  VT_VIDEO_PIXELS, &video));
-        CHECK(video.width == h->catalog[0].config.width &&
-              video.height == h->catalog[0].config.height);
+    } else if (peer->state.generation &&
+               peer->catalog_gen == peer->state.generation) {
+      if (event->content_type == QLINQ_CONTENT_VIDEO &&
+          peer->video_offer.binding) {
+        vt_stream_sample sample = {0};
+        if (!vt_stream_sample_decode(&event->record, peer->state.generation,
+                                     peer->video_offer.binding, &sample)) {
+          return;
+        }
+        uint32_t w = sample.has_dims ? sample.width : peer->video_offer.width;
+        uint32_t h_px =
+            sample.has_dims ? sample.height : peer->video_offer.height;
+        CHECK(w == h->catalog[0].config.width &&
+              h_px == h->catalog[0].config.height);
+        size_t raw_size = (size_t)w * h_px * 2;
+        const uint8_t *src = sample.data;
+        if (!strcmp(peer->video_offer.codec, "zstd") && !sample.raw_fallback) {
+          CHECK(vt_compact_decode(h->scratch, raw_size, sample.data,
+                                  sample.size));
+          src = h->scratch;
+        } else {
+          CHECK(sample.size == raw_size);
+        }
+        for (size_t i = 0; i < (size_t)w * h_px; i++) {
+          h->pixels[i] = vt_get16(src + 2 * i);
+        }
+        uint64_t idx =
+            sample.has_frame_index ? sample.frame_index : sample.sequence;
         peer->frames_received++;
-        peer->last_frame_index = video.index;
-        for (size_t i = 0; i < video.echo_count && i < 2; i++) {
-          if (video.echoes[i].endpoint == 1) {
-            peer->last_echo[0] = video.echoes[i].sequence;
-          } else if (video.echoes[i].endpoint == 2) {
-            peer->last_echo[1] = video.echoes[i].sequence;
+        peer->last_frame_index = idx;
+        for (size_t i = 0; i < sample.echo_count && i < 2; i++) {
+          if (sample.echoes[i].endpoint == 1) {
+            peer->last_echo[0] = sample.echoes[i].sequence;
+          } else if (sample.echoes[i].endpoint == 2) {
+            peer->last_echo[1] = sample.echoes[i].sequence;
           }
         }
-        if (video.index < 64) {
-          peer->hashes[video.index] =
-              fnv1a_pixels(h->pixels, video.width * video.height);
-          peer->saw_frame[video.index] = true;
+        if (idx < 64) {
+          peer->hashes[idx] = fnv1a_pixels(h->pixels, (size_t)w * h_px);
+          peer->saw_frame[idx] = true;
         }
-      } else if (event->content_type == QLINQ_CONTENT_AUDIO) {
-        const uint8_t *bytes = event->record.data;
-        vt_ipc_rx rx = {
-            .header = {.kind = VT_IPC_AUDIO, .length = vt_get32(bytes)},
-            .payload = (uint8_t *)bytes + VT_IPC_HEADER,
-        };
-        vt_audio audio;
-        CHECK(vt_ipc_decode_audio(&rx, h->samples, &audio));
+      } else if (event->content_type == QLINQ_CONTENT_AUDIO &&
+                 peer->audio_offer.binding) {
+        vt_stream_sample sample = {0};
+        if (!vt_stream_sample_decode(&event->record, peer->state.generation,
+                                     peer->audio_offer.binding, &sample)) {
+          return;
+        }
+        vt_audio audio = {0};
+        CHECK(vt_audio_v1_decode_pcm(&sample, h->samples, VT_AUDIO_FRAMES,
+                                     &audio));
         CHECK(audio.frame_count == 800);
         peer->audio_blocks++;
       }
@@ -331,6 +369,8 @@ static void join_peer(harness *h, size_t idx, const char *role, bool player,
   p->endpoint = qlinq_connect(h->context, &cfg);
   CHECK(p->endpoint != NULL);
   CHECK(qlinq_subscribe(p->endpoint, &vt_net_state_stream) != NULL);
+  p->catalog = qlinq_subscribe(p->endpoint, &vt_net_catalog_stream);
+  CHECK(p->catalog != NULL);
   p->request = qlinq_publish(p->endpoint, &vt_net_request_stream);
   CHECK(p->request != NULL);
   if (player) {
@@ -356,7 +396,8 @@ static void wait_peers_ready(harness *h, size_t first, size_t count,
     uint64_t now = vt_ipc_now();
     for (size_t i = first; i < first + count; i++) {
       test_peer *p = &h->peers[i];
-      if (!p->ready_peer || !p->state.generation || !p->have_welcome) {
+      if (!p->ready_peer || !p->state.generation ||
+          p->catalog_gen != p->state.generation || !p->have_welcome) {
         all = false;
       }
     }

@@ -26,6 +26,8 @@ typedef struct {
   vt_stream_queue_mode queue_mode;
   uint64_t binding;
   uint32_t width, height;
+  uint32_t sample_rate;
+  uint8_t channels;
 } vt_stream_offer;
 
 typedef struct {
@@ -50,19 +52,64 @@ bool vt_catalog_decode(const uint8_t *, size_t, vt_stream_catalog *);
 /* VTS1 sample bound to a track in the current catalog */
 enum {
   VT_SAMPLE_HEADER = 40,
+  VT_AUDIO_V1_HEADER = 8,
   VT_SAMPLE_FLAG_KEYFRAME = 1u << 0,
   VT_SAMPLE_FLAG_OVERRUN = 1u << 1,
+  VT_SAMPLE_FLAG_SLICE_MORE = 1u << 2,
+  VT_SAMPLE_FLAG_HAS_ECHOES = 1u << 3,
+  VT_SAMPLE_FLAG_HAS_FRAME_INDEX = 1u << 4,
+  VT_SAMPLE_FLAG_HAS_DIMS = 1u << 5,
+  VT_SAMPLE_FLAG_RAW_FALLBACK = 1u << 6,
 };
 typedef struct {
   uint64_t sequence, pts_ns;
   bool keyframe;
   bool overrun;
+  bool slice_more;
+  bool raw_fallback;
+  bool has_frame_index;
+  bool has_dims;
+  uint64_t frame_index;
+  uint32_t width, height;
+  size_t echo_count;
+  vt_input_echo echoes[VT_MAX_ENDPOINTS];
   const uint8_t *data;
   size_t size;
 } vt_stream_sample;
 
+typedef struct {
+  bool keyframe;
+  bool slice_more;
+  bool raw_fallback;
+  bool has_frame_index;
+  bool has_dims;
+  uint64_t frame_index;
+  uint32_t width, height;
+  size_t echo_count;
+  const vt_input_echo *echoes;
+} vt_stream_sample_meta;
+
+size_t vt_stream_sample_header_size(const vt_stream_sample_meta *);
+size_t vt_stream_sample_write_header(uint8_t *dst, size_t cap,
+                                     uint64_t generation, uint64_t binding,
+                                     uint64_t sequence, uint64_t pts_ns,
+                                     const vt_stream_sample_meta *);
 bool vt_stream_sample_decode(const qlinq_record_t *, uint64_t generation,
                              uint64_t binding, vt_stream_sample *);
+
+/* standardized audio-v1 payloads inside VTS1: [u64 first_sample][pcm|opus] */
+size_t vt_audio_v1_encode_pcm(uint8_t *dst, size_t cap, uint64_t generation,
+                              uint64_t binding, uint64_t sequence,
+                              const vt_audio *audio);
+size_t vt_audio_v1_encode_opus(uint8_t *dst, size_t cap, uint64_t generation,
+                               uint64_t binding, uint64_t sequence,
+                               uint64_t first_sample, uint64_t pts_ns,
+                               const uint8_t *packet, size_t packet_len);
+bool vt_audio_v1_decode_pcm(const vt_stream_sample *sample, int16_t *pcm,
+                            size_t max_frames, vt_audio *out);
+bool vt_audio_v1_decode_opus(const vt_stream_sample *sample,
+                             uint64_t *first_sample, const uint8_t **packet,
+                             size_t *packet_len);
 
 /* match every nonempty field; codecs ranks compatible encodings best first */
 typedef struct {

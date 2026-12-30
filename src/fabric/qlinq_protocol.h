@@ -17,15 +17,7 @@ enum { VT_NET_KEY_BYTES = 32 };
 
 #define VT_NET_INPUT_INTERVAL_NS UINT64_C(25000000)
 
-enum {
-  VT_NET_H264_KIND = 0x8002,
-  VT_NET_OPUS_KIND = 0x8003,
-  VT_NET_HEVC_KIND = 0x8005
-};
-
-enum {
-  VT_NET_VIDEO_PAYLOAD_MAX = 28 + 12 * VT_MAX_ENDPOINTS + 2 * VT_VIDEO_PIXELS
-};
+enum { VT_NET_VIDEO_PAYLOAD_MAX = 2 * VT_VIDEO_PIXELS };
 
 enum {
   VT_NET_REQUEST_SIZE = 40,
@@ -238,25 +230,13 @@ bool vt_net_decode_input_data(const qlinq_record_t *, vt_binding_grant *,
 bool vt_net_decode_decision(const qlinq_record_t *, vt_net_decision *);
 bool vt_net_decode_welcome(const qlinq_record_t *, vt_net_welcome *);
 bool vt_net_decode_roster(const qlinq_record_t *, vt_net_roster *);
-bool vt_net_advertises_catalog(const qlinq_record_t *);
-bool vt_net_advertises_compact_video(const qlinq_record_t *);
-bool vt_net_advertises_protected_audio(const qlinq_record_t *);
-bool vt_net_advertises_raw_video(const qlinq_record_t *);
-vt_video_codec vt_net_advertised_codec(const qlinq_record_t *);
 qlinq_send_result_t vt_net_request_keyframe(qlinq_stream_t *, uint64_t sequence,
-                                            uint64_t generation);
-bool vt_net_predictive_payload(const vt_net_state *, const uint8_t *, size_t,
-                               vt_video *, const uint8_t **, size_t *, bool *);
-bool vt_net_predictive_payload_ex(const vt_net_state *, const uint8_t *, size_t,
-                                  vt_video *, const uint8_t **, size_t *,
-                                  bool *key, bool *slice_more);
+                                            uint64_t generation,
+                                            uint64_t binding);
+bool vt_net_decode_keyframe_request(const qlinq_record_t *,
+                                    uint64_t *generation, uint64_t *binding);
 bool vt_net_record_version_mismatch(const qlinq_record_t *, uint16_t *found,
                                     uint16_t *expected);
 bool vt_net_decode_state(const qlinq_record_t *, vt_net_state *);
-/* participant displays media only after it has the matching app snapshot */
-bool vt_net_media_current(const vt_net_state *, const qlinq_event_t *);
-bool vt_net_decode_video(const vt_net_state *, const qlinq_event_t *,
-                         uint8_t scratch[VT_NET_VIDEO_PAYLOAD_MAX], uint16_t *,
-                         size_t pixels_cap, vt_video *);
 
 #endif

@@ -27,8 +27,9 @@ typedef struct {
   qlinq_endpoint_t *endpoint;
   qlinq_stream_t *request, *pad, *events;
   qlinq_stream_t *catalog;
-  unsigned announcements, states, catalogs;
+  unsigned states, catalogs;
   uint64_t catalog_generation;
+  uint64_t video_binding, audio_binding;
   uint64_t id, next_request, send_sequence;
   uint32_t ready_peer;
   vt_net_state state;
@@ -69,24 +70,33 @@ static bool receive(client *viewer, qlinq_event_t *event) {
       vt_stream_catalog c;
       CHECK(vt_catalog_decode(event->record.data, event->record.size, &c));
       CHECK(c.generation == event->record.group_id && c.revision == 1);
-      if (!c.generation) {
+      if (!c.generation || !c.count) {
         CHECK(!c.count);
+        viewer->video_binding = viewer->audio_binding = 0;
       } else {
         /* Both the native and UDS patterns have the same v1 outputs. */
         bool raw = false, compact = false, pcm = false;
+        viewer->video_binding = viewer->audio_binding = 0;
         for (size_t i = 0; i < c.count; i++) {
           const vt_stream_offer *o = &c.tracks[i];
           if (o->type == QLINQ_CONTENT_VIDEO) {
             CHECK(!strcmp(o->stream, "video/main") &&
                   !strcmp(o->purpose, "display") && o->width == 256 &&
                   o->height == 224);
-            raw |= !strcmp(o->codec, "rgb565");
+            if (!strcmp(o->codec, "rgb565")) {
+              raw = true;
+              viewer->video_binding = o->binding;
+            }
             compact |= !strcmp(o->codec, "zstd");
           } else {
             CHECK(o->type == QLINQ_CONTENT_AUDIO &&
                   !strcmp(o->stream, "audio/main") &&
-                  !strcmp(o->purpose, "sound"));
-            pcm |= !strcmp(o->codec, "pcm16");
+                  !strcmp(o->purpose, "sound") && o->channels == 2);
+            if (!strcmp(o->codec, "pcm16")) {
+              CHECK(o->sample_rate == 48000);
+              pcm = true;
+              viewer->audio_binding = o->binding;
+            }
           }
         }
         CHECK(raw && pcm && compact == vt_compact_available());
@@ -97,18 +107,6 @@ static bool receive(client *viewer, qlinq_event_t *event) {
       vt_net_state state;
       vt_net_decision decision;
       vt_net_welcome welcome;
-      if (vt_net_advertises_catalog(&event->record)) {
-        viewer->announcements++;
-        return false;
-      }
-      if (vt_net_advertises_compact_video(&event->record)) {
-        CHECK(vt_compact_available());
-        return false;
-      }
-      if (vt_net_advertises_raw_video(&event->record) ||
-          vt_net_advertises_protected_audio(&event->record)) {
-        return false;
-      }
       if (vt_net_decode_state(&event->record, &state)) {
         CHECK(state.generation >= viewer->state.generation &&
               state.revision >= viewer->state.revision);
@@ -131,25 +129,34 @@ static bool receive(client *viewer, qlinq_event_t *event) {
           viewer->decision = decision;
         }
       }
-    } else if (vt_net_media_current(&viewer->state, event)) {
-      const uint8_t *payload =
-          (const uint8_t *)event->record.data + VT_IPC_HEADER;
-      size_t length = event->record.size - VT_IPC_HEADER;
+    } else if (viewer->state.generation &&
+               viewer->catalog_generation == viewer->state.generation) {
+      uint64_t binding = event->content_type == QLINQ_CONTENT_VIDEO
+                             ? viewer->video_binding
+                             : viewer->audio_binding;
+      vt_stream_sample sample = {0};
+      if (!binding ||
+          !vt_stream_sample_decode(&event->record, viewer->state.generation,
+                                   binding, &sample)) {
+        return false;
+      }
       qlinq_event_t *retain;
       if (event->content_type == QLINQ_CONTENT_VIDEO) {
-        CHECK(length == 28 + 24 + 256 * 224 * 2);
-        CHECK(vt_get32(payload) == 256 && vt_get32(payload + 4) == 224);
-        CHECK(vt_get32(payload + 24) == 2 && vt_get32(payload + 28) == 1);
-        viewer->echo = vt_get64(payload + 32);
-        viewer->pointer_echo = vt_get64(payload + 44);
-        viewer->pixel = vt_get16(payload + 52);
-        viewer->right_pixel = vt_get16(payload + 52 + 9 * 8 * 2);
-        viewer->seat_two_pixel = vt_get16(payload + 52 + 16 * 8 * 2);
+        CHECK(sample.size == 256 * 224 * 2 && sample.has_frame_index);
+        CHECK(sample.echo_count == 2 && sample.echoes[0].endpoint == 1);
+        viewer->echo = sample.echoes[0].sequence;
+        viewer->pointer_echo = sample.echoes[1].sequence;
+        viewer->pixel = vt_get16(sample.data);
+        viewer->right_pixel = vt_get16(sample.data + 9 * 8 * 2);
+        viewer->seat_two_pixel = vt_get16(sample.data + 16 * 8 * 2);
         viewer->frames++;
         viewer->saw_video = true;
         retain = &viewer->retained_video;
       } else {
-        CHECK(length == 20 + 800 * 4 && vt_get32(payload) == 800);
+        int16_t pcm[VT_AUDIO_FRAMES * 2];
+        vt_audio audio = {0};
+        CHECK(vt_audio_v1_decode_pcm(&sample, pcm, VT_AUDIO_FRAMES, &audio));
+        CHECK(audio.frame_count == 800);
         viewer->saw_audio = true;
         retain = &viewer->retained_audio;
       }
@@ -272,6 +279,8 @@ static void wait_state(loopback *test, const char *name, uint64_t generation) {
   uint64_t deadline = vt_ipc_now() + UINT64_C(3000000000);
   while (test->clients[0].state.generation != generation ||
          test->clients[1].state.generation != generation ||
+         test->clients[0].catalog_generation != generation ||
+         test->clients[1].catalog_generation != generation ||
          test->media_joins < 4) {
     CHECK(vt_ipc_now() < deadline);
     pump(test);
@@ -625,7 +634,8 @@ static void open_client(loopback *test, client *viewer, uint64_t id,
   viewer->request = qlinq_publish(viewer->endpoint, &vt_net_request_stream);
   viewer->pad = qlinq_publish(viewer->endpoint, &vt_net_pad_stream);
   viewer->events = qlinq_publish(viewer->endpoint, &vt_net_events_stream);
-  CHECK(viewer->request && viewer->pad && viewer->events &&
+  viewer->catalog = qlinq_subscribe(viewer->endpoint, &vt_net_catalog_stream);
+  CHECK(viewer->request && viewer->pad && viewer->events && viewer->catalog &&
         qlinq_subscribe(viewer->endpoint, &vt_net_state_stream) &&
         qlinq_subscribe(viewer->endpoint, &vt_net_video_stream) &&
         qlinq_subscribe(viewer->endpoint, &vt_net_audio_stream));
@@ -639,8 +649,8 @@ static void wait_snapshots(loopback *test, client *viewer, uint64_t generation,
     CHECK(vt_ipc_now() < deadline);
     pump(test);
   }
-  CHECK(viewer->announcements == 1 && viewer->states == states &&
-        viewer->catalogs == catalogs && viewer->state.generation == generation);
+  CHECK(viewer->states == states && viewer->catalogs == catalogs &&
+        viewer->state.generation == generation);
   CHECK(!viewer->catalog || !catalogs ||
         viewer->catalog_generation == generation);
 }
@@ -905,8 +915,13 @@ int main(int argc, char **argv) {
   wait_state(&test, "pattern-uds", 2);
   CHECK(player->retained_video.record.data &&
         player->retained_audio.record.data);
-  CHECK(!vt_net_media_current(&player->state, &player->retained_video) &&
-        !vt_net_media_current(&player->state, &player->retained_audio));
+  vt_stream_sample stale = {0};
+  CHECK(!vt_stream_sample_decode(&player->retained_video.record,
+                                 player->state.generation,
+                                 player->video_binding, &stale) &&
+        !vt_stream_sample_decode(&player->retained_audio.record,
+                                 player->state.generation,
+                                 player->audio_binding, &stale));
   qlinq_event_release(&player->retained_video);
   qlinq_event_release(&player->retained_audio);
   player->retain_old = false;

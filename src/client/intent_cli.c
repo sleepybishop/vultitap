@@ -232,6 +232,14 @@ static cmsgpack *build_offer(const vt_stream_offer *o) {
     vt_mp_add_u64(m, "width", o->width);
     vt_mp_add_u64(m, "height", o->height);
   }
+  if (o->type == QLINQ_CONTENT_AUDIO) {
+    if (o->sample_rate) {
+      vt_mp_add_u64(m, "sample_rate", o->sample_rate);
+    }
+    if (o->channels) {
+      vt_mp_add_u64(m, "channels", o->channels);
+    }
+  }
   return m;
 }
 

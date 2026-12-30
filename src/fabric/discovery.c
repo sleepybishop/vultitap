@@ -27,6 +27,8 @@ enum {
   TAG_WIDTH = 12,
   TAG_HEIGHT = 13,
   TAG_QUEUE_MODE = 16,
+  TAG_SAMPLE_RATE = 17,
+  TAG_CHANNELS = 18,
   ITAG_NAME = 1,
   ITAG_BINDING = 2,
   ITAG_LABEL = 3,
@@ -84,6 +86,13 @@ static bool valid_queue_mode(vt_stream_queue_mode mode) {
   return mode == VT_STREAM_QUEUE_LATEST || mode == VT_STREAM_QUEUE_ORDERED;
 }
 
+static uint8_t offer_channels(const vt_stream_offer *o) {
+  if (o->type != QLINQ_CONTENT_AUDIO) {
+    return 0;
+  }
+  return o->channels ? o->channels : 2u;
+}
+
 static bool valid_offer(const vt_stream_offer *o) {
   if (!valid_type(o->type) || !valid_delivery(o->delivery) ||
       !valid_queue_mode(o->queue_mode) || !o->binding ||
@@ -102,6 +111,13 @@ static bool valid_offer(const vt_stream_offer *o) {
   if (o->queue_mode == VT_STREAM_QUEUE_ORDERED &&
       (o->type != QLINQ_CONTENT_DATA ||
        o->delivery != QLINQ_DELIVERY_RELIABLE)) {
+    return false;
+  }
+  if (o->type == QLINQ_CONTENT_AUDIO) {
+    if (o->sample_rate > 192000 || o->channels > 8) {
+      return false;
+    }
+  } else if (o->sample_rate || o->channels) {
     return false;
   }
   return o->type == QLINQ_CONTENT_VIDEO ? o->width && o->height
@@ -293,6 +309,15 @@ static bool encode_offer(writer *w, const vt_stream_offer *o) {
        !write_u32_tlv(w, TAG_HEIGHT, o->height))) {
     return false;
   }
+  if (o->type == QLINQ_CONTENT_AUDIO) {
+    if (o->sample_rate && !write_u32_tlv(w, TAG_SAMPLE_RATE, o->sample_rate)) {
+      return false;
+    }
+    if (o->channels && o->channels != 2u &&
+        !write_u8_tlv(w, TAG_CHANNELS, o->channels)) {
+      return false;
+    }
+  }
   if (o->queue_mode == VT_STREAM_QUEUE_ORDERED &&
       !write_u8_tlv(w, TAG_QUEUE_MODE, (uint8_t)o->queue_mode)) {
     return false;
@@ -431,7 +456,9 @@ static bool read_len_slice(const uint8_t *bytes, size_t size, size_t *pos,
 
 static bool decode_offer(const uint8_t *buf, size_t len, vt_stream_offer *o) {
   const uint32_t tracked = ((UINT32_C(1) << (TAG_HEIGHT + 1)) - 2u) |
-                           (UINT32_C(1) << TAG_QUEUE_MODE);
+                           (UINT32_C(1) << TAG_QUEUE_MODE) |
+                           (UINT32_C(1) << TAG_SAMPLE_RATE) |
+                           (UINT32_C(1) << TAG_CHANNELS);
   uint32_t seen = 0;
   size_t pos = 0;
   while (pos < len) {
@@ -518,6 +545,21 @@ static bool decode_offer(const uint8_t *buf, size_t len, vt_stream_offer *o) {
       }
       o->queue_mode = (vt_stream_queue_mode)val[0];
       break;
+    case TAG_SAMPLE_RATE:
+      if (vlen != 4) {
+        return false;
+      }
+      o->sample_rate = vt_get32(val);
+      if (!o->sample_rate) {
+        return false;
+      }
+      break;
+    case TAG_CHANNELS:
+      if (vlen != 1 || !val[0]) {
+        return false;
+      }
+      o->channels = val[0];
+      break;
     default:
       /* ignore unknown optional TLV tags for forward compatibility */
       break;
@@ -535,6 +577,14 @@ static bool decode_offer(const uint8_t *buf, size_t len, vt_stream_offer *o) {
       (seen & ((UINT32_C(1) << TAG_WIDTH) | (UINT32_C(1) << TAG_HEIGHT))) != 0;
   if (o->type != QLINQ_CONTENT_VIDEO && have_dim) {
     return false;
+  }
+  bool have_audio = (seen & ((UINT32_C(1) << TAG_SAMPLE_RATE) |
+                             (UINT32_C(1) << TAG_CHANNELS))) != 0;
+  if (o->type != QLINQ_CONTENT_AUDIO && have_audio) {
+    return false;
+  }
+  if (o->type == QLINQ_CONTENT_AUDIO && !o->channels) {
+    o->channels = 2u;
   }
   return true;
 }
@@ -737,6 +787,8 @@ bool vt_offer_same_binding(const vt_stream_offer *a, const vt_stream_offer *b) {
   return a->type == b->type && !strcmp(a->name, b->name) &&
          a->delivery == b->delivery && a->queue_mode == b->queue_mode &&
          a->width == b->width && a->height == b->height &&
+         a->sample_rate == b->sample_rate &&
+         offer_channels(a) == offer_channels(b) &&
          !strcmp(a->stream, b->stream) && !strcmp(a->purpose, b->purpose) &&
          !strcmp(a->schema, b->schema) && !strcmp(a->codec, b->codec) &&
          !strcmp(a->facing, b->facing) &&
@@ -838,6 +890,104 @@ vt_stream_selection vt_resolve_intent(const vt_stream_catalog *catalog,
   return result;
 }
 
+/* packed dimensions leave room for all echoes and the frame index even at
+ * the legacy RGB565 pixel ceiling */
+_Static_assert(VT_VIDEO_MAX_WIDTH <= 4096 && VT_VIDEO_MAX_HEIGHT <= 4096,
+               "sample dimensions require at most 12 bits each");
+_Static_assert(2u * VT_VIDEO_PIXELS + VT_SAMPLE_HEADER + 1u +
+                       12u * VT_MAX_ENDPOINTS + 8u + 3u <=
+                   QLINQ_MAX_FEC_OBJECT_BYTES,
+               "maximum raw sample with all metadata must fit one FEC object");
+
+size_t vt_stream_sample_header_size(const vt_stream_sample_meta *meta) {
+  size_t len = VT_SAMPLE_HEADER;
+  if (!meta) {
+    return len;
+  }
+  if (meta->echo_count) {
+    len += 1u + 12u * meta->echo_count;
+  }
+  if (meta->has_frame_index) {
+    len += 8u;
+  }
+  if (meta->has_dims) {
+    len += 3u;
+  }
+  return len;
+}
+
+size_t vt_stream_sample_write_header(uint8_t *dst, size_t cap,
+                                     uint64_t generation, uint64_t binding,
+                                     uint64_t sequence, uint64_t pts_ns,
+                                     const vt_stream_sample_meta *meta) {
+  if (!dst || !generation || !binding || !sequence) {
+    return 0;
+  }
+  if (meta && meta->echo_count > VT_MAX_ENDPOINTS) {
+    return 0;
+  }
+  if (meta && meta->echo_count && !meta->echoes) {
+    return 0;
+  }
+  if (meta && meta->has_dims &&
+      (!meta->width || !meta->height || meta->width > VT_VIDEO_MAX_WIDTH ||
+       meta->height > VT_VIDEO_MAX_HEIGHT ||
+       meta->width > VT_VIDEO_MAX_PIXELS / meta->height)) {
+    return 0;
+  }
+  size_t need = vt_stream_sample_header_size(meta);
+  if (cap < need) {
+    return 0;
+  }
+  uint32_t flags = 0;
+  if (meta) {
+    if (meta->keyframe) {
+      flags |= VT_SAMPLE_FLAG_KEYFRAME;
+    }
+    if (meta->slice_more) {
+      flags |= VT_SAMPLE_FLAG_SLICE_MORE;
+    }
+    if (meta->echo_count) {
+      flags |= VT_SAMPLE_FLAG_HAS_ECHOES;
+    }
+    if (meta->has_frame_index) {
+      flags |= VT_SAMPLE_FLAG_HAS_FRAME_INDEX;
+    }
+    if (meta->has_dims) {
+      flags |= VT_SAMPLE_FLAG_HAS_DIMS;
+    }
+    if (meta->raw_fallback) {
+      flags |= VT_SAMPLE_FLAG_RAW_FALLBACK;
+    }
+  }
+  memcpy(dst, "VTS1", 4);
+  vt_put32(dst + 4, flags);
+  vt_put64(dst + 8, generation);
+  vt_put64(dst + 16, binding);
+  vt_put64(dst + 24, sequence);
+  vt_put64(dst + 32, pts_ns);
+  size_t pos = VT_SAMPLE_HEADER;
+  if (meta && meta->echo_count) {
+    dst[pos++] = (uint8_t)meta->echo_count;
+    for (size_t i = 0; i < meta->echo_count; ++i) {
+      vt_put32(dst + pos, meta->echoes[i].endpoint);
+      vt_put64(dst + pos + 4, meta->echoes[i].sequence);
+      pos += 12u;
+    }
+  }
+  if (meta && meta->has_frame_index) {
+    vt_put64(dst + pos, meta->frame_index);
+    pos += 8u;
+  }
+  if (meta && meta->has_dims) {
+    uint32_t dims = ((meta->width - 1u) << 12) | (meta->height - 1u);
+    dst[pos++] = (uint8_t)(dims >> 16);
+    dst[pos++] = (uint8_t)(dims >> 8);
+    dst[pos++] = (uint8_t)dims;
+  }
+  return pos;
+}
+
 bool vt_stream_sample_decode(const qlinq_record_t *record, uint64_t generation,
                              uint64_t binding, vt_stream_sample *out) {
   const uint8_t *p = record ? record->data : NULL;
@@ -857,14 +1007,157 @@ bool vt_stream_sample_decode(const qlinq_record_t *record, uint64_t generation,
                               .overrun = true};
     return true;
   }
-  if ((flags & ~VT_SAMPLE_FLAG_KEYFRAME) != 0 ||
-      record->size == VT_SAMPLE_HEADER) {
+  const uint32_t allowed =
+      VT_SAMPLE_FLAG_KEYFRAME | VT_SAMPLE_FLAG_SLICE_MORE |
+      VT_SAMPLE_FLAG_HAS_ECHOES | VT_SAMPLE_FLAG_HAS_FRAME_INDEX |
+      VT_SAMPLE_FLAG_HAS_DIMS | VT_SAMPLE_FLAG_RAW_FALLBACK;
+  if ((flags & ~allowed) != 0) {
     return false;
   }
-  *out = (vt_stream_sample){.sequence = vt_get64(p + 24),
-                            .pts_ns = vt_get64(p + 32),
-                            .keyframe = (flags & VT_SAMPLE_FLAG_KEYFRAME) != 0,
-                            .data = p + VT_SAMPLE_HEADER,
-                            .size = record->size - VT_SAMPLE_HEADER};
+  vt_stream_sample sample = {
+      .sequence = vt_get64(p + 24),
+      .pts_ns = vt_get64(p + 32),
+      .keyframe = (flags & VT_SAMPLE_FLAG_KEYFRAME) != 0,
+      .slice_more = (flags & VT_SAMPLE_FLAG_SLICE_MORE) != 0,
+      .raw_fallback = (flags & VT_SAMPLE_FLAG_RAW_FALLBACK) != 0,
+  };
+  size_t pos = VT_SAMPLE_HEADER;
+  if (flags & VT_SAMPLE_FLAG_HAS_ECHOES) {
+    if (record->size - pos < 1u) {
+      return false;
+    }
+    size_t count = p[pos++];
+    if (!count || count > VT_MAX_ENDPOINTS ||
+        record->size - pos < 12u * count) {
+      return false;
+    }
+    sample.echo_count = count;
+    for (size_t i = 0; i < count; ++i) {
+      sample.echoes[i] = (vt_input_echo){
+          .endpoint = vt_get32(p + pos),
+          .sequence = vt_get64(p + pos + 4),
+      };
+      pos += 12u;
+    }
+  }
+  if (flags & VT_SAMPLE_FLAG_HAS_FRAME_INDEX) {
+    if (record->size - pos < 8u) {
+      return false;
+    }
+    sample.has_frame_index = true;
+    sample.frame_index = vt_get64(p + pos);
+    pos += 8u;
+  }
+  if (flags & VT_SAMPLE_FLAG_HAS_DIMS) {
+    if (record->size - pos < 3u) {
+      return false;
+    }
+    uint32_t dims =
+        ((uint32_t)p[pos] << 16) | ((uint32_t)p[pos + 1] << 8) | p[pos + 2];
+    uint32_t w = (dims >> 12) + 1u;
+    uint32_t h = (dims & 0xfffu) + 1u;
+    if (!w || !h || w > VT_VIDEO_MAX_WIDTH || h > VT_VIDEO_MAX_HEIGHT ||
+        w > VT_VIDEO_MAX_PIXELS / h) {
+      return false;
+    }
+    sample.has_dims = true;
+    sample.width = w;
+    sample.height = h;
+    pos += 3u;
+  }
+  if (pos >= record->size) {
+    return false;
+  }
+  sample.data = p + pos;
+  sample.size = record->size - pos;
+  *out = sample;
+  return true;
+}
+
+size_t vt_audio_v1_encode_pcm(uint8_t *dst, size_t cap, uint64_t generation,
+                              uint64_t binding, uint64_t sequence,
+                              const vt_audio *audio) {
+  if (!dst || !audio || !audio->samples || !audio->frame_count ||
+      audio->frame_count > VT_AUDIO_FRAMES) {
+    return 0;
+  }
+  size_t total =
+      VT_SAMPLE_HEADER + VT_AUDIO_V1_HEADER + audio->frame_count * 4u;
+  if (cap < total) {
+    return 0;
+  }
+  vt_stream_sample_meta meta = {.keyframe = true};
+  size_t pos = vt_stream_sample_write_header(dst, cap, generation, binding,
+                                             sequence, audio->pts_ns, &meta);
+  if (!pos) {
+    return 0;
+  }
+  vt_put64(dst + pos, audio->first_sample);
+  pos += VT_AUDIO_V1_HEADER;
+  for (size_t i = 0; i < audio->frame_count * 2u; ++i) {
+    vt_put16(dst + pos + i * 2u, (uint16_t)audio->samples[i]);
+  }
+  return total;
+}
+
+size_t vt_audio_v1_encode_opus(uint8_t *dst, size_t cap, uint64_t generation,
+                               uint64_t binding, uint64_t sequence,
+                               uint64_t first_sample, uint64_t pts_ns,
+                               const uint8_t *packet, size_t packet_len) {
+  const size_t header = VT_SAMPLE_HEADER + VT_AUDIO_V1_HEADER;
+  if (!dst || !packet || !packet_len || cap < header ||
+      packet_len > cap - header ||
+      packet_len > QLINQ_MAX_FEC_OBJECT_BYTES - header) {
+    return 0;
+  }
+  size_t pos = vt_stream_sample_write_header(dst, cap, generation, binding,
+                                             sequence, pts_ns, NULL);
+  if (!pos) {
+    return 0;
+  }
+  vt_put64(dst + pos, first_sample);
+  memcpy(dst + pos + VT_AUDIO_V1_HEADER, packet, packet_len);
+  return header + packet_len;
+}
+
+bool vt_audio_v1_decode_pcm(const vt_stream_sample *sample, int16_t *pcm,
+                            size_t max_frames, vt_audio *out) {
+  if (!sample || !sample->data || !pcm || !out ||
+      sample->size <= VT_AUDIO_V1_HEADER ||
+      ((sample->size - VT_AUDIO_V1_HEADER) % 4u) != 0) {
+    return false;
+  }
+  size_t frames = (sample->size - VT_AUDIO_V1_HEADER) / 4u;
+  if (!frames || frames > max_frames || frames > VT_AUDIO_FRAMES) {
+    return false;
+  }
+  const uint8_t *src = sample->data + VT_AUDIO_V1_HEADER;
+  for (size_t i = 0; i < frames * 2u; ++i) {
+    pcm[i] = (int16_t)vt_get16(src + i * 2u);
+  }
+  *out = (vt_audio){
+      .samples = pcm,
+      .frame_count = frames,
+      .first_sample = vt_get64(sample->data),
+      .pts_ns = sample->pts_ns,
+  };
+  return true;
+}
+
+bool vt_audio_v1_decode_opus(const vt_stream_sample *sample,
+                             uint64_t *first_sample, const uint8_t **packet,
+                             size_t *packet_len) {
+  if (!sample || !sample->data || sample->size <= VT_AUDIO_V1_HEADER) {
+    return false;
+  }
+  if (first_sample) {
+    *first_sample = vt_get64(sample->data);
+  }
+  if (packet) {
+    *packet = sample->data + VT_AUDIO_V1_HEADER;
+  }
+  if (packet_len) {
+    *packet_len = sample->size - VT_AUDIO_V1_HEADER;
+  }
   return true;
 }

@@ -68,11 +68,38 @@ vt_stream_send_view vt_outputs_net_send_view(const vt_outputs_net *n) {
            : (vt_stream_send_view){0};
 }
 
-/* only legacy A/V needs a name lookup; app outputs use their catalog index */
+bool vt_outputs_net_declared_slot(const vt_outputs_net *n, uint64_t binding,
+                                  size_t *slot) {
+  if (!n || !binding || !slot) {
+    return false;
+  }
+  for (size_t i = n->base_count; i < n->catalog.count; i++) {
+    if (n->catalog.tracks[i].binding == binding) {
+      *slot = i - n->base_count;
+      return true;
+    }
+  }
+  return false;
+}
+
+qlinq_stream_t *vt_outputs_net_binding_publisher(const vt_outputs_net *n,
+                                                 uint64_t binding) {
+  if (!n || !binding) {
+    return NULL;
+  }
+  for (size_t i = n->base_count; i < n->catalog.count; i++) {
+    if (n->catalog.tracks[i].binding == binding && n->publishers[i]) {
+      return n->publishers[i];
+    }
+  }
+  return NULL;
+}
+
+/* only base A/V needs a name lookup; app outputs use their catalog index */
 vt_track_send_stats *
 vt_outputs_net_media_stats(vt_outputs_net *n,
                            const qlinq_stream_config_t *cfg) {
-  if (n) {
+  if (n && cfg) {
     for (size_t i = 0; i < n->base_count; i++) {
       const vt_stream_offer *o = &n->catalog.tracks[i];
       if (o->type == cfg->content_type && !strcmp(o->name, cfg->name)) {
@@ -81,6 +108,26 @@ vt_outputs_net_media_stats(vt_outputs_net *n,
     }
   }
   return NULL;
+}
+
+const vt_stream_offer *
+vt_outputs_net_media_offer(const vt_outputs_net *n,
+                           const qlinq_stream_config_t *cfg) {
+  if (n && cfg) {
+    for (size_t i = 0; i < n->base_count; i++) {
+      const vt_stream_offer *o = &n->catalog.tracks[i];
+      if (o->type == cfg->content_type && !strcmp(o->name, cfg->name)) {
+        return o;
+      }
+    }
+  }
+  return NULL;
+}
+
+uint64_t vt_outputs_net_media_binding(const vt_outputs_net *n,
+                                      const qlinq_stream_config_t *cfg) {
+  const vt_stream_offer *o = vt_outputs_net_media_offer(n, cfg);
+  return o ? o->binding : 0;
 }
 
 void vt_track_note_send(vt_track_send_stats *stats,

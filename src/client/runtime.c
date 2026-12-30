@@ -20,18 +20,25 @@ typedef struct {
   uint64_t first_sample;
   uint64_t received_at;
   uint64_t playout_expires_ns;
+  uint32_t sample_rate;
   bool has_deadline;
+  size_t wire_bytes;
   size_t length;
-  uint8_t bytes[VT_IPC_HEADER + 8 + VT_OPUS_PACKET_MAX];
+  uint8_t bytes[VT_OPUS_PACKET_MAX];
 } pending_audio;
 
 typedef struct {
-  vt_net_state state;
+  vt_video meta;
+  uint64_t binding;
   vt_video_codec codec_mode;
+  bool compact;
+  bool raw_fallback;
+  bool keyframe;
   uint64_t epoch;
   uint64_t sequence;
   uint64_t assembled_seq;
   uint64_t arrival_ns;
+  size_t wire_bytes;
   size_t length;
   size_t capacity;
   uint8_t *bytes;
@@ -46,15 +53,25 @@ static void free_video_record(void *opaque) {
 }
 
 typedef struct {
-  vt_net_state state;
+  vt_video meta;
+  uint64_t binding;
   vt_video_codec codec_mode;
+  bool keyframe;
   uint64_t epoch;
   uint64_t sequence;
   uint64_t assembled_seq;
   uint64_t arrival_ns;
+  size_t wire_bytes;
   size_t length;
   uint8_t *bytes;
 } queued_predictive;
+
+typedef struct {
+  uint64_t binding;
+  uint64_t gap_sequence;
+  uint64_t last_key_sequence;
+  uint64_t next_request_ns;
+} keyframe_slot;
 
 /* reserve the existing media/control budget independently of ordered DATA;
  * keep one dispatch FIFO so state changes stay in wire order */
@@ -73,6 +90,7 @@ typedef struct {
 
 typedef struct {
   uint64_t epoch;
+  uint64_t binding;
   vt_client_video_timing timing;
   bool waiting_for_keyframe;
   vt_video frame;
@@ -104,8 +122,8 @@ struct vt_client_priv {
   uint64_t hello_retry_at;
   uint64_t video_epoch;
   uint64_t last_received_sequence;
+  uint64_t video_binding, video_generation;
   uint64_t next_audio_sample;
-  uint64_t next_key_request_ns;
   uint64_t video_rx_at_ns;
   uint64_t video_recover_at_ns;
   uint64_t predictive_epoch;
@@ -119,12 +137,16 @@ struct vt_client_priv {
   bool disconnecting;
   bool have_return;
   vt_return_record return_rec;
-  uint64_t keyframe_gap_sequence;
-  uint64_t last_keyframe_sequence;
+  keyframe_slot keyframe_slots[VT_CATALOG_TRACKS];
+  size_t keyframe_slot_count;
 
   vt_client_streams *streams;
   qlinq_stream_t *state_stream;
-  const qlinq_stream_config_t *audio_config;
+  vt_stream_offer video_offer;
+  vt_stream_offer audio_offer;
+  bool have_video_offer;
+  bool have_audio_offer;
+  bool explicit_discover;
   bool allow_play;
   bool queued_records;
   uint32_t configured_seat;
@@ -214,52 +236,48 @@ bool vt_client_wants_app(const vt_client_runtime *rt) {
          (!rt->target_app[0] || !strcmp(rt->target_app, rt->state.app_id));
 }
 
-static bool vt_client_uses_predictive(const vt_client_runtime *rt) {
-  if (!rt) {
-    return false;
-  }
-  const vt_manifest *manifest = &rt->state.manifest;
-  return vt_predictive_dimensions_supported(rt->codec_mode, manifest->width,
-                                            manifest->height);
-}
-
 bool vt_client_uses_opus(const vt_client_runtime *rt) {
-  if (!rt) {
+  if (!rt || !rt->priv) {
     return false;
   }
-#ifndef VT_WITH_CODECS
-  return false;
-#else
-  unsigned rate = rt->state.manifest.audio_rate;
-  return (rt->protected_audio ||
-          vt_streams_offers(rt->priv ? rt->priv->streams : NULL,
-                            rt->state.generation, &vt_net_opus_stream)) &&
-         rate >= 8000 && rate <= 192000;
-#endif
-}
-
-static const qlinq_stream_config_t *
-video_stream_config(const vt_client_runtime *rt) {
-  if (vt_client_uses_predictive(rt)) {
-    return rt->codec_mode == VT_VIDEO_HEVC ? &vt_net_hevc_stream
-                                           : &vt_net_h264_stream;
+  if (rt->priv->have_audio_offer) {
+    return !strcmp(rt->priv->audio_offer.codec, "opus");
   }
-  return rt->compact_video ? &vt_net_compact_video_stream
-                           : &vt_net_video_stream;
+  return vt_opus_available() &&
+         vt_streams_offers_codec(rt->priv->streams, "audio/main", "opus");
 }
 
 const char *vt_client_codec_label(const vt_client_runtime *rt) {
   if (!rt) {
     return "Raw";
   }
-  if (vt_client_uses_predictive(rt)) {
-    return rt->codec_mode == VT_VIDEO_HEVC ? "HEVC" : "H.264";
+  if (rt->priv && rt->priv->have_video_offer) {
+    const char *c = rt->priv->video_offer.codec;
+    if (!strcmp(c, "hevc")) {
+      return "HEVC";
+    }
+    if (!strcmp(c, "h264")) {
+      return "H.264";
+    }
+    if (!strcmp(c, "zstd")) {
+      return "Zstd";
+    }
+    return "Raw";
+  }
+  if (rt->codec_mode == VT_VIDEO_HEVC) {
+    return "HEVC";
+  }
+  if (rt->codec_mode == VT_VIDEO_H264) {
+    return "H.264";
   }
   return rt->compact_video ? "Zstd" : "Raw";
 }
 
 const char *vt_client_video_stream_name(const vt_client_runtime *rt) {
-  return rt ? video_stream_config(rt)->name : vt_net_video_stream.name;
+  if (rt && rt->priv && rt->priv->have_video_offer) {
+    return rt->priv->video_offer.name;
+  }
+  return vt_net_video_stream.name;
 }
 
 const vt_endpoint *vt_client_input_endpoint(const vt_client_runtime *rt,
@@ -352,76 +370,107 @@ static void clear_grant(vt_client_runtime *rt) {
   p->touch_sent_pressed = false;
 }
 
-static bool app_has_video(const vt_client_runtime *rt) {
-  return rt && rt->state.manifest.width && rt->state.manifest.height;
-}
-
 bool vt_client_can_present(const vt_client_runtime *rt) {
   if (!rt || !rt->priv || !vt_client_wants_app(rt)) {
     return false;
   }
-  return rt->priv->streams ? vt_streams_playable(rt->priv->streams)
-                           : app_has_video(rt);
+  return vt_streams_playable(rt->priv->streams);
 }
 
 static bool app_has_audio(const vt_client_runtime *rt) {
   return rt && rt->state.manifest.audio_rate != 0;
 }
 
-static bool subscribe_video(vt_client_runtime *rt) {
-  if (!app_has_video(rt)) {
-    return true;
-  }
-  rt->video_stream = qlinq_subscribe(rt->endpoint, video_stream_config(rt));
-  if (rt->video_stream && rt->priv) {
-    rt->priv->video_rx_at_ns = vt_ipc_now();
-  }
-  return rt->video_stream != NULL;
-}
-
-static void close_audio_stream(vt_client_runtime *rt) {
-  if (!rt || !rt->audio_stream) {
+void vt_client_on_video_offer_changed(vt_client_runtime *rt,
+                                      const vt_stream_offer *offer,
+                                      qlinq_stream_t *handle) {
+  if (!rt || !rt->priv) {
     return;
   }
-  if (!rt->priv || !vt_streams_uses_handle(rt->priv->streams, rt->audio_stream))
-    qlinq_stream_close(rt->audio_stream);
-  rt->audio_stream = NULL;
-  if (rt->priv) {
-    rt->priv->audio_config = NULL;
+  vt_client_priv *p = rt->priv;
+  bool changed = rt->video_stream != handle ||
+                 p->have_video_offer != (offer && handle) ||
+                 (offer && p->have_video_offer &&
+                  !vt_offer_same_binding(&p->video_offer, offer));
+  bool replaced = offer && handle &&
+                  (p->video_binding != offer->binding ||
+                   p->video_generation != rt->state.generation);
+  changed |= replaced;
+  if (replaced) {
+    p->video_binding = offer->binding;
+    p->video_generation = rt->state.generation;
+    rt->video_record_sequence = rt->video_index = 0;
+    rt->have_video = false;
+    p->last_received_sequence = p->assembled_seq = 0;
+    p->stream_fps_last_seq = 0;
+    p->assembly.sequence = p->assembly.index = 0;
+  }
+  if (offer && handle) {
+    p->video_offer = *offer;
+    p->have_video_offer = true;
+    rt->video_stream = handle;
+    rt->codec_mode = !strcmp(offer->codec, "hevc")   ? VT_VIDEO_HEVC
+                     : !strcmp(offer->codec, "h264") ? VT_VIDEO_H264
+                                                     : VT_VIDEO_RAW;
+    rt->compact_video = !strcmp(offer->codec, "zstd");
+    if (changed) {
+      p->video_epoch++;
+      clear_predictive_queue(rt);
+      p->assembly.size = 0;
+      p->assembly.dropping = p->assembly.need_key = p->assembly.completed =
+          false;
+      p->video_rx_at_ns = vt_ipc_now();
+      p->video_recover_at_ns = 0;
+    }
+  } else {
+    p->have_video_offer = false;
+    p->video_offer = (vt_stream_offer){0};
+    rt->video_stream = NULL;
+    rt->codec_mode = VT_VIDEO_RAW;
+    rt->compact_video = false;
+    p->video_rx_at_ns = 0;
+    if (changed) {
+      p->video_epoch++;
+      clear_predictive_queue(rt);
+      p->assembly.size = 0;
+      p->assembly.dropping = p->assembly.need_key = p->assembly.completed =
+          false;
+    }
   }
 }
 
-bool vt_client_audio_matches(const vt_client_runtime *rt,
-                             const vt_stream_offer *o) {
-  if (!rt || !rt->priv || !rt->audio_stream || !rt->priv->audio_config || !o) {
-    return false;
+void vt_client_on_audio_offer_changed(vt_client_runtime *rt,
+                                      const vt_stream_offer *offer,
+                                      qlinq_stream_t *handle) {
+  if (!rt || !rt->priv) {
+    return;
   }
-  const qlinq_stream_config_t *cfg = rt->priv->audio_config;
-  return o->type == cfg->content_type && o->delivery == cfg->delivery &&
-         !strcmp(o->name, cfg->name);
-}
-
-static bool subscribe_audio_if_needed(vt_client_runtime *rt) {
-  if ((rt->priv->streams && !rt->priv->allow_play) || rt->observe || rt->mute ||
-      rt->audio_stream || !rt->endpoint || !vt_client_can_present(rt) ||
-      !app_has_audio(rt)) {
-    return true;
+  vt_client_priv *p = rt->priv;
+  bool had_audio = rt->audio_stream != NULL;
+  bool changed = rt->audio_stream != handle ||
+                 p->have_audio_offer != (offer && handle) ||
+                 (offer && p->have_audio_offer &&
+                  !vt_offer_same_binding(&p->audio_offer, offer));
+  if (offer && handle) {
+    p->audio_offer = *offer;
+    p->have_audio_offer = true;
+    rt->audio_stream = handle;
+    rt->protected_audio = !strcmp(offer->codec, "opus") &&
+                          offer->delivery == QLINQ_DELIVERY_FIXEDRATE;
+  } else {
+    p->have_audio_offer = false;
+    p->audio_offer = (vt_stream_offer){0};
+    rt->audio_stream = NULL;
+    rt->protected_audio = false;
   }
-  if (rt->callbacks.on_audio_prepare &&
-      !rt->callbacks.on_audio_prepare(rt->callbacks.opaque)) {
-    return false;
+  if (changed && (had_audio || !handle)) {
+    p->have_audio_sample = false;
+    p->audio_reorder_count = 0;
+    vt_opus_close(&p->opus_decoder);
+    if (had_audio && rt->callbacks.on_audio_reset) {
+      rt->callbacks.on_audio_reset(rt->callbacks.opaque);
+    }
   }
-  const qlinq_stream_config_t *config = &vt_net_audio_stream;
-  if (vt_client_uses_opus(rt)) {
-    config = rt->protected_audio ? &vt_net_protected_audio_stream
-                                 : &vt_net_opus_stream;
-  }
-  qlinq_stream_t *shared = vt_streams_find_handle(rt->priv->streams, config);
-  rt->audio_stream = shared ? shared : qlinq_subscribe(rt->endpoint, config);
-  if (rt->audio_stream) {
-    rt->priv->audio_config = config;
-  }
-  return rt->audio_stream != NULL;
 }
 
 static void reset_report_window(vt_client_priv *p) {
@@ -433,30 +482,6 @@ static void reset_report_window(vt_client_priv *p) {
   p->report_window_max_freeze_ms = 0;
   p->report_window_audio_gaps = 0;
   p->report_last_video_missing = 0;
-}
-
-/* catalog can arrive independently of state and take away or restore
- * selected displays; discard queued audio when playback is suspended */
-static bool sync_stream_audio(vt_client_runtime *rt) {
-  vt_client_priv *p = rt->priv;
-  const qlinq_stream_config_t *desired =
-      vt_client_uses_opus(rt)
-          ? (rt->protected_audio ? &vt_net_protected_audio_stream
-                                 : &vt_net_opus_stream)
-          : &vt_net_audio_stream;
-  if (!vt_client_can_present(rt) || !app_has_audio(rt) || rt->mute ||
-      (rt->audio_stream && p->audio_config != desired)) {
-    if (rt->audio_stream) {
-      close_audio_stream(rt);
-      p->have_audio_sample = false;
-      p->audio_reorder_count = 0;
-      vt_opus_close(&p->opus_decoder);
-      if (rt->callbacks.on_audio_reset)
-        rt->callbacks.on_audio_reset(rt->callbacks.opaque);
-    }
-    return true;
-  }
-  return subscribe_audio_if_needed(rt);
 }
 
 static bool refresh_playback(vt_client_runtime *rt) {
@@ -472,11 +497,9 @@ static bool refresh_playback(vt_client_runtime *rt) {
   p->last_received_sequence = 0;
   p->have_audio_sample = false;
   p->audio_reorder_count = 0;
-  p->next_key_request_ns = 0;
   p->video_rx_at_ns = 0;
   p->video_recover_at_ns = 0;
-  p->keyframe_gap_sequence = 0;
-  p->last_keyframe_sequence = 0;
+  p->keyframe_slot_count = 0;
   reset_report_window(p);
   vt_opus_close(&p->opus_decoder);
   memset(p->echo, 0, sizeof(p->echo));
@@ -484,61 +507,27 @@ static bool refresh_playback(vt_client_runtime *rt) {
     rt->callbacks.on_audio_reset(rt->callbacks.opaque);
   }
   notify_dirty(rt);
-  if (p->streams) {
-    vt_streams_sync(p->streams, rt, false);
-    return !p->allow_play || sync_stream_audio(rt);
+  if (!vt_streams_sync(p->streams, rt)) {
+    return false;
   }
-  if (rt->observe) {
-    if (!app_has_video(rt)) {
-      if (rt->video_stream) {
-        qlinq_stream_close(rt->video_stream);
-        rt->video_stream = NULL;
-      }
-    } else if (!rt->video_stream && !subscribe_video(rt)) {
+  if (!p->explicit_discover && rt->callbacks.on_playback_refresh) {
+    bool wants = rt->observe || vt_client_wants_app(rt);
+    if (!rt->callbacks.on_playback_refresh(rt->callbacks.opaque, wants,
+                                           rt->reconnecting)) {
       return false;
     }
-    return !rt->callbacks.on_playback_refresh ||
-           rt->callbacks.on_playback_refresh(rt->callbacks.opaque, true,
-                                             rt->reconnecting);
   }
-  bool wants = vt_client_wants_app(rt);
-  if (!wants) {
-    if (rt->video_stream) {
-      qlinq_stream_close(rt->video_stream);
-      rt->video_stream = NULL;
-    }
-    close_audio_stream(rt);
-    return !rt->callbacks.on_playback_refresh ||
-           rt->callbacks.on_playback_refresh(rt->callbacks.opaque, false,
-                                             rt->reconnecting);
-  }
-  rt->have_video = false;
-  if (!app_has_video(rt)) {
-    if (rt->video_stream) {
-      qlinq_stream_close(rt->video_stream);
-      rt->video_stream = NULL;
-    }
-  } else if (!rt->video_stream && !subscribe_video(rt)) {
-    return false;
-  }
-  if (!app_has_audio(rt) || !app_has_video(rt)) {
-    close_audio_stream(rt);
-  } else if (!subscribe_audio_if_needed(rt)) {
-    return false;
-  }
-  return !rt->callbacks.on_playback_refresh ||
-         rt->callbacks.on_playback_refresh(rt->callbacks.opaque, true,
-                                           rt->reconnecting);
+  return true;
 }
 
 static bool decode_predictive(vt_client_runtime *rt, const video_record *record,
                               decoded_video *decoded) {
   vt_client_priv *p = rt->priv;
-  const uint8_t *payload;
-  size_t length;
-  bool key;
-  if (!vt_net_predictive_payload(&record->state, record->bytes, record->length,
-                                 &decoded->frame, &payload, &length, &key)) {
+  decoded->frame = record->meta;
+  const uint8_t *payload = record->bytes;
+  size_t length = record->length;
+  bool key = record->keyframe;
+  if (!payload || !length) {
     return false;
   }
   /* a late repair must not rewind a decoder that already made progress */
@@ -634,39 +623,25 @@ static bool decode_video(void *opaque, const void *input, void *output) {
   const video_record *record = input;
   decoded_video *decoded = output;
   decoded->epoch = record->epoch;
+  decoded->binding = record->binding;
   decoded->waiting_for_keyframe = false;
   decoded->timing = (vt_client_video_timing){
       .sequence = record->sequence,
       .arrival_ns = record->arrival_ns,
       .decode_start_ns = vt_ipc_now(),
-      .payload_bytes = record->length,
+      .payload_bytes = record->wire_bytes,
       .codec_mode = record->codec_mode,
-  };
-  qlinq_event_t event = {
-      .type = QLINQ_EVENT_RECORD,
-      .content_type = QLINQ_CONTENT_VIDEO,
-      .record = {.data = record->bytes, .size = record->length},
   };
   bool ok = false;
   if (decoded->timing.codec_mode != VT_VIDEO_RAW) {
     ok = decode_predictive(rt, record, decoded);
   } else {
-    const vt_manifest *m = &record->state.manifest;
-    size_t need = 0;
-    if (m->width && m->height && record->length >= VT_IPC_HEADER) {
-      uint16_t kind = vt_get16(record->bytes + 6);
-      if (kind == VT_IPC_VIDEO && record->length >= VT_IPC_HEADER + 8) {
-        uint32_t w = vt_get32(record->bytes + VT_IPC_HEADER);
-        uint32_t h = vt_get32(record->bytes + VT_IPC_HEADER + 4);
-        if (w && h && w <= VT_VIDEO_MAX_WIDTH && h <= VT_VIDEO_MAX_HEIGHT &&
-            w <= VT_VIDEO_PIXELS / h) {
-          need = (size_t)w * h;
-        }
-      } else if (kind != VT_IPC_VIDEO) {
-        need = VT_VIDEO_PIXELS;
-      }
-    }
-    if (need) {
+    uint32_t w = record->meta.width;
+    uint32_t h = record->meta.height;
+    if (w && h && w <= VT_VIDEO_MAX_WIDTH && h <= VT_VIDEO_MAX_HEIGHT &&
+        w <= VT_VIDEO_PIXELS / h) {
+      size_t need = (size_t)w * h;
+      size_t raw_size = need * 2;
       if (need > decoded->pixels_cap) {
         uint16_t *grown = realloc(decoded->pixels, need * sizeof(*grown));
         if (!grown) {
@@ -675,11 +650,24 @@ static bool decode_video(void *opaque, const void *input, void *output) {
         decoded->pixels = grown;
         decoded->pixels_cap = need;
       }
-      ok = vt_net_decode_video(&record->state, &event, p->video_scratch,
-                               decoded->pixels, decoded->pixels_cap,
-                               &decoded->frame);
-      if (ok) {
+      const uint8_t *src = NULL;
+      if (record->compact && !record->raw_fallback) {
+        if (vt_compact_decode(p->video_scratch, raw_size, record->bytes,
+                              record->length)) {
+          src = p->video_scratch;
+        }
+      } else if (record->length == raw_size) {
+        src = record->bytes;
+      }
+      if (src) {
+        for (size_t i = 0; i < need; i++) {
+          decoded->pixels[i] = vt_get16(src + 2 * i);
+        }
+        decoded->frame = record->meta;
         decoded->frame.format = VT_PIXFMT_RGB565;
+        decoded->frame.pixels = decoded->pixels;
+        decoded->frame.pitch_bytes = (size_t)w * 2;
+        ok = true;
       }
     }
   }
@@ -701,6 +689,7 @@ vt_client_runtime *vt_client_create(const vt_client_config *config) {
   rt->priv = p;
   p->report_interval_ns = VT_CLIENT_REPORT_INTERVAL_NS;
   if (config) {
+    p->explicit_discover = config->discover || config->intent_count != 0;
     p->allow_play = config->allow_play;
     p->queued_records = config->queued_records;
     rt->observe = config->observe;
@@ -724,22 +713,22 @@ vt_client_runtime *vt_client_create(const vt_client_config *config) {
     free(rt);
     return NULL;
   }
-  if (config && (config->discover || config->intent_count)) {
-    p->streams = vt_streams_create(config);
-    if (!p->streams) {
+  p->streams = vt_streams_create(config);
+  if (!p->streams) {
+    free(p);
+    free(rt);
+    return NULL;
+  }
+  if (!p->explicit_discover) {
+    p->decoder = vt_frame_worker_open_ex(
+        sizeof(video_record), sizeof(decoded_video), decode_video,
+        free_video_record, free_decoded_video, rt);
+    if (!p->decoder) {
+      vt_streams_destroy(p->streams);
       free(p);
       free(rt);
       return NULL;
     }
-    return rt;
-  }
-  p->decoder = vt_frame_worker_open_ex(
-      sizeof(video_record), sizeof(decoded_video), decode_video,
-      free_video_record, free_decoded_video, rt);
-  if (!p->decoder) {
-    free(p);
-    free(rt);
-    return NULL;
   }
   return rt;
 }
@@ -763,7 +752,7 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   }
   vt_client_priv *p = rt->priv;
   p->disconnecting = true;
-  close_audio_stream(rt);
+  p->video_binding = p->video_generation = 0;
   vt_streams_reset(p->streams, rt);
   if (rt->endpoint && rt->ready &&
       qlinq_endpoint_shutdown(rt->endpoint, "client closed") ==
@@ -802,9 +791,8 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   rt->perf = (vt_client_perf){0};
   rt->last_report = (vt_net_quality_report){0};
   p->pending = (vt_net_request){0};
-  p->claim_at = p->retry_at = p->next_key_request_ns = 0;
-  p->keyframe_gap_sequence = 0;
-  p->last_keyframe_sequence = 0;
+  p->claim_at = p->retry_at = 0;
+  p->keyframe_slot_count = 0;
   p->hello_retry_at = 0;
   p->hello_dirty = false;
   p->occupied_notified = false;
@@ -816,6 +804,8 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   p->audio_reorder_count = 0;
   p->last_app_id[0] = '\0';
   reset_report_window(p);
+  p->video_binding = 0;
+  p->video_generation = 0;
   p->video_epoch++;
   rt->seat = 0;
   rt->member_id = 0;
@@ -862,7 +852,7 @@ static bool connect_qlinq(vt_client_runtime *rt,
   rt->priv->state_stream = qlinq_subscribe(rt->endpoint, &vt_net_state_stream);
   if (!rt->requests || !rt->priv->state_stream)
     goto fail;
-  if (rt->observe || (rt->priv->streams && !rt->priv->allow_play))
+  if (rt->observe || (rt->priv->explicit_discover && !rt->priv->allow_play))
     return true;
   rt->pad_stream = qlinq_publish(rt->endpoint, &vt_net_pad_stream);
   rt->events_stream = qlinq_publish(rt->endpoint, &vt_net_events_stream);
@@ -908,7 +898,7 @@ static bool connect_config_ex(vt_client_runtime *rt,
     }
     return false;
   }
-  bool streams_only = rt->priv->streams && !rt->priv->allow_play;
+  bool streams_only = rt->priv->explicit_discover && !rt->priv->allow_play;
   rt->invited = invited;
   rt->returning = forced_id != 0;
   rt->return_rejected = false;
@@ -1080,7 +1070,7 @@ bool vt_client_set_intents(vt_client_runtime *rt,
   if (!vt_client_can_present(rt)) {
     vt_client_neutralize_input(rt);
   }
-  return !rt->priv->allow_play || sync_stream_audio(rt);
+  return true;
 }
 
 void vt_client_set_focused(vt_client_runtime *rt, bool focused) {
@@ -1103,14 +1093,11 @@ void vt_client_set_paused(vt_client_runtime *rt, bool paused) {
 }
 
 bool vt_client_set_mute(vt_client_runtime *rt, bool mute) {
-  if (!rt) {
+  if (!rt || !rt->priv) {
     return false;
   }
   rt->mute = mute;
-  if (!mute) {
-    return subscribe_audio_if_needed(rt);
-  }
-  return true;
+  return vt_streams_resync_audio(rt->priv->streams, rt);
 }
 
 void vt_client_set_nickname(vt_client_runtime *rt, const char *nickname) {
@@ -1136,8 +1123,8 @@ void vt_client_set_report_interval(vt_client_runtime *rt,
 }
 
 void vt_client_request_seat(vt_client_runtime *rt, uint32_t seat) {
-  if (!rt || !rt->priv || (rt->priv->streams && !rt->priv->allow_play) ||
-      !seat) {
+  if (!rt || !rt->priv ||
+      (rt->priv->explicit_discover && !rt->priv->allow_play) || !seat) {
     return;
   }
   if (rt->seat != seat) {
@@ -1613,7 +1600,7 @@ static bool service_requests(vt_client_runtime *rt, uint64_t now) {
   }
   if ((!rt->have_welcome || p->hello_dirty) && rt->requests &&
       now >= p->hello_retry_at) {
-    bool observer = rt->observe || (p->streams && !p->allow_play);
+    bool observer = rt->observe || (p->explicit_discover && !p->allow_play);
     qlinq_send_result_t res = vt_net_send_hello(rt->requests, ++p->send_id,
                                                 rt->id, observer, rt->nickname);
     bool retry_fast =
@@ -1623,7 +1610,7 @@ static bool service_requests(vt_client_runtime *rt, uint64_t now) {
     }
     p->hello_retry_at = now + (retry_fast ? 20000000 : 250000000);
   }
-  if (p->streams && !p->allow_play)
+  if (p->explicit_discover && !p->allow_play)
     return true;
   bool playable = vt_client_can_present(rt);
   if (playable) {
@@ -2068,16 +2055,7 @@ static bool apply_state(vt_client_runtime *rt, const vt_net_state *state) {
   if (state->app_id[0]) {
     snprintf(p->last_app_id, sizeof(p->last_app_id), "%s", state->app_id);
   }
-  bool was_predictive = vt_client_uses_predictive(rt);
-  bool was_opus = vt_client_uses_opus(rt);
   rt->state = *state;
-  if (rt->video_stream && was_predictive != vt_client_uses_predictive(rt)) {
-    qlinq_stream_close(rt->video_stream);
-    rt->video_stream = NULL;
-  }
-  if (rt->audio_stream && was_opus != vt_client_uses_opus(rt)) {
-    close_audio_stream(rt);
-  }
   if (app_changed) {
     char msg[96];
     snprintf(msg, sizeof(msg), "Switched to %s", state->app_id);
@@ -2124,43 +2102,87 @@ static void match_input_echoes(vt_client_runtime *rt, const vt_video *frame,
   }
 }
 
-void vt_client_note_keyframe_state(vt_client_runtime *rt, uint64_t sequence,
-                                   bool is_key, bool need_key) {
+static keyframe_slot *find_keyframe_slot(vt_client_priv *p, uint64_t binding,
+                                         bool create) {
+  for (size_t i = 0; i < p->keyframe_slot_count; i++) {
+    if (p->keyframe_slots[i].binding == binding) {
+      return &p->keyframe_slots[i];
+    }
+  }
+  if (!create) {
+    return NULL;
+  }
+  if (p->keyframe_slot_count < VT_CATALOG_TRACKS) {
+    keyframe_slot *slot = &p->keyframe_slots[p->keyframe_slot_count++];
+    *slot = (keyframe_slot){.binding = binding};
+    return slot;
+  }
+  for (size_t i = 0; i < p->keyframe_slot_count; i++) {
+    if (!p->keyframe_slots[i].gap_sequence) {
+      p->keyframe_slots[i] = (keyframe_slot){.binding = binding};
+      return &p->keyframe_slots[i];
+    }
+  }
+  return NULL;
+}
+
+static uint64_t keyframe_last_key(const vt_client_priv *p, uint64_t binding) {
+  for (size_t i = 0; i < p->keyframe_slot_count; i++) {
+    if (p->keyframe_slots[i].binding == binding) {
+      return p->keyframe_slots[i].last_key_sequence;
+    }
+  }
+  return 0;
+}
+
+void vt_client_note_keyframe_state(vt_client_runtime *rt, uint64_t binding,
+                                   uint64_t sequence, bool is_key,
+                                   bool need_key) {
   if (!rt || !rt->priv) {
     return;
   }
-  vt_client_priv *p = rt->priv;
+  keyframe_slot *slot = find_keyframe_slot(rt->priv, binding, true);
+  if (!slot) {
+    return;
+  }
   if (is_key) {
-    if (sequence > p->last_keyframe_sequence) {
-      p->last_keyframe_sequence = sequence;
+    if (sequence > slot->last_key_sequence) {
+      slot->last_key_sequence = sequence;
     }
-    p->keyframe_gap_sequence = 0;
-  } else if (need_key && sequence > p->last_keyframe_sequence) {
-    p->keyframe_gap_sequence = sequence;
+    slot->gap_sequence = 0;
+  } else if (need_key && sequence > slot->last_key_sequence) {
+    slot->gap_sequence = sequence;
   }
 }
 
 static void request_keyframe_if_due(vt_client_runtime *rt, uint64_t now) {
   vt_client_priv *p = rt->priv;
-  if (!p->keyframe_gap_sequence || !rt->ready || !rt->requests ||
-      now < p->next_key_request_ns) {
+  if (!rt->ready || !rt->requests) {
     return;
   }
-  qlinq_send_result_t result =
-      vt_net_request_keyframe(rt->requests, ++p->send_id, rt->state.generation);
-  if (result == QLINQ_SEND_WOULD_BLOCK || result == QLINQ_SEND_NO_SUBSCRIBERS) {
-    /* no request was queued; retry even if the decoder gets no more frames */
-    p->next_key_request_ns = now + UINT64_C(5000000);
-    return;
+  for (size_t i = 0; i < p->keyframe_slot_count; i++) {
+    keyframe_slot *slot = &p->keyframe_slots[i];
+    if (!slot->gap_sequence || now < slot->next_request_ns) {
+      continue;
+    }
+    qlinq_send_result_t result = vt_net_request_keyframe(
+        rt->requests, ++p->send_id, rt->state.generation, slot->binding);
+    if (result == QLINQ_SEND_WOULD_BLOCK ||
+        result == QLINQ_SEND_NO_SUBSCRIBERS) {
+      /* no request was queued; retry even if the decoder gets no more frames */
+      slot->next_request_ns = now + UINT64_C(5000000);
+      return;
+    }
+    if (result != QLINQ_SEND_FAILED && result != QLINQ_SEND_INVALID &&
+        p->trace) {
+      fprintf(p->trace,
+              "{\"event\":\"keyframe_request\",\"at_ns\":%" PRIu64
+              ",\"binding\":%" PRIu64 ",\"sequence\":%" PRIu64 "}\n",
+              now, slot->binding, slot->gap_sequence);
+    }
+    slot->gap_sequence = 0;
+    slot->next_request_ns = now + UINT64_C(40000000);
   }
-  if (result != QLINQ_SEND_FAILED && result != QLINQ_SEND_INVALID && p->trace) {
-    fprintf(p->trace,
-            "{\"event\":\"keyframe_request\",\"at_ns\":%" PRIu64
-            ",\"sequence\":%" PRIu64 "}\n",
-            now, p->keyframe_gap_sequence);
-  }
-  p->keyframe_gap_sequence = 0;
-  p->next_key_request_ns = now + UINT64_C(40000000);
 }
 
 static bool present_decoded_video(vt_client_runtime *rt) {
@@ -2175,9 +2197,8 @@ static bool present_decoded_video(vt_client_runtime *rt) {
     return true;
   }
   if (decoded->waiting_for_keyframe) {
-    if (decoded->timing.sequence > p->last_keyframe_sequence) {
-      p->keyframe_gap_sequence = decoded->timing.sequence;
-    }
+    vt_client_note_keyframe_state(rt, decoded->binding,
+                                  decoded->timing.sequence, false, true);
     return true;
   }
   const vt_video *frame = &decoded->frame;
@@ -2227,10 +2248,12 @@ static bool present_decoded_video(vt_client_runtime *rt) {
   return true;
 }
 
-static void submit_video(vt_client_runtime *rt, const vt_net_state *state,
-                         vt_video_codec codec_mode, uint64_t epoch,
-                         uint64_t sequence, uint64_t assembled_seq,
-                         uint64_t arrival_ns, const uint8_t *bytes,
+static void submit_video(vt_client_runtime *rt, const vt_video *meta,
+                         uint64_t binding, vt_video_codec codec_mode,
+                         bool compact, bool raw_fallback, bool keyframe,
+                         uint64_t epoch, uint64_t sequence,
+                         uint64_t assembled_seq, uint64_t arrival_ns,
+                         size_t wire_bytes, const uint8_t *bytes,
                          size_t length) {
   video_record *record = vt_frame_worker_input(rt->priv->decoder);
   if (length > record->capacity) {
@@ -2242,14 +2265,21 @@ static void submit_video(vt_client_runtime *rt, const vt_net_state *state,
     record->bytes = grown;
     record->capacity = length;
   }
-  record->state = *state;
+  record->meta = *meta;
+  record->binding = binding;
   record->codec_mode = codec_mode;
+  record->compact = compact;
+  record->raw_fallback = raw_fallback;
+  record->keyframe = keyframe;
   record->epoch = epoch;
   record->sequence = sequence;
   record->assembled_seq = assembled_seq;
   record->arrival_ns = arrival_ns;
+  record->wire_bytes = wire_bytes;
   record->length = length;
-  memcpy(record->bytes, bytes, length);
+  if (length) {
+    memcpy(record->bytes, bytes, length);
+  }
   vt_frame_worker_submit(rt->priv->decoder);
 }
 
@@ -2260,8 +2290,9 @@ static void pump_predictive_queue(vt_client_runtime *rt) {
     p->predictive_head = (p->predictive_head + 1) % VT_CLIENT_PREDICTIVE_QUEUE;
     p->predictive_count--;
     if (item->epoch == p->video_epoch) {
-      submit_video(rt, &item->state, item->codec_mode, item->epoch,
-                   item->sequence, item->assembled_seq, item->arrival_ns,
+      submit_video(rt, &item->meta, item->binding, item->codec_mode, false,
+                   false, item->keyframe, item->epoch, item->sequence,
+                   item->assembled_seq, item->arrival_ns, item->wire_bytes,
                    item->bytes, item->length);
     }
     free(item->bytes);
@@ -2269,76 +2300,52 @@ static void pump_predictive_queue(vt_client_runtime *rt) {
   }
 }
 
-static bool play_audio(vt_client_runtime *rt, const uint8_t *bytes,
-                       size_t length) {
+static bool play_opus_packet(vt_client_runtime *rt, uint64_t first,
+                             uint32_t audio_rate, const uint8_t *opus_bytes,
+                             size_t opus_len, size_t wire_bytes) {
   vt_client_priv *p = rt->priv;
-  bool opus = vt_get16(bytes + 6) == VT_NET_OPUS_KIND;
-  vt_audio block;
-  uint64_t missing = 0;
-  if (opus) {
-    size_t metadata = VT_IPC_HEADER + 8;
-    if (length <= metadata || length > metadata + VT_OPUS_PACKET_MAX) {
-      return false;
-    }
-    uint64_t first = vt_get64(bytes + VT_IPC_HEADER);
-    if (p->have_audio_sample && first < p->next_audio_sample) {
-      if (p->next_audio_sample - first <= VT_OPUS_RATE) {
-        return true;
-      }
-      /* large backward jump indicates an app seek or loop; resync timeline */
-      vt_opus_close(&p->opus_decoder);
-      p->have_audio_sample = false;
-    }
-    if (p->have_audio_sample) {
-      missing = first - p->next_audio_sample;
-    }
-    if (missing > 3 * VT_OPUS_SAMPLES || missing % VT_OPUS_SAMPLES) {
-      vt_opus_close(&p->opus_decoder);
-    }
-    block = (vt_audio){.samples = p->pcm,
-                       .frame_count = VT_OPUS_SAMPLES,
-                       .first_sample = first};
-  } else {
-    vt_ipc_rx rx = {
-        .header = {.kind = VT_IPC_AUDIO, .length = vt_get32(bytes)},
-        .payload = (uint8_t *)bytes + VT_IPC_HEADER,
-    };
-    if (rx.header.length < 20 || !vt_ipc_decode_audio(&rx, p->pcm, &block)) {
-      return true;
-    }
-    if (p->have_audio_sample && block.first_sample > p->next_audio_sample) {
-      missing = block.first_sample - p->next_audio_sample;
-    }
-  }
-  uint32_t audio_rate = opus ? VT_OPUS_RATE : rt->state.manifest.audio_rate;
-  if (!audio_rate || audio_rate > 192000) {
+  if (!opus_bytes || !opus_len || opus_len > VT_OPUS_PACKET_MAX ||
+      audio_rate < 8000 || audio_rate > 192000) {
     return false;
   }
-  if (opus) {
-    if (missing && missing <= 3 * VT_OPUS_SAMPLES &&
-        missing % VT_OPUS_SAMPLES == 0) {
-      for (uint64_t skipped = 0; skipped < missing;
-           skipped += VT_OPUS_SAMPLES) {
-        if (!vt_opus_decode(&p->opus_decoder, NULL, 0, p->pcm)) {
-          return false;
-        }
-        vt_audio plc = {.samples = p->pcm,
-                        .frame_count = VT_OPUS_SAMPLES,
-                        .first_sample = p->next_audio_sample + skipped};
-        if (rt->callbacks.on_audio_block &&
-            !rt->callbacks.on_audio_block(rt->callbacks.opaque, &plc,
-                                          audio_rate, true, rt->protected_audio,
-                                          true, 0, 0)) {
-          return false;
-        }
-      }
-    }
-    if (!vt_opus_decode(&p->opus_decoder, bytes + VT_IPC_HEADER + 8,
-                        length - VT_IPC_HEADER - 8, p->pcm)) {
+  uint64_t missing = 0;
+  if (p->have_audio_sample && first < p->next_audio_sample) {
+    if (p->next_audio_sample - first <= audio_rate) {
       return true;
     }
+    /* large backward jump indicates an app seek or loop; resync timeline */
+    vt_opus_close(&p->opus_decoder);
+    p->have_audio_sample = false;
   }
-  vt_client_perf_note_audio(&rt->perf, vt_ipc_now(), length);
+  if (p->have_audio_sample) {
+    missing = first - p->next_audio_sample;
+  }
+  if (missing > 3 * VT_OPUS_SAMPLES || missing % VT_OPUS_SAMPLES) {
+    vt_opus_close(&p->opus_decoder);
+  }
+  if (missing && missing <= 3 * VT_OPUS_SAMPLES &&
+      missing % VT_OPUS_SAMPLES == 0) {
+    for (uint64_t skipped = 0; skipped < missing; skipped += VT_OPUS_SAMPLES) {
+      if (!vt_opus_decode(&p->opus_decoder, NULL, 0, p->pcm)) {
+        return false;
+      }
+      vt_audio plc = {.samples = p->pcm,
+                      .frame_count = VT_OPUS_SAMPLES,
+                      .first_sample = p->next_audio_sample + skipped};
+      if (rt->callbacks.on_audio_block &&
+          !rt->callbacks.on_audio_block(rt->callbacks.opaque, &plc, audio_rate,
+                                        true, rt->protected_audio, true, 0,
+                                        0)) {
+        return false;
+      }
+    }
+  }
+  if (!vt_opus_decode(&p->opus_decoder, opus_bytes, opus_len, p->pcm)) {
+    return true;
+  }
+  vt_audio block = {
+      .samples = p->pcm, .frame_count = VT_OPUS_SAMPLES, .first_sample = first};
+  vt_client_perf_note_audio(&rt->perf, vt_ipc_now(), wire_bytes);
   rt->blocks++;
   if (missing) {
     rt->audio_missing_samples += missing;
@@ -2349,24 +2356,58 @@ static bool play_audio(vt_client_runtime *rt, const uint8_t *bytes,
   p->next_audio_sample = block.first_sample + block.frame_count;
   if (rt->callbacks.on_audio_block &&
       !rt->callbacks.on_audio_block(rt->callbacks.opaque, &block, audio_rate,
-                                    opus, rt->protected_audio, false, missing,
-                                    length)) {
+                                    true, rt->protected_audio, false, missing,
+                                    wire_bytes)) {
     return false;
   }
   return true;
 }
 
-static bool queue_protected_audio(vt_client_runtime *rt, const uint8_t *bytes,
-                                  size_t length, bool has_deadline,
-                                  uint64_t playout_expires_ns) {
+static bool play_pcm_sample(vt_client_runtime *rt, uint32_t audio_rate,
+                            const vt_stream_sample *sample, size_t wire_bytes) {
   vt_client_priv *p = rt->priv;
-  if (length <= VT_IPC_HEADER + 8 ||
-      length > sizeof(p->audio_reorder[0].bytes)) {
+  if (!audio_rate || audio_rate > 192000) {
     return false;
   }
-  uint64_t first = vt_get64(bytes + VT_IPC_HEADER);
+  vt_audio block = {0};
+  if (!vt_audio_v1_decode_pcm(sample, p->pcm, VT_AUDIO_FRAMES, &block)) {
+    return true;
+  }
+  block.pts_ns = sample->pts_ns;
+  uint64_t missing = 0;
+  if (p->have_audio_sample && block.first_sample > p->next_audio_sample) {
+    missing = block.first_sample - p->next_audio_sample;
+  }
+  vt_client_perf_note_audio(&rt->perf, vt_ipc_now(), wire_bytes);
+  rt->blocks++;
+  if (missing) {
+    rt->audio_missing_samples += missing;
+    rt->audio_gaps++;
+    p->report_window_audio_gaps++;
+  }
+  p->have_audio_sample = true;
+  p->next_audio_sample = block.first_sample + block.frame_count;
+  if (rt->callbacks.on_audio_block &&
+      !rt->callbacks.on_audio_block(rt->callbacks.opaque, &block, audio_rate,
+                                    false, false, false, missing, wire_bytes)) {
+    return false;
+  }
+  return true;
+}
+
+static bool queue_protected_audio(vt_client_runtime *rt, uint64_t first,
+                                  uint32_t audio_rate,
+                                  const uint8_t *opus_bytes, size_t opus_len,
+                                  size_t wire_bytes, bool has_deadline,
+                                  uint64_t playout_expires_ns) {
+  vt_client_priv *p = rt->priv;
+  if (!opus_bytes || !opus_len ||
+      opus_len > sizeof(p->audio_reorder[0].bytes) || audio_rate < 8000 ||
+      audio_rate > 192000) {
+    return false;
+  }
   if (p->have_audio_sample && first < p->next_audio_sample) {
-    if (p->next_audio_sample - first <= VT_OPUS_RATE) {
+    if (p->next_audio_sample - first <= audio_rate) {
       return true;
     }
     /* large backward jump indicates a checkpoint restore, seek, or loop */
@@ -2384,10 +2425,12 @@ static bool queue_protected_audio(vt_client_runtime *rt, const uint8_t *bytes,
   }
   if (count == VT_CLIENT_PROTECTED_AUDIO_QUEUE) {
     if (at == 0) {
-      return play_audio(rt, bytes, length);
+      return play_opus_packet(rt, first, audio_rate, opus_bytes, opus_len,
+                              wire_bytes);
     }
     pending_audio *oldest = &p->audio_reorder[0];
-    if (!play_audio(rt, oldest->bytes, oldest->length)) {
+    if (!play_opus_packet(rt, oldest->first_sample, oldest->sample_rate,
+                          oldest->bytes, oldest->length, oldest->wire_bytes)) {
       return false;
     }
     count--;
@@ -2402,8 +2445,10 @@ static bool queue_protected_audio(vt_client_runtime *rt, const uint8_t *bytes,
   packet->received_at = vt_ipc_now();
   packet->has_deadline = has_deadline;
   packet->playout_expires_ns = playout_expires_ns;
-  packet->length = length;
-  memcpy(packet->bytes, bytes, length);
+  packet->sample_rate = audio_rate;
+  packet->wire_bytes = wire_bytes;
+  packet->length = opus_len;
+  memcpy(packet->bytes, opus_bytes, opus_len);
   p->audio_reorder_count = count + 1;
   return true;
 }
@@ -2422,13 +2467,44 @@ static bool pump_protected_audio(vt_client_runtime *rt) {
         p->audio_reorder_count < VT_CLIENT_PROTECTED_AUDIO_QUEUE) {
       break;
     }
-    if (!play_audio(rt, packet->bytes, packet->length)) {
+    if (!play_opus_packet(rt, packet->first_sample, packet->sample_rate,
+                          packet->bytes, packet->length, packet->wire_bytes)) {
       return false;
     }
     p->audio_reorder_count--;
     memmove(packet, packet + 1, p->audio_reorder_count * sizeof(*packet));
   }
   return true;
+}
+
+bool vt_client_receive_audio_sample(vt_client_runtime *rt,
+                                    const vt_stream_offer *offer,
+                                    const vt_stream_sample *sample,
+                                    size_t wire_bytes, bool has_deadline,
+                                    uint64_t playout_expires_ns) {
+  if (!rt || !rt->priv || !offer || !sample) {
+    return true;
+  }
+  bool opus = !strcmp(offer->codec, "opus");
+  uint32_t audio_rate =
+      offer->sample_rate
+          ? offer->sample_rate
+          : (opus ? VT_OPUS_RATE : rt->state.manifest.audio_rate);
+  if (opus) {
+    uint64_t first = 0;
+    const uint8_t *pkt = NULL;
+    size_t pkt_len = 0;
+    if (!vt_audio_v1_decode_opus(sample, &first, &pkt, &pkt_len)) {
+      return true;
+    }
+    if (rt->protected_audio) {
+      return queue_protected_audio(rt, first, audio_rate, pkt, pkt_len,
+                                   wire_bytes, has_deadline,
+                                   playout_expires_ns);
+    }
+    return play_opus_packet(rt, first, audio_rate, pkt, pkt_len, wire_bytes);
+  }
+  return play_pcm_sample(rt, audio_rate, sample, wire_bytes);
 }
 
 static bool deliver_raw_encoded_video(vt_client_runtime *rt,
@@ -2492,158 +2568,174 @@ static bool deliver_raw_encoded_video(vt_client_runtime *rt,
   return true;
 }
 
-static bool receive_media(vt_client_runtime *rt, const qlinq_event_t *event) {
+static bool receive_av_video(vt_client_runtime *rt,
+                             const qlinq_event_t *event) {
   vt_client_priv *p = rt->priv;
-  if (event->content_type == QLINQ_CONTENT_VIDEO) {
-    if (event->record.size > VT_IPC_HEADER + VT_NET_VIDEO_PAYLOAD_MAX) {
-      return false;
-    }
-    uint64_t sequence = event->record.sequence;
-    const uint8_t *bytes = event->record.data;
-    uint16_t kind = vt_get16(bytes + 6);
-    vt_video_codec codec_mode = kind == VT_NET_HEVC_KIND   ? VT_VIDEO_HEVC
-                                : kind == VT_NET_H264_KIND ? VT_VIDEO_H264
-                                                           : VT_VIDEO_RAW;
-    vt_video probe;
-    const uint8_t *payload = NULL;
-    size_t payload_length = 0;
-    bool key = false;
-    bool slice_more = false;
-    bool valid_pred = codec_mode != VT_VIDEO_RAW &&
-                      vt_net_predictive_payload_ex(
-                          &rt->state, bytes, event->record.size, &probe,
-                          &payload, &payload_length, &key, &slice_more);
-    bool is_key = valid_pred && key;
-    if (sequence <= p->last_received_sequence &&
-        (!is_key || sequence <= p->last_keyframe_sequence ||
-         (rt->have_video &&
-          (rt->video_record_sequence ? sequence <= rt->video_record_sequence
-                                     : probe.index <= rt->video_index)))) {
-      return true;
-    }
-    /* repair can deliver a recovery key after newer unusable deltas;
-     * preserve the receive watermark when accepting that recovery point */
-    bool seq_gap =
-        p->last_received_sequence && sequence > p->last_received_sequence + 1;
-    if (seq_gap) {
-      rt->video_missing += sequence - p->last_received_sequence - 1;
-    }
-    if (sequence > p->last_received_sequence)
-      p->last_received_sequence = sequence;
-    rt->video_received++;
-    uint64_t arrival = vt_ipc_now();
-    p->video_rx_at_ns = arrival;
-    if (codec_mode != VT_VIDEO_RAW) {
-      if (!valid_pred) {
-        return true;
-      }
-      /* reassemble multi-slice access units before handing to decoder or app */
-      bool multi_slice = slice_more || p->assembly.size > 0;
-      const uint8_t *au_bytes = payload;
-      size_t au_size = payload_length;
-      bool au_key = is_key;
-      uint64_t au_arrival = arrival;
-      bool frame_gap = seq_gap;
-      if (!vt_video_assemble_framed(
-              &p->assembly,
-              (event->record.group_id & VT_NET_VIDEO_FRAMED)
-                  ? ((event->record.priority & VT_NET_VIDEO_FIRST)
-                         ? VT_VIDEO_BOUNDARY_FIRST
-                         : VT_VIDEO_BOUNDARY_CONTINUATION)
-                  : VT_VIDEO_BOUNDARY_LEGACY,
-              probe.index, sequence, codec_mode, seq_gap, slice_more, is_key,
-              arrival, &au_bytes, &au_size, &au_key, &au_arrival)) {
-        if (p->assembly.discontinuity)
-          p->keyframe_gap_sequence = sequence;
-        return true;
-      }
-      frame_gap |= p->assembly.recovered;
-      if (au_key) {
-        p->last_keyframe_sequence = sequence;
-        p->keyframe_gap_sequence = 0;
-      }
-
-      if (rt->raw_encoded_video && rt->callbacks.on_encoded_video &&
-          (codec_mode == VT_VIDEO_H264 || codec_mode == VT_VIDEO_HEVC)) {
-        return deliver_raw_encoded_video(rt, &probe, codec_mode, sequence,
-                                         au_arrival, au_bytes, au_size, au_key);
-      }
-
-      p->assembled_seq += frame_gap ? 2u : 1u;
-      uint64_t assembled_seq = p->assembled_seq;
-      const uint8_t *submit_bytes = bytes;
-      size_t submit_len = event->record.size;
-      uint8_t *synth = NULL;
-      if (multi_slice) {
-        size_t header_len = VT_IPC_HEADER + 28 + 12 * probe.echo_count + 1;
-        submit_len = header_len + au_size;
-        synth = malloc(submit_len);
-        if (!synth) {
-          return false;
-        }
-        memcpy(synth, bytes, header_len);
-        vt_put32(synth, (uint32_t)(submit_len - VT_IPC_HEADER));
-        synth[header_len - 1] = au_key ? 1u : 0u;
-        memcpy(synth + header_len, au_bytes, au_size);
-        submit_bytes = synth;
-      }
-
-      pump_predictive_queue(rt);
-      if (!p->predictive_count && !vt_frame_worker_input_pending(p->decoder)) {
-        submit_video(rt, &rt->state, codec_mode, p->video_epoch, sequence,
-                     assembled_seq, au_arrival, submit_bytes, submit_len);
-        free(synth);
-        return true;
-      }
-      if (au_key) {
-        clear_predictive_queue(rt);
-        submit_video(rt, &rt->state, codec_mode, p->video_epoch, sequence,
-                     assembled_seq, au_arrival, submit_bytes, submit_len);
-        free(synth);
-        return true;
-      }
-      if (p->predictive_count == VT_CLIENT_PREDICTIVE_QUEUE) {
-        clear_predictive_queue(rt);
-      }
-      uint8_t *copy = synth;
-      if (!copy) {
-        copy = malloc(submit_len);
-        if (!copy) {
-          return false;
-        }
-        memcpy(copy, submit_bytes, submit_len);
-      }
-      size_t slot = (p->predictive_head + p->predictive_count++) %
-                    VT_CLIENT_PREDICTIVE_QUEUE;
-      p->predictive_queue[slot] = (queued_predictive){
-          .state = rt->state,
-          .codec_mode = codec_mode,
-          .epoch = p->video_epoch,
-          .sequence = sequence,
-          .assembled_seq = assembled_seq,
-          .arrival_ns = au_arrival,
-          .length = submit_len,
-          .bytes = copy,
-      };
-      return true;
-    }
-    if (event->record.has_playout_deadline &&
-        arrival > event->record.playout_expires_ns && rt->have_video) {
-      /* drop expired standalone video frame before wasting decode work */
-      rt->video_missing++;
-      return true;
-    }
-    submit_video(rt, &rt->state, VT_VIDEO_RAW, p->video_epoch, sequence, 0,
-                 arrival, bytes, event->record.size);
+  if (!p->have_video_offer) {
     return true;
   }
-  const uint8_t *bytes = event->record.data;
-  if (rt->protected_audio && vt_get16(bytes + 6) == VT_NET_OPUS_KIND) {
-    return queue_protected_audio(rt, bytes, event->record.size,
-                                 event->record.has_playout_deadline,
-                                 event->record.playout_expires_ns);
+  const vt_stream_offer *offer = &p->video_offer;
+  vt_stream_sample sample = {0};
+  if (!vt_stream_sample_decode(&event->record, rt->state.generation,
+                               offer->binding, &sample)) {
+    return true;
   }
-  return play_audio(rt, bytes, event->record.size);
+  vt_video_codec codec_mode = !strcmp(offer->codec, "hevc")   ? VT_VIDEO_HEVC
+                              : !strcmp(offer->codec, "h264") ? VT_VIDEO_H264
+                                                              : VT_VIDEO_RAW;
+  bool compact = !strcmp(offer->codec, "zstd");
+  uint32_t width = sample.has_dims ? sample.width : offer->width;
+  uint32_t height = sample.has_dims ? sample.height : offer->height;
+  uint64_t frame_index =
+      sample.has_frame_index ? sample.frame_index : sample.sequence;
+  vt_video probe = {
+      .width = width,
+      .height = height,
+      .pitch_bytes = (size_t)width * 2,
+      .index = frame_index,
+      .pts_ns = sample.pts_ns,
+      .echo_count = sample.echo_count,
+  };
+  for (size_t i = 0; i < sample.echo_count; i++) {
+    probe.echoes[i] = sample.echoes[i];
+  }
+  uint64_t sequence = sample.sequence;
+  bool is_key = codec_mode != VT_VIDEO_RAW && sample.keyframe;
+  uint64_t last_key = keyframe_last_key(p, offer->binding);
+  if (sequence <= p->last_received_sequence &&
+      (!is_key || sequence <= last_key ||
+       (rt->have_video &&
+        (rt->video_record_sequence ? sequence <= rt->video_record_sequence
+                                   : probe.index <= rt->video_index)))) {
+    return true;
+  }
+  /* repair can deliver a recovery key after newer unusable deltas;
+   * preserve the receive watermark when accepting that recovery point */
+  bool seq_gap =
+      p->last_received_sequence && sequence > p->last_received_sequence + 1;
+  if (seq_gap) {
+    rt->video_missing += sequence - p->last_received_sequence - 1;
+  }
+  if (sequence > p->last_received_sequence) {
+    p->last_received_sequence = sequence;
+  }
+  rt->video_received++;
+  uint64_t arrival = vt_ipc_now();
+  p->video_rx_at_ns = arrival;
+  if (codec_mode != VT_VIDEO_RAW) {
+    if (!vt_predictive_dimensions_supported(codec_mode, width, height) ||
+        !sample.size) {
+      return true;
+    }
+    /* reassemble multi-slice access units before handing to decoder or app */
+    const uint8_t *au_bytes = sample.data;
+    size_t au_size = sample.size;
+    bool au_key = is_key;
+    uint64_t au_arrival = arrival;
+    bool frame_gap = seq_gap;
+    vt_video_boundary boundary =
+        (event->record.group_id & VT_NET_VIDEO_FRAMED)
+            ? ((event->record.priority & VT_NET_VIDEO_FIRST)
+                   ? VT_VIDEO_BOUNDARY_FIRST
+                   : VT_VIDEO_BOUNDARY_CONTINUATION)
+            : (!sample.slice_more && !p->assembly.size
+                   ? VT_VIDEO_BOUNDARY_FIRST
+                   : VT_VIDEO_BOUNDARY_LEGACY);
+    if (!vt_video_assemble_framed(&p->assembly, boundary, probe.index, sequence,
+                                  codec_mode, seq_gap, sample.slice_more,
+                                  is_key, arrival, &au_bytes, &au_size, &au_key,
+                                  &au_arrival)) {
+      if (p->assembly.discontinuity) {
+        vt_client_note_keyframe_state(rt, offer->binding, sequence, false,
+                                      true);
+      }
+      return true;
+    }
+    frame_gap |= p->assembly.recovered;
+    if (au_key) {
+      vt_client_note_keyframe_state(rt, offer->binding, sequence, true, false);
+    }
+
+    if (rt->raw_encoded_video && rt->callbacks.on_encoded_video &&
+        (codec_mode == VT_VIDEO_H264 || codec_mode == VT_VIDEO_HEVC)) {
+      return deliver_raw_encoded_video(rt, &probe, codec_mode, sequence,
+                                       au_arrival, au_bytes, au_size, au_key);
+    }
+
+    p->assembled_seq += frame_gap ? 2u : 1u;
+    uint64_t assembled_seq = p->assembled_seq;
+    size_t wire_bytes =
+        au_size > event->record.size ? au_size : event->record.size;
+
+    pump_predictive_queue(rt);
+    if (!p->predictive_count && !vt_frame_worker_input_pending(p->decoder)) {
+      submit_video(rt, &probe, offer->binding, codec_mode, false, false, au_key,
+                   p->video_epoch, sequence, assembled_seq, au_arrival,
+                   wire_bytes, au_bytes, au_size);
+      return true;
+    }
+    if (au_key) {
+      clear_predictive_queue(rt);
+      submit_video(rt, &probe, offer->binding, codec_mode, false, false, au_key,
+                   p->video_epoch, sequence, assembled_seq, au_arrival,
+                   wire_bytes, au_bytes, au_size);
+      return true;
+    }
+    if (p->predictive_count == VT_CLIENT_PREDICTIVE_QUEUE) {
+      clear_predictive_queue(rt);
+    }
+    uint8_t *copy = malloc(au_size);
+    if (!copy) {
+      return false;
+    }
+    memcpy(copy, au_bytes, au_size);
+    size_t slot = (p->predictive_head + p->predictive_count++) %
+                  VT_CLIENT_PREDICTIVE_QUEUE;
+    p->predictive_queue[slot] = (queued_predictive){
+        .meta = probe,
+        .binding = offer->binding,
+        .codec_mode = codec_mode,
+        .keyframe = au_key,
+        .epoch = p->video_epoch,
+        .sequence = sequence,
+        .assembled_seq = assembled_seq,
+        .arrival_ns = au_arrival,
+        .wire_bytes = wire_bytes,
+        .length = au_size,
+        .bytes = copy,
+    };
+    return true;
+  }
+  if (event->record.has_playout_deadline &&
+      arrival > event->record.playout_expires_ns && rt->have_video) {
+    /* drop expired standalone video frame before wasting decode work */
+    rt->video_missing++;
+    return true;
+  }
+  if (!width || !height || width > VT_VIDEO_MAX_WIDTH ||
+      height > VT_VIDEO_MAX_HEIGHT || width > VT_VIDEO_PIXELS / height) {
+    return true;
+  }
+  submit_video(rt, &probe, offer->binding, VT_VIDEO_RAW, compact,
+               sample.raw_fallback, false, p->video_epoch, sequence, 0, arrival,
+               event->record.size, sample.data, sample.size);
+  return true;
+}
+
+static bool receive_av_audio(vt_client_runtime *rt,
+                             const qlinq_event_t *event) {
+  vt_client_priv *p = rt->priv;
+  if (!p->have_audio_offer) {
+    return true;
+  }
+  vt_stream_sample sample = {0};
+  if (!vt_stream_sample_decode(&event->record, rt->state.generation,
+                               p->audio_offer.binding, &sample)) {
+    return true;
+  }
+  return vt_client_receive_audio_sample(
+      rt, &p->audio_offer, &sample, event->record.size,
+      event->record.has_playout_deadline, event->record.playout_expires_ns);
 }
 
 static bool on_qlinq_record(void *opaque, const qlinq_event_t *event) {
@@ -2652,21 +2744,22 @@ static bool on_qlinq_record(void *opaque, const qlinq_event_t *event) {
     return true;
   }
   vt_client_priv *p = rt->priv;
-  if (event->stream == p->state_stream ||
-      (p->streams && (event->stream != rt->audio_stream ||
-                      vt_streams_uses_handle(p->streams, event->stream)))) {
+  bool is_watch = event->stream == vt_streams_watch_handle(p->streams);
+  if (event->stream == p->state_stream || is_watch ||
+      (p->explicit_discover &&
+       (event->stream != rt->audio_stream ||
+        vt_streams_user_selected(p->streams, event->stream)))) {
     /* control and discovery can change subscriptions; defer dispatch */
-    bool control = event->stream == p->state_stream ||
-                   (event->content_type == QLINQ_CONTENT_DATA &&
-                    !strcmp(event->stream_name, vt_net_catalog_stream.name));
+    bool control = event->stream == p->state_stream || is_watch;
     size_t size = event->record.size;
     vt_defer_result admission = VT_DEFER_NORMAL;
     if (!control) {
       bool full = p->ordered_count >= VT_CLIENT_ORDERED_QUEUE ||
                   size > VT_CLIENT_ORDERED_BYTES - p->ordered_bytes;
       admission = vt_streams_defer_data(p->streams, event, full);
-      if (admission == VT_DEFER_OVERRUN)
+      if (admission == VT_DEFER_OVERRUN) {
         return true;
+      }
     }
     size_t normal_count = p->ctrl_count - p->ordered_count;
     if (admission == VT_DEFER_NORMAL && !control &&
@@ -2675,15 +2768,19 @@ static bool on_qlinq_record(void *opaque, const qlinq_event_t *event) {
       /* apply QLINQ resource limit policy for reliable streams; drop lossy */
       return event->delivery != QLINQ_DELIVERY_RELIABLE;
     }
-    if (control && normal_count >= VT_CLIENT_CTRL_QUEUE)
+    if (control && normal_count >= VT_CLIENT_CTRL_QUEUE) {
       return false;
-    if (control && size > VT_CATALOG_BYTES)
+    }
+    if (control && size > VT_CATALOG_BYTES) {
       return true;
+    }
     uint8_t *copy = malloc(size ? size : 1);
-    if (!copy)
+    if (!copy) {
       return false;
-    if (size)
+    }
+    if (size) {
       memcpy(copy, event->record.data, size);
+    }
     size_t slot = (p->ctrl_head + p->ctrl_count++) % VT_CLIENT_DEFERRED_QUEUE;
     deferred_record *item = &p->ctrl_queue[slot];
     item->event = *event;
@@ -2699,10 +2796,15 @@ static bool on_qlinq_record(void *opaque, const qlinq_event_t *event) {
     }
     return true;
   }
-  if ((event->stream == rt->video_stream ||
-       event->stream == rt->audio_stream) &&
-      vt_client_wants_app(rt) && vt_net_media_current(&rt->state, event)) {
-    if (!receive_media(rt, event)) {
+  if (!vt_client_wants_app(rt) || !rt->have_state) {
+    return true;
+  }
+  if (!p->explicit_discover && event->stream == rt->video_stream) {
+    if (!receive_av_video(rt, event)) {
+      p->record_cb_failed = true;
+    }
+  } else if (event->stream == rt->audio_stream) {
+    if (!receive_av_audio(rt, event)) {
       p->record_cb_failed = true;
     }
   }
@@ -2729,62 +2831,6 @@ static bool handle_control_record(vt_client_runtime *rt,
     fprintf(stderr, "%s\n", msg);
     return false;
   }
-  if (vt_net_advertises_catalog(rec)) {
-    vt_streams_sync(p->streams, rt, true);
-    return true;
-  }
-  if (vt_net_advertises_protected_audio(rec)) {
-#ifdef VT_WITH_CODECS
-    if (!rt->protected_audio) {
-      rt->protected_audio = true;
-      if (rt->audio_stream) {
-        close_audio_stream(rt);
-        if (rt->callbacks.on_audio_reset) {
-          rt->callbacks.on_audio_reset(rt->callbacks.opaque);
-        }
-        p->have_audio_sample = false;
-        p->audio_reorder_count = 0;
-        vt_opus_close(&p->opus_decoder);
-        if (rt->have_state && !rt->observe) {
-          return subscribe_audio_if_needed(rt);
-        }
-      }
-    }
-#endif
-    return true;
-  }
-  vt_video_codec mode = vt_net_advertised_codec(rec);
-  bool raw_announcement = vt_net_advertises_raw_video(rec);
-  if (mode != VT_VIDEO_RAW || raw_announcement) {
-    bool raw_ok = rt->raw_encoded_video &&
-                  (mode == VT_VIDEO_H264 || mode == VT_VIDEO_HEVC);
-    if (rt->codec_mode != mode &&
-        (mode == VT_VIDEO_RAW || vt_predictive_can_decode(mode) || raw_ok)) {
-      rt->codec_mode = mode;
-      if (rt->video_stream) {
-        qlinq_stream_close(rt->video_stream);
-        rt->video_stream = NULL;
-      }
-      close_audio_stream(rt);
-      if (rt->have_state) {
-        return refresh_playback(rt);
-      }
-    }
-    return true;
-  }
-  if (vt_net_advertises_compact_video(rec)) {
-    if (!rt->compact_video && vt_compact_available()) {
-      rt->compact_video = true;
-      if (rt->video_stream && !vt_client_uses_predictive(rt)) {
-        qlinq_stream_close(rt->video_stream);
-        rt->video_stream = NULL;
-        p->video_epoch++;
-        p->last_received_sequence = 0;
-        return subscribe_video(rt);
-      }
-    }
-    return true;
-  }
   if (vt_net_decode_state(rec, &state)) {
     return apply_state(rt, &state);
   }
@@ -2802,8 +2848,11 @@ static bool handle_control_record(vt_client_runtime *rt,
     if (welcome.participant == rt->id) {
       rt->have_welcome = true;
       rt->member_id = welcome.member_id;
-      rt->can_play = (!p->streams || p->allow_play) && welcome.can_play;
-      vt_streams_sync(p->streams, rt, false);
+      rt->can_play =
+          (!p->explicit_discover || p->allow_play) && welcome.can_play;
+      if (!vt_streams_sync(p->streams, rt)) {
+        return false;
+      }
       if (!rt->can_play) {
         rt->seat = 0;
         rt->want_any_seat = false;
@@ -2847,25 +2896,20 @@ static bool handle_control_record(vt_client_runtime *rt,
 
 static bool dispatch_record(vt_client_runtime *rt, const qlinq_event_t *event) {
   vt_client_priv *p = rt->priv;
-  if (event->stream == p->state_stream)
+  if (event->stream == p->state_stream) {
     return handle_control_record(rt, &event->record);
-  if (event->stream == rt->audio_stream && vt_client_wants_app(rt) &&
-      vt_net_media_current(&rt->state, event)) {
-    if (!receive_media(rt, event)) {
-      return false;
-    }
-    if (!p->streams || !vt_streams_uses_handle(p->streams, event->stream)) {
-      return true;
-    }
   }
-  if (p->streams)
-    return vt_streams_receive(p->streams, rt, event, p->video_scratch);
-  if ((event->stream == rt->video_stream ||
-       event->stream == rt->audio_stream) &&
-      vt_client_wants_app(rt) && vt_net_media_current(&rt->state, event)) {
-    return receive_media(rt, event);
+  if (!p->explicit_discover && event->stream == rt->video_stream) {
+    return !rt->have_state || !vt_client_wants_app(rt) ||
+           receive_av_video(rt, event);
   }
-  return true;
+  if (event->stream == rt->audio_stream &&
+      (!p->explicit_discover ||
+       !vt_streams_user_selected(p->streams, event->stream))) {
+    return !rt->have_state || !vt_client_wants_app(rt) ||
+           receive_av_audio(rt, event);
+  }
+  return vt_streams_receive(p->streams, rt, event, p->video_scratch);
 }
 
 static bool drain_deferred_ctrl(vt_client_runtime *rt) {
@@ -2913,8 +2957,12 @@ static bool receive(vt_client_runtime *rt, const qlinq_event_t *event) {
     rt->ready = rt->joined = true;
     rt->reconnecting = false;
     rt->have_welcome = false;
-    vt_streams_ready(p->streams, rt, event->peer_id,
-                     p->allow_play && !rt->observe && !rt->mute);
+    if (!vt_streams_ready(p->streams, rt, event->peer_id)) {
+      return false;
+    }
+    if (!rt->ready) {
+      return true;
+    }
     p->hello_retry_at = 0;
     if (rt->callbacks.on_connected) {
       rt->callbacks.on_connected(rt->callbacks.opaque, was_reconnecting);
@@ -2928,15 +2976,11 @@ static bool receive(vt_client_runtime *rt, const qlinq_event_t *event) {
     if (rt->ready) {
       rt->ready = rt->have_state = false;
       rt->reconnecting = true;
-      close_audio_stream(rt);
       vt_streams_reset(p->streams, rt);
-      if (p->streams)
+      if (p->explicit_discover) {
         rt->have_video = false;
-      rt->reconnect_since_ns = vt_ipc_now();
-      if (rt->video_stream) {
-        qlinq_stream_close(rt->video_stream);
-        rt->video_stream = NULL;
       }
+      rt->reconnect_since_ns = vt_ipc_now();
       if (rt->callbacks.on_audio_reset) {
         rt->callbacks.on_audio_reset(rt->callbacks.opaque);
       }
@@ -2949,12 +2993,12 @@ static bool receive(vt_client_runtime *rt, const qlinq_event_t *event) {
       clear_grant(rt);
       p->pending = (vt_net_request){0};
       p->claim_at = 0;
-      rt->compact_video = false;
-      rt->codec_mode = VT_VIDEO_RAW;
-      rt->protected_audio = false;
+      p->keyframe_slot_count = 0;
       p->audio_reorder_count = 0;
       p->have_audio_sample = false;
       p->last_frame_present_ns = 0;
+      p->video_binding = 0;
+      p->video_generation = 0;
       p->video_epoch++;
       if (rt->callbacks.on_reconnecting) {
         rt->callbacks.on_reconnecting(rt->callbacks.opaque);
@@ -3051,14 +3095,12 @@ bool vt_client_step(vt_client_runtime *rt, int service_timeout_ms) {
   if (!drain_deferred_ctrl(rt)) {
     return false;
   }
-  if (p->streams)
-    vt_streams_flush_overruns(p->streams, rt);
+  vt_streams_flush_overruns(p->streams, rt);
   if (!rt->context) {
     return true;
   }
-  if (p->streams) {
-    if (p->allow_play &&
-        (!sync_stream_audio(rt) || !pump_protected_audio(rt))) {
+  if (p->explicit_discover) {
+    if (p->allow_play && !pump_protected_audio(rt)) {
       return false;
     }
     now = vt_ipc_now();
@@ -3078,13 +3120,11 @@ bool vt_client_step(vt_client_runtime *rt, int service_timeout_ms) {
   pump_predictive_queue(rt);
   now = vt_ipc_now();
   if (!rt->observe && rt->ready && !rt->reconnecting && rt->video_stream &&
-      rt->have_state && vt_client_wants_app(rt) && app_has_video(rt) &&
+      rt->have_state && vt_client_wants_app(rt) &&
       (rt->mute || !app_has_audio(rt) || (rt->audio_stream && rt->blocks)) &&
       p->video_rx_at_ns && now - p->video_rx_at_ns >= UINT64_C(3000000000) &&
       now >= p->video_recover_at_ns) {
-    qlinq_stream_close(rt->video_stream);
-    rt->video_stream = NULL;
-    if (!subscribe_video(rt)) {
+    if (!vt_streams_resubscribe_video(p->streams, rt)) {
       return false;
     }
     p->video_recover_at_ns = now + UINT64_C(3000000000);

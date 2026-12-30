@@ -19,12 +19,14 @@ typedef struct {
 } subscription;
 
 struct vt_client_streams {
+  bool explicit_discover;
+  bool allow_play;
   size_t count;
   vt_stream_intent intents[VT_MAX_INTENTS];
   vt_stream_selection selections[VT_MAX_INTENTS];
   size_t data_schema_count;
   vt_data_schema data_schemas[VT_MAX_DATA_SCHEMAS];
-  bool announced, compatible, invalid, reported;
+  bool compatible, invalid, reported;
   size_t budget;
   uint64_t max_binding;
   vt_discovery_status status;
@@ -33,6 +35,9 @@ struct vt_client_streams {
   uint8_t snapshot[VT_CATALOG_BYTES];
   size_t size;
   subscription subscriptions[VT_CATALOG_TRACKS];
+  bool user_selected[VT_CATALOG_TRACKS];
+  int video_track;
+  int audio_track;
   uint16_t *pixels;
   size_t pixels_cap;
   uint8_t *yuv;
@@ -41,14 +46,17 @@ struct vt_client_streams {
 
 static bool copy_intents(vt_client_streams *s, const vt_stream_intent *intents,
                          size_t count) {
-  if (count > VT_MAX_INTENTS || (count && !intents))
+  if (count > VT_MAX_INTENTS || (count && !intents)) {
     return false;
-  for (size_t i = 0; i < count; i++) {
-    if (!vt_intent_valid(&intents[i]))
-      return false;
   }
-  if (count)
+  for (size_t i = 0; i < count; i++) {
+    if (!vt_intent_valid(&intents[i])) {
+      return false;
+    }
+  }
+  if (count) {
     memcpy(s->intents, intents, count * sizeof(*intents));
+  }
   s->count = count;
   return true;
 }
@@ -75,34 +83,68 @@ static bool copy_data_schemas(vt_client_streams *s,
 
 vt_client_streams *vt_streams_create(const vt_client_config *config) {
   vt_client_streams *s = calloc(1, sizeof(*s));
-  if (s && (!copy_intents(s, config->intents, config->intent_count) ||
-            !copy_data_schemas(s, config->data_schemas,
-                               config->data_schema_count))) {
-    free(s);
+  if (!s) {
     return NULL;
+  }
+  s->video_track = -1;
+  s->audio_track = -1;
+  if (config) {
+    s->explicit_discover = config->discover || config->intent_count != 0;
+    s->allow_play = config->allow_play;
+    if (!copy_intents(s, config->intents, config->intent_count) ||
+        !copy_data_schemas(s, config->data_schemas,
+                           config->data_schema_count)) {
+      free(s);
+      return NULL;
+    }
   }
   return s;
 }
 
-static void release(subscription *sub, const vt_client_runtime *rt) {
-  if (sub->handle && (!rt || sub->handle != rt->audio_stream))
+static void release_track(vt_client_streams *s, size_t index,
+                          vt_client_runtime *rt) {
+  subscription *sub = &s->subscriptions[index];
+  if ((int)index == s->video_track) {
+    s->video_track = -1;
+    if (rt) {
+      vt_client_on_video_offer_changed(rt, NULL, NULL);
+    }
+  }
+  if ((int)index == s->audio_track) {
+    s->audio_track = -1;
+    if (rt) {
+      vt_client_on_audio_offer_changed(rt, NULL, NULL);
+    }
+  }
+  if (sub->handle) {
     qlinq_stream_close(sub->handle);
+  }
   vt_predictive_close(&sub->decoder);
   free(sub->assembly.bytes);
   *sub = (subscription){0};
+  s->user_selected[index] = false;
 }
 
 void vt_streams_reset(vt_client_streams *s, vt_client_runtime *rt) {
-  if (!s)
+  if (!s) {
     return;
-  for (size_t i = 0; i < s->catalog.count; i++)
-    release(&s->subscriptions[i], rt);
-  if (s->watch)
+  }
+  for (size_t i = 0; i < s->catalog.count; i++) {
+    release_track(s, i, rt);
+  }
+  s->video_track = -1;
+  s->audio_track = -1;
+  if (rt) {
+    vt_client_on_video_offer_changed(rt, NULL, NULL);
+    vt_client_on_audio_offer_changed(rt, NULL, NULL);
+  }
+  if (s->watch) {
     qlinq_stream_close(s->watch);
+  }
   s->watch = NULL;
   s->catalog = (vt_stream_catalog){0};
   s->size = 0;
-  s->announced = s->compatible = s->invalid = s->reported = false;
+  s->compatible = s->invalid = s->reported = false;
   s->budget = 0;
   s->max_binding = 0;
   free(s->pixels);
@@ -118,102 +160,79 @@ void vt_streams_destroy(vt_client_streams *s) {
   free(s);
 }
 
-qlinq_stream_t *vt_streams_find_handle(const vt_client_streams *s,
-                                       const qlinq_stream_config_t *cfg) {
-  if (!s || !cfg)
-    return NULL;
-  for (size_t i = 0; i < s->catalog.count; i++) {
-    const vt_stream_offer *o = &s->catalog.tracks[i];
-    if (s->subscriptions[i].handle && o->type == cfg->content_type &&
-        o->delivery == cfg->delivery && !strcmp(o->name, cfg->name))
-      return s->subscriptions[i].handle;
-  }
-  return NULL;
+qlinq_stream_t *vt_streams_watch_handle(const vt_client_streams *s) {
+  return s ? s->watch : NULL;
 }
 
-bool vt_streams_offers(const vt_client_streams *s, uint64_t generation,
-                       const qlinq_stream_config_t *cfg) {
-  if (!s || !cfg || s->catalog.generation != generation)
+bool vt_streams_user_selected(const vt_client_streams *s,
+                              const qlinq_stream_t *handle) {
+  if (!s || !handle || !s->explicit_discover) {
     return false;
-  for (size_t i = 0; i < s->catalog.count; ++i) {
-    const vt_stream_offer *o = &s->catalog.tracks[i];
-    if (o->type == cfg->content_type && o->delivery == cfg->delivery &&
-        !strcmp(o->name, cfg->name))
+  }
+  for (size_t i = 0; i < s->catalog.count; i++) {
+    if (s->subscriptions[i].handle == handle && s->user_selected[i]) {
       return true;
+    }
   }
   return false;
 }
 
-bool vt_streams_uses_handle(const vt_client_streams *s,
-                            const qlinq_stream_t *handle) {
-  if (!s || !handle)
+bool vt_streams_offers_codec(const vt_client_streams *s, const char *stream,
+                             const char *codec) {
+  if (!s || !stream || !codec || s->status != VT_DISCOVERY_READY) {
     return false;
+  }
   for (size_t i = 0; i < s->catalog.count; i++) {
-    if (s->subscriptions[i].handle == handle)
+    const vt_stream_offer *o = &s->catalog.tracks[i];
+    if (!strcmp(o->stream, stream) && !strcmp(o->codec, codec)) {
       return true;
+    }
   }
   return false;
 }
 
 static vt_video_codec predictive(const char *codec) {
-  if (!strcmp(codec, "h264"))
+  if (!strcmp(codec, "h264")) {
     return VT_VIDEO_H264;
-  if (!strcmp(codec, "hevc"))
+  }
+  if (!strcmp(codec, "hevc")) {
     return VT_VIDEO_HEVC;
+  }
   return VT_VIDEO_RAW;
 }
 
-static bool legacy(const vt_stream_offer *o) {
-  return !strcmp(o->stream, "video/main") || !strcmp(o->stream, "audio/main");
-}
-
-/* only fixed v1 media omit the binding header; verify exact mappings */
 static bool supported(const vt_client_streams *s, const vt_client_runtime *rt,
                       const vt_stream_offer *o) {
-  if (legacy(o)) {
-    const vt_manifest *m = &rt->state.manifest;
-    if (!strcmp(o->stream, "video/main")) {
-      if (o->type != QLINQ_CONTENT_VIDEO || o->width != m->width ||
-          o->height != m->height || o->delivery != QLINQ_DELIVERY_FIXEDRATE ||
-          strcmp(o->purpose, "display") || o->facing[0] || o->aggregation[0])
-        return false;
-      const char *name = !strcmp(o->codec, "rgb565") ? vt_net_video_stream.name
-                         : !strcmp(o->codec, "zstd")
-                             ? vt_net_compact_video_stream.name
-                         : !strcmp(o->codec, "hevc") ? vt_net_hevc_stream.name
-                                                     : vt_net_h264_stream.name;
-      if (strcmp(o->name, name))
-        return false;
-    } else {
-      if (!m->audio_rate || o->type != QLINQ_CONTENT_AUDIO ||
-          strcmp(o->purpose, "sound"))
-        return false;
-      const qlinq_stream_config_t *cfg =
-          !strcmp(o->codec, "pcm16") ? &vt_net_audio_stream
-          : o->delivery == QLINQ_DELIVERY_DATAGRAM
-              ? &vt_net_opus_stream
-              : &vt_net_protected_audio_stream;
-      if (o->delivery != cfg->delivery || strcmp(o->name, cfg->name))
-        return false;
-    }
-  }
   switch (o->type) {
   case QLINQ_CONTENT_VIDEO: {
     if (strcmp(o->schema, "video-v1") || !o->width || !o->height ||
         o->width > VT_VIDEO_MAX_WIDTH || o->height > VT_VIDEO_MAX_HEIGHT ||
-        o->width > VT_VIDEO_MAX_PIXELS / o->height)
+        o->width > VT_VIDEO_MAX_PIXELS / o->height) {
       return false;
-    if (!strcmp(o->codec, "rgb565"))
+    }
+    if (!strcmp(o->codec, "rgb565")) {
       return o->width <= VT_VIDEO_PIXELS / o->height;
-    if (!strcmp(o->codec, "zstd"))
+    }
+    if (!strcmp(o->codec, "zstd")) {
       return o->width <= VT_VIDEO_PIXELS / o->height && vt_compact_available();
+    }
     vt_video_codec mode = predictive(o->codec);
     return vt_predictive_dimensions_supported(mode, o->width, o->height) &&
-           vt_predictive_can_decode(mode);
+           (vt_predictive_can_decode(mode) ||
+            (!s->explicit_discover && rt->raw_encoded_video &&
+             rt->callbacks.on_encoded_video));
   }
   case QLINQ_CONTENT_AUDIO:
-    return !strcmp(o->schema, "audio-v1") &&
-           (!strcmp(o->codec, "pcm16") || !strcmp(o->codec, "opus"));
+    if (strcmp(o->schema, "audio-v1")) {
+      return false;
+    }
+    if (!strcmp(o->codec, "pcm16")) {
+      return true;
+    }
+    if (!strcmp(o->codec, "opus")) {
+      return s->explicit_discover ? true : vt_opus_available();
+    }
+    return false;
   case QLINQ_CONTENT_DATA:
     for (size_t i = 0; i < s->data_schema_count; i++) {
       if (!strcmp(o->schema, s->data_schemas[i].schema) &&
@@ -227,171 +246,367 @@ static bool supported(const vt_client_streams *s, const vt_client_runtime *rt,
   }
 }
 
+bool vt_streams_audio_playable(const vt_stream_offer *o,
+                               uint32_t fallback_rate) {
+  if (o->type != QLINQ_CONTENT_AUDIO || strcmp(o->schema, "audio-v1") ||
+      (o->channels && o->channels != 2)) {
+    return false;
+  }
+  if (!strcmp(o->codec, "pcm16")) {
+    uint32_t rate = o->sample_rate ? o->sample_rate : fallback_rate;
+    return rate && rate <= 192000;
+  }
+  return !strcmp(o->codec, "opus") &&
+         (!o->sample_rate || o->sample_rate == VT_OPUS_RATE) &&
+         vt_opus_available();
+}
+
+static qlinq_stream_t *subscribe_offer(vt_client_runtime *rt,
+                                       const vt_stream_offer *o) {
+  qlinq_stream_config_t cfg = {
+      .name = o->name, .content_type = o->type, .delivery = o->delivery};
+  if (o->type == QLINQ_CONTENT_VIDEO && predictive(o->codec) != VT_VIDEO_RAW) {
+    cfg.repair_policy = (qlinq_repair_policy_t){
+        .present = QLINQ_REPAIR_REACTIVE,
+        .reactive_repair = true,
+    };
+  }
+  return qlinq_subscribe(rt->endpoint, &cfg);
+}
+
 static void report(vt_client_streams *s, vt_client_runtime *rt,
-                   vt_discovery_status status) {
+                   vt_discovery_status status, bool notify_discovery) {
   bool ready = status == VT_DISCOVERY_READY;
   if (ready) {
-    for (size_t i = 0; i < s->catalog.count; i++)
-      if (s->subscriptions[i].handle && !s->subscriptions[i].started_ns)
+    for (size_t i = 0; i < s->catalog.count; i++) {
+      if (s->subscriptions[i].handle && !s->subscriptions[i].started_ns) {
         s->subscriptions[i].started_ns = vt_ipc_now();
-  }
-  if (!ready) {
-    for (size_t i = 0; i < s->catalog.count; i++)
-      release(&s->subscriptions[i], rt);
-    for (size_t i = 0; i < s->count; i++)
+      }
+    }
+  } else {
+    for (size_t i = 0; i < s->catalog.count; i++) {
+      release_track(s, i, rt);
+    }
+    for (size_t i = 0; i < s->count; i++) {
       s->selections[i] = (vt_stream_selection){.status = status};
+    }
     rt->have_video = false;
   }
-  if (!ready && s->reported && s->status == status)
+  if (!ready && s->reported && s->status == status) {
     return;
+  }
   s->reported = true;
   s->status = status;
-  if (rt->callbacks.on_discovery)
+  if (notify_discovery && s->explicit_discover && rt->callbacks.on_discovery) {
     rt->callbacks.on_discovery(rt->callbacks.opaque, status,
                                ready ? &s->catalog : NULL, s->selections,
                                s->count);
-  if (rt->callbacks.on_dirty)
+  }
+  if (rt->callbacks.on_dirty) {
     rt->callbacks.on_dirty(rt->callbacks.opaque);
+  }
 }
 
-static void resolve(vt_client_streams *s, vt_client_runtime *rt) {
+static int resolve_audio_track(vt_client_streams *s, vt_client_runtime *rt,
+                               const bool *eligible, const bool *current,
+                               const bool *user_wanted, bool *wanted,
+                               size_t *remaining) {
+  vt_stream_catalog *c = &s->catalog;
+  bool audio_eligible[VT_CATALOG_TRACKS] = {0};
+  for (size_t i = 0; i < c->count; i++) {
+    audio_eligible[i] =
+        eligible[i] &&
+        vt_streams_audio_playable(&c->tracks[i], rt->state.manifest.audio_rate);
+  }
+  /* reuse an explicit user audio/main selection instead of subscribing twice */
+  if (user_wanted) {
+    for (size_t i = 0; i < c->count; i++) {
+      const vt_stream_offer *o = &c->tracks[i];
+      if (user_wanted[i] && audio_eligible[i] && !s->subscriptions[i].failed &&
+          !strcmp(o->stream, "audio/main") && !strcmp(o->purpose, "sound")) {
+        return (int)i;
+      }
+    }
+  }
+  vt_stream_intent audio_intent = {
+      .type = QLINQ_CONTENT_AUDIO,
+      .stream = "audio/main",
+      .purpose = "sound",
+      .schema = "audio-v1",
+      .codecs = {"opus", "pcm16"},
+  };
+  vt_stream_selection sel =
+      vt_resolve_intent(c, &audio_intent, audio_eligible, current);
+  if (sel.status != VT_DISCOVERY_READY || sel.count != 1) {
+    return -1;
+  }
+  size_t idx = sel.tracks[0];
+  if (s->subscriptions[idx].failed) {
+    return -1;
+  }
+  size_t need = !wanted[idx];
+  if (need > *remaining) {
+    return -1;
+  }
+  *remaining -= need;
+  wanted[idx] = true;
+  return (int)idx;
+}
+
+static bool resolve(vt_client_streams *s, vt_client_runtime *rt,
+                    bool notify_discovery) {
   bool eligible[VT_CATALOG_TRACKS] = {0}, current[VT_CATALOG_TRACKS] = {0},
-       wanted[VT_CATALOG_TRACKS] = {0};
+       wanted[VT_CATALOG_TRACKS] = {0}, user_wanted[VT_CATALOG_TRACKS] = {0};
   vt_stream_catalog *c = &s->catalog;
   size_t remaining = s->budget;
+  bool wants = vt_client_wants_app(rt);
   for (size_t i = 0; i < c->count; i++) {
-    eligible[i] = vt_client_wants_app(rt) && supported(s, rt, &c->tracks[i]);
+    eligible[i] = wants && supported(s, rt, &c->tracks[i]);
     current[i] = s->subscriptions[i].handle != NULL;
   }
-  /* limit the union of subscriptions, not the number of local views */
-  for (size_t i = 0; i < s->count; i++) {
-    vt_stream_selection sel =
-        vt_resolve_intent(c, &s->intents[i], eligible, current);
-    size_t need = 0;
-    for (size_t j = 0; j < sel.count; j++) {
-      if (s->subscriptions[sel.tracks[j]].failed) {
-        sel = (vt_stream_selection){.status = VT_DISCOVERY_UNAVAILABLE};
-        need = 0;
-        break;
+  int next_video = -1;
+  int next_audio = -1;
+  if (s->explicit_discover) {
+    /* limit the union of subscriptions, not the number of local views */
+    bool user_playable = s->count > 0;
+    for (size_t i = 0; i < s->count; i++) {
+      vt_stream_selection sel =
+          vt_resolve_intent(c, &s->intents[i], eligible, current);
+      size_t need = 0;
+      for (size_t j = 0; j < sel.count; j++) {
+        if (s->subscriptions[sel.tracks[j]].failed) {
+          sel = (vt_stream_selection){.status = VT_DISCOVERY_UNAVAILABLE};
+          need = 0;
+          break;
+        }
+        need += !wanted[sel.tracks[j]];
       }
-      need += !wanted[sel.tracks[j]];
+      if (need > remaining) {
+        sel = (vt_stream_selection){.status = VT_DISCOVERY_UNAVAILABLE};
+      } else {
+        remaining -= need;
+        for (size_t j = 0; j < sel.count; j++) {
+          wanted[sel.tracks[j]] = true;
+          user_wanted[sel.tracks[j]] = true;
+        }
+      }
+      s->selections[i] = sel;
+      if (sel.status != VT_DISCOVERY_READY || !sel.count) {
+        user_playable = false;
+      }
     }
-    if (need > remaining) {
-      sel = (vt_stream_selection){.status = VT_DISCOVERY_UNAVAILABLE};
-    } else {
-      remaining -= need;
-      for (size_t j = 0; j < sel.count; j++)
-        wanted[sel.tracks[j]] = true;
+    if (s->allow_play && !rt->observe && !rt->mute && user_playable) {
+      next_audio = resolve_audio_track(s, rt, eligible, current, user_wanted,
+                                       wanted, &remaining);
     }
-    s->selections[i] = sel;
+  } else {
+    vt_stream_intent video_intent = {
+        .type = QLINQ_CONTENT_VIDEO,
+        .stream = "video/main",
+        .purpose = "display",
+        .schema = "video-v1",
+        .codecs = {"hevc", "h264", "zstd", "rgb565"},
+    };
+    vt_stream_selection vsel =
+        vt_resolve_intent(c, &video_intent, eligible, current);
+    if (vsel.status == VT_DISCOVERY_READY && vsel.count == 1) {
+      size_t idx = vsel.tracks[0];
+      if (!s->subscriptions[idx].failed && remaining >= 1) {
+        remaining--;
+        wanted[idx] = true;
+        next_video = (int)idx;
+      }
+    }
+    if (next_video >= 0 && !rt->observe && !rt->mute) {
+      next_audio = resolve_audio_track(s, rt, eligible, current, NULL, wanted,
+                                       &remaining);
+    }
   }
+
   bool video = false;
   for (size_t i = 0; i < c->count; i++) {
-    if (!wanted[i] && !s->subscriptions[i].failed)
-      release(&s->subscriptions[i], rt);
-    else if (c->tracks[i].type == QLINQ_CONTENT_VIDEO &&
-             s->subscriptions[i].last_sequence)
+    if (!wanted[i] && !s->subscriptions[i].failed) {
+      release_track(s, i, rt);
+    } else if (c->tracks[i].type == QLINQ_CONTENT_VIDEO &&
+               s->subscriptions[i].last_sequence) {
       video = true;
+    }
   }
-  if (!video)
+  if (s->explicit_discover && !video) {
     rt->have_video = false;
+  }
+  memcpy(s->user_selected, user_wanted, sizeof(s->user_selected));
+
+  /* prepare audio device before subscribing or adopting playback audio */
+  if (next_audio >= 0 && !rt->audio_stream && rt->callbacks.on_audio_prepare) {
+    if (!rt->callbacks.on_audio_prepare(rt->callbacks.opaque)) {
+      return false;
+    }
+  }
+
   for (size_t i = 0; i < c->count; i++) {
     subscription *sub = &s->subscriptions[i];
-    if (!wanted[i] || sub->handle)
-      continue;
-    const vt_stream_offer *o = &c->tracks[i];
-    if (rt->audio_stream && vt_client_audio_matches(rt, o)) {
-      sub->handle = rt->audio_stream;
+    if (!wanted[i] || sub->handle) {
       continue;
     }
-    qlinq_stream_config_t cfg = {
-        .name = o->name, .content_type = o->type, .delivery = o->delivery};
-    if (o->type == QLINQ_CONTENT_VIDEO &&
-        predictive(o->codec) != VT_VIDEO_RAW) {
-      cfg.repair_policy = (qlinq_repair_policy_t){
-          .present = QLINQ_REPAIR_REACTIVE,
-          .reactive_repair = true,
-      };
-    }
-    sub->handle = qlinq_subscribe(rt->endpoint, &cfg);
+    sub->handle = subscribe_offer(rt, &c->tracks[i]);
     if (!sub->handle) {
-      report(s, rt, VT_DISCOVERY_ERROR);
-      return;
+      report(s, rt, VT_DISCOVERY_ERROR, notify_discovery);
+      return true;
     }
   }
-  report(s, rt, VT_DISCOVERY_READY);
+
+  s->video_track = next_video;
+  if (next_video >= 0) {
+    vt_client_on_video_offer_changed(rt, &c->tracks[next_video],
+                                     s->subscriptions[next_video].handle);
+  } else {
+    vt_client_on_video_offer_changed(rt, NULL, NULL);
+  }
+
+  s->audio_track = next_audio;
+  if (next_audio >= 0) {
+    vt_client_on_audio_offer_changed(rt, &c->tracks[next_audio],
+                                     s->subscriptions[next_audio].handle);
+  } else {
+    vt_client_on_audio_offer_changed(rt, NULL, NULL);
+  }
+
+  report(s, rt, VT_DISCOVERY_READY, notify_discovery);
+  return true;
 }
 
-void vt_streams_sync(vt_client_streams *s, vt_client_runtime *rt,
-                     bool announced) {
-  if (!s)
-    return;
-  s->announced |= announced;
-  if (!rt->ready || (rt->invited && !rt->have_welcome)) {
-    report(s, rt, VT_DISCOVERY_PENDING);
-    return;
+bool vt_streams_sync(vt_client_streams *s, vt_client_runtime *rt) {
+  if (!s) {
+    return true;
   }
-  if (!s->compatible || !s->announced) {
+  if (!rt->ready || (rt->invited && !rt->have_welcome)) {
+    report(s, rt, VT_DISCOVERY_PENDING, true);
+    return true;
+  }
+  if (!s->compatible) {
     report(s, rt,
-           rt->have_state ? VT_DISCOVERY_UNAVAILABLE : VT_DISCOVERY_PENDING);
-    return;
+           rt->have_state ? VT_DISCOVERY_UNAVAILABLE : VT_DISCOVERY_PENDING,
+           true);
+    return true;
   }
   if (!s->watch) {
     s->watch = qlinq_subscribe(rt->endpoint, &vt_net_catalog_stream);
     if (!s->watch) {
-      report(s, rt, VT_DISCOVERY_ERROR);
-      return;
+      report(s, rt, VT_DISCOVERY_ERROR, true);
+      return true;
     }
   }
   if (s->invalid) {
-    report(s, rt, VT_DISCOVERY_ERROR);
+    report(s, rt, VT_DISCOVERY_ERROR, true);
   } else if (!rt->have_state || !s->size ||
              s->catalog.generation != rt->state.generation ||
              (!rt->state.app_id[0] && s->catalog.count)) {
-    report(s, rt, VT_DISCOVERY_PENDING);
+    report(s, rt, VT_DISCOVERY_PENDING, true);
   } else if (!s->reported || s->status != VT_DISCOVERY_READY) {
-    resolve(s, rt);
+    return resolve(s, rt, true);
   }
+  return true;
 }
 
-void vt_streams_ready(vt_client_streams *s, vt_client_runtime *rt,
-                      uint32_t peer_id, bool reserve_audio) {
-  if (!s)
-    return;
-  size_t reserved = reserve_audio ? 3 : 2;
-  qlinq_peer_info_t info;
-  s->compatible = qlinq_endpoint_get_peer(rt->endpoint, peer_id, &info) &&
-                  info.max_reliable_record_bytes >= VT_CATALOG_BYTES &&
-                  info.max_subscriptions_per_peer >= reserved;
-  if (s->compatible)
-    s->budget = info.max_subscriptions_per_peer - reserved;
-  vt_streams_sync(s, rt, false);
+bool vt_streams_resync_audio(vt_client_streams *s, vt_client_runtime *rt) {
+  if (!s) {
+    return true;
+  }
+  if (s->status != VT_DISCOVERY_READY) {
+    return vt_streams_sync(s, rt);
+  }
+  return resolve(s, rt, false);
+}
+
+bool vt_streams_resubscribe_video(vt_client_streams *s, vt_client_runtime *rt) {
+  if (!s || s->explicit_discover || s->video_track < 0 ||
+      (size_t)s->video_track >= s->catalog.count) {
+    return true;
+  }
+  size_t idx = (size_t)s->video_track;
+  subscription *sub = &s->subscriptions[idx];
+  const vt_stream_offer *o = &s->catalog.tracks[idx];
+  if (sub->handle) {
+    qlinq_stream_close(sub->handle);
+    sub->handle = NULL;
+  }
+  vt_client_on_video_offer_changed(rt, NULL, NULL);
+  sub->handle = subscribe_offer(rt, o);
+  if (!sub->handle) {
+    return false;
+  }
+  vt_client_on_video_offer_changed(rt, o, sub->handle);
+  return true;
+}
+
+bool vt_streams_ready(vt_client_streams *s, vt_client_runtime *rt,
+                      uint32_t peer_id) {
+  if (!s) {
+    return true;
+  }
+  qlinq_peer_info_t limits;
+  bool have_limits = qlinq_endpoint_get_peer(rt->endpoint, peer_id, &limits);
+  if ((!s->explicit_discover || s->allow_play) && have_limits &&
+      limits.max_reliable_record_bytes < VT_CATALOG_BYTES) {
+    char message[160];
+    snprintf(message, sizeof(message),
+             "incompatible reliable-record limit: negotiated %zu bytes, "
+             "playback requires %u bytes",
+             (size_t)limits.max_reliable_record_bytes,
+             (unsigned)VT_CATALOG_BYTES);
+    rt->ready = rt->joined = false;
+    if (rt->callbacks.on_disconnected) {
+      return rt->callbacks.on_disconnected(rt->callbacks.opaque, message, "");
+    }
+    fprintf(stderr, "%s\n", message);
+    return false;
+  }
+  /* reserve session/state and vultitap/catalog */
+  const size_t reserved = 2;
+  s->compatible = have_limits &&
+                  limits.max_reliable_record_bytes >= VT_CATALOG_BYTES &&
+                  limits.max_subscriptions_per_peer >= reserved;
+  if (s->compatible) {
+    s->budget = limits.max_subscriptions_per_peer - reserved;
+  }
+  return vt_streams_sync(s, rt);
 }
 
 bool vt_streams_set(vt_client_streams *s, vt_client_runtime *rt,
                     const vt_stream_intent *intents, size_t count) {
-  if (!s || !copy_intents(s, intents, count))
+  if (!s || !s->explicit_discover || !copy_intents(s, intents, count)) {
     return false;
+  }
   /* reapplying intents explicitly retries failed subscriptions */
-  for (size_t i = 0; i < s->catalog.count; i++)
+  for (size_t i = 0; i < s->catalog.count; i++) {
     s->subscriptions[i].failed = false;
+  }
   s->reported = false;
-  vt_streams_sync(s, rt, false);
-  return true;
+  return vt_streams_sync(s, rt);
 }
 
 bool vt_streams_playable(const vt_client_streams *s) {
-  if (!s || s->status != VT_DISCOVERY_READY || !s->count)
+  if (!s || s->status != VT_DISCOVERY_READY) {
     return false;
+  }
+  if (!s->explicit_discover) {
+    return s->video_track >= 0 && (size_t)s->video_track < s->catalog.count &&
+           s->subscriptions[s->video_track].handle != NULL;
+  }
+  if (!s->count) {
+    return false;
+  }
   for (size_t i = 0; i < s->count; i++) {
     if (s->selections[i].status != VT_DISCOVERY_READY ||
-        !s->selections[i].count)
+        !s->selections[i].count) {
       return false;
+    }
   }
   return true;
 }
 
-static void snapshot(vt_client_streams *s, vt_client_runtime *rt,
+static bool snapshot(vt_client_streams *s, vt_client_runtime *rt,
                      const qlinq_record_t *record) {
   vt_stream_catalog *next = calloc(1, sizeof(*next));
   if (!next || !vt_catalog_decode(record->data, record->size, next)) {
@@ -403,7 +618,7 @@ static void snapshot(vt_client_streams *s, vt_client_runtime *rt,
       next->generation < old->generation ||
       (next->generation == old->generation && next->revision < old->revision)) {
     free(next);
-    return;
+    return true;
   }
   if (next->generation == old->generation && next->revision == old->revision) {
     if (s->size != record->size || memcmp(s->snapshot, record->data, s->size)) {
@@ -412,18 +627,21 @@ static void snapshot(vt_client_streams *s, vt_client_runtime *rt,
     }
     if (!s->invalid) {
       free(next);
-      return;
+      return true;
     }
   }
   /* move subscriptions by binding; validate whole replacement first */
   subscription keep[VT_CATALOG_TRACKS] = {0};
+  bool keep_user[VT_CATALOG_TRACKS] = {0};
   bool retained[VT_CATALOG_TRACKS] = {0};
+  int next_video = -1, next_audio = -1;
   /* binding IDs increase within a generation to catch reuse after withdrawal */
   uint64_t previous = next->generation == old->generation ? s->max_binding : 0;
   uint64_t highest = previous;
   for (size_t i = 0; i < next->count; i++) {
-    if (next->tracks[i].binding > highest)
+    if (next->tracks[i].binding > highest) {
       highest = next->tracks[i].binding;
+    }
     if (next->tracks[i].binding <= previous) {
       bool found = false;
       for (size_t j = 0; j < old->count; j++) {
@@ -433,6 +651,13 @@ static void snapshot(vt_client_streams *s, vt_client_runtime *rt,
             goto invalid;
           }
           keep[i] = s->subscriptions[j];
+          keep_user[i] = s->user_selected[j];
+          if ((int)j == s->video_track) {
+            next_video = (int)i;
+          }
+          if ((int)j == s->audio_track) {
+            next_audio = (int)i;
+          }
           retained[j] = true;
           found = true;
           break;
@@ -445,8 +670,9 @@ static void snapshot(vt_client_streams *s, vt_client_runtime *rt,
     }
   }
   for (size_t i = 0; i < next->input_count; i++) {
-    if (next->inputs[i].binding > highest)
+    if (next->inputs[i].binding > highest) {
       highest = next->inputs[i].binding;
+    }
     if (next->inputs[i].binding <= previous) {
       bool found = false;
       for (size_t j = 0; j < old->input_count; j++) {
@@ -466,8 +692,9 @@ static void snapshot(vt_client_streams *s, vt_client_runtime *rt,
     }
   }
   for (size_t i = 0; i < next->command_count; i++) {
-    if (next->commands[i].binding > highest)
+    if (next->commands[i].binding > highest) {
       highest = next->commands[i].binding;
+    }
     if (next->commands[i].binding <= previous) {
       bool found = false;
       for (size_t j = 0; j < old->command_count; j++) {
@@ -488,21 +715,26 @@ static void snapshot(vt_client_streams *s, vt_client_runtime *rt,
     }
   }
   s->max_binding = highest;
-  for (size_t j = 0; j < old->count; j++)
-    if (!retained[j])
-      release(&s->subscriptions[j], rt);
+  for (size_t j = 0; j < old->count; j++) {
+    if (!retained[j]) {
+      release_track(s, j, rt);
+    }
+  }
   memcpy(s->subscriptions, keep, sizeof(keep));
+  memcpy(s->user_selected, keep_user, sizeof(keep_user));
+  s->video_track = next_video;
+  s->audio_track = next_audio;
   s->catalog = *next;
   free(next);
   memcpy(s->snapshot, record->data, record->size);
   s->size = record->size;
   s->invalid = false;
   s->reported = false;
-  vt_streams_sync(s, rt, false);
-  return;
+  return vt_streams_sync(s, rt);
 invalid:
   s->invalid = true;
-  report(s, rt, VT_DISCOVERY_ERROR);
+  report(s, rt, VT_DISCOVERY_ERROR, true);
+  return true;
 }
 
 static bool ensure_pixels_buf(vt_client_streams *s, size_t pixels) {
@@ -541,49 +773,51 @@ static int decode_predictive_sample(vt_client_streams *s, vt_client_runtime *rt,
                                     vt_video_codec mode, bool use_yuv,
                                     vt_stream_sample sample, uint64_t group,
                                     uint8_t priority, vt_video *frame) {
-  bool more = false;
-  if (legacy(o) && !vt_net_predictive_payload_ex(
-                       &rt->state, sample.data, sample.size, frame,
-                       &sample.data, &sample.size, &sample.keyframe, &more))
-    return 0;
   uint32_t fw = frame->width, fh = frame->height;
-  if (!ensure_video_buf(s, use_yuv, fw, fh))
+  if (!vt_predictive_dimensions_supported(mode, fw, fh)) {
+    return 0;
+  }
+  if (!ensure_video_buf(s, use_yuv, fw, fh)) {
     return -1;
+  }
   if (sample.sequence <= sub->last_sequence &&
       (!sample.keyframe || sample.sequence <= sub->last_keyframe_sequence ||
-       sample.sequence <= sub->last_decoded_sequence))
+       sample.sequence <= sub->last_decoded_sequence)) {
     return 0;
+  }
   bool seq_gap = sub->last_sequence && sample.sequence > sub->last_sequence + 1;
-  if (sample.sequence > sub->last_sequence)
+  if (sample.sequence > sub->last_sequence) {
     sub->last_sequence = sample.sequence;
+  }
   uint64_t assembled_arrival = 0;
-  if (legacy(o) &&
-      !vt_video_assemble_framed(
-          &sub->assembly,
-          (group & VT_NET_VIDEO_FRAMED) ? ((priority & VT_NET_VIDEO_FIRST)
-                                               ? VT_VIDEO_BOUNDARY_FIRST
-                                               : VT_VIDEO_BOUNDARY_CONTINUATION)
-                                        : VT_VIDEO_BOUNDARY_LEGACY,
-          frame->index, sample.sequence, mode, seq_gap, more, sample.keyframe,
-          assembled_arrival, &sample.data, &sample.size, &sample.keyframe,
-          &assembled_arrival)) {
-    if (sub->assembly.discontinuity)
-      vt_client_note_keyframe_state(rt, sample.sequence, false, true);
+  vt_video_boundary boundary =
+      (group & VT_NET_VIDEO_FRAMED)
+          ? ((priority & VT_NET_VIDEO_FIRST) ? VT_VIDEO_BOUNDARY_FIRST
+                                             : VT_VIDEO_BOUNDARY_CONTINUATION)
+          : (!sample.slice_more && !sub->assembly.size
+                 ? VT_VIDEO_BOUNDARY_FIRST
+                 : VT_VIDEO_BOUNDARY_LEGACY);
+  if (!vt_video_assemble_framed(
+          &sub->assembly, boundary, frame->index, sample.sequence, mode,
+          seq_gap, sample.slice_more, sample.keyframe, assembled_arrival,
+          &sample.data, &sample.size, &sample.keyframe, &assembled_arrival)) {
+    if (sub->assembly.discontinuity) {
+      vt_client_note_keyframe_state(rt, o->binding, sample.sequence, false,
+                                    true);
+    }
     return 0;
   }
   if (sample.keyframe) {
     sub->last_keyframe_sequence = sample.sequence;
-    if (legacy(o))
-      vt_client_note_keyframe_state(rt, sample.sequence, true, false);
-  } else if (seq_gap && legacy(o)) {
-    vt_client_note_keyframe_state(rt, sample.sequence, false, true);
+    vt_client_note_keyframe_state(rt, o->binding, sample.sequence, true, false);
+  } else if (seq_gap) {
+    vt_client_note_keyframe_state(rt, o->binding, sample.sequence, false, true);
   }
   if (sub->last_decoded_sequence &&
-      sample.sequence <= sub->last_decoded_sequence)
+      sample.sequence <= sub->last_decoded_sequence) {
     return 0;
-  if ((sub->last_decoded_sequence &&
-       (legacy(o) ? seq_gap || sub->assembly.recovered
-                  : sample.sequence != sub->last_decoded_sequence + 1)) ||
+  }
+  if ((sub->last_decoded_sequence && (seq_gap || sub->assembly.recovered)) ||
       sub->decoder_w != fw || sub->decoder_h != fh) {
     vt_predictive_close(&sub->decoder);
     sub->decoder_w = fw;
@@ -591,8 +825,7 @@ static int decode_predictive_sample(vt_client_streams *s, vt_client_runtime *rt,
     sub->last_decoded_sequence = 0;
   }
   if (!sample.keyframe && !sub->decoder) {
-    if (legacy(o))
-      vt_client_note_keyframe_state(rt, sample.sequence, false, true);
+    vt_client_note_keyframe_state(rt, o->binding, sample.sequence, false, true);
     return 0;
   }
   vt_decode_result dres =
@@ -609,8 +842,7 @@ static int decode_predictive_sample(vt_client_streams *s, vt_client_runtime *rt,
     vt_predictive_close(&sub->decoder);
     sub->decoder_w = sub->decoder_h = 0;
     sub->last_decoded_sequence = 0;
-    if (legacy(o))
-      vt_client_note_keyframe_state(rt, sample.sequence, false, true);
+    vt_client_note_keyframe_state(rt, o->binding, sample.sequence, false, true);
     return 0;
   }
   sub->last_decoded_sequence = sample.sequence;
@@ -624,41 +856,51 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
   const vt_stream_offer *o = &s->catalog.tracks[i];
   subscription *sub = &s->subscriptions[i];
   vt_video_codec mode = predictive(o->codec);
+  uint32_t fw = sample.has_dims ? sample.width : o->width;
+  uint32_t fh = sample.has_dims ? sample.height : o->height;
   bool use_yuv =
       rt->prefer_yuv420p && (mode == VT_VIDEO_H264 || mode == VT_VIDEO_HEVC);
-  if (!ensure_video_buf(s, use_yuv, o->width, o->height))
-    return false;
-  vt_video frame = {.width = o->width,
-                    .height = o->height,
-                    .pitch_bytes = o->width * 2,
-                    .index = sample.sequence,
-                    .pts_ns = sample.pts_ns};
+  vt_video frame = {
+      .width = fw,
+      .height = fh,
+      .pitch_bytes = fw * 2,
+      .index = sample.has_frame_index ? sample.frame_index : sample.sequence,
+      .pts_ns = sample.pts_ns,
+      .echo_count = sample.echo_count,
+  };
+  for (size_t e = 0; e < sample.echo_count; e++) {
+    frame.echoes[e] = sample.echoes[e];
+  }
   if (mode != VT_VIDEO_RAW) {
     int rc = decode_predictive_sample(s, rt, o, sub, mode, use_yuv, sample,
                                       event->record.group_id,
                                       event->record.priority, &frame);
-    if (rc <= 0)
+    if (rc <= 0) {
       return rc == 0;
-  } else if (legacy(o)) {
-    if (sample.sequence <= sub->last_sequence)
-      return true;
-    if (!ensure_pixels_buf(s, VT_VIDEO_PIXELS))
-      return false;
-    if (!vt_net_decode_video(&rt->state, event, scratch, s->pixels,
-                             s->pixels_cap, &frame))
-      return true;
+    }
   } else {
-    if (sample.sequence <= sub->last_sequence)
+    if (sample.sequence <= sub->last_sequence) {
       return true;
-    size_t size = (size_t)o->width * o->height * 2;
-    if (!strcmp(o->codec, "zstd")) {
-      if (!vt_compact_decode(scratch, size, sample.data, sample.size))
+    }
+    if (!fw || !fh || fw > VT_VIDEO_MAX_WIDTH || fh > VT_VIDEO_MAX_HEIGHT ||
+        fw > VT_VIDEO_PIXELS / fh) {
+      return true;
+    }
+    if (!ensure_pixels_buf(s, (size_t)fw * fh)) {
+      return false;
+    }
+    size_t size = (size_t)fw * fh * 2;
+    if (!strcmp(o->codec, "zstd") && !sample.raw_fallback) {
+      if (!vt_compact_decode(scratch, size, sample.data, sample.size)) {
         return true;
+      }
       sample.data = scratch;
-    } else if (sample.size != size)
+    } else if (sample.size != size) {
       return true;
-    for (size_t p = 0; p < size / 2; p++)
+    }
+    for (size_t p = 0; p < size / 2; p++) {
       s->pixels[p] = vt_get16(sample.data + 2 * p);
+    }
   }
   if (use_yuv) {
     vt_video_bind_yuv420p(&frame, s->yuv);
@@ -667,18 +909,22 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
     frame.pixels = s->pixels;
   }
   uint64_t arrived = vt_ipc_now();
-  if (sub->last_arrival_ns && arrived - sub->last_arrival_ns > sub->max_gap_ns)
+  if (sub->last_arrival_ns &&
+      arrived - sub->last_arrival_ns > sub->max_gap_ns) {
     sub->max_gap_ns = arrived - sub->last_arrival_ns;
+  }
   sub->last_arrival_ns = arrived;
-  if (sample.sequence > sub->last_sequence)
+  if (sample.sequence > sub->last_sequence) {
     sub->last_sequence = sample.sequence;
+  }
   if (sample.sequence) {
     for (size_t j = 0; j < s->catalog.count; j++) {
       subscription *other = &s->subscriptions[j];
       if (i == j || !other->handle ||
           s->catalog.tracks[j].type != QLINQ_CONTENT_VIDEO ||
-          other->last_sequence != sample.sequence || !other->last_arrival_ns)
+          other->last_sequence != sample.sequence || !other->last_arrival_ns) {
         continue;
+      }
       uint64_t skew = arrived > other->last_arrival_ns
                           ? arrived - other->last_arrival_ns
                           : other->last_arrival_ns - arrived;
@@ -705,7 +951,7 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
 static void overrun(vt_client_streams *s, vt_client_runtime *rt, size_t index,
                     uint64_t sequence) {
   subscription *sub = &s->subscriptions[index];
-  release(sub, rt);
+  release_track(s, index, rt);
   sub->failed = true;
   bool kept[VT_CATALOG_TRACKS] = {0};
   for (size_t i = 0; i < s->count; i++) {
@@ -725,10 +971,13 @@ static void overrun(vt_client_streams *s, vt_client_runtime *rt, size_t index,
       }
     }
   }
+  if (s->audio_track >= 0 && vt_streams_playable(s)) {
+    kept[s->audio_track] = true;
+  }
   bool video = false;
   for (size_t i = 0; i < s->catalog.count; i++) {
     if (!kept[i] && !s->subscriptions[i].failed) {
-      release(&s->subscriptions[i], rt);
+      release_track(s, i, rt);
     } else if (kept[i] && s->catalog.tracks[i].type == QLINQ_CONTENT_VIDEO &&
                s->subscriptions[i].last_sequence) {
       video = true;
@@ -737,87 +986,81 @@ static void overrun(vt_client_streams *s, vt_client_runtime *rt, size_t index,
   if (!video) {
     rt->have_video = false;
   }
-  if (rt->callbacks.on_stream_gap)
+  if (rt->callbacks.on_stream_gap) {
     rt->callbacks.on_stream_gap(rt->callbacks.opaque, &s->catalog.tracks[index],
                                 VT_STREAM_GAP_OVERRUN, sequence, 0);
+  }
   /* the catalog and unrelated subscriptions remain usable */
-  if (s->status == VT_DISCOVERY_READY && sub->failed)
-    report(s, rt, VT_DISCOVERY_READY);
+  if (s->status == VT_DISCOVERY_READY && sub->failed) {
+    report(s, rt, VT_DISCOVERY_READY, true);
+  }
 }
 
 vt_defer_result vt_streams_defer_data(vt_client_streams *s,
                                       const qlinq_event_t *event, bool full) {
   if (!s || !event->stream || event->delivery != QLINQ_DELIVERY_RELIABLE ||
-      event->content_type != QLINQ_CONTENT_DATA)
+      event->content_type != QLINQ_CONTENT_DATA) {
     return VT_DEFER_NORMAL;
+  }
   for (size_t i = 0; i < s->catalog.count; i++) {
     subscription *sub = &s->subscriptions[i];
     const vt_stream_offer *offer = &s->catalog.tracks[i];
     if (event->stream != sub->handle ||
-        offer->queue_mode != VT_STREAM_QUEUE_ORDERED)
+        offer->queue_mode != VT_STREAM_QUEUE_ORDERED) {
       continue;
-    if (sub->pending_overrun)
+    }
+    if (sub->pending_overrun) {
       return VT_DEFER_OVERRUN;
-    if (!full)
+    }
+    if (!full) {
       return VT_DEFER_ORDERED;
+    }
     vt_stream_sample sample;
     if (vt_stream_sample_decode(&event->record, s->catalog.generation,
-                                offer->binding, &sample))
+                                offer->binding, &sample)) {
       sub->pending_overrun = sample.sequence;
+    }
     return VT_DEFER_OVERRUN;
   }
   return VT_DEFER_NORMAL;
 }
 
 void vt_streams_flush_overruns(vt_client_streams *s, vt_client_runtime *rt) {
+  if (!s) {
+    return;
+  }
   for (size_t i = 0; i < s->catalog.count; i++) {
     uint64_t seq = s->subscriptions[i].pending_overrun;
-    if (seq)
+    if (seq) {
       overrun(s, rt, i, seq);
+    }
   }
 }
 
 bool vt_streams_receive(vt_client_streams *s, vt_client_runtime *rt,
                         const qlinq_event_t *event, uint8_t *scratch) {
-  if (!s || !event->stream)
+  if (!s || !event->stream) {
     return true;
+  }
   if (event->stream == s->watch) {
-    snapshot(s, rt, &event->record);
-    return true;
+    return snapshot(s, rt, &event->record);
   }
   if (!rt->have_state || !vt_client_wants_app(rt) ||
       s->status != VT_DISCOVERY_READY ||
-      s->catalog.generation != rt->state.generation)
+      s->catalog.generation != rt->state.generation) {
     return true;
+  }
   for (size_t i = 0; i < s->catalog.count; i++) {
     subscription *sub = &s->subscriptions[i];
-    if (event->stream != sub->handle)
+    if (event->stream != sub->handle) {
       continue;
+    }
     const vt_stream_offer *o = &s->catalog.tracks[i];
     vt_stream_sample sample = {0};
-    if (legacy(o)) {
-      if (!vt_net_media_current(&rt->state, event))
-        return true;
-      sample.sequence = event->record.sequence;
-      sample.data = event->record.data;
-      sample.size = event->record.size;
-      if (o->type == QLINQ_CONTENT_AUDIO) {
-        if (vt_get16(sample.data + 6) == VT_IPC_AUDIO) {
-          if (sample.size < VT_IPC_HEADER + 20)
-            return true;
-          sample.pts_ns = vt_get64(sample.data + VT_IPC_HEADER + 12);
-        } else {
-          if (sample.size <= VT_IPC_HEADER + 8)
-            return true;
-          uint64_t first = vt_get64(sample.data + VT_IPC_HEADER);
-          sample.pts_ns =
-              first / VT_OPUS_RATE * UINT64_C(1000000000) +
-              first % VT_OPUS_RATE * UINT64_C(1000000000) / VT_OPUS_RATE;
-        }
-      }
-    } else if (!vt_stream_sample_decode(&event->record, s->catalog.generation,
-                                        o->binding, &sample))
+    if (!vt_stream_sample_decode(&event->record, s->catalog.generation,
+                                 o->binding, &sample)) {
       return true;
+    }
     if (sample.overrun) {
       if (o->queue_mode != VT_STREAM_QUEUE_ORDERED) {
         return true;
@@ -825,10 +1068,21 @@ bool vt_streams_receive(vt_client_streams *s, vt_client_runtime *rt,
       overrun(s, rt, i, sample.sequence);
       break;
     }
-    if (o->type == QLINQ_CONTENT_VIDEO)
+    if (o->type == QLINQ_CONTENT_VIDEO) {
       return video(s, rt, i, event, sample, scratch);
-    if (sample.sequence <= sub->last_sequence)
+    }
+    if ((int)i == s->audio_track &&
+        !vt_client_receive_audio_sample(rt, o, &sample, event->record.size,
+                                        event->record.has_playout_deadline,
+                                        event->record.playout_expires_ns)) {
+      return false;
+    }
+    if (!s->user_selected[i]) {
+      break;
+    }
+    if (sample.sequence <= sub->last_sequence) {
       return true;
+    }
     if (o->queue_mode == VT_STREAM_QUEUE_ORDERED && sub->last_sequence &&
         sample.sequence > sub->last_sequence + 1 &&
         rt->callbacks.on_stream_gap) {
@@ -837,9 +1091,10 @@ bool vt_streams_receive(vt_client_streams *s, vt_client_runtime *rt,
                                   sub->last_sequence + 1, sample.sequence);
     }
     sub->last_sequence = sample.sequence;
-    if (rt->callbacks.on_stream_record)
+    if (rt->callbacks.on_stream_record) {
       rt->callbacks.on_stream_record(rt->callbacks.opaque, o, sample.sequence,
                                      sample.pts_ns, sample.data, sample.size);
+    }
     break;
   }
   return true;
@@ -847,13 +1102,15 @@ bool vt_streams_receive(vt_client_streams *s, vt_client_runtime *rt,
 
 size_t vt_streams_health(vt_client_streams *s, vt_client_display_health *out,
                          size_t capacity, uint64_t now) {
-  if (!s || s->status != VT_DISCOVERY_READY)
+  if (!s || !s->explicit_discover || s->status != VT_DISCOVERY_READY) {
     return 0;
+  }
   size_t count = 0;
   for (size_t i = 0; i < s->catalog.count; i++) {
     subscription *sub = &s->subscriptions[i];
-    if (!sub->handle || s->catalog.tracks[i].type != QLINQ_CONTENT_VIDEO)
+    if (!sub->handle || s->catalog.tracks[i].type != QLINQ_CONTENT_VIDEO) {
       continue;
+    }
     uint64_t origin =
         sub->last_arrival_ns ? sub->last_arrival_ns : sub->started_ns;
     if (out && count < capacity) {
@@ -873,7 +1130,9 @@ size_t vt_streams_health(vt_client_streams *s, vt_client_display_health *out,
 }
 
 void vt_streams_health_reset_window(vt_client_streams *s) {
-  if (s)
-    for (size_t i = 0; i < s->catalog.count; i++)
+  if (s) {
+    for (size_t i = 0; i < s->catalog.count; i++) {
       s->subscriptions[i].max_gap_ns = 0;
+    }
+  }
 }

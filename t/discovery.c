@@ -565,12 +565,216 @@ static void test_symmetric_catalog(void) {
         decoded.input_count == 1 && decoded.command_count == 0);
 }
 
+static void test_audio_and_vts1_extensions(void) {
+  uint8_t bytes[VT_CATALOG_BYTES];
+  vt_stream_catalog c = {
+      .generation = 11,
+      .revision = 1,
+      .count = 2,
+      .tracks =
+          {
+              {.name = "audio/main",
+               .stream = "audio/main",
+               .label = "Main audio",
+               .purpose = "sound",
+               .schema = "audio-v1",
+               .codec = "pcm16",
+               .type = QLINQ_CONTENT_AUDIO,
+               .delivery = QLINQ_DELIVERY_DATAGRAM,
+               .sample_rate = 32000,
+               .channels = 2,
+               .binding = 1},
+              {.name = "audio/voice",
+               .stream = "audio/voice",
+               .label = "Mono voice",
+               .purpose = "sound",
+               .schema = "audio-v1",
+               .codec = "opus",
+               .type = QLINQ_CONTENT_AUDIO,
+               .delivery = QLINQ_DELIVERY_FIXEDRATE,
+               .sample_rate = 48000,
+               .channels = 1,
+               .binding = 2},
+          },
+  };
+  size_t n = vt_catalog_encode(&c, bytes, sizeof(bytes));
+  CHECK(n > 28);
+  vt_stream_catalog dec = {0};
+  CHECK(vt_catalog_decode(bytes, n, &dec));
+  CHECK(dec.tracks[0].sample_rate == 32000 && dec.tracks[0].channels == 2);
+  CHECK(dec.tracks[1].sample_rate == 48000 && dec.tracks[1].channels == 1);
+
+  /* channels=0 defaults to 2 for audio offers and matches binding identity */
+  vt_stream_offer implicit_stereo = dec.tracks[0];
+  implicit_stereo.channels = 0;
+  CHECK(vt_offer_same_binding(&dec.tracks[0], &implicit_stereo));
+  implicit_stereo.sample_rate = 48000;
+  CHECK(!vt_offer_same_binding(&dec.tracks[0], &implicit_stereo));
+  implicit_stereo = dec.tracks[0];
+  implicit_stereo.channels = 1;
+  CHECK(!vt_offer_same_binding(&dec.tracks[0], &implicit_stereo));
+
+  /* audio metadata validation */
+  vt_stream_catalog bad = c;
+  bad.tracks[0].sample_rate = 4000;
+  CHECK(vt_catalog_encode(&bad, bytes, sizeof(bytes)));
+  bad = c;
+  bad.tracks[0].sample_rate = 200000;
+  CHECK(!vt_catalog_encode(&bad, bytes, sizeof(bytes)));
+  bad = c;
+  bad.tracks[0].channels = 9;
+  CHECK(!vt_catalog_encode(&bad, bytes, sizeof(bytes)));
+  /* sample_rate/channels forbidden on non-audio tracks */
+  bad = camera_catalog;
+  bad.tracks[0].sample_rate = 48000;
+  CHECK(!vt_catalog_encode(&bad, bytes, sizeof(bytes)));
+  bad = camera_catalog;
+  bad.tracks[0].channels = 2;
+  CHECK(!vt_catalog_encode(&bad, bytes, sizeof(bytes)));
+
+  /* VTS1 extended metadata round-trip */
+  vt_input_echo echoes[2] = {{.endpoint = 1, .sequence = 77},
+                             {.endpoint = 2, .sequence = 99}};
+  vt_stream_sample_meta meta = {
+      .keyframe = true,
+      .slice_more = true,
+      .raw_fallback = true,
+      .has_frame_index = true,
+      .has_dims = true,
+      .frame_index = 123456,
+      .width = 2560,
+      .height = 1440,
+      .echoes = echoes,
+      .echo_count = 2,
+  };
+  uint8_t wire[256];
+  size_t hdr = vt_stream_sample_write_header(wire, sizeof(wire), 11, 5, 42,
+                                             987654321, &meta);
+  CHECK(hdr == vt_stream_sample_header_size(&meta));
+  CHECK(hdr == VT_SAMPLE_HEADER + 1 + 24 + 8 + 3);
+  const uint8_t payload[4] = {0xde, 0xad, 0xbe, 0xef};
+  memcpy(wire + hdr, payload, sizeof(payload));
+  qlinq_record_t rec = {.data = wire, .size = hdr + sizeof(payload)};
+  vt_stream_sample sample = {0};
+  CHECK(vt_stream_sample_decode(&rec, 11, 5, &sample));
+  CHECK(sample.sequence == 42 && sample.pts_ns == 987654321 &&
+        sample.keyframe && sample.slice_more && sample.raw_fallback &&
+        !sample.overrun && sample.has_frame_index &&
+        sample.frame_index == 123456 && sample.has_dims &&
+        sample.width == 2560 && sample.height == 1440 &&
+        sample.echo_count == 2 && sample.echoes[0].endpoint == 1 &&
+        sample.echoes[0].sequence == 77 && sample.echoes[1].endpoint == 2 &&
+        sample.echoes[1].sequence == 99 && sample.size == sizeof(payload) &&
+        memcmp(sample.data, payload, sizeof(payload)) == 0);
+  /* wrong generation or binding rejected */
+  CHECK(!vt_stream_sample_decode(&rec, 12, 5, &sample));
+  CHECK(!vt_stream_sample_decode(&rec, 11, 6, &sample));
+  /* truncated extended header rejected */
+  rec.size = hdr;
+  CHECK(!vt_stream_sample_decode(&rec, 11, 5, &sample));
+  rec.size = VT_SAMPLE_HEADER + 10;
+  CHECK(!vt_stream_sample_decode(&rec, 11, 5, &sample));
+
+  /* audio-v1 PCM16 encode/decode */
+  int16_t src_pcm[8] = {100, -200, 32767, -32768, 0, 1, -1, 1234};
+  vt_audio in_audio = {.samples = src_pcm,
+                       .frame_count = 4,
+                       .first_sample = 5000,
+                       .pts_ns = 125000000};
+  size_t pcm_len =
+      vt_audio_v1_encode_pcm(wire, sizeof(wire), 11, 1, 9, &in_audio);
+  CHECK(pcm_len == VT_SAMPLE_HEADER + VT_AUDIO_V1_HEADER + 4 * 4);
+  rec = (qlinq_record_t){.data = wire, .size = pcm_len};
+  CHECK(vt_stream_sample_decode(&rec, 11, 1, &sample));
+  int16_t out_pcm[8] = {0};
+  vt_audio out_audio = {0};
+  CHECK(vt_audio_v1_decode_pcm(&sample, out_pcm, 4, &out_audio));
+  CHECK(out_audio.frame_count == 4 && out_audio.first_sample == 5000 &&
+        out_audio.pts_ns == 125000000 &&
+        memcmp(src_pcm, out_pcm, sizeof(src_pcm)) == 0);
+  CHECK(!vt_audio_v1_decode_pcm(&sample, out_pcm, 3, &out_audio));
+
+  /* audio-v1 Opus encode/decode */
+  const uint8_t fake_opus[6] = {1, 2, 3, 4, 5, 6};
+  size_t opus_len =
+      vt_audio_v1_encode_opus(wire, sizeof(wire), 11, 2, 10, 9600, 200000000,
+                              fake_opus, sizeof(fake_opus));
+  CHECK(opus_len == VT_SAMPLE_HEADER + VT_AUDIO_V1_HEADER + sizeof(fake_opus));
+  CHECK(!vt_audio_v1_encode_opus(wire, sizeof(wire), 11, 2, 10, 0, 0, fake_opus,
+                                 SIZE_MAX));
+  CHECK(!vt_audio_v1_encode_opus(wire, 8, 11, 2, 10, 0, 0, fake_opus,
+                                 sizeof(fake_opus)));
+  rec = (qlinq_record_t){.data = wire, .size = opus_len};
+  CHECK(vt_stream_sample_decode(&rec, 11, 2, &sample));
+  uint64_t first = 0;
+  const uint8_t *pkt = NULL;
+  size_t pkt_len = 0;
+  CHECK(vt_audio_v1_decode_opus(&sample, &first, &pkt, &pkt_len));
+  CHECK(first == 9600 && pkt_len == sizeof(fake_opus) &&
+        memcmp(pkt, fake_opus, sizeof(fake_opus)) == 0);
+}
+
+static void test_maximum_raw_sample(void) {
+  /* legal rectangle reaching the raw pixel ceiling exactly */
+  const size_t pixels = 858u * 611u;
+  CHECK(pixels == VT_VIDEO_PIXELS);
+  vt_input_echo echoes[VT_MAX_ENDPOINTS] = {0};
+  for (size_t i = 0; i < VT_MAX_ENDPOINTS; ++i) {
+    echoes[i] =
+        (vt_input_echo){.endpoint = (uint32_t)i + 1, .sequence = 100 + i};
+  }
+  vt_stream_sample_meta meta = {.has_dims = true,
+                                .width = 858,
+                                .height = 611,
+                                .has_frame_index = true,
+                                .frame_index = UINT64_MAX,
+                                .echoes = echoes,
+                                .echo_count = VT_MAX_ENDPOINTS};
+  uint8_t *wire = malloc(QLINQ_MAX_FEC_OBJECT_BYTES);
+  CHECK(wire);
+  size_t hdr = vt_stream_sample_write_header(wire, QLINQ_MAX_FEC_OBJECT_BYTES,
+                                             1, 2, 3, 4, &meta);
+  CHECK(hdr == vt_stream_sample_header_size(&meta));
+  CHECK(hdr + pixels * 2 == QLINQ_MAX_FEC_OBJECT_BYTES);
+  memset(wire + hdr, 0xab, pixels * 2);
+  qlinq_record_t rec = {.data = wire, .size = hdr + pixels * 2};
+  vt_stream_sample sample;
+  CHECK(vt_stream_sample_decode(&rec, 1, 2, &sample));
+  CHECK(sample.width == 858 && sample.height == 611 &&
+        sample.frame_index == UINT64_MAX && sample.has_frame_index &&
+        sample.echo_count == VT_MAX_ENDPOINTS && sample.size == pixels * 2 &&
+        sample.data[0] == 0xab && sample.data[sample.size - 1] == 0xab);
+  for (size_t i = 0; i < VT_MAX_ENDPOINTS; ++i) {
+    CHECK(sample.echoes[i].endpoint == echoes[i].endpoint &&
+          sample.echoes[i].sequence == echoes[i].sequence);
+  }
+  /* both 12-bit endpoints retain their one-based dimension values */
+  meta.width = 4096;
+  meta.height = 1;
+  hdr = vt_stream_sample_write_header(wire, QLINQ_MAX_FEC_OBJECT_BYTES, 1, 2, 3,
+                                      4, &meta);
+  CHECK(hdr);
+  wire[hdr] = 0;
+  rec.size = hdr + 1;
+  CHECK(vt_stream_sample_decode(&rec, 1, 2, &sample));
+  CHECK(sample.width == 4096 && sample.height == 1);
+  meta.width = 1;
+  meta.height = VT_VIDEO_MAX_HEIGHT;
+  CHECK(vt_stream_sample_write_header(wire, QLINQ_MAX_FEC_OBJECT_BYTES, 1, 2, 3,
+                                      4, &meta) == hdr);
+  CHECK(vt_stream_sample_decode(&rec, 1, 2, &sample));
+  CHECK(sample.width == 1 && sample.height == VT_VIDEO_MAX_HEIGHT);
+  free(wire);
+}
+
 int main(void) {
+  test_maximum_raw_sample();
   test_selection();
   test_tlv();
   test_native_bounds();
   test_data_contracts();
   test_symmetric_catalog();
+  test_audio_and_vts1_extensions();
   puts("Stream discovery and intent selection passed");
   return 0;
 }

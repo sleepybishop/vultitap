@@ -1,6 +1,5 @@
 #include "fabric/qlinq_protocol_internal.h"
 #include "ipc/codec.h"
-#include "media/compact.h"
 
 #include <arpa/inet.h>
 #include <string.h>
@@ -73,9 +72,6 @@ const qlinq_stream_config_t vt_net_hevc_stream = {
                       .reactive_repair = true,
                       .max_initial_extra_percent = VIDEO_PARITY_PERCENT},
 };
-_Static_assert(VT_IPC_HEADER + VT_NET_VIDEO_PAYLOAD_MAX <=
-                   QLINQ_MAX_FEC_OBJECT_BYTES,
-               "max raw video frame must fit QLINQ FEC object limit");
 const qlinq_stream_config_t vt_net_opus_stream = {
     .name = "audio/opus",
     .content_type = QLINQ_CONTENT_AUDIO,
@@ -671,57 +667,36 @@ bool vt_net_decode_welcome(const qlinq_record_t *record,
   return true;
 }
 
-bool vt_net_advertises_catalog(const qlinq_record_t *record) {
-  const uint8_t *bytes = record ? record->data : NULL;
-  return bytes && record->size == 4 && vt_get16(bytes) == VERSION &&
-         vt_get16(bytes + 2) == STREAM_CATALOG;
-}
-
-bool vt_net_advertises_compact_video(const qlinq_record_t *record) {
-  const uint8_t *bytes = record->data;
-  return bytes && record->size == 4 && vt_get16(bytes) == VERSION &&
-         vt_get16(bytes + 2) == COMPACT_VIDEO;
-}
-
-bool vt_net_advertises_protected_audio(const qlinq_record_t *record) {
-  const uint8_t *bytes = record->data;
-  return bytes && record->size == 4 && vt_get16(bytes) == VERSION &&
-         vt_get16(bytes + 2) == PROTECTED_AUDIO;
-}
-
-bool vt_net_advertises_raw_video(const qlinq_record_t *record) {
-  const uint8_t *bytes = record ? record->data : NULL;
-  return bytes && record->size == 4 && vt_get16(bytes) == VERSION &&
-         vt_get16(bytes + 2) == CODEC_MEDIA_RAW;
-}
-
-vt_video_codec vt_net_advertised_codec(const qlinq_record_t *record) {
-  const uint8_t *bytes = record->data;
-  if (!bytes || record->size != 4 || vt_get16(bytes) != VERSION) {
-    return VT_VIDEO_RAW;
-  }
-  switch (vt_get16(bytes + 2)) {
-  case CODEC_MEDIA:
-    return VT_VIDEO_H264;
-  case CODEC_MEDIA_HEVC:
-    return VT_VIDEO_HEVC;
-  default:
-    return VT_VIDEO_RAW;
-  }
-}
-
 qlinq_send_result_t vt_net_request_keyframe(qlinq_stream_t *stream,
                                             uint64_t sequence,
-                                            uint64_t generation) {
-  uint8_t bytes[12];
+                                            uint64_t generation,
+                                            uint64_t binding) {
+  uint8_t bytes[KEYFRAME_REQUEST_SIZE];
   vt_put16(bytes, VERSION);
   vt_put16(bytes + 2, KEYFRAME_REQUEST);
   vt_put64(bytes + 4, generation);
+  vt_put64(bytes + 12, binding);
   qlinq_record_t record = {.sequence = sequence,
                            .data = bytes,
                            .size = sizeof(bytes),
                            .priority = VT_NET_PRIO_HIGH};
   return qlinq_stream_send(stream, &record);
+}
+
+bool vt_net_decode_keyframe_request(const qlinq_record_t *record,
+                                    uint64_t *generation, uint64_t *binding) {
+  const uint8_t *bytes = record ? record->data : NULL;
+  if (!bytes || record->size != KEYFRAME_REQUEST_SIZE ||
+      vt_get16(bytes) != VERSION || vt_get16(bytes + 2) != KEYFRAME_REQUEST) {
+    return false;
+  }
+  if (generation) {
+    *generation = vt_get64(bytes + 4);
+  }
+  if (binding) {
+    *binding = vt_get64(bytes + 12);
+  }
+  return true;
 }
 
 bool vt_net_record_version_mismatch(const qlinq_record_t *record,
@@ -778,122 +753,6 @@ bool vt_net_decode_state(const qlinq_record_t *record, vt_net_state *state) {
   }
   *state = decoded;
   return true;
-}
-
-bool vt_net_media_current(const vt_net_state *state,
-                          const qlinq_event_t *event) {
-  const uint8_t *bytes = event->record.data;
-  if (event->type != QLINQ_EVENT_RECORD || !state->app_id[0] || !bytes ||
-      event->record.size < VT_IPC_HEADER || vt_get16(bytes + 4) != VERSION ||
-      vt_get64(bytes + 8) != state->generation || vt_get64(bytes + 16) != 0 ||
-      vt_get32(bytes) != event->record.size - VT_IPC_HEADER) {
-    return false;
-  }
-  uint16_t kind = vt_get16(bytes + 6);
-  return (event->content_type == QLINQ_CONTENT_VIDEO &&
-          (kind == VT_IPC_VIDEO ||
-           (kind == VIDEO_ZSTD_KIND && vt_compact_available()) ||
-           kind == VT_NET_H264_KIND || kind == VT_NET_HEVC_KIND)) ||
-         (event->content_type == QLINQ_CONTENT_AUDIO &&
-          (kind == VT_IPC_AUDIO || kind == VT_NET_OPUS_KIND));
-}
-
-bool vt_net_decode_video(const vt_net_state *state, const qlinq_event_t *event,
-                         uint8_t scratch[VT_NET_VIDEO_PAYLOAD_MAX],
-                         uint16_t *pixels, size_t pixels_cap, vt_video *frame) {
-  const vt_manifest *manifest = &state->manifest;
-  if (event->content_type != QLINQ_CONTENT_VIDEO ||
-      !vt_net_media_current(state, event) || !manifest->width ||
-      !manifest->height || manifest->endpoint_count > VT_MAX_ENDPOINTS) {
-    return false;
-  }
-  const uint8_t *bytes = event->record.data;
-  uint16_t kind = vt_get16(bytes + 6);
-  if (kind != VT_IPC_VIDEO && kind != VIDEO_ZSTD_KIND) {
-    return false;
-  }
-  vt_ipc_rx rx = {.header.kind = VT_IPC_VIDEO,
-                  .header.length = vt_get32(bytes),
-                  .payload = (uint8_t *)bytes + VT_IPC_HEADER};
-  if (kind == VIDEO_ZSTD_KIND) {
-    size_t decoded = vt_compact_decode_bound(scratch, VT_NET_VIDEO_PAYLOAD_MAX,
-                                             rx.payload, rx.header.length);
-    if (!decoded || rx.header.length >= decoded) {
-      return false;
-    }
-    rx.payload = scratch;
-    rx.header.length = (uint32_t)decoded;
-  }
-  if (rx.header.length < 28U) {
-    return false;
-  }
-  uint32_t w = vt_get32(rx.payload);
-  uint32_t h = vt_get32(rx.payload + 4);
-  if (!w || !h || w > VT_VIDEO_MAX_WIDTH || h > VT_VIDEO_MAX_HEIGHT ||
-      w > VT_VIDEO_PIXELS / h) {
-    return false;
-  }
-  size_t expected = 28 + 12 * manifest->endpoint_count + 2 * (size_t)w * h;
-  return rx.header.length == expected &&
-         vt_ipc_decode_video(&rx, manifest, pixels, pixels_cap, frame);
-}
-
-bool vt_net_predictive_payload_ex(const vt_net_state *state,
-                                  const uint8_t *bytes, size_t size,
-                                  vt_video *video, const uint8_t **payload,
-                                  size_t *length, bool *key, bool *slice_more) {
-  if (!state || !bytes || !video || !payload || !length || !key) {
-    return false;
-  }
-  const vt_manifest *manifest = &state->manifest;
-  if (!manifest->width || !manifest->height ||
-      manifest->endpoint_count > VT_MAX_ENDPOINTS) {
-    return false;
-  }
-  size_t metadata = VT_IPC_HEADER + 28 + 12 * manifest->endpoint_count;
-  if (size <= metadata + 1 || bytes[metadata] > 3) {
-    return false;
-  }
-  const uint8_t *fields = bytes + VT_IPC_HEADER;
-  uint32_t width = vt_get32(fields);
-  uint32_t height = vt_get32(fields + 4);
-  if (!width || !height || width > VT_VIDEO_MAX_WIDTH ||
-      height > VT_VIDEO_MAX_HEIGHT || width > VT_VIDEO_MAX_PIXELS / height ||
-      vt_get32(fields + 24) != manifest->endpoint_count) {
-    return false;
-  }
-  *video = (vt_video){
-      .width = width,
-      .height = height,
-      .pitch_bytes = 2 * width,
-      .index = vt_get64(fields + 8),
-      .pts_ns = vt_get64(fields + 16),
-      .echo_count = manifest->endpoint_count,
-      .keyframe = (bytes[metadata] & 1u) != 0,
-      .slice_more = (bytes[metadata] & 2u) != 0,
-  };
-  for (size_t i = 0; i < video->echo_count; ++i) {
-    video->echoes[i] = (vt_input_echo){vt_get32(fields + 28 + 12 * i),
-                                       vt_get64(fields + 32 + 12 * i)};
-    if (video->echoes[i].endpoint != manifest->endpoints[i].endpoint) {
-      return false;
-    }
-  }
-  *key = video->keyframe;
-  if (slice_more) {
-    *slice_more = video->slice_more;
-  }
-  *payload = bytes + metadata + 1;
-  *length = size - metadata - 1;
-  return true;
-}
-
-bool vt_net_predictive_payload(const vt_net_state *state, const uint8_t *bytes,
-                               size_t size, vt_video *video,
-                               const uint8_t **payload, size_t *length,
-                               bool *key) {
-  return vt_net_predictive_payload_ex(state, bytes, size, video, payload,
-                                      length, key, NULL);
 }
 
 static int address_family_of(const char *address, struct in_addr *v4,
