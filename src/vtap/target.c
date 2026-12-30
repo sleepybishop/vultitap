@@ -7,6 +7,8 @@
 
 #if defined(__linux__) && defined(__GLIBC__)
 #include <gnu/libc-version.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
 #endif
 
 static bool fail(char *err, size_t cap, const char *msg) {
@@ -72,6 +74,15 @@ static uint64_t read_le64(const uint8_t *b) {
   return (uint64_t)read_le32(b) | ((uint64_t)read_le32(b + 4) << 32);
 }
 
+static uint32_t read_be32(const uint8_t *b) {
+  return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
+         ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+}
+
+static uint64_t read_be64(const uint8_t *b) {
+  return ((uint64_t)read_be32(b) << 32) | (uint64_t)read_be32(b + 4);
+}
+
 bool vt_vtap_is_ape_header(const uint8_t *header, size_t header_len) {
   return header && header_len >= 8 &&
          (memcmp(header, "MZqFpD='", 8) == 0 ||
@@ -99,6 +110,21 @@ bool vt_vtap_target_validate(vt_vtap_target *target, char *err,
     }
     return true;
   }
+  if (strcmp(target->os, "macos") == 0) {
+    if (strcmp(target->arch, "x86_64") != 0 &&
+        strcmp(target->arch, "aarch64") != 0 &&
+        strcmp(target->arch, "any") != 0) {
+      return fail(err, err_cap, "unsupported target arch");
+    }
+    if (strcmp(target->abi, "darwin") != 0) {
+      return fail(err, err_cap, "unsupported target abi");
+    }
+    if (!parse_version(target->abi_min, &target->abi_major, &target->abi_minor,
+                       &target->abi_patch)) {
+      return fail(err, err_cap, "invalid target abi_min");
+    }
+    return true;
+  }
   if (strcmp(target->os, "linux") != 0) {
     return fail(err, err_cap, "unsupported target os");
   }
@@ -116,6 +142,91 @@ bool vt_vtap_target_validate(vt_vtap_target *target, char *err,
   return true;
 }
 
+static bool check_macho_executable(const vt_vtap_target *target,
+                                   const uint8_t *header, size_t header_len,
+                                   uint64_t file_size, char *err,
+                                   size_t err_cap) {
+  const uint32_t macho_magic_64 = 0xfeedfacfu;
+  const uint32_t macho_fat_magic = 0xcafebabeu;
+  const uint32_t macho_fat_magic_64 = 0xcafebabfu;
+  const uint32_t macho_cpu_x86_64 = 0x01000007u;
+  const uint32_t macho_cpu_arm64 = 0x0100000cu;
+  const uint32_t macho_execute = 2u;
+  const uint32_t macho_max_fat_arches = 8u;
+  if (header_len < 32 || file_size < 32) {
+    return fail(err, err_cap, "bin/app is too small to be a Mach-O executable");
+  }
+  uint32_t magic_le = read_le32(header);
+  uint32_t magic_be = read_be32(header);
+  if (magic_le == macho_magic_64) {
+    if (strcmp(target->arch, "any") == 0) {
+      return fail(err, err_cap,
+                  "universal macos target requires a fat Mach-O executable");
+    }
+    uint32_t cputype = read_le32(header + 4);
+    uint32_t filetype = read_le32(header + 12);
+    uint32_t ncmds = read_le32(header + 16);
+    uint32_t sizeofcmds = read_le32(header + 20);
+    if (filetype != macho_execute) {
+      return fail(err, err_cap, "bin/app is not an executable Mach-O image");
+    }
+    uint32_t want_cpu = strcmp(target->arch, "x86_64") == 0 ? macho_cpu_x86_64
+                                                            : macho_cpu_arm64;
+    if (cputype != want_cpu) {
+      return fail(err, err_cap, "bin/app architecture does not match target");
+    }
+    if (!ncmds || !sizeofcmds || (uint64_t)sizeofcmds > file_size - 32u) {
+      return fail(err, err_cap, "bin/app has an invalid Mach-O load table");
+    }
+    return true;
+  }
+  if (magic_be == macho_fat_magic || magic_be == macho_fat_magic_64) {
+    bool is_fat64 = magic_be == macho_fat_magic_64;
+    uint32_t nfat = read_be32(header + 4);
+    size_t entry_size = is_fat64 ? 32u : 20u;
+    if (!nfat || nfat > macho_max_fat_arches) {
+      return fail(err, err_cap, "bin/app has an invalid fat Mach-O header");
+    }
+    size_t table_end = 8u + (size_t)nfat * entry_size;
+    if (table_end > header_len || table_end > file_size) {
+      return fail(err, err_cap, "bin/app fat Mach-O header exceeds bounds");
+    }
+    bool has_x86_64 = false;
+    bool has_arm64 = false;
+    for (uint32_t i = 0; i < nfat; i++) {
+      const uint8_t *e = header + 8u + (size_t)i * entry_size;
+      uint32_t cputype = read_be32(e);
+      uint64_t offset =
+          is_fat64 ? read_be64(e + 8) : (uint64_t)read_be32(e + 8);
+      uint64_t size =
+          is_fat64 ? read_be64(e + 16) : (uint64_t)read_be32(e + 12);
+      if (offset < table_end || size < 32u || offset > file_size ||
+          size > file_size - offset) {
+        return fail(err, err_cap, "bin/app fat Mach-O slice exceeds file size");
+      }
+      if (cputype == macho_cpu_x86_64) {
+        has_x86_64 = true;
+      } else if (cputype == macho_cpu_arm64) {
+        has_arm64 = true;
+      }
+    }
+    if (strcmp(target->arch, "any") == 0) {
+      if (!has_x86_64 || !has_arm64) {
+        return fail(err, err_cap,
+                    "universal macos bundle requires both x86_64 and aarch64 "
+                    "slices");
+      }
+      return true;
+    }
+    bool matched = strcmp(target->arch, "x86_64") == 0 ? has_x86_64 : has_arm64;
+    if (!matched) {
+      return fail(err, err_cap, "bin/app architecture does not match target");
+    }
+    return true;
+  }
+  return fail(err, err_cap, "bin/app is not a 64-bit Mach-O executable");
+}
+
 bool vt_vtap_target_check_executable(const vt_vtap_target *target,
                                      const uint8_t *header, size_t header_len,
                                      uint64_t file_size, char *err,
@@ -131,6 +242,10 @@ bool vt_vtap_target_check_executable(const vt_vtap_target *target,
       return fail(err, err_cap, "bin/app is not a Cosmopolitan APE executable");
     }
     return true;
+  }
+  if (strcmp(target->os, "macos") == 0 && strcmp(target->abi, "darwin") == 0) {
+    return check_macho_executable(target, header, header_len, file_size, err,
+                                  err_cap);
   }
   if (strcmp(target->os, "linux") != 0) {
     return fail(err, err_cap, "unsupported target os");
@@ -208,8 +323,36 @@ bool vt_vtap_target_host_supports(const vt_vtap_target *target, char *err,
     }
     return true;
   }
-#if !defined(__linux__)
-  return fail(err, err_cap, "host OS does not support linux bundles");
+#if defined(__APPLE__)
+  if (strcmp(target->os, "macos") != 0) {
+    return fail(err, err_cap, "bundle target os does not match host");
+  }
+  if (strcmp(target->abi, "darwin") != 0) {
+    return fail(err, err_cap, "bundle ABI does not match host");
+  }
+  if (!*host_arch || (strcmp(target->arch, "any") != 0 &&
+                      strcmp(target->arch, host_arch) != 0)) {
+    return fail(err, err_cap, "bundle architecture does not match host");
+  }
+  char ver[64] = {0};
+  size_t ver_len = sizeof(ver) - 1u;
+  if (sysctlbyname("kern.osproductversion", ver, &ver_len, NULL, 0) != 0 ||
+      !ver[0]) {
+    return fail(err, err_cap, "could not query host macos version");
+  }
+  unsigned hm = 0, hn = 0, hp = 0;
+  if (!parse_version(ver, &hm, &hn, &hp)) {
+    return fail(err, err_cap, "could not parse host macos version");
+  }
+  if (hm < target->abi_major ||
+      (hm == target->abi_major && hn < target->abi_minor) ||
+      (hm == target->abi_major && hn == target->abi_minor &&
+       hp < target->abi_patch)) {
+    return fail(err, err_cap, "host macos version is older than abi_min");
+  }
+  return true;
+#elif !defined(__linux__)
+  return fail(err, err_cap, "host OS does not support native bundles");
 #else
   if (strcmp(target->os, "linux") != 0) {
     return fail(err, err_cap, "bundle target os does not match host");

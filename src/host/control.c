@@ -9,6 +9,8 @@
 
 #if defined(__linux__) && defined(__GLIBC__)
 #include <gnu/libc-version.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
 #endif
 
 #include <ctype.h>
@@ -307,7 +309,12 @@ static void add_host_target(cmsgpack *root) {
   const char *abi_version = "";
 #elif defined(__APPLE__)
   const char *abi = "darwin";
-  const char *abi_version = "";
+  char darwin_ver[64] = {0};
+  size_t darwin_len = sizeof(darwin_ver) - 1u;
+  const char *abi_version = sysctlbyname("kern.osproductversion", darwin_ver,
+                                         &darwin_len, NULL, 0) == 0
+                                ? darwin_ver
+                                : "";
 #else
   const char *abi = "";
   const char *abi_version = "";

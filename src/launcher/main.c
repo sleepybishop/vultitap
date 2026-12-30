@@ -47,7 +47,7 @@ static void usage(FILE *out) {
         "  watch <host> [app-id] [--client <name|path>] [--replace] [--detach] "
         "[-- args...]\n"
         "  stop <host> [--json]\n"
-        "  message <host> <payload> [--json]\n"
+        "  message <host> <payload>\n"
         "  shutdown <host> [--json]\n"
         "  observer <host> <attach <id>|stop> [--json]\n"
         "  invite <host> [watch|player] [app-or--] [--seat 1..4] [--nick <n>] "
@@ -1330,29 +1330,15 @@ static int cmd_request_join(const char *config_dir, int argc, char *argv[]) {
 }
 
 static int cmd_message(const char *config_dir, int argc, char **argv) {
-  bool as_json = false;
-  const char *host = NULL;
-  const char *payload = NULL;
-  for (int i = 0; i < argc; i++) {
-    if (!strcmp(argv[i], "--json")) {
-      as_json = true;
-    } else if (!host) {
-      host = argv[i];
-    } else if (!payload) {
-      payload = argv[i];
-    } else {
-      return report_err(
-          as_json, "usage: vultitap message <host> <payload> [--json]", false);
-    }
+  if (argc != 2) {
+    return report_err(false, "usage: vultitap message <host> <payload>", false);
   }
-  if (!host || !payload) {
-    return report_err(
-        as_json, "usage: vultitap message <host> <payload> [--json]", false);
-  }
+  const char *host = argv[0];
+  const char *payload = argv[1];
   char cmd[VT_APP_MSG_MAX + 64];
   char *a[2] = {"app-message", (char *)payload};
   if (!vt_admin_join_args(2, a, 0, cmd, sizeof(cmd))) {
-    return report_err(as_json, "message too long", false);
+    return report_err(false, "message too long", false);
   }
   vt_host_store store;
   char err[512] = {0};
@@ -1360,12 +1346,10 @@ static int cmd_message(const char *config_dir, int argc, char **argv) {
   if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
       !vt_manage_exec(&store, host, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS, &reply,
                       err, sizeof(err))) {
-    return report_err(as_json, err, false);
+    return report_err(false, err, false);
   }
   bool ok = vt_admin_reply_ok(&reply);
-  if (as_json) {
-    (void)vt_admin_reply_print_json(&reply, stdout);
-  } else if (ok) {
+  if (ok) {
     char text[VT_APP_MSG_MAX + 1] = {0};
     if (vt_admin_reply_get_str(&reply, "reply", text, sizeof(text)) &&
         text[0]) {

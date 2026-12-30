@@ -37,6 +37,57 @@ static void write_le64(uint8_t *b, uint64_t v) {
   write_le32(b + 4, (uint32_t)(v >> 32));
 }
 
+static void write_be32(uint8_t *b, uint32_t v) {
+  b[0] = (uint8_t)((v >> 24) & 0xffu);
+  b[1] = (uint8_t)((v >> 16) & 0xffu);
+  b[2] = (uint8_t)((v >> 8) & 0xffu);
+  b[3] = (uint8_t)(v & 0xffu);
+}
+
+static void write_be64(uint8_t *b, uint64_t v) {
+  write_be32(b, (uint32_t)(v >> 32));
+  write_be32(b + 4, (uint32_t)(v & 0xffffffffu));
+}
+
+static void make_macho64(uint8_t buf[256], uint32_t cputype,
+                         uint32_t filetype) {
+  memset(buf, 0, 256);
+  write_le32(buf + 0, 0xfeedfacfu); /* MH_MAGIC_64 */
+  write_le32(buf + 4, cputype);     /* CPU_TYPE_X86_64 or CPU_TYPE_ARM64 */
+  write_le32(buf + 8, 0);           /* cpusubtype */
+  write_le32(buf + 12, filetype);   /* MH_EXECUTE=2 */
+  write_le32(buf + 16, 1);          /* ncmds */
+  write_le32(buf + 20, 64);         /* sizeofcmds */
+  for (size_t i = 32; i < 256; i++) {
+    buf[i] = (uint8_t)(i ^ 0x3cu);
+  }
+}
+
+static void make_fat_macho(uint8_t buf[512], bool fat64, uint32_t nfat,
+                           const uint32_t *cpus) {
+  memset(buf, 0, 512);
+  write_be32(buf + 0, fat64 ? 0xcafebabfu : 0xcafebabeu);
+  write_be32(buf + 4, nfat);
+  size_t entry = fat64 ? 32u : 20u;
+  uint64_t off = 128u;
+  for (uint32_t i = 0; i < nfat; i++) {
+    uint8_t *e = buf + 8u + (size_t)i * entry;
+    write_be32(e + 0, cpus[i]);
+    write_be32(e + 4, 0);
+    if (fat64) {
+      write_be64(e + 8, off);
+      write_be64(e + 16, 128u);
+      write_be32(e + 24, 12);
+      write_be32(e + 28, 0);
+    } else {
+      write_be32(e + 8, (uint32_t)off);
+      write_be32(e + 12, 128u);
+      write_be32(e + 16, 12);
+    }
+    off += 128u;
+  }
+}
+
 static void make_elf64(uint8_t buf[256], uint16_t machine) {
   memset(buf, 0, 256);
   buf[0] = 0x7f;
@@ -660,6 +711,152 @@ static void test_ape_bundles(const char *tmp) {
   CHECK(!vt_vtap_pack_dir(src, out, NULL, err, sizeof(err)));
 }
 
+static void test_macos_macho_bundles(const char *tmp) {
+  char src[512], p[600], out[600], err[256];
+  uint8_t macho_arm[256], macho_x64[256], macho_dylib[256];
+  uint8_t fat_uni[512], fat64_uni[512], fat_single[512], java_class[256];
+  make_macho64(macho_arm, 0x0100000cu, 2u);
+  make_macho64(macho_x64, 0x01000007u, 2u);
+  make_macho64(macho_dylib, 0x0100000cu, 6u);
+  const uint32_t both_cpus[2] = {0x01000007u, 0x0100000cu};
+  const uint32_t arm_only[1] = {0x0100000cu};
+  make_fat_macho(fat_uni, false, 2, both_cpus);
+  make_fat_macho(fat64_uni, true, 2, both_cpus);
+  make_fat_macho(fat_single, false, 1, arm_only);
+  memset(java_class, 0, sizeof(java_class));
+  write_be32(java_class + 0, 0xcafebabeu);
+  write_be32(java_class + 4, 52u); /* Java 8 class version */
+
+  const char *arm_manifest = "[bundle]\nformat = 1\nid = mac-arm\n"
+                             "version = 1.0.0\nipc = 2\n[target]\n"
+                             "os = macos\narch = aarch64\nabi = darwin\n"
+                             "abi_min = 14.0\n";
+  const char *x64_manifest = "[bundle]\nformat = 1\nid = mac-x64\n"
+                             "ipc = 2\n[target]\nos = macos\narch = x86_64\n"
+                             "abi = darwin\nabi_min = 13.0\n";
+  const char *uni_manifest = "[bundle]\nformat = 1\nid = mac-uni\n"
+                             "ipc = 2\n[target]\nos = macos\narch = any\n"
+                             "abi = darwin\nabi_min = 13.0\n";
+  const char *bad_abi_manifest = "[bundle]\nformat = 1\nid = mac-bad\n"
+                                 "ipc = 2\n[target]\nos = macos\n"
+                                 "arch = aarch64\nabi = glibc\n"
+                                 "abi_min = 14.0\n";
+
+  /* thin arm64 Mach-O */
+  snprintf(src, sizeof(src), "%s/mac-arm", tmp);
+  snprintf(p, sizeof(p), "%s/manifest.ini", src);
+  write_text(p, arm_manifest);
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_bytes(p, macho_arm, sizeof(macho_arm));
+  snprintf(out, sizeof(out), "%s/mac-arm.vtap", tmp);
+  vt_vtap_inventory inv = {0};
+  CHECK(vt_vtap_pack_dir(src, out, &inv, err, sizeof(err)));
+  CHECK(strcmp(inv.manifest.target.os, "macos") == 0 &&
+        strcmp(inv.manifest.target.abi, "darwin") == 0 &&
+        inv.manifest.target.abi_major == 14);
+#if defined(__linux__)
+  CHECK(!vt_vtap_target_host_supports(&inv.manifest.target, err, sizeof(err)));
+#elif defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+  vt_vtap_target low = inv.manifest.target;
+  low.abi_major = 10;
+  low.abi_minor = 0;
+  CHECK(vt_vtap_target_host_supports(&low, err, sizeof(err)));
+  vt_vtap_target high = inv.manifest.target;
+  high.abi_major = 99;
+  CHECK(!vt_vtap_target_host_supports(&high, err, sizeof(err)));
+#endif
+  vt_vtap_inventory_free(&inv);
+
+  /* thin x86_64 Mach-O */
+  snprintf(src, sizeof(src), "%s/mac-x64", tmp);
+  snprintf(p, sizeof(p), "%s/manifest.ini", src);
+  write_text(p, x64_manifest);
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_bytes(p, macho_x64, sizeof(macho_x64));
+  snprintf(out, sizeof(out), "%s/mac-x64.vtap", tmp);
+  CHECK(vt_vtap_pack_dir(src, out, &inv, err, sizeof(err)));
+  vt_vtap_inventory_free(&inv);
+
+  /* universal fat Mach-O (32-bit and 64-bit fat headers) */
+  snprintf(src, sizeof(src), "%s/mac-uni", tmp);
+  snprintf(p, sizeof(p), "%s/manifest.ini", src);
+  write_text(p, uni_manifest);
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_bytes(p, fat_uni, sizeof(fat_uni));
+  snprintf(out, sizeof(out), "%s/mac-uni.vtap", tmp);
+  CHECK(vt_vtap_pack_dir(src, out, &inv, err, sizeof(err)));
+#if defined(__APPLE__)
+  vt_vtap_target uni_low = inv.manifest.target;
+  uni_low.abi_major = 10;
+  uni_low.abi_minor = 0;
+  CHECK(vt_vtap_target_host_supports(&uni_low, err, sizeof(err)));
+#else
+  CHECK(!vt_vtap_target_host_supports(&inv.manifest.target, err, sizeof(err)));
+#endif
+  vt_vtap_inventory_free(&inv);
+
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_bytes(p, fat64_uni, sizeof(fat64_uni));
+  CHECK(vt_vtap_pack_dir(src, out, &inv, err, sizeof(err)));
+  vt_vtap_inventory_free(&inv);
+
+  /* universal fat Mach-O also satisfies a single-arch manifest */
+  snprintf(src, sizeof(src), "%s/mac-fat-arm", tmp);
+  snprintf(p, sizeof(p), "%s/manifest.ini", src);
+  write_text(p, arm_manifest);
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_bytes(p, fat_uni, sizeof(fat_uni));
+  snprintf(out, sizeof(out), "%s/mac-fat-arm.vtap", tmp);
+  CHECK(vt_vtap_pack_dir(src, out, &inv, err, sizeof(err)));
+  vt_vtap_inventory_free(&inv);
+
+  /* rejections: wrong arch, dylib, thin as universal, incomplete fat, java
+   * class, wrong ABI */
+  snprintf(out, sizeof(out), "%s/mac-bad.vtap", tmp);
+
+  snprintf(src, sizeof(src), "%s/mac-bad-arch", tmp);
+  snprintf(p, sizeof(p), "%s/manifest.ini", src);
+  write_text(p, x64_manifest);
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_bytes(p, macho_arm, sizeof(macho_arm));
+  CHECK(!vt_vtap_pack_dir(src, out, NULL, err, sizeof(err)));
+
+  snprintf(src, sizeof(src), "%s/mac-bad-dylib", tmp);
+  snprintf(p, sizeof(p), "%s/manifest.ini", src);
+  write_text(p, arm_manifest);
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_bytes(p, macho_dylib, sizeof(macho_dylib));
+  CHECK(!vt_vtap_pack_dir(src, out, NULL, err, sizeof(err)));
+
+  snprintf(src, sizeof(src), "%s/mac-bad-thin-uni", tmp);
+  snprintf(p, sizeof(p), "%s/manifest.ini", src);
+  write_text(p, uni_manifest);
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_bytes(p, macho_arm, sizeof(macho_arm));
+  CHECK(!vt_vtap_pack_dir(src, out, NULL, err, sizeof(err)));
+
+  snprintf(src, sizeof(src), "%s/mac-bad-fat-uni", tmp);
+  snprintf(p, sizeof(p), "%s/manifest.ini", src);
+  write_text(p, uni_manifest);
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_bytes(p, fat_single, sizeof(fat_single));
+  CHECK(!vt_vtap_pack_dir(src, out, NULL, err, sizeof(err)));
+
+  snprintf(src, sizeof(src), "%s/mac-bad-java", tmp);
+  snprintf(p, sizeof(p), "%s/manifest.ini", src);
+  write_text(p, uni_manifest);
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_bytes(p, java_class, sizeof(java_class));
+  CHECK(!vt_vtap_pack_dir(src, out, NULL, err, sizeof(err)));
+
+  snprintf(src, sizeof(src), "%s/mac-bad-abi", tmp);
+  snprintf(p, sizeof(p), "%s/manifest.ini", src);
+  write_text(p, bad_abi_manifest);
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_bytes(p, macho_arm, sizeof(macho_arm));
+  CHECK(!vt_vtap_pack_dir(src, out, NULL, err, sizeof(err)));
+}
+
 int main(void) {
   test_manifest_and_paths();
 
@@ -669,6 +866,7 @@ int main(void) {
 
   test_pack_reproducible_and_inspect(tmp);
   test_ape_bundles(tmp);
+  test_macos_macho_bundles(tmp);
   test_pack_rejections(tmp);
   test_reader_malformed(tmp);
 
