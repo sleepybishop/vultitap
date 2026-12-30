@@ -211,6 +211,7 @@ static void test_pack_reproducible_and_inspect(const char *tmp) {
 
   snprintf(p, sizeof(p), "%s/manifest.ini", src);
   write_text(p, valid_manifest_x86);
+  CHECK(vt_file_mkdir_p(src) && !vt_file_mkdir_p(p));
   snprintf(p, sizeof(p), "%s/bin/app", src);
   write_bytes(p, elf, sizeof(elf));
   snprintf(p, sizeof(p), "%s/lib/libsurvey.so.1", src);
@@ -336,13 +337,18 @@ static void test_pack_rejections(const char *tmp) {
   uint8_t elf[256];
   make_elf64(elf, 62);
 
+  snprintf(out, sizeof(out), "%s/bad.vtap", tmp);
+  snprintf(src, sizeof(src), "%s/empty", tmp);
+  CHECK(mkdir(src, 0700) == 0);
+  CHECK(!vt_vtap_pack_dir(src, out, NULL, err, sizeof(err)));
+  CHECK(strstr(err, "manifest.ini and bin/app") && access(out, F_OK) != 0);
+
   /* wrong ELF arch */
   snprintf(src, sizeof(src), "%s/bad-arch", tmp);
   snprintf(p, sizeof(p), "%s/manifest.ini", src);
   write_text(p, valid_manifest_arm);
   snprintf(p, sizeof(p), "%s/bin/app", src);
   write_bytes(p, elf, sizeof(elf));
-  snprintf(out, sizeof(out), "%s/bad.vtap", tmp);
   CHECK(!vt_vtap_pack_dir(src, out, NULL, err, sizeof(err)));
 
   /* script instead of ELF */

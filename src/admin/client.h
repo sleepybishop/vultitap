@@ -29,10 +29,6 @@ bool vt_admin_reply_ok(const char *reply);
 bool vt_admin_join_args(int argc, char *const argv[], int start, char *out,
                         size_t cap);
 
-/* compute lowercase hex SHA-256 and byte count of a regular local file */
-bool vt_admin_hash_file(const char *path, char sha_hex[65],
-                        uint64_t *bytes_out);
-
 /* execute one command on a local AF_UNIX owner socket (retrying checking);
  * returns true when a host reply was received in reply (even if ok:false) */
 bool vt_admin_exec_local(const char *socket_path, const char *command,

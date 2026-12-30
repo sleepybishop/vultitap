@@ -159,31 +159,33 @@ bool vt_file_write(const char *path, const void *data, size_t size) {
   return vt_file_write_atomic(path, data, size, NULL, true, NULL);
 }
 
+static bool ensure_directory(const char *path) {
+  if (mkdir(path, 0700) == 0) {
+    return true;
+  }
+  struct stat st;
+  return errno == EEXIST && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
 bool vt_file_mkdir_p(const char *dir) {
   if (!dir || !*dir) {
     return false;
   }
-  size_t len = strlen(dir);
-  char *copy = malloc(len + 1);
+  char *copy = strdup(dir);
   if (!copy) {
     return false;
   }
-  memcpy(copy, dir, len + 1);
-  bool ok = true;
   for (char *slash = strchr(copy + 1, '/'); slash;
        slash = strchr(slash + 1, '/')) {
     *slash = '\0';
-    if (mkdir(copy, 0700) != 0 && errno != EEXIST) {
-      ok = false;
-      break;
+    if (!ensure_directory(copy)) {
+      free(copy);
+      return false;
     }
     *slash = '/';
   }
-  if (ok && mkdir(copy, 0700) != 0 && errno != EEXIST) {
-    ok = false;
-  }
   free(copy);
-  return ok;
+  return ensure_directory(dir);
 }
 
 bool vt_file_ensure_parent_dirs(const char *path) {

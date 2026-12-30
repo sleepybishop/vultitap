@@ -121,7 +121,8 @@ static int source_request(source_worker *w, uint64_t offset, size_t amount,
 }
 
 static int push_app(const qlinq_endpoint_config_t *cfg, const char *app,
-                    const char *path) {
+                    const char *path, vt_upload_approval approve,
+                    void *context) {
   if (!*app || strlen(app) > 63)
     return transfer_failure("invalid app ID");
   for (const unsigned char *c = (const unsigned char *)app; *c; c++)
@@ -164,6 +165,10 @@ static int push_app(const qlinq_endpoint_config_t *cfg, const char *app,
   char sha[65];
   for (unsigned i = 0; i < 32; i++)
     snprintf(sha + 2 * i, 3, "%02x", digest[i]);
+  if (approve && !approve(context, sha, (uint64_t)before.st_size)) {
+    close(fd);
+    return EXIT_FAILURE;
+  }
   qlinq_context_t *ctx = qlinq_context_create(NULL);
   if (!ctx) {
     close(fd);
@@ -436,10 +441,9 @@ end:
   return rc;
 }
 
-int vt_admin_push_app(const qlinq_endpoint_config_t *cfg, int argc,
-                      char **argv) {
-  if (argc != 2)
-    return transfer_failure("usage: push-app APP_ID LOCALFILE");
+int vt_admin_push_app(const qlinq_endpoint_config_t *cfg, const char *app,
+                      const char *path, vt_upload_approval approve,
+                      void *context) {
   struct sigaction action = {0}, old_int, old_term;
   action.sa_handler = transfer_signal;
   sigemptyset(&action.sa_mask);
@@ -450,7 +454,7 @@ int vt_admin_push_app(const qlinq_endpoint_config_t *cfg, int argc,
     sigaction(SIGINT, &old_int, NULL);
     return transfer_failure("could not install cancellation handler");
   }
-  int rc = push_app(cfg, argv[0], argv[1]);
+  int rc = push_app(cfg, app, path, approve, context);
   sigaction(SIGINT, &old_int, NULL);
   sigaction(SIGTERM, &old_term, NULL);
   return rc;

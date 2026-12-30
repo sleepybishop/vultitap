@@ -6,7 +6,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/crypto.h>
-#include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <poll.h>
 #include <stdio.h>
@@ -90,68 +89,6 @@ void vt_admin_profile_auth(const vt_admin_profile *profile,
   memcpy(auth + 4, profile->key, VT_OPERATOR_KEY_SIZE);
 }
 
-bool vt_admin_hash_file(const char *path, char sha_hex[65],
-                        uint64_t *bytes_out) {
-  if (!path || !*path || !sha_hex || !bytes_out) {
-    return false;
-  }
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) {
-    return false;
-  }
-  struct stat st;
-  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
-    close(fd);
-    return false;
-  }
-  EVP_MD_CTX *md = EVP_MD_CTX_new();
-  if (!md || EVP_DigestInit_ex(md, EVP_sha256(), NULL) != 1) {
-    EVP_MD_CTX_free(md);
-    close(fd);
-    return false;
-  }
-  uint8_t buf[65536];
-  uint64_t total = 0;
-  bool ok = true;
-  for (;;) {
-    ssize_t r = read(fd, buf, sizeof(buf));
-    if (r < 0 && errno == EINTR) {
-      continue;
-    }
-    if (r < 0) {
-      ok = false;
-      break;
-    }
-    if (r == 0) {
-      break;
-    }
-    if (EVP_DigestUpdate(md, buf, (size_t)r) != 1) {
-      ok = false;
-      break;
-    }
-    total += (uint64_t)r;
-  }
-  unsigned char digest[32];
-  unsigned dlen = 0;
-  if (ok && (total != (uint64_t)st.st_size ||
-             EVP_DigestFinal_ex(md, digest, &dlen) != 1 || dlen != 32)) {
-    ok = false;
-  }
-  EVP_MD_CTX_free(md);
-  close(fd);
-  if (!ok) {
-    return false;
-  }
-  static const char hex[] = "0123456789abcdef";
-  for (size_t i = 0; i < 32; i++) {
-    sha_hex[i * 2] = hex[digest[i] >> 4];
-    sha_hex[i * 2 + 1] = hex[digest[i] & 0x0f];
-  }
-  sha_hex[64] = '\0';
-  *bytes_out = total;
-  return true;
-}
-
 static int exec_local_once(const char *sock_path, const char *command,
                            uint64_t deadline, char *reply, size_t reply_cap,
                            char *err, size_t err_cap) {
@@ -227,46 +164,42 @@ static int exec_local_once(const char *sock_path, const char *command,
     sent += (size_t)w;
   }
   size_t got = 0;
-  reply[0] = '\0';
-  while (got + 1 < reply_cap) {
+  const char *error = "admin reply exceeded buffer";
+  while (got < reply_cap) {
     struct pollfd pfd = {.fd = fd, .events = POLLIN};
     int pr = poll(&pfd, 1, vt_ipc_poll_ms(deadline));
     if (pr < 0 && errno == EINTR) {
       continue;
     }
     if (pr <= 0) {
-      if (pr == 0) {
-        set_err(err, err_cap, "timed out waiting for host control socket");
-      }
+      error = pr == 0 ? "timed out waiting for host control socket"
+                      : strerror(errno);
       break;
     }
-    ssize_t r = read(fd, reply + got, reply_cap - 1 - got);
+    ssize_t r = read(fd, reply + got, reply_cap - got);
     if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
       continue;
     }
     if (r <= 0) {
+      error =
+          r < 0 ? strerror(errno) : "incomplete reply from host control socket";
       break;
+    }
+    char *end = memchr(reply + got, '\n', (size_t)r);
+    if (end) {
+      if (end > reply && end[-1] == '\r') {
+        end--;
+      }
+      *end = '\0';
+      close(fd);
+      return reply_checking(reply) && vt_ipc_now() < deadline ? 1 : 0;
     }
     got += (size_t)r;
-    reply[got] = '\0';
-    if (strchr(reply, '\n')) {
-      break;
-    }
   }
+  set_err(err, err_cap, error);
+  reply[0] = '\0';
   close(fd);
-  if (!got) {
-    if (!err || !err_cap || !err[0]) {
-      set_err(err, err_cap, "no reply from host control socket");
-    }
-    return -1;
-  }
-  while (got && (reply[got - 1] == '\n' || reply[got - 1] == '\r')) {
-    reply[--got] = '\0';
-  }
-  if (reply_checking(reply) && vt_ipc_now() < deadline) {
-    return 1;
-  }
-  return 0;
+  return -1;
 }
 
 bool vt_admin_exec_local(const char *socket_path, const char *command,
@@ -344,7 +277,6 @@ bool vt_admin_exec_qlinq_auth(const vt_admin_profile *profile,
   bool ready = false;
   bool sent = false;
   bool got_reply = false;
-  bool reply_overflow = false;
   while (vt_ipc_now() < deadline) {
     int timeout = vt_ipc_poll_ms(deadline);
     if (timeout > 20) {
@@ -375,28 +307,21 @@ bool vt_admin_exec_qlinq_auth(const vt_admin_profile *profile,
                  ev.record.data && ev.record.size >= 8 &&
                  vt_get64(ev.record.data) == req_id) {
         size_t len = ev.record.size - 8;
-        char *text = malloc(len + 1);
-        if (text) {
-          if (len) {
-            memcpy(text, (const uint8_t *)ev.record.data + 8, len);
-          }
-          text[len] = '\0';
-          if (reply_checking(text) &&
+        if (len >= reply_cap) {
+          set_err(err, err_cap, "admin reply exceeded buffer");
+        } else {
+          memcpy(reply, (const uint8_t *)ev.record.data + 8, len);
+          reply[len] = '\0';
+          if (reply_checking(reply) &&
               vt_ipc_now() + UINT64_C(200000000) < deadline) {
+            reply[0] = '\0';
             sent = false;
             ++req_id;
             retry_at = vt_ipc_now() + UINT64_C(100000000);
-            free(text);
             qlinq_event_release(&ev);
             continue;
           }
-          if (len + 1 <= reply_cap) {
-            memcpy(reply, text, len + 1);
-            got_reply = true;
-          } else {
-            reply_overflow = true;
-          }
-          free(text);
+          got_reply = true;
         }
         qlinq_event_release(&ev);
         goto done;
@@ -426,10 +351,10 @@ bool vt_admin_exec_qlinq_auth(const vt_admin_profile *profile,
     }
   }
 done:
-  if (reply_overflow) {
-    set_err(err, err_cap, "admin reply exceeded buffer");
-  } else if (!got_reply) {
-    set_err(err, err_cap, "admin request failed or timed out");
+  if (!got_reply) {
+    if (err && err_cap && !err[0]) {
+      set_err(err, err_cap, "admin request failed or timed out");
+    }
   } else if (vt_admin_reply_ok(reply) && !strcmp(command, "shutdown") &&
              qlinq_endpoint_shutdown(ep, "shutdown reply received") ==
                  QLINQ_STATUS_OK) {

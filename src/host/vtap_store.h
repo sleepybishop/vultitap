@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/stat.h>
 
 /* internal coordination hooks shared between artifact.c and vtap_store.c */
 typedef struct vt_artifact_op {
@@ -19,7 +20,10 @@ bool vt_artifact_op_busy(const vt_artifact_store *s, const char *sha);
 bool vt_artifact_op_claim(vt_artifact_op *op, const vt_artifact_store *s,
                           const char *sha);
 void vt_artifact_op_release(vt_artifact_op *op);
-bool vt_artifact_sync_dir_path(const char *dir);
+bool vt_artifact_same_stat(const struct stat *a, const struct stat *b);
+/* Borrow parent_fd and optionally add the bytes freed on the last unlink. */
+bool vt_artifact_remove_bundle_tree(int parent_fd, const char *name,
+                                    uint64_t *reclaimed);
 bool vt_artifact_sync_parent_path(const char *p);
 int vt_artifact_fsync_fd(int fd);
 bool vt_artifact_has_space(const vt_artifact_store *s, uint64_t bytes);

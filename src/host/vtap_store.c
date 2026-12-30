@@ -16,25 +16,11 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifdef __APPLE__
-#define st_mtim st_mtimespec
-#define st_ctim st_ctimespec
-#endif
-
 static bool fail(char *err, size_t cap, const char *msg) {
   if (err && cap) {
     snprintf(err, cap, "%s", msg ? msg : "bundle operation failed");
   }
   return false;
-}
-
-static bool same_stat(const struct stat *a, const struct stat *b) {
-  return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
-         a->st_mode == b->st_mode && a->st_size == b->st_size &&
-         a->st_uid == b->st_uid && a->st_mtim.tv_sec == b->st_mtim.tv_sec &&
-         a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
-         a->st_ctim.tv_sec == b->st_ctim.tv_sec &&
-         a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
 }
 
 enum bundle_cache_state {
@@ -162,7 +148,8 @@ static bool snapshot_walk_fd(int dir_fd, const char *prefix,
         break;
       }
       struct stat sub_st;
-      if (fstat(sub, &sub_st) != 0 || !same_stat(&item.st, &sub_st)) {
+      if (fstat(sub, &sub_st) != 0 ||
+          !vt_artifact_same_stat(&item.st, &sub_st)) {
         ok = false;
       } else {
         ok = snapshot_walk_fd(sub, item.path, files, count, cap, cancelled);
@@ -202,7 +189,7 @@ static bool entry_files_unchanged(const char *bun_dir,
     int n = snprintf(full, sizeof(full), "%s/%s", bun_dir, files[i].path);
     struct stat st;
     if (n <= 0 || (size_t)n >= sizeof(full) || lstat(full, &st) != 0 ||
-        !same_stat(&files[i].st, &st)) {
+        !vt_artifact_same_stat(&files[i].st, &st)) {
       return false;
     }
   }
@@ -216,9 +203,10 @@ cache_lookup(const vt_artifact_store *s, const char *app_id, const char *sha,
   pthread_mutex_lock(&bundle_cache_lock);
   bundle_cache_entry *e = find_cache_locked(s, app_id, sha, bytes);
   enum bundle_cache_state res = BUNDLE_UNKNOWN;
-  if (e && same_stat(&e->archive_st, arch_st) &&
+  if (e && vt_artifact_same_stat(&e->archive_st, arch_st) &&
       ((!bun_st && !e->has_bundle_st) ||
-       (bun_st && e->has_bundle_st && same_stat(&e->bundle_st, bun_st) &&
+       (bun_st && e->has_bundle_st &&
+        vt_artifact_same_stat(&e->bundle_st, bun_st) &&
         (!e->file_count ||
          (bun_dir &&
           entry_files_unchanged(bun_dir, e->files, e->file_count)))))) {
@@ -278,46 +266,6 @@ void vt_vtap_store_forget(const vt_artifact_store *s, const char *sha) {
   pthread_mutex_unlock(&bundle_cache_lock);
 }
 
-static bool remove_tree_fd(int parent_fd, const char *name) {
-  int fd =
-      openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (fd < 0) {
-    return errno == ENOENT;
-  }
-  (void)fchmod(fd, 0700);
-  DIR *dir = fdopendir(fd);
-  if (!dir) {
-    close(fd);
-    return false;
-  }
-  bool ok = true;
-  struct dirent *de;
-  while ((de = readdir(dir)) != NULL) {
-    if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) {
-      continue;
-    }
-    struct stat st;
-    if (fstatat(dirfd(dir), de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-      if (errno != ENOENT) {
-        ok = false;
-      }
-      continue;
-    }
-    if (S_ISDIR(st.st_mode)) {
-      if (!remove_tree_fd(dirfd(dir), de->d_name)) {
-        ok = false;
-      }
-    } else if (unlinkat(dirfd(dir), de->d_name, 0) != 0 && errno != ENOENT) {
-      ok = false;
-    }
-  }
-  closedir(dir);
-  if (unlinkat(parent_fd, name, AT_REMOVEDIR) != 0 && errno != ENOENT) {
-    ok = false;
-  }
-  return ok;
-}
-
 static void remove_tree_path(const char *path) {
   const char *slash = strrchr(path, '/');
   if (!slash || slash == path) {
@@ -334,7 +282,7 @@ static void remove_tree_path(const char *path) {
   if (pfd < 0) {
     return;
   }
-  (void)remove_tree_fd(pfd, slash + 1);
+  (void)vt_artifact_remove_bundle_tree(pfd, slash + 1, NULL);
   close(pfd);
 }
 
@@ -571,7 +519,7 @@ static bool verify_tree_walk(int dir_fd, const char *prefix,
         break;
       }
       struct stat sub_st;
-      if (fstat(sub, &sub_st) != 0 || !same_stat(&st, &sub_st)) {
+      if (fstat(sub, &sub_st) != 0 || !vt_artifact_same_stat(&st, &sub_st)) {
         ok = fail(err, err_cap, "installed bundle directory changed");
       } else {
         ok = verify_tree_walk(sub, rel, inv, matched, cancelled, err, err_cap);
@@ -597,9 +545,9 @@ static bool verify_tree_walk(int dir_fd, const char *prefix,
       }
       struct stat f1, f2;
       char got_sha[65];
-      if (fstat(fd, &f1) != 0 || !same_stat(&st, &f1) ||
+      if (fstat(fd, &f1) != 0 || !vt_artifact_same_stat(&st, &f1) ||
           !hash_file_fd(fd, expected->size, got_sha, cancelled) ||
-          fstat(fd, &f2) != 0 || !same_stat(&f1, &f2) ||
+          fstat(fd, &f2) != 0 || !vt_artifact_same_stat(&f1, &f2) ||
           strcmp(got_sha, expected->sha256) != 0) {
         ok = fail(err, err_cap, "installed bundle file digest mismatch");
       } else {
@@ -764,7 +712,8 @@ static bool verify_installed_locked(const vt_artifact_store *s,
     } else {
       size_t matched = 0;
       struct stat fd_st;
-      if (fstat(bun_fd, &fd_st) != 0 || !same_stat(&bun_st, &fd_st)) {
+      if (fstat(bun_fd, &fd_st) != 0 ||
+          !vt_artifact_same_stat(&bun_st, &fd_st)) {
         ok = fail(err, err_cap, "installed bundle changed during check");
       } else if (verify_tree_walk(bun_fd, "", &inv, &matched, cancelled, err,
                                   err_cap)) {
@@ -789,7 +738,8 @@ static bool verify_installed_locked(const vt_artifact_store *s,
     return fail(err, err_cap, "bundle verification cancelled");
   }
   if (lstat(arch, &arch_after) != 0 || lstat(bun, &bun_after) != 0 ||
-      !same_stat(&arch_st, &arch_after) || !same_stat(&bun_st, &bun_after)) {
+      !vt_artifact_same_stat(&arch_st, &arch_after) ||
+      !vt_artifact_same_stat(&bun_st, &bun_after)) {
     free(file_stats);
     return fail(err, err_cap, "bundle changed during verification");
   }
@@ -809,7 +759,8 @@ static bool verify_installed_locked(const vt_artifact_store *s,
       return fail(err, err_cap, "failed to sync bundle store");
     }
     if (!entry_files_unchanged(bun, file_stats, file_count) ||
-        lstat(bun, &bun_after) != 0 || !same_stat(&bun_st, &bun_after)) {
+        lstat(bun, &bun_after) != 0 ||
+        !vt_artifact_same_stat(&bun_st, &bun_after)) {
       free(file_stats);
       return fail(err, err_cap, "bundle changed during verification; retry");
     }
@@ -861,7 +812,8 @@ int vt_vtap_store_status(const vt_artifact_store *s, const char *app_id,
       bool read_ok = fd >= 0 && hash_file_fd(fd, bytes, digest, cancelled);
       if (fd >= 0)
         close(fd);
-      if (read_ok && lstat(arch, &after) == 0 && same_stat(&arch_st, &after)) {
+      if (read_ok && lstat(arch, &after) == 0 &&
+          vt_artifact_same_stat(&arch_st, &after)) {
         bool valid = !strcmp(digest, sha);
         cache_store(s, app_id, sha, bytes, &after, NULL, NULL, 0,
                     valid ? BUNDLE_VERIFIED : BUNDLE_BAD,
@@ -891,8 +843,8 @@ static bool retain_raw_archive(const vt_artifact_store *s, const char *raw,
   int input = open(raw, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   int output = -1;
   struct stat before, after;
-  bool ok =
-      input >= 0 && fstat(input, &before) == 0 && same_stat(expected, &before);
+  bool ok = input >= 0 && fstat(input, &before) == 0 &&
+            vt_artifact_same_stat(expected, &before);
   if (ok) {
     output = vt_artifact_begin(s, sha, bytes, partial, sizeof(partial), err,
                                err_cap);
@@ -932,8 +884,8 @@ static bool retain_raw_archive(const vt_artifact_store *s, const char *raw,
     total += (uint64_t)nr;
   }
   if (ok) {
-    ok = fstat(input, &after) == 0 && same_stat(&before, &after) &&
-         lstat(raw, &after) == 0 && same_stat(&before, &after) &&
+    ok = fstat(input, &after) == 0 && vt_artifact_same_stat(&before, &after) &&
+         lstat(raw, &after) == 0 && vt_artifact_same_stat(&before, &after) &&
          fchmod(output, 0400) == 0 && vt_artifact_fsync_fd(output) == 0;
   }
   if (input >= 0 && close(input) != 0)
@@ -1171,7 +1123,8 @@ after_extract:
   }
   if (!ok && content_error) {
     struct stat cur_st;
-    if (lstat(src_path, &cur_st) == 0 && same_stat(&src_st, &cur_st)) {
+    if (lstat(src_path, &cur_st) == 0 &&
+        vt_artifact_same_stat(&src_st, &cur_st)) {
       cache_store(s, app_id, sha, bytes, &cur_st, NULL, NULL, 0, BUNDLE_BAD,
                   err && *err ? err : "invalid bundle");
     }

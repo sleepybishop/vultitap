@@ -104,8 +104,8 @@ static bool sync_parent(const char *p) {
   return sync_dir(b);
 }
 
-static bool remove_bundle_tree(int parent_fd, const char *name,
-                               uint64_t *reclaimed) {
+bool vt_artifact_remove_bundle_tree(int parent_fd, const char *name,
+                                    uint64_t *reclaimed) {
   int fd =
       openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0)
@@ -128,7 +128,7 @@ static bool remove_bundle_tree(int parent_fd, const char *name,
       continue;
     }
     if (S_ISDIR(st.st_mode)) {
-      if (!remove_bundle_tree(dirfd(dir), de->d_name, reclaimed))
+      if (!vt_artifact_remove_bundle_tree(dirfd(dir), de->d_name, reclaimed))
         ok = false;
     } else if (unlinkat(dirfd(dir), de->d_name, 0) == 0) {
       if (reclaimed && S_ISREG(st.st_mode) && st.st_nlink <= 1)
@@ -178,7 +178,7 @@ bool vt_artifact_init(vt_artifact_store *s, const char *d, char *e, size_t n) {
       struct dirent *de;
       while ((de = readdir(bdir)))
         if (strncmp(de->d_name, ".stage-", 7) == 0)
-          (void)remove_bundle_tree(dirfd(bdir), de->d_name, NULL);
+          (void)vt_artifact_remove_bundle_tree(dirfd(bdir), de->d_name, NULL);
       closedir(bdir);
     } else {
       close(bfd);
@@ -246,8 +246,6 @@ bool vt_artifact_op_claim(vt_artifact_op *op, const vt_artifact_store *s,
 
 void vt_artifact_op_release(vt_artifact_op *op) { release(op); }
 
-bool vt_artifact_sync_dir_path(const char *dir) { return sync_dir(dir); }
-
 bool vt_artifact_sync_parent_path(const char *p) { return sync_parent(p); }
 
 int vt_artifact_fsync_fd(int fd) { return artifact_fsync(fd); }
@@ -267,7 +265,7 @@ bool vt_artifact_has_space(const vt_artifact_store *s, uint64_t bytes) {
 #define st_ctim st_ctimespec
 #endif
 
-static bool same_file(const struct stat *a, const struct stat *b) {
+bool vt_artifact_same_stat(const struct stat *a, const struct stat *b) {
   return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
          a->st_mode == b->st_mode && a->st_size == b->st_size &&
          a->st_uid == b->st_uid && a->st_mtim.tv_sec == b->st_mtim.tv_sec &&
@@ -295,7 +293,8 @@ static verified_entry *find_entry(const struct stat *st, const char *sha) {
 static enum verification lookup(const struct stat *st, const char *sha) {
   pthread_mutex_lock(&state_mutex);
   verified_entry *v = find_entry(st, sha);
-  enum verification result = v && same_file(&v->st, st) ? v->result : UNKNOWN;
+  enum verification result =
+      v && vt_artifact_same_stat(&v->st, st) ? v->result : UNKNOWN;
   pthread_mutex_unlock(&state_mutex);
   return result;
 }
@@ -369,7 +368,7 @@ static enum verification check_content(int fd, const struct stat *st,
          len == 32;
   EVP_MD_CTX_free(ctx);
   struct stat end;
-  if (!ok || fstat(fd, &end) || !same_file(st, &end))
+  if (!ok || fstat(fd, &end) || !vt_artifact_same_stat(st, &end))
     return UNKNOWN;
   char hex[65];
   for (int i = 0; i < 32; i++)
@@ -401,7 +400,7 @@ static bool ensure_durable(int fd, const struct stat *st, const char *path,
     return true;
   struct stat end;
   if (artifact_fsync(fd) || !sync_parent(path) || fstat(fd, &end) ||
-      !same_file(st, &end))
+      !vt_artifact_same_stat(st, &end))
     return false;
   remember(&end, sha, DURABLE);
   return true;
@@ -599,7 +598,7 @@ bool vt_artifact_install(const vt_artifact_store *s, const char *sha,
    * exact inode, keeping it pinned through the whole promotion */
   fd = open(obj.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   struct stat before, existing;
-  if (fd < 0 || fstat(fd, &before) || !same_file(&obj.st, &before))
+  if (fd < 0 || fstat(fd, &before) || !vt_artifact_same_stat(&obj.st, &before))
     goto done;
   if (!strcmp(obj.path, src) && link(src, out))
     goto done;
@@ -801,7 +800,7 @@ bool vt_artifact_gc(const vt_artifact_store *s, const char *const *keep_shas,
         continue;
       }
       uint64_t freed = 0;
-      if (remove_bundle_tree(dirfd(bdir), de->d_name, &freed)) {
+      if (vt_artifact_remove_bundle_tree(dirfd(bdir), de->d_name, &freed)) {
         vt_vtap_store_forget(s, de->d_name);
         stats.removed++;
         stats.reclaimed_bytes += freed;

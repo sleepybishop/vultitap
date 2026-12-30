@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,30 @@ def main(host_bin, admin_bin):
         catalog = write_pattern_catalog(root, host_bin, "alt-pad")
         sock = root / "control.sock"
         args = ["--control-socket", str(sock), "--catalog", str(catalog)]
+
+        # A lost connection after an OK prefix is not a completed command.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.settimeout(5)
+            server.bind(str(sock))
+            server.listen()
+            # VT_ADMIN_REPLY_MAX includes the final newline or terminator.
+            exact = b'{"ok":true}'.ljust(16385) + b'\n'
+            for response, error in ((b'{"ok":true', "incomplete reply"),
+                                    (exact, None),
+                                    (exact[:-1] + b' \n', "exceeded buffer")):
+                with subprocess.Popen([admin_bin, "--socket", str(sock), "status"],
+                                      env=env, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True) as admin:
+                    with server.accept()[0] as conn:
+                        conn.settimeout(5)
+                        assert conn.recv(7, socket.MSG_WAITALL) == b"status\n"
+                        conn.sendall(response)
+                    out, err = admin.communicate(timeout=5)
+                    if error:
+                        assert admin.returncode and not out and error in err, (out, err)
+                    else:
+                        assert not admin.returncode and out == response.decode(), (out, err)
+        sock.unlink()
 
         def command(*cmd, ok=True):
             return run_admin(admin_bin, ["--socket", str(sock), *cmd], env, expect_ok=ok)

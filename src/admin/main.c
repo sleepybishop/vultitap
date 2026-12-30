@@ -33,6 +33,69 @@ static int print_reply(bool got_reply, const char *reply, const char *err) {
   return vt_admin_reply_ok(reply) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
+typedef struct {
+  const vt_admin_profile *profile;
+  int argc;
+  char **argv;
+} approval;
+
+static bool approve_upload(void *opaque, const char *sha, uint64_t bytes) {
+  const approval *a = opaque;
+  char sha_arg[80], bytes_arg[48];
+  snprintf(sha_arg, sizeof(sha_arg), "sha256=%s", sha);
+  snprintf(bytes_arg, sizeof(bytes_arg), "bytes=%llu",
+           (unsigned long long)bytes);
+  char *args[32] = {"approve-app", a->argv[0], sha_arg, bytes_arg};
+  int count = 4;
+  bool infer_format = has_vtap_suffix(a->argv[1]);
+  for (int i = 2; i < a->argc; i++) {
+    if (!strncmp(a->argv[i], "format=", 7)) {
+      infer_format = false;
+    }
+  }
+  if (infer_format) {
+    args[count++] = "format=vtap-v1";
+  }
+  if (a->argc - 2 > (int)(sizeof(args) / sizeof(*args)) - count) {
+    puts("{\"ok\":false,\"error\":\"too many approval options\"}");
+    return false;
+  }
+  for (int i = 2; i < a->argc; i++) {
+    args[count++] = a->argv[i];
+  }
+  char cmd[8192], reply[VT_ADMIN_REPLY_MAX], err[512];
+  if (!vt_admin_join_args(count, args, 0, cmd, sizeof(cmd))) {
+    puts(
+        "{\"ok\":false,\"error\":\"invalid or overly long approval command\"}");
+    return false;
+  }
+  bool got = vt_admin_exec_profile(a->profile, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS,
+                                   reply, sizeof(reply), err, sizeof(err));
+  return print_reply(got, reply, err) == EXIT_SUCCESS;
+}
+
+static int push_app(const vt_admin_profile *profile, int argc, char **argv) {
+  bool approve = argc && !strcmp(argv[0], "--approve");
+  if (approve) {
+    argv++;
+    argc--;
+  }
+  if (argc < 2 || (!approve && argc != 2)) {
+    puts("{\"ok\":false,\"error\":\"usage: push-app [--approve] <id> "
+         "<local-file> [opts...]\"}");
+    return EXIT_FAILURE;
+  }
+  uint8_t auth[VT_OPERATOR_AUTH_KEY_SIZE];
+  vt_admin_profile_auth(profile, auth);
+  qlinq_endpoint_config_t cfg =
+      vt_admin_endpoint_config(profile, auth, sizeof(auth), 30000);
+  approval a = {profile, argc, argv};
+  int rc = vt_admin_push_app(&cfg, argv[0], argv[1],
+                             approve ? approve_upload : NULL, &a);
+  OPENSSL_cleanse(auth, sizeof(auth));
+  return rc;
+}
+
 int main(int argc, char *argv[]) {
   if (argc < 2 || !strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")) {
     usage(stdout);
@@ -89,84 +152,20 @@ int main(int argc, char *argv[]) {
       }
       return EXIT_FAILURE;
     }
-    uint8_t auth[VT_OPERATOR_AUTH_KEY_SIZE];
-    vt_admin_profile_auth(&prof, auth);
     int rc = EXIT_FAILURE;
     if (push) {
-      int p_argc = argc - 4;
-      char **p_argv = argv + 4;
-      if (p_argc >= 1 && !strcmp(p_argv[0], "--approve")) {
-        if (p_argc < 3) {
-          puts("{\"ok\":false,\"error\":\"usage: push-app --approve <id> "
-               "<local-file> [opts...]\"}");
-          rc = EXIT_FAILURE;
-        } else {
-          const char *app_id = p_argv[1];
-          const char *file_path = p_argv[2];
-          char sha_hex[65];
-          uint64_t file_bytes = 0;
-          if (!vt_admin_hash_file(file_path, sha_hex, &file_bytes)) {
-            puts("{\"ok\":false,\"error\":\"could not read local artifact\"}");
-            rc = EXIT_FAILURE;
-          } else {
-            bool has_fmt = false;
-            for (int i = 3; i < p_argc; i++) {
-              if (!strncmp(p_argv[i], "format=", 7)) {
-                has_fmt = true;
-              }
-            }
-            char sha_arg[80], bytes_arg[48];
-            snprintf(sha_arg, sizeof(sha_arg), "sha256=%s", sha_hex);
-            snprintf(bytes_arg, sizeof(bytes_arg), "bytes=%llu",
-                     (unsigned long long)file_bytes);
-            char *ap_argv[40];
-            int ap_argc = 0;
-            ap_argv[ap_argc++] = "approve-app";
-            ap_argv[ap_argc++] = (char *)app_id;
-            ap_argv[ap_argc++] = sha_arg;
-            ap_argv[ap_argc++] = bytes_arg;
-            if (!has_fmt && has_vtap_suffix(file_path)) {
-              ap_argv[ap_argc++] = "format=vtap-v1";
-            }
-            for (int i = 3; i < p_argc && ap_argc < 39; i++) {
-              ap_argv[ap_argc++] = p_argv[i];
-            }
-            char cmd[8192];
-            if (!vt_admin_join_args(ap_argc, ap_argv, 0, cmd, sizeof(cmd))) {
-              puts("{\"ok\":false,\"error\":\"approval command too long\"}");
-              rc = EXIT_FAILURE;
-            } else {
-              bool got = vt_admin_exec_qlinq_auth(
-                  &prof, auth, sizeof(auth), cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS,
-                  reply, sizeof(reply), NULL, err, sizeof(err));
-              rc = print_reply(got, reply, err);
-              if (rc == EXIT_SUCCESS) {
-                char *push_only[2] = {(char *)app_id, (char *)file_path};
-                qlinq_endpoint_config_t cfg =
-                    vt_admin_endpoint_config(&prof, auth, sizeof(auth), 30000);
-                rc = vt_admin_push_app(&cfg, 2, push_only);
-              }
-            }
-          }
-        }
-      } else {
-        /* never serialize a sender-local path into a remote command */
-        qlinq_endpoint_config_t cfg =
-            vt_admin_endpoint_config(&prof, auth, sizeof(auth), 30000);
-        rc = vt_admin_push_app(&cfg, p_argc, p_argv);
-      }
+      rc = push_app(&prof, argc - 4, argv + 4);
     } else {
       char cmd[8192];
       if (vt_admin_join_args(argc, argv, 3, cmd, sizeof(cmd))) {
-        bool got = vt_admin_exec_qlinq_auth(
-            &prof, auth, sizeof(auth), cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
-            sizeof(reply), NULL, err, sizeof(err));
+        bool got =
+            vt_admin_exec_profile(&prof, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS,
+                                  reply, sizeof(reply), err, sizeof(err));
         rc = print_reply(got, reply, err);
       } else {
         fputs("invalid or overly long command\n", stderr);
       }
     }
-    OPENSSL_cleanse(auth, sizeof(auth));
     OPENSSL_cleanse(&prof, sizeof(prof));
     return rc;
   }

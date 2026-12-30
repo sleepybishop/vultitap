@@ -33,7 +33,7 @@ bool vt_executable_path(char *buf, size_t cap) {
   memcpy(buf, exe, length + 1);
   return true;
 #else
-  ssize_t length = readlink("/proc/self/exe", buf, cap - 1);
+  ssize_t length = readlink("/proc/self/exe", buf, cap);
   if (length <= 0 || (size_t)length >= cap) {
     return false;
   }

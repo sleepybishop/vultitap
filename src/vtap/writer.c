@@ -70,8 +70,15 @@ static bool scan_dir(int dir_fd, const char *prefix, size_t depth,
   }
 
   bool ok = true;
-  struct dirent *de;
-  while (ok && (de = readdir(dir)) != NULL) {
+  while (ok) {
+    errno = 0;
+    struct dirent *de = readdir(dir);
+    if (!de) {
+      if (errno) {
+        ok = fail(err, err_cap, "could not read source directory");
+      }
+      break;
+    }
     if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) {
       continue;
     }
@@ -280,7 +287,9 @@ bool vt_vtap_pack_dir(const char *src_dir, const char *out_path,
   pack_list list = {0};
   bool ok = scan_dir(root_fd, "", 0, &list, err, err_cap);
   if (ok) {
-    qsort(list.items, list.count, sizeof(*list.items), compare_items);
+    if (list.count > 1) {
+      qsort(list.items, list.count, sizeof(*list.items), compare_items);
+    }
     if (list.count < 2 || strcmp(list.items[0].rel, "manifest.ini") != 0 ||
         strcmp(list.items[1].rel, "bin/app") != 0) {
       ok = fail(err, err_cap,
