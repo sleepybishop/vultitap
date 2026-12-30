@@ -40,8 +40,10 @@ bool vt_control_load_approvals(vt_catalog_store *, const char *, char *,
                                size_t);
 
 /* paired QLINQ operators have session authority unless granted owner role */
-void vt_control_execute_operator(vt_control_env *env, const char *command,
-                                 char *reply, size_t reply_cap);
+size_t vt_control_execute_operator_mp(vt_control_env *env, const char *command,
+                                      uint8_t *reply, size_t reply_cap);
+size_t vt_control_execute_owner_mp(vt_control_env *env, const char *command,
+                                   uint8_t *reply, size_t reply_cap);
 void vt_control_execute_owner(vt_control_env *env, const char *command,
                               char *reply, size_t reply_cap);
 

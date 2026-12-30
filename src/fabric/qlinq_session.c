@@ -2097,14 +2097,15 @@ static void handle_admin_request(vt_net_host *host,
     memcpy(cmd, bytes + 8, cmd_len);
   }
   cmd[cmd_len] = '\0';
-  char reply[16384];
-  reply[0] = '\0';
+  uint8_t reply[16384];
   host->admin_request_peer = event->peer_id;
-  host->admin_handler(host->admin_context, op->id, op->name, cmd, reply,
-                      sizeof(reply));
+  size_t rlen = host->admin_handler(host->admin_context, op->id, op->name, cmd,
+                                    reply, sizeof(reply));
   host->admin_request_peer = 0;
   free(cmd);
-  size_t rlen = strlen(reply);
+  if (rlen > sizeof(reply)) {
+    rlen = 0;
+  }
   uint8_t *out = malloc(8 + rlen);
   if (!out) {
     return;

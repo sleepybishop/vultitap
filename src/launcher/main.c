@@ -6,7 +6,6 @@
 #include "launcher/dispatch.h"
 #include "launcher/hosts.h"
 #include "launcher/join_client.h"
-#include "launcher/json_read.h"
 #include "launcher/manage.h"
 #include "launcher/run_here.h"
 #include "platform/mp_json.h"
@@ -535,11 +534,10 @@ static int cmd_pair(const char *config_dir, int argc, char *argv[]) {
     return report_err(json_out, err, false);
   }
   vt_known_host host = {0};
-  char status_reply[VT_ADMIN_REPLY_MAX] = {0};
   char recovery[600] = {0};
   if (!vt_hosts_pair(&store, token_or_path, name, VT_ADMIN_DEFAULT_TIMEOUT_MS,
-                     &host, status_reply, sizeof(status_reply), recovery,
-                     sizeof(recovery), err, sizeof(err))) {
+                     &host, NULL, recovery, sizeof(recovery), err,
+                     sizeof(err))) {
     return report_err(json_out, err, false);
   }
   if (json_out) {
@@ -603,16 +601,26 @@ static int cmd_hosts(const char *config_dir, int argc, char *argv[]) {
     uint64_t online_count = 0;
     snprintf(role, sizeof(role), "%s", h->role);
     if (!offline && h->has_profile) {
-      char reply[VT_ADMIN_REPLY_MAX];
+      vt_admin_reply reply = {0};
       char tmp_err[256];
-      if (vt_manage_exec(&store, h->slug, "status", 2000, reply, sizeof(reply),
-                         tmp_err, sizeof(tmp_err)) &&
-          vt_admin_reply_ok(reply)) {
-        online = true;
-        (void)vt_json_get_bool(reply, "idle", &idle);
-        (void)vt_json_get_string(reply, "app", app, sizeof(app));
-        (void)vt_json_get_string(reply, "role", role, sizeof(role));
-        (void)vt_json_get_u64(reply, "online_count", &online_count);
+      if (vt_manage_exec(&store, h->slug, "status", 2000, &reply, tmp_err,
+                         sizeof(tmp_err))) {
+        cmsgpack_arena_t *prev = arena;
+        cmsgpack_arena_t *sub = cmsgpack_arena_create(2048);
+        if (sub) {
+          cmsgpack_use_arena(sub);
+          cmsgpack *m = vt_mp_parse_map(reply.bytes, reply.len);
+          bool rok = false;
+          if (vt_mp_get_bool(m, "ok", &rok) && rok) {
+            online = true;
+            (void)vt_mp_get_bool(m, "idle", &idle);
+            (void)vt_mp_get_str(m, "app", app, sizeof(app));
+            (void)vt_mp_get_str(m, "role", role, sizeof(role));
+            (void)vt_mp_get_u64(m, "online_count", &online_count);
+          }
+          cmsgpack_use_arena(prev);
+          cmsgpack_arena_destroy(sub);
+        }
       }
     }
     if (json_out) {
@@ -685,26 +693,27 @@ static int cmd_simple_host(const char *config_dir, const char *remote_cmd,
   }
   vt_host_store store;
   char err[512] = {0};
-  char reply[VT_ADMIN_REPLY_MAX] = {0};
+  vt_admin_reply reply = {0};
   if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
       !vt_manage_exec(&store, host, remote_cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS,
-                      reply, sizeof(reply), err, sizeof(err))) {
+                      &reply, err, sizeof(err))) {
     return report_err(json_out, err, false);
   }
+  bool ok = vt_admin_reply_ok(&reply);
   if (json_out) {
-    printf("%s\n", reply);
-    return vt_admin_reply_ok(reply) ? EXIT_SUCCESS : EXIT_FAILURE;
+    (void)vt_admin_reply_print_json(&reply, stdout);
+    return ok ? EXIT_SUCCESS : EXIT_FAILURE;
   }
-  if (!vt_admin_reply_ok(reply)) {
+  if (!ok) {
     char msg[256];
-    if (vt_json_get_string(reply, "error", msg, sizeof(msg)) && msg[0]) {
+    if (vt_admin_reply_get_str(&reply, "error", msg, sizeof(msg)) && msg[0]) {
       fprintf(stderr, "%s\n", msg);
     } else {
-      fprintf(stderr, "%s\n", reply);
+      (void)vt_admin_reply_print_json(&reply, stderr);
     }
     return EXIT_FAILURE;
   }
-  printf("%s\n", reply);
+  (void)vt_admin_reply_print_json(&reply, stdout);
   return EXIT_SUCCESS;
 }
 
@@ -726,22 +735,37 @@ static int cmd_apps(const char *config_dir, int argc, char *argv[]) {
   }
   vt_host_store store;
   char err[512] = {0};
-  char list_reply[VT_ADMIN_REPLY_MAX] = {0};
-  char appr_reply[VT_ADMIN_REPLY_MAX] = {0};
+  vt_admin_reply list_reply = {0};
+  vt_admin_reply appr_reply = {0};
   if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
       !vt_manage_exec(&store, host, "list", VT_ADMIN_DEFAULT_TIMEOUT_MS,
-                      list_reply, sizeof(list_reply), err, sizeof(err)) ||
+                      &list_reply, err, sizeof(err)) ||
       !vt_manage_exec(&store, host, "list-approved",
-                      VT_ADMIN_DEFAULT_TIMEOUT_MS, appr_reply,
-                      sizeof(appr_reply), err, sizeof(err))) {
+                      VT_ADMIN_DEFAULT_TIMEOUT_MS, &appr_reply, err,
+                      sizeof(err))) {
     return report_err(json_out, err, false);
   }
-  if (!vt_admin_reply_ok(list_reply) || !vt_admin_reply_ok(appr_reply)) {
+  if (!vt_admin_reply_ok(&list_reply) || !vt_admin_reply_ok(&appr_reply)) {
     return report_err(json_out, "could not query host app lists", false);
   }
-  printf("{\"ok\":true,\"installed\":%s,\"approved\":%s}\n", list_reply,
-         appr_reply);
-  return EXIT_SUCCESS;
+  cmsgpack_arena_t *arena = cmsgpack_arena_create(8192);
+  if (!arena) {
+    return report_err(json_out, "out of memory", false);
+  }
+  cmsgpack_use_arena(arena);
+  cmsgpack *root = cmsgpack_create_map();
+  cmsgpack *inst = vt_mp_parse_map(list_reply.bytes, list_reply.len);
+  cmsgpack *appr = vt_mp_parse_map(appr_reply.bytes, appr_reply.len);
+  bool wrote = false;
+  if (root && inst && appr) {
+    vt_mp_add_bool(root, "ok", true);
+    (void)cmsgpack_add_item_to_map(root, "installed", inst);
+    (void)cmsgpack_add_item_to_map(root, "approved", appr);
+    wrote = vt_mp_print_json_line(stdout, root);
+  }
+  cmsgpack_use_arena(NULL);
+  cmsgpack_arena_destroy(arena);
+  return wrote ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 static int cmd_run_on(const char *config_dir, int argc, char *argv[]) {
@@ -940,44 +964,45 @@ static int cmd_invite(const char *config_dir, int argc, char *argv[]) {
   }
   vt_host_store store;
   char err[512] = {0};
-  char reply[VT_ADMIN_REPLY_MAX] = {0};
+  vt_admin_reply reply = {0};
   if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
-      !vt_manage_exec(&store, host, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
-                      sizeof(reply), err, sizeof(err))) {
+      !vt_manage_exec(&store, host, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS, &reply,
+                      err, sizeof(err))) {
     return report_err(json_out, err, false);
   }
-  if (!vt_admin_reply_ok(reply)) {
+  if (!vt_admin_reply_ok(&reply)) {
     if (json_out) {
-      printf("%s\n", reply);
+      (void)vt_admin_reply_print_json(&reply, stdout);
       return EXIT_FAILURE;
     }
-    char msg[256];
-    (void)vt_json_get_string(reply, "error", msg, sizeof(msg));
-    return report_err(false, msg[0] ? msg : reply, false);
+    char msg[256] = {0};
+    (void)vt_admin_reply_get_str(&reply, "error", msg, sizeof(msg));
+    return report_err(false, msg[0] ? msg : "invite failed", false);
   }
   if (out_file) {
     char token[VT_INVITE_TEXT_SIZE];
-    if (!vt_json_get_string(reply, "token", token, sizeof(token)) ||
+    if (!vt_admin_reply_get_str(&reply, "token", token, sizeof(token)) ||
         !vt_invite_write_file(out_file, token)) {
       OPENSSL_cleanse(token, sizeof(token));
+      OPENSSL_cleanse(&reply, sizeof(reply));
       return report_err(json_out, "could not write invite file", false);
     }
     OPENSSL_cleanse(token, sizeof(token));
   }
   if (json_out) {
-    printf("%s\n", reply);
+    (void)vt_admin_reply_print_json(&reply, stdout);
   } else {
     char token[VT_INVITE_TEXT_SIZE];
     uint64_t inv_id = 0;
-    (void)vt_json_get_u64(reply, "id", &inv_id);
+    (void)vt_admin_reply_get_u64(&reply, "id", &inv_id);
     if (out_file) {
       printf("Saved invite #%" PRIu64 " to %s\n", inv_id, out_file);
-    } else if (vt_json_get_string(reply, "token", token, sizeof(token))) {
+    } else if (vt_admin_reply_get_str(&reply, "token", token, sizeof(token))) {
       printf("%s\n", token);
       OPENSSL_cleanse(token, sizeof(token));
     }
   }
-  OPENSSL_cleanse(reply, sizeof(reply));
+  OPENSSL_cleanse(&reply, sizeof(reply));
   return EXIT_SUCCESS;
 }
 
@@ -1006,14 +1031,14 @@ static int exec_host_cmd_print(const char *config_dir, const char *host,
   }
   vt_host_store store;
   char err[512] = {0};
-  char reply[VT_ADMIN_REPLY_MAX] = {0};
+  vt_admin_reply reply = {0};
   if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
-      !vt_manage_exec(&store, host, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
-                      sizeof(reply), err, sizeof(err))) {
+      !vt_manage_exec(&store, host, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS, &reply,
+                      err, sizeof(err))) {
     return report_err(json_out, err, false);
   }
-  printf("%s\n", reply);
-  return vt_admin_reply_ok(reply) ? EXIT_SUCCESS : EXIT_FAILURE;
+  (void)vt_admin_reply_print_json(&reply, stdout);
+  return vt_admin_reply_ok(&reply) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 static int cmd_host_id_action(const char *config_dir, const char *remote_verb,
@@ -1075,35 +1100,35 @@ static int cmd_contact(const char *config_dir, int argc, char *argv[]) {
   }
   vt_host_store store;
   char err[512] = {0};
-  char reply[VT_ADMIN_REPLY_MAX] = {0};
+  vt_admin_reply reply = {0};
   if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
       !vt_manage_exec(&store, host, "contact", VT_ADMIN_DEFAULT_TIMEOUT_MS,
-                      reply, sizeof(reply), err, sizeof(err))) {
+                      &reply, err, sizeof(err))) {
     return report_err(json_out, err, false);
   }
-  if (!vt_admin_reply_ok(reply)) {
+  if (!vt_admin_reply_ok(&reply)) {
     if (json_out) {
-      printf("%s\n", reply);
+      (void)vt_admin_reply_print_json(&reply, stdout);
       return EXIT_FAILURE;
     }
-    char msg[256];
-    (void)vt_json_get_string(reply, "error", msg, sizeof(msg));
-    return report_err(false, msg[0] ? msg : reply, false);
+    char msg[256] = {0};
+    (void)vt_admin_reply_get_str(&reply, "error", msg, sizeof(msg));
+    return report_err(false, msg[0] ? msg : "contact failed", false);
   }
   if (out_file) {
     char tok[VT_INVITE_TEXT_SIZE];
-    if (!vt_json_get_string(reply, "contact", tok, sizeof(tok)) ||
+    if (!vt_admin_reply_get_str(&reply, "contact", tok, sizeof(tok)) ||
         !vt_contact_write_file(out_file, tok)) {
       return report_err(json_out, "could not write contact file", false);
     }
   }
   if (json_out) {
-    printf("%s\n", reply);
+    (void)vt_admin_reply_print_json(&reply, stdout);
   } else if (out_file) {
     printf("Saved host contact to %s\n", out_file);
   } else {
     char tok[VT_INVITE_TEXT_SIZE];
-    if (vt_json_get_string(reply, "contact", tok, sizeof(tok))) {
+    if (vt_admin_reply_get_str(&reply, "contact", tok, sizeof(tok))) {
       printf("%s\n", tok);
     }
   }
@@ -1325,30 +1350,32 @@ static int cmd_message(const char *config_dir, int argc, char **argv) {
   }
   vt_host_store store;
   char err[512] = {0};
-  char reply[VT_ADMIN_REPLY_MAX] = {0};
+  vt_admin_reply reply = {0};
   if (!vt_hosts_load(config_dir, &store, err, sizeof(err)) ||
-      !vt_manage_exec(&store, host, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
-                      sizeof(reply), err, sizeof(err))) {
+      !vt_manage_exec(&store, host, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS, &reply,
+                      err, sizeof(err))) {
     return report_err(as_json, err, false);
   }
+  bool ok = vt_admin_reply_ok(&reply);
   if (as_json) {
-    puts(reply);
-  } else if (vt_admin_reply_ok(reply)) {
+    (void)vt_admin_reply_print_json(&reply, stdout);
+  } else if (ok) {
     char text[VT_APP_MSG_MAX + 1] = {0};
-    if (vt_json_get_string(reply, "reply", text, sizeof(text)) && text[0]) {
+    if (vt_admin_reply_get_str(&reply, "reply", text, sizeof(text)) &&
+        text[0]) {
       puts(text);
     } else {
       puts("ok");
     }
   } else {
     char msg[512] = {0};
-    if (vt_json_get_string(reply, "error", msg, sizeof(msg)) && msg[0]) {
+    if (vt_admin_reply_get_str(&reply, "error", msg, sizeof(msg)) && msg[0]) {
       fprintf(stderr, "%s\n", msg);
     } else {
-      fprintf(stderr, "%s\n", reply);
+      (void)vt_admin_reply_print_json(&reply, stderr);
     }
   }
-  return vt_admin_reply_ok(reply) ? EXIT_SUCCESS : EXIT_FAILURE;
+  return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 int main(int argc, char *argv[]) {

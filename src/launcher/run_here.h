@@ -1,6 +1,7 @@
 #ifndef VULTITAP_LAUNCHER_RUN_HERE_H
 #define VULTITAP_LAUNCHER_RUN_HERE_H
 
+#include "admin/client.h"
 #include "fabric/invite_token.h"
 #include "host/provision.h"
 
@@ -73,12 +74,12 @@ bool vt_run_here_exec(const vt_run_here_spec *spec,
                       vt_run_here_result *result, char *err, size_t err_cap);
 
 /* poll a host's status endpoint until selection of app_id at >= expected_gen
- * finishes; writes the final status JSON reply into final_reply */
-typedef bool (*vt_status_query_fn)(void *ctx, char *reply, size_t reply_cap,
-                                   char *err, size_t err_cap);
+ * finishes; writes the final status reply into final_reply */
+typedef bool (*vt_status_query_fn)(void *ctx, vt_admin_reply *reply, char *err,
+                                   size_t err_cap);
 bool vt_launcher_wait_selection(vt_status_query_fn query_status, void *ctx,
                                 const char *app_id, uint64_t expected_gen,
-                                char *final_reply, size_t final_reply_cap,
-                                char *err, size_t err_cap);
+                                vt_admin_reply *final_reply, char *err,
+                                size_t err_cap);
 
 #endif

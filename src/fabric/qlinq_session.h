@@ -32,10 +32,10 @@ vt_net_host *vt_net_host_open(qlinq_context_t *,
 vt_net_host *vt_net_host_open_invites(qlinq_context_t *,
                                       const qlinq_endpoint_config_t *,
                                       vt_session *, vt_invites *);
-typedef void (*vt_net_admin_handler)(void *context, uint32_t operator_id,
-                                     const char *operator_name,
-                                     const char *command, char *reply,
-                                     size_t reply_cap);
+typedef size_t (*vt_net_admin_handler)(void *context, uint32_t operator_id,
+                                       const char *operator_name,
+                                       const char *command, uint8_t *reply,
+                                       size_t reply_cap);
 void vt_net_host_set_operators(vt_net_host *, vt_operators *,
                                vt_net_admin_handler, void *context);
 void vt_net_host_revoke_local_observer(vt_net_host *);

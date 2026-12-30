@@ -1,5 +1,6 @@
 """Check unattended startup, app selection and local owner control."""
 
+import json
 import os
 from pathlib import Path
 import socket
@@ -34,28 +35,36 @@ def main(host_bin, admin_bin):
         sock = root / "control.sock"
         args = ["--control-socket", str(sock), "--catalog", str(catalog)]
 
-        # A lost connection after an OK prefix is not a completed command.
+        # A lost connection or oversized binary frame must fail cleanly.
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
             server.settimeout(5)
             server.bind(str(sock))
             server.listen()
-            # VT_ADMIN_REPLY_MAX includes the final newline or terminator.
-            exact = b'{"ok":true}'.ljust(16385) + b'\n'
-            for response, error in ((b'{"ok":true', "incomplete reply"),
-                                    (exact, None),
-                                    (exact[:-1] + b' \n', "exceeded buffer")):
+            pad = "a" * 16374
+            exact = (
+                b"\x82\xa2ok\xc3\xa1p\xda"
+                + len(pad).to_bytes(2, "big")
+                + pad.encode("ascii")
+            )
+            assert len(exact) == 16384
+            for response, error in (
+                ((5).to_bytes(4, "big") + b"\x81\xa2ok", "incomplete reply"),
+                (len(exact).to_bytes(4, "big") + exact, None),
+                ((16385).to_bytes(4, "big"), "exceeded buffer"),
+            ):
                 with subprocess.Popen([admin_bin, "--socket", str(sock), "status"],
                                       env=env, stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE, text=True) as admin:
                     with server.accept()[0] as conn:
                         conn.settimeout(5)
-                        assert conn.recv(7, socket.MSG_WAITALL) == b"status\n"
+                        assert conn.recv(8, socket.MSG_WAITALL) == b"\x01status\n"
                         conn.sendall(response)
                     out, err = admin.communicate(timeout=5)
                     if error:
                         assert admin.returncode and not out and error in err, (out, err)
                     else:
-                        assert not admin.returncode and out == response.decode(), (out, err)
+                        assert not admin.returncode, (out, err)
+                        assert json.loads(out) == {"ok": True, "p": pad}, out
         sock.unlink()
 
         def command(*cmd, ok=True):

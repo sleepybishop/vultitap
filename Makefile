@@ -365,11 +365,11 @@ $(UHD_PASSTHROUGH_TEST): $(call to_objs,t/uhd_passthrough_test.c $(CLIENT_RUNTIM
 $(QLINQ_HOST): $(call to_objs,src/host/main.c src/host/cli.c $(HOST_PROVISION_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
-ADMIN_CLIENT_SOURCES = src/admin/client.c
+ADMIN_CLIENT_SOURCES = src/admin/client.c $(CMSGPACK_SOURCE)
 $(ADMIN_CLI): $(call to_objs,src/admin/main.c $(ADMIN_CLIENT_SOURCES) src/admin/push_app.c $(TRANSFER_SOURCES) src/host/provision.c src/fabric/invite.c src/fabric/invite_host.c src/ipc/record.c $(PLATFORM_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(LDLIBS)
 
-LAUNCHER_SOURCES = src/launcher/main.c src/launcher/run_here.c src/launcher/json_read.c src/launcher/hosts.c src/launcher/dispatch.c src/launcher/manage.c src/launcher/join_client.c src/fabric/join_requests.c src/client/return_store.c $(CMSGPACK_SOURCE)
+LAUNCHER_SOURCES = src/launcher/main.c src/launcher/run_here.c src/launcher/hosts.c src/launcher/dispatch.c src/launcher/manage.c src/launcher/join_client.c src/fabric/join_requests.c src/client/return_store.c
 $(LAUNCHER_CLI): $(call to_objs,$(LAUNCHER_SOURCES) $(ADMIN_CLIENT_SOURCES) src/host/provision.c src/fabric/invite.c src/fabric/invite_host.c src/ipc/record.c $(PLATFORM_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(LDLIBS)
 

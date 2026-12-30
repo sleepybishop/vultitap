@@ -3,8 +3,8 @@
 #include "launcher/run_here.h"
 #include "admin/client.h"
 #include "ipc/record.h"
-#include "launcher/json_read.h"
 #include "platform/ini.h"
+#include "platform/mp_json.h"
 #include "platform/platform.h"
 
 #include <ctype.h>
@@ -429,10 +429,11 @@ static bool spawn_local_host(const char *host_bin, const char *state_dir,
   return true;
 }
 
-static bool extract_host_error(const char *reply, const char *fallback,
-                               char *err, size_t err_cap) {
+static bool extract_host_error(const vt_admin_reply *reply,
+                               const char *fallback, char *err,
+                               size_t err_cap) {
   char msg[256];
-  if (vt_json_get_string(reply, "error", msg, sizeof(msg)) && msg[0]) {
+  if (vt_admin_reply_get_str(reply, "error", msg, sizeof(msg)) && msg[0]) {
     set_err(err, err_cap, msg);
   } else {
     set_err(err, err_cap, fallback);
@@ -441,12 +442,12 @@ static bool extract_host_error(const char *reply, const char *fallback,
 }
 
 static bool wait_for_local_host(const char *sock_path, pid_t host_pid,
-                                const char *log_path, char *reply,
-                                size_t reply_cap, char *err, size_t err_cap) {
+                                const char *log_path, vt_admin_reply *reply,
+                                char *err, size_t err_cap) {
   uint64_t deadline = vt_ipc_now() + UINT64_C(5000000000);
   while (vt_ipc_now() < deadline) {
     char tmp_err[128];
-    if (vt_admin_exec_local(sock_path, "status", 500, reply, reply_cap, tmp_err,
+    if (vt_admin_exec_local(sock_path, "status", 500, reply, tmp_err,
                             sizeof(tmp_err)) &&
         vt_admin_reply_ok(reply)) {
       return true;
@@ -474,30 +475,38 @@ static bool wait_for_local_host(const char *sock_path, pid_t host_pid,
   return false;
 }
 
-static void fill_status_result(const char *status_json,
+static void fill_status_result(const vt_admin_reply *status_reply,
                                vt_run_here_result *result) {
-  (void)vt_json_get_string(status_json, "device_id", result->device_id,
-                           sizeof(result->device_id));
-  (void)vt_json_get_string(status_json, "app", result->app_id,
-                           sizeof(result->app_id));
-  (void)vt_json_get_string(status_json, "observer", result->observer,
-                           sizeof(result->observer));
-  (void)vt_json_get_string(status_json, "display_state", result->display_state,
-                           sizeof(result->display_state));
-  (void)vt_json_get_u64(status_json, "generation", &result->generation);
+  cmsgpack_arena_t *arena = cmsgpack_arena_create(2048);
+  if (!arena) {
+    return;
+  }
+  cmsgpack_use_arena(arena);
+  cmsgpack *m = vt_mp_parse_map(status_reply->bytes, status_reply->len);
+  if (m) {
+    (void)vt_mp_get_str(m, "device_id", result->device_id,
+                        sizeof(result->device_id));
+    (void)vt_mp_get_str(m, "app", result->app_id, sizeof(result->app_id));
+    (void)vt_mp_get_str(m, "observer", result->observer,
+                        sizeof(result->observer));
+    (void)vt_mp_get_str(m, "display_state", result->display_state,
+                        sizeof(result->display_state));
+    (void)vt_mp_get_u64(m, "generation", &result->generation);
+  }
+  cmsgpack_use_arena(NULL);
+  cmsgpack_arena_destroy(arena);
 }
 
-static bool query_local_status(void *ctx, char *reply, size_t reply_cap,
-                               char *err, size_t err_cap) {
+static bool query_local_status(void *ctx, vt_admin_reply *reply, char *err,
+                               size_t err_cap) {
   const char *sock = ctx;
-  return vt_admin_exec_local(sock, "status", 2000, reply, reply_cap, err,
-                             err_cap);
+  return vt_admin_exec_local(sock, "status", 2000, reply, err, err_cap);
 }
 
 bool vt_launcher_wait_selection(vt_status_query_fn query_status, void *ctx,
                                 const char *app_id, uint64_t expected_gen,
-                                char *final_reply, size_t final_reply_cap,
-                                char *err, size_t err_cap) {
+                                vt_admin_reply *final_reply, char *err,
+                                size_t err_cap) {
   uint64_t deadline =
       vt_ipc_now() + (uint64_t)(VT_IPC_OPEN_TIMEOUT_MS + 5000) * 1000000ULL;
   bool finished = false;
@@ -505,26 +514,31 @@ bool vt_launcher_wait_selection(vt_status_query_fn query_status, void *ctx,
   char sel_error[256] = {0};
   char notice[256] = {0};
   while (vt_ipc_now() < deadline) {
-    if (!query_status(ctx, final_reply, final_reply_cap, err, err_cap)) {
+    if (!query_status(ctx, final_reply, err, err_cap)) {
       return false;
     }
     if (!vt_admin_reply_ok(final_reply)) {
       return extract_host_error(final_reply, "status check failed", err,
                                 err_cap);
     }
-    char sel_obj[512];
     char sel_app[VT_INVITE_APP_SIZE] = {0};
     char sel_res[32] = {0};
     uint64_t sel_gen = 0;
-    if (vt_json_get_object(final_reply, "selection", sel_obj,
-                           sizeof(sel_obj))) {
-      (void)vt_json_get_string(sel_obj, "app", sel_app, sizeof(sel_app));
-      (void)vt_json_get_string(sel_obj, "result", sel_res, sizeof(sel_res));
-      (void)vt_json_get_u64(sel_obj, "generation", &sel_gen);
-      (void)vt_json_get_string(sel_obj, "error", sel_error, sizeof(sel_error));
+    cmsgpack_arena_t *arena = cmsgpack_arena_create(2048);
+    if (arena) {
+      cmsgpack_use_arena(arena);
+      cmsgpack *m = vt_mp_parse_map(final_reply->bytes, final_reply->len);
+      cmsgpack *sel = vt_mp_get_map(m, "selection");
+      if (sel) {
+        (void)vt_mp_get_str(sel, "app", sel_app, sizeof(sel_app));
+        (void)vt_mp_get_str(sel, "result", sel_res, sizeof(sel_res));
+        (void)vt_mp_get_u64(sel, "generation", &sel_gen);
+        (void)vt_mp_get_str(sel, "error", sel_error, sizeof(sel_error));
+      }
+      (void)vt_mp_get_str(m, "last_notice", notice, sizeof(notice));
+      cmsgpack_use_arena(NULL);
+      cmsgpack_arena_destroy(arena);
     }
-    (void)vt_json_get_string(final_reply, "last_notice", notice,
-                             sizeof(notice));
     bool gen_matches =
         !expected_gen || sel_gen == expected_gen || sel_gen > expected_gen;
     if (!strcmp(sel_app, app_id) && gen_matches && sel_res[0] &&
@@ -591,11 +605,11 @@ bool vt_run_here_exec(const vt_run_here_spec *spec,
     return false;
   }
 
-  char reply[VT_ADMIN_REPLY_MAX];
+  vt_admin_reply reply = {0};
   char tmp_err[256];
-  if (vt_admin_exec_local(result->control_socket, "status", 1500, reply,
-                          sizeof(reply), tmp_err, sizeof(tmp_err)) &&
-      vt_admin_reply_ok(reply)) {
+  if (vt_admin_exec_local(result->control_socket, "status", 1500, &reply,
+                          tmp_err, sizeof(tmp_err)) &&
+      vt_admin_reply_ok(&reply)) {
     result->reused_host = true;
   } else {
     char host_bin[PATH_MAX];
@@ -606,16 +620,16 @@ bool vt_run_here_exec(const vt_run_here_spec *spec,
                           log_path, sizeof(log_path), err, err_cap)) {
       return false;
     }
-    if (!wait_for_local_host(result->control_socket, host_pid, log_path, reply,
-                             sizeof(reply), err, err_cap)) {
+    if (!wait_for_local_host(result->control_socket, host_pid, log_path, &reply,
+                             err, err_cap)) {
       return false;
     }
     result->reused_host = false;
   }
 
-  fill_status_result(reply, result);
+  fill_status_result(&reply, result);
   bool idle = true;
-  (void)vt_json_get_bool(reply, "idle", &idle);
+  (void)vt_admin_reply_get_bool(&reply, "idle", &idle);
   if (!idle && result->app_id[0] && strcmp(result->app_id, spec->app_id) != 0) {
     bool allow = opts->replace;
     if (!allow && opts->confirm_replace) {
@@ -658,12 +672,12 @@ bool vt_run_here_exec(const vt_run_here_spec *spec,
       return false;
     }
     if (!vt_admin_exec_local(result->control_socket, cmd,
-                             VT_ADMIN_DEFAULT_TIMEOUT_MS, reply, sizeof(reply),
-                             err, err_cap)) {
+                             VT_ADMIN_DEFAULT_TIMEOUT_MS, &reply, err,
+                             err_cap)) {
       return false;
     }
-    if (!vt_admin_reply_ok(reply)) {
-      return extract_host_error(reply, "observer deployment failed", err,
+    if (!vt_admin_reply_ok(&reply)) {
+      return extract_host_error(&reply, "observer deployment failed", err,
                                 err_cap);
     }
   }
@@ -695,30 +709,34 @@ bool vt_run_here_exec(const vt_run_here_spec *spec,
     return false;
   }
   if (!vt_admin_exec_local(result->control_socket, deploy_cmd,
-                           VT_ADMIN_DEFAULT_TIMEOUT_MS, reply, sizeof(reply),
-                           err, err_cap)) {
+                           VT_ADMIN_DEFAULT_TIMEOUT_MS, &reply, err, err_cap)) {
     return false;
   }
-  if (!vt_admin_reply_ok(reply)) {
-    return extract_host_error(reply, "app deployment failed", err, err_cap);
+  if (!vt_admin_reply_ok(&reply)) {
+    return extract_host_error(&reply, "app deployment failed", err, err_cap);
   }
 
   /* check whether the exact requested app and revision are already running */
   if (!vt_admin_exec_local(result->control_socket, "list",
-                           VT_ADMIN_DEFAULT_TIMEOUT_MS, reply, sizeof(reply),
-                           err, err_cap) ||
-      !vt_admin_reply_ok(reply)) {
+                           VT_ADMIN_DEFAULT_TIMEOUT_MS, &reply, err, err_cap) ||
+      !vt_admin_reply_ok(&reply)) {
     if (!err || !err_cap || !err[0]) {
-      return extract_host_error(reply, "could not list host apps", err,
+      return extract_host_error(&reply, "could not list host apps", err,
                                 err_cap);
     }
     return false;
   }
-  char app_obj[1024];
   bool already_active = false;
-  if (vt_json_array_find_object(reply, "apps", "id", spec->app_id, app_obj,
-                                sizeof(app_obj))) {
-    (void)vt_json_get_bool(app_obj, "active", &already_active);
+  cmsgpack_arena_t *list_arena = cmsgpack_arena_create(4096);
+  if (list_arena) {
+    cmsgpack_use_arena(list_arena);
+    cmsgpack *m = vt_mp_parse_map(reply.bytes, reply.len);
+    cmsgpack *app = vt_mp_array_find(m, "apps", "id", spec->app_id);
+    if (app) {
+      (void)vt_mp_get_bool(app, "active", &already_active);
+    }
+    cmsgpack_use_arena(NULL);
+    cmsgpack_arena_destroy(list_arena);
   }
 
   const char *want_observer =
@@ -733,12 +751,12 @@ bool vt_run_here_exec(const vt_run_here_spec *spec,
       if (!strcmp(opts->observer_override, "none")) {
         if (result->observer[0]) {
           if (!vt_admin_exec_local(result->control_socket, "observer-stop",
-                                   VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
-                                   sizeof(reply), err, err_cap)) {
+                                   VT_ADMIN_DEFAULT_TIMEOUT_MS, &reply, err,
+                                   err_cap)) {
             return false;
           }
-          if (!vt_admin_reply_ok(reply)) {
-            return extract_host_error(reply, "observer stop failed", err,
+          if (!vt_admin_reply_ok(&reply)) {
+            return extract_host_error(&reply, "observer stop failed", err,
                                       err_cap);
           }
         }
@@ -750,21 +768,21 @@ bool vt_run_here_exec(const vt_run_here_spec *spec,
           return false;
         }
         if (!vt_admin_exec_local(result->control_socket, ocmd,
-                                 VT_ADMIN_DEFAULT_TIMEOUT_MS, reply,
-                                 sizeof(reply), err, err_cap)) {
+                                 VT_ADMIN_DEFAULT_TIMEOUT_MS, &reply, err,
+                                 err_cap)) {
           return false;
         }
-        if (!vt_admin_reply_ok(reply)) {
-          return extract_host_error(reply, "observer attach failed", err,
+        if (!vt_admin_reply_ok(&reply)) {
+          return extract_host_error(&reply, "observer attach failed", err,
                                     err_cap);
         }
       }
     }
     if (vt_admin_exec_local(result->control_socket, "status",
-                            VT_ADMIN_DEFAULT_TIMEOUT_MS, reply, sizeof(reply),
-                            err, err_cap) &&
-        vt_admin_reply_ok(reply)) {
-      fill_status_result(reply, result);
+                            VT_ADMIN_DEFAULT_TIMEOUT_MS, &reply, err,
+                            err_cap) &&
+        vt_admin_reply_ok(&reply)) {
+      fill_status_result(&reply, result);
     }
     result->reused_app = true;
   } else {
@@ -775,21 +793,21 @@ bool vt_run_here_exec(const vt_run_here_spec *spec,
       return false;
     }
     if (!vt_admin_exec_local(result->control_socket, sel_cmd,
-                             VT_ADMIN_DEFAULT_TIMEOUT_MS, reply, sizeof(reply),
-                             err, err_cap)) {
+                             VT_ADMIN_DEFAULT_TIMEOUT_MS, &reply, err,
+                             err_cap)) {
       return false;
     }
-    if (!vt_admin_reply_ok(reply)) {
-      return extract_host_error(reply, "app selection failed", err, err_cap);
+    if (!vt_admin_reply_ok(&reply)) {
+      return extract_host_error(&reply, "app selection failed", err, err_cap);
     }
     uint64_t expected_gen = 0;
-    (void)vt_json_get_u64(reply, "generation", &expected_gen);
+    (void)vt_admin_reply_get_u64(&reply, "generation", &expected_gen);
     if (!vt_launcher_wait_selection(query_local_status, result->control_socket,
-                                    spec->app_id, expected_gen, reply,
-                                    sizeof(reply), err, err_cap)) {
+                                    spec->app_id, expected_gen, &reply, err,
+                                    err_cap)) {
       return false;
     }
-    fill_status_result(reply, result);
+    fill_status_result(&reply, result);
     result->reused_app = false;
   }
 
@@ -799,11 +817,11 @@ bool vt_run_here_exec(const vt_run_here_spec *spec,
     char *da[2] = {"default-app", (char *)spec->app_id};
     if (!vt_admin_join_args(2, da, 0, dcmd, sizeof(dcmd)) ||
         !vt_admin_exec_local(result->control_socket, dcmd,
-                             VT_ADMIN_DEFAULT_TIMEOUT_MS, reply, sizeof(reply),
-                             err, err_cap) ||
-        !vt_admin_reply_ok(reply)) {
+                             VT_ADMIN_DEFAULT_TIMEOUT_MS, &reply, err,
+                             err_cap) ||
+        !vt_admin_reply_ok(&reply)) {
       if (!err || !err_cap || !err[0]) {
-        return extract_host_error(reply, "could not save default app", err,
+        return extract_host_error(&reply, "could not save default app", err,
                                   err_cap);
       }
       return false;

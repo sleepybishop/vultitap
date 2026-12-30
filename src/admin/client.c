@@ -2,6 +2,7 @@
 
 #include "admin/client.h"
 #include "ipc/wire.h"
+#include "platform/mp_json.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -22,13 +23,98 @@ static void set_err(char *err, size_t cap, const char *msg) {
   }
 }
 
-static bool reply_checking(const char *reply) {
-  static const char prefix[] = "{\"ok\":false,\"checking\":true,";
-  return reply && !strncmp(reply, prefix, sizeof(prefix) - 1);
+static bool reply_valid(const vt_admin_reply *reply) {
+  if (!reply || !reply->len || reply->len > sizeof(reply->bytes)) {
+    return false;
+  }
+  cmsgpack_arena_t *arena = cmsgpack_arena_create(2048);
+  if (!arena) {
+    return false;
+  }
+  cmsgpack_use_arena(arena);
+  bool ok = vt_mp_parse_map(reply->bytes, reply->len) != NULL;
+  cmsgpack_use_arena(NULL);
+  cmsgpack_arena_destroy(arena);
+  return ok;
 }
 
-bool vt_admin_reply_ok(const char *reply) {
-  return reply && strncmp(reply, "{\"ok\":true", 10) == 0;
+static bool reply_checking(const vt_admin_reply *reply) {
+  bool ok = true;
+  bool checking = false;
+  return vt_admin_reply_get_bool(reply, "ok", &ok) && !ok &&
+         vt_admin_reply_get_bool(reply, "checking", &checking) && checking;
+}
+
+bool vt_admin_reply_ok(const vt_admin_reply *reply) {
+  bool ok = false;
+  return vt_admin_reply_get_bool(reply, "ok", &ok) && ok;
+}
+
+bool vt_admin_reply_print_json(const vt_admin_reply *reply, FILE *out) {
+  if (!reply || !reply->len || !out) {
+    return false;
+  }
+  cmsgpack_arena_t *arena = cmsgpack_arena_create(4096);
+  if (!arena) {
+    return false;
+  }
+  cmsgpack_use_arena(arena);
+  cmsgpack *m = vt_mp_parse_map(reply->bytes, reply->len);
+  bool ok = m && vt_mp_print_json_line(out, m);
+  cmsgpack_use_arena(NULL);
+  cmsgpack_arena_destroy(arena);
+  return ok;
+}
+
+bool vt_admin_reply_get_str(const vt_admin_reply *reply, const char *key,
+                            char *out, size_t cap) {
+  if (!reply || !reply->len || !key || !out || !cap) {
+    return false;
+  }
+  cmsgpack_arena_t *arena = cmsgpack_arena_create(2048);
+  if (!arena) {
+    return false;
+  }
+  cmsgpack_use_arena(arena);
+  cmsgpack *m = vt_mp_parse_map(reply->bytes, reply->len);
+  bool ok = vt_mp_get_str(m, key, out, cap);
+  cmsgpack_use_arena(NULL);
+  cmsgpack_arena_destroy(arena);
+  return ok;
+}
+
+bool vt_admin_reply_get_bool(const vt_admin_reply *reply, const char *key,
+                             bool *out) {
+  if (!reply || !reply->len || !key || !out) {
+    return false;
+  }
+  cmsgpack_arena_t *arena = cmsgpack_arena_create(2048);
+  if (!arena) {
+    return false;
+  }
+  cmsgpack_use_arena(arena);
+  cmsgpack *m = vt_mp_parse_map(reply->bytes, reply->len);
+  bool ok = vt_mp_get_bool(m, key, out);
+  cmsgpack_use_arena(NULL);
+  cmsgpack_arena_destroy(arena);
+  return ok;
+}
+
+bool vt_admin_reply_get_u64(const vt_admin_reply *reply, const char *key,
+                            uint64_t *out) {
+  if (!reply || !reply->len || !key || !out) {
+    return false;
+  }
+  cmsgpack_arena_t *arena = cmsgpack_arena_create(2048);
+  if (!arena) {
+    return false;
+  }
+  cmsgpack_use_arena(arena);
+  cmsgpack *m = vt_mp_parse_map(reply->bytes, reply->len);
+  bool ok = vt_mp_get_u64(m, key, out);
+  cmsgpack_use_arena(NULL);
+  cmsgpack_arena_destroy(arena);
+  return ok;
 }
 
 bool vt_admin_join_args(int argc, char *const argv[], int start, char *out,
@@ -89,9 +175,37 @@ void vt_admin_profile_auth(const vt_admin_profile *profile,
   memcpy(auth + 4, profile->key, VT_OPERATOR_KEY_SIZE);
 }
 
+static bool read_exact(int fd, uint8_t *dst, size_t need, uint64_t deadline,
+                       const char **err_out) {
+  size_t got = 0;
+  while (got < need) {
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    int pr = poll(&pfd, 1, vt_ipc_poll_ms(deadline));
+    if (pr < 0 && errno == EINTR) {
+      continue;
+    }
+    if (pr <= 0) {
+      *err_out = pr == 0 ? "timed out waiting for host control socket"
+                         : strerror(errno);
+      return false;
+    }
+    ssize_t r = read(fd, dst + got, need - got);
+    if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+      continue;
+    }
+    if (r <= 0) {
+      *err_out =
+          r < 0 ? strerror(errno) : "incomplete reply from host control socket";
+      return false;
+    }
+    got += (size_t)r;
+  }
+  return true;
+}
+
 static int exec_local_once(const char *sock_path, const char *command,
-                           uint64_t deadline, char *reply, size_t reply_cap,
-                           char *err, size_t err_cap) {
+                           uint64_t deadline, vt_admin_reply *reply, char *err,
+                           size_t err_cap) {
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0) {
     set_err(err, err_cap, strerror(errno));
@@ -131,8 +245,8 @@ static int exec_local_once(const char *sock_path, const char *command,
       return -1;
     }
   }
-  char line[8192];
-  int n = snprintf(line, sizeof(line), "%s\n", command);
+  char line[8193];
+  int n = snprintf(line, sizeof(line), "\x01%s\n", command);
   if (n <= 0 || (size_t)n >= sizeof(line)) {
     set_err(err, err_cap, "command too long");
     close(fd);
@@ -163,56 +277,53 @@ static int exec_local_once(const char *sock_path, const char *command,
     }
     sent += (size_t)w;
   }
-  size_t got = 0;
-  const char *error = "admin reply exceeded buffer";
-  while (got < reply_cap) {
-    struct pollfd pfd = {.fd = fd, .events = POLLIN};
-    int pr = poll(&pfd, 1, vt_ipc_poll_ms(deadline));
-    if (pr < 0 && errno == EINTR) {
-      continue;
-    }
-    if (pr <= 0) {
-      error = pr == 0 ? "timed out waiting for host control socket"
-                      : strerror(errno);
-      break;
-    }
-    ssize_t r = read(fd, reply + got, reply_cap - got);
-    if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
-      continue;
-    }
-    if (r <= 0) {
-      error =
-          r < 0 ? strerror(errno) : "incomplete reply from host control socket";
-      break;
-    }
-    char *end = memchr(reply + got, '\n', (size_t)r);
-    if (end) {
-      if (end > reply && end[-1] == '\r') {
-        end--;
-      }
-      *end = '\0';
-      close(fd);
-      return reply_checking(reply) && vt_ipc_now() < deadline ? 1 : 0;
-    }
-    got += (size_t)r;
+  const char *error = "admin reply failed";
+  uint8_t hdr[4];
+  if (!read_exact(fd, hdr, sizeof(hdr), deadline, &error)) {
+    set_err(err, err_cap, error);
+    reply->len = 0;
+    close(fd);
+    return -1;
   }
-  set_err(err, err_cap, error);
-  reply[0] = '\0';
+  uint32_t len = vt_get32(hdr);
+  if (!len) {
+    set_err(err, err_cap, "incomplete reply from host control socket");
+    reply->len = 0;
+    close(fd);
+    return -1;
+  }
+  if (len > sizeof(reply->bytes)) {
+    set_err(err, err_cap, "admin reply exceeded buffer");
+    reply->len = 0;
+    close(fd);
+    return -1;
+  }
+  if (!read_exact(fd, reply->bytes, len, deadline, &error)) {
+    set_err(err, err_cap, error);
+    reply->len = 0;
+    close(fd);
+    return -1;
+  }
+  reply->len = len;
   close(fd);
-  return -1;
+  if (!reply_valid(reply)) {
+    set_err(err, err_cap, "invalid reply from host control socket");
+    reply->len = 0;
+    return -1;
+  }
+  return reply_checking(reply) && vt_ipc_now() < deadline ? 1 : 0;
 }
 
 bool vt_admin_exec_local(const char *socket_path, const char *command,
-                         uint64_t timeout_ms, char *reply, size_t reply_cap,
-                         char *err, size_t err_cap) {
-  if (reply && reply_cap) {
-    reply[0] = '\0';
+                         uint64_t timeout_ms, vt_admin_reply *reply, char *err,
+                         size_t err_cap) {
+  if (reply) {
+    reply->len = 0;
   }
   if (err && err_cap) {
     err[0] = '\0';
   }
-  if (!socket_path || !*socket_path || !command || !*command || !reply ||
-      reply_cap < 2) {
+  if (!socket_path || !*socket_path || !command || !*command || !reply) {
     set_err(err, err_cap, "invalid local admin request");
     return false;
   }
@@ -221,8 +332,8 @@ bool vt_admin_exec_local(const char *socket_path, const char *command,
   }
   uint64_t deadline = vt_ipc_now() + timeout_ms * UINT64_C(1000000);
   int rc;
-  while ((rc = exec_local_once(socket_path, command, deadline, reply, reply_cap,
-                               err, err_cap)) == 1) {
+  while ((rc = exec_local_once(socket_path, command, deadline, reply, err,
+                               err_cap)) == 1) {
     poll(NULL, 0, 100);
   }
   return rc == 0;
@@ -231,19 +342,18 @@ bool vt_admin_exec_local(const char *socket_path, const char *command,
 bool vt_admin_exec_qlinq_auth(const vt_admin_profile *profile,
                               const uint8_t *auth, size_t auth_size,
                               const char *command, uint64_t timeout_ms,
-                              char *reply, size_t reply_cap,
-                              bool *connected_out, char *err, size_t err_cap) {
+                              vt_admin_reply *reply, bool *connected_out,
+                              char *err, size_t err_cap) {
   if (connected_out) {
     *connected_out = false;
   }
-  if (reply && reply_cap) {
-    reply[0] = '\0';
+  if (reply) {
+    reply->len = 0;
   }
   if (err && err_cap) {
     err[0] = '\0';
   }
-  if (!profile || !auth || !auth_size || !command || !*command || !reply ||
-      reply_cap < 2) {
+  if (!profile || !auth || !auth_size || !command || !*command || !reply) {
     set_err(err, err_cap, "invalid admin request");
     return false;
   }
@@ -307,21 +417,26 @@ bool vt_admin_exec_qlinq_auth(const vt_admin_profile *profile,
                  ev.record.data && ev.record.size >= 8 &&
                  vt_get64(ev.record.data) == req_id) {
         size_t len = ev.record.size - 8;
-        if (len >= reply_cap) {
-          set_err(err, err_cap, "admin reply exceeded buffer");
+        if (!len || len > sizeof(reply->bytes)) {
+          set_err(err, err_cap,
+                  len ? "admin reply exceeded buffer" : "empty admin reply");
         } else {
-          memcpy(reply, (const uint8_t *)ev.record.data + 8, len);
-          reply[len] = '\0';
-          if (reply_checking(reply) &&
-              vt_ipc_now() + UINT64_C(200000000) < deadline) {
-            reply[0] = '\0';
+          memcpy(reply->bytes, (const uint8_t *)ev.record.data + 8, len);
+          reply->len = len;
+          if (!reply_valid(reply)) {
+            reply->len = 0;
+            set_err(err, err_cap, "invalid admin reply");
+          } else if (reply_checking(reply) &&
+                     vt_ipc_now() + UINT64_C(200000000) < deadline) {
+            reply->len = 0;
             sent = false;
             ++req_id;
             retry_at = vt_ipc_now() + UINT64_C(100000000);
             qlinq_event_release(&ev);
             continue;
+          } else {
+            got_reply = true;
           }
-          got_reply = true;
         }
         qlinq_event_release(&ev);
         goto done;
@@ -367,7 +482,7 @@ done:
 }
 
 bool vt_admin_exec_profile(const vt_admin_profile *profile, const char *command,
-                           uint64_t timeout_ms, char *reply, size_t reply_cap,
+                           uint64_t timeout_ms, vt_admin_reply *reply,
                            char *err, size_t err_cap) {
   if (!profile) {
     set_err(err, err_cap, "missing operator profile");
@@ -375,9 +490,8 @@ bool vt_admin_exec_profile(const vt_admin_profile *profile, const char *command,
   }
   uint8_t auth[VT_OPERATOR_AUTH_KEY_SIZE];
   vt_admin_profile_auth(profile, auth);
-  bool ok =
-      vt_admin_exec_qlinq_auth(profile, auth, sizeof(auth), command, timeout_ms,
-                               reply, reply_cap, NULL, err, err_cap);
+  bool ok = vt_admin_exec_qlinq_auth(profile, auth, sizeof(auth), command,
+                                     timeout_ms, reply, NULL, err, err_cap);
   OPENSSL_cleanse(auth, sizeof(auth));
   return ok;
 }
@@ -413,11 +527,11 @@ static char *stage_profile(const char *path, const vt_admin_profile *profile) {
 }
 
 bool vt_admin_pair(const char *token_or_path, const char *profile_path,
-                   uint64_t timeout_ms, char *reply, size_t reply_cap,
+                   uint64_t timeout_ms, vt_admin_reply *reply,
                    char *recovery_out, size_t recovery_cap, char *err,
                    size_t err_cap) {
-  if (reply && reply_cap) {
-    reply[0] = '\0';
+  if (reply) {
+    reply->len = 0;
   }
   if (recovery_out && recovery_cap) {
     recovery_out[0] = '\0';
@@ -426,7 +540,7 @@ bool vt_admin_pair(const char *token_or_path, const char *profile_path,
     err[0] = '\0';
   }
   if (!token_or_path || !*token_or_path || !profile_path || !*profile_path ||
-      !reply || reply_cap < 2) {
+      !reply) {
     set_err(err, err_cap, "invalid pairing arguments");
     return false;
   }
@@ -462,7 +576,7 @@ bool vt_admin_pair(const char *token_or_path, const char *profile_path,
   bool connected = false;
   bool got_reply =
       vt_admin_exec_qlinq_auth(&prof, auth, sizeof(auth), "status", timeout_ms,
-                               reply, reply_cap, &connected, err, err_cap);
+                               reply, &connected, err, err_cap);
   OPENSSL_cleanse(auth, sizeof(auth));
   OPENSSL_cleanse(&pair, sizeof(pair));
   bool ok = false;

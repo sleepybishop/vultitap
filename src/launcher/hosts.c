@@ -3,7 +3,6 @@
 #include "launcher/hosts.h"
 #include "admin/client.h"
 #include "client/return_store.h"
-#include "launcher/json_read.h"
 #include "platform/base.h"
 #include "platform/file.h"
 #include "platform/ini.h"
@@ -526,9 +525,9 @@ static bool choose_unique_slug(const vt_host_store *store, const char *base,
 
 bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
                    const char *friendly_name, uint64_t timeout_ms,
-                   vt_known_host *host_out, char *status_reply,
-                   size_t status_cap, char *recovery_out, size_t recovery_cap,
-                   char *err, size_t err_cap) {
+                   vt_known_host *host_out, vt_admin_reply *status_reply,
+                   char *recovery_out, size_t recovery_cap, char *err,
+                   size_t err_cap) {
   if (!store || !token_or_path || !*token_or_path) {
     set_err(err, err_cap, "invalid pairing arguments");
     return false;
@@ -580,20 +579,17 @@ bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
     return false;
   }
 
-  char local_reply[VT_ADMIN_REPLY_MAX];
-  char *reply_buf =
-      status_reply && status_cap >= 2 ? status_reply : local_reply;
-  size_t reply_cap =
-      status_reply && status_cap >= 2 ? status_cap : sizeof(local_reply);
+  vt_admin_reply local_reply = {0};
+  vt_admin_reply *reply_buf = status_reply ? status_reply : &local_reply;
   if (!vt_admin_pair(token_or_path, profile_path, timeout_ms, reply_buf,
-                     reply_cap, recovery_out, recovery_cap, err, err_cap)) {
+                     recovery_out, recovery_cap, err, err_cap)) {
     return false;
   }
 
   char dev_id[VT_DEVICE_ID_SIZE] = {0};
   char role[16] = {0};
-  (void)vt_json_get_string(reply_buf, "device_id", dev_id, sizeof(dev_id));
-  (void)vt_json_get_string(reply_buf, "role", role, sizeof(role));
+  (void)vt_admin_reply_get_str(reply_buf, "device_id", dev_id, sizeof(dev_id));
+  (void)vt_admin_reply_get_str(reply_buf, "role", role, sizeof(role));
   if (!role[0]) {
     (void)copy_str(role, sizeof(role), "operator");
   }

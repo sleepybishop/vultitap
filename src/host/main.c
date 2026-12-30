@@ -117,16 +117,17 @@ static void on_control_shutdown(void *context) {
   stop_requested = 1;
 }
 
-static void on_admin_request(void *context, uint32_t operator_id,
-                             const char *operator_name, const char *command,
-                             char *reply, size_t reply_cap) {
+static size_t on_admin_request(void *context, uint32_t operator_id,
+                               const char *operator_name, const char *command,
+                               uint8_t *reply, size_t reply_cap) {
   (void)operator_name;
   vt_host_runtime *host = context;
   if (vt_operators_is_owner(&host->operators, operator_id)) {
-    vt_control_execute_owner(&host->control_env, command, reply, reply_cap);
-  } else {
-    vt_control_execute_operator(&host->control_env, command, reply, reply_cap);
+    return vt_control_execute_owner_mp(&host->control_env, command, reply,
+                                       reply_cap);
   }
+  return vt_control_execute_operator_mp(&host->control_env, command, reply,
+                                        reply_cap);
 }
 
 static bool configure_app_thread(vt_host_runtime *host) {

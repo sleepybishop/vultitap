@@ -1,6 +1,7 @@
 #ifndef VULTITAP_LAUNCHER_MANAGE_H
 #define VULTITAP_LAUNCHER_MANAGE_H
 
+#include "admin/client.h"
 #include "launcher/dispatch.h"
 #include "launcher/hosts.h"
 #include "launcher/run_here.h"
@@ -25,8 +26,8 @@ typedef struct {
 /* execute one management command against a paired known host; returns true
  * when a host reply was received in reply (even if ok:false) */
 bool vt_manage_exec(const vt_host_store *store, const char *host_query,
-                    const char *command, uint64_t timeout_ms, char *reply,
-                    size_t reply_cap, char *err, size_t err_cap);
+                    const char *command, uint64_t timeout_ms,
+                    vt_admin_reply *reply, char *err, size_t err_cap);
 
 /* run an installed or owner-approved app on a paired host: skips restart if
  * exact revision is already active, confirms before displacing a different

@@ -1,6 +1,7 @@
 #ifndef VULTITAP_LAUNCHER_HOSTS_H
 #define VULTITAP_LAUNCHER_HOSTS_H
 
+#include "admin/client.h"
 #include "fabric/invite_token.h"
 #include "fabric/join_requests.h"
 #include "host/provision.h"
@@ -67,9 +68,9 @@ bool vt_hosts_load_profile(const vt_host_store *store,
  * verified host in hosts.ini */
 bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
                    const char *friendly_name, uint64_t timeout_ms,
-                   vt_known_host *host_out, char *status_reply,
-                   size_t status_cap, char *recovery_out, size_t recovery_cap,
-                   char *err, size_t err_cap);
+                   vt_known_host *host_out, vt_admin_reply *status_reply,
+                   char *recovery_out, size_t recovery_cap, char *err,
+                   size_t err_cap);
 
 /* build full filesystem path to a host's saved guest return record */
 bool vt_hosts_return_path(const vt_host_store *store, const vt_known_host *host,

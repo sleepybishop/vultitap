@@ -24,12 +24,16 @@ static bool has_vtap_suffix(const char *path) {
   return len >= 5 && strcmp(path + len - 5, ".vtap") == 0;
 }
 
-static int print_reply(bool got_reply, const char *reply, const char *err) {
+static int print_reply(bool got_reply, const vt_admin_reply *reply,
+                       const char *err) {
   if (!got_reply) {
     fprintf(stderr, "%s\n", err && *err ? err : "admin request failed");
     return EXIT_FAILURE;
   }
-  printf("%s\n", reply);
+  if (!vt_admin_reply_print_json(reply, stdout)) {
+    fputs("could not format admin reply\n", stderr);
+    return EXIT_FAILURE;
+  }
   return vt_admin_reply_ok(reply) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
@@ -63,15 +67,16 @@ static bool approve_upload(void *opaque, const char *sha, uint64_t bytes) {
   for (int i = 2; i < a->argc; i++) {
     args[count++] = a->argv[i];
   }
-  char cmd[8192], reply[VT_ADMIN_REPLY_MAX], err[512];
+  char cmd[8192], err[512];
+  vt_admin_reply reply = {0};
   if (!vt_admin_join_args(count, args, 0, cmd, sizeof(cmd))) {
     puts(
         "{\"ok\":false,\"error\":\"invalid or overly long approval command\"}");
     return false;
   }
   bool got = vt_admin_exec_profile(a->profile, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS,
-                                   reply, sizeof(reply), err, sizeof(err));
-  return print_reply(got, reply, err) == EXIT_SUCCESS;
+                                   &reply, err, sizeof(err));
+  return print_reply(got, &reply, err) == EXIT_SUCCESS;
 }
 
 static int push_app(const vt_admin_profile *profile, int argc, char **argv) {
@@ -101,7 +106,7 @@ int main(int argc, char *argv[]) {
     usage(stdout);
     return argc < 2 ? EXIT_FAILURE : EXIT_SUCCESS;
   }
-  char reply[VT_ADMIN_REPLY_MAX];
+  vt_admin_reply reply = {0};
   char err[512];
   if (!strcmp(argv[1], "--socket")) {
     if (argc < 4) {
@@ -114,8 +119,8 @@ int main(int argc, char *argv[]) {
       return EXIT_FAILURE;
     }
     bool got = vt_admin_exec_local(argv[2], cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS,
-                                   reply, sizeof(reply), err, sizeof(err));
-    return print_reply(got, reply, err);
+                                   &reply, err, sizeof(err));
+    return print_reply(got, &reply, err);
   }
   if (!strcmp(argv[1], "pair")) {
     if (argc != 5 || strcmp(argv[3], "--profile") != 0) {
@@ -123,11 +128,11 @@ int main(int argc, char *argv[]) {
       return EXIT_FAILURE;
     }
     char recovery[600];
-    bool ok = vt_admin_pair(argv[2], argv[4], VT_ADMIN_DEFAULT_TIMEOUT_MS,
-                            reply, sizeof(reply), recovery, sizeof(recovery),
-                            err, sizeof(err));
-    if (reply[0]) {
-      printf("%s\n", reply);
+    bool ok =
+        vt_admin_pair(argv[2], argv[4], VT_ADMIN_DEFAULT_TIMEOUT_MS, &reply,
+                      recovery, sizeof(recovery), err, sizeof(err));
+    if (reply.len) {
+      (void)vt_admin_reply_print_json(&reply, stdout);
     }
     if (!ok) {
       if (err[0]) {
@@ -158,10 +163,9 @@ int main(int argc, char *argv[]) {
     } else {
       char cmd[8192];
       if (vt_admin_join_args(argc, argv, 3, cmd, sizeof(cmd))) {
-        bool got =
-            vt_admin_exec_profile(&prof, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS,
-                                  reply, sizeof(reply), err, sizeof(err));
-        rc = print_reply(got, reply, err);
+        bool got = vt_admin_exec_profile(
+            &prof, cmd, VT_ADMIN_DEFAULT_TIMEOUT_MS, &reply, err, sizeof(err));
+        rc = print_reply(got, &reply, err);
       } else {
         fputs("invalid or overly long command\n", stderr);
       }

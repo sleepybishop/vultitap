@@ -36,12 +36,54 @@ typedef struct {
   size_t cap;
 } reply_mp;
 
+static _Thread_local bool reply_binary_mode = false;
+static _Thread_local size_t reply_binary_len = 0;
+
+static void reply_fallback_error(char *buf, size_t cap, const char *msg) {
+  if (!reply_binary_mode) {
+    snprintf(buf, cap, "{\"ok\":false,\"error\":\"%s\"}", msg);
+    return;
+  }
+  /* encode {"ok":false,"error":"<short-msg>"} directly without heap */
+  size_t mlen = strlen(msg);
+  uint8_t *dst = (uint8_t *)buf;
+  if (mlen < 32 && cap >= 12 + mlen) {
+    size_t pos = 0;
+    dst[pos++] = 0x82; /* fixmap(2) */
+    dst[pos++] = 0xa2;
+    dst[pos++] = 'o';
+    dst[pos++] = 'k';
+    dst[pos++] = 0xc2; /* false */
+    dst[pos++] = 0xa5;
+    memcpy(dst + pos, "error", 5);
+    pos += 5;
+    dst[pos++] = (uint8_t)(0xa0u | mlen);
+    memcpy(dst + pos, msg, mlen);
+    pos += mlen;
+    reply_binary_len = pos;
+  } else {
+    reply_binary_len = 0;
+  }
+}
+
+static bool reply_render(reply_mp *r) {
+  if (reply_binary_mode) {
+    size_t n = cmsgpack_encode_buffer(r->root, (uint8_t *)r->buf, r->cap);
+    if (!n) {
+      return false;
+    }
+    reply_binary_len = n;
+    return true;
+  }
+  return vt_mp_render_json(r->root, r->buf, r->cap);
+}
+
 static bool reply_begin(reply_mp *r, char *reply, size_t cap, bool ok) {
   r->buf = reply;
   r->cap = cap;
   r->arena = cmsgpack_arena_create(4096);
   if (!r->arena) {
-    snprintf(reply, cap, "{\"ok\":false,\"error\":\"out of memory\"}");
+    reply_fallback_error(reply, cap, "out of memory");
     r->root = NULL;
     return false;
   }
@@ -52,7 +94,7 @@ static bool reply_begin(reply_mp *r, char *reply, size_t cap, bool ok) {
     cmsgpack_arena_destroy(r->arena);
     r->arena = NULL;
     r->root = NULL;
-    snprintf(reply, cap, "{\"ok\":false,\"error\":\"out of memory\"}");
+    reply_fallback_error(reply, cap, "out of memory");
     return false;
   }
   return true;
@@ -62,13 +104,13 @@ static void reply_end(reply_mp *r) {
   if (!r->arena) {
     return;
   }
-  bool ok = vt_mp_render_json(r->root, r->buf, r->cap);
+  bool ok = reply_render(r);
   cmsgpack_use_arena(NULL);
   cmsgpack_arena_destroy(r->arena);
   r->arena = NULL;
   r->root = NULL;
   if (!ok) {
-    snprintf(r->buf, r->cap, "{\"ok\":false,\"error\":\"reply too large\"}");
+    reply_fallback_error(r->buf, r->cap, "reply too large");
   }
 }
 
@@ -219,7 +261,7 @@ static void handle_stats(vt_net_host *network, const char *track, char *reply,
     (void)cmsgpack_add_item_to_array(streams, row);
   }
   /* trim whole trailing rows if a large catalog exceeds the reply buffer */
-  while (streams && !vt_mp_render_json(r.root, r.buf, r.cap)) {
+  while (streams && !reply_render(&r)) {
     int count = cmsgpack_get_array_size(streams);
     if (count <= 0) {
       reply_end(&r);
@@ -444,9 +486,13 @@ static void handle_list(vt_control_env *env, const vt_catalog_store *catalog,
 /* only send this reply before any mutation; the admin may issue the
  * command again, with the current identity, catalog and owner approval */
 static void reply_checking(char *reply, size_t cap) {
-  snprintf(
-      reply, cap,
-      "{\"ok\":false,\"checking\":true,\"error\":\"verifying app artifact\"}");
+  reply_mp r;
+  if (!reply_begin(&r, reply, cap, false)) {
+    return;
+  }
+  vt_mp_add_bool(r.root, "checking", true);
+  vt_mp_add_str(r.root, "error", "verifying app artifact");
+  reply_end(&r);
 }
 
 static void handle_select(vt_control_env *env, const char *app_id,
@@ -1811,13 +1857,31 @@ static void execute(vt_control_env *env, const char *command, char *reply,
   }
 }
 
-void vt_control_execute_operator(vt_control_env *env, const char *command,
-                                 char *reply, size_t reply_cap) {
-  execute(env, command, reply, reply_cap, false);
+size_t vt_control_execute_operator_mp(vt_control_env *env, const char *command,
+                                      uint8_t *reply, size_t reply_cap) {
+  reply_binary_mode = true;
+  reply_binary_len = 0;
+  execute(env, command, (char *)reply, reply_cap, false);
+  size_t len = reply_binary_len;
+  reply_binary_mode = false;
+  reply_binary_len = 0;
+  return len;
+}
+
+size_t vt_control_execute_owner_mp(vt_control_env *env, const char *command,
+                                   uint8_t *reply, size_t reply_cap) {
+  reply_binary_mode = true;
+  reply_binary_len = 0;
+  execute(env, command, (char *)reply, reply_cap, true);
+  size_t len = reply_binary_len;
+  reply_binary_mode = false;
+  reply_binary_len = 0;
+  return len;
 }
 
 void vt_control_execute_owner(vt_control_env *env, const char *command,
                               char *reply, size_t reply_cap) {
+  reply_binary_mode = false;
   execute(env, command, reply, reply_cap, true);
 }
 
@@ -1825,7 +1889,7 @@ typedef struct {
   int fd;
   char in_buf[CTL_LINE_MAX];
   size_t in_len;
-  char out_buf[CTL_REPLY_MAX + 2];
+  char out_buf[CTL_REPLY_MAX + 4];
   size_t out_len;
   size_t out_sent;
 } ctl_client;
@@ -1999,14 +2063,24 @@ static bool dispatch_pending_line(ctl_client *c, vt_control_env *env) {
     return false;
   }
   *nl = '\0';
-  char reply[CTL_REPLY_MAX];
-  vt_control_execute_owner(env, c->in_buf, reply, sizeof(reply));
-  int out_n = snprintf(c->out_buf, sizeof(c->out_buf), "%s\n", reply);
-  if (out_n <= 0 || (size_t)out_n >= sizeof(c->out_buf)) {
-    out_n = snprintf(c->out_buf, sizeof(c->out_buf),
-                     "{\"ok\":false,\"error\":\"reply too large\"}\n");
+  if (line_len > 0 && (uint8_t)c->in_buf[0] == 0x01) {
+    size_t mp_len = vt_control_execute_owner_mp(
+        env, c->in_buf + 1, (uint8_t *)c->out_buf + 4, CTL_REPLY_MAX);
+    if (!mp_len) {
+      return false;
+    }
+    vt_put32((uint8_t *)c->out_buf, (uint32_t)mp_len);
+    c->out_len = 4 + mp_len;
+  } else {
+    char reply[CTL_REPLY_MAX];
+    vt_control_execute_owner(env, c->in_buf, reply, sizeof(reply));
+    int out_n = snprintf(c->out_buf, sizeof(c->out_buf), "%s\n", reply);
+    if (out_n <= 0 || (size_t)out_n >= sizeof(c->out_buf)) {
+      out_n = snprintf(c->out_buf, sizeof(c->out_buf),
+                       "{\"ok\":false,\"error\":\"reply too large\"}\n");
+    }
+    c->out_len = (size_t)out_n;
   }
-  c->out_len = (size_t)out_n;
   c->out_sent = 0;
   size_t rest = c->in_len - (line_len + 1);
   if (rest) {
