@@ -9,4 +9,5 @@ __pycache__/
 *.vtap
 /deps/*
 !/deps/qlinq
+!/deps/cmsgpack
 *.o

@@ -127,10 +127,16 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
             assert len(lines) == 2
             assert json.loads(lines[0])["ok"] is True
             assert json.loads(lines[1])["ok"] is True
-        # Validation checks: invalid profile, config without '=', newline injection.
+        # A misspelled or truncated option must not overwrite a deployment.
+        before_revision = command("status")["catalog_revision"]
+        command("deploy-app", "first", f"helper:{pattern_bin}", "profle=demo", ok=False)
+        command("deploy-observer", "viewer", client_bin, "arg=--mute", ok=False)
+        command("deploy-app", "first", f"helper:{pattern_bin}",
+                *(f"config.k{i}=v" for i in range(30)), ok=False)
         command("deploy-app", "badprof", f"helper:{pattern_bin}", "profile=bad/prof", ok=False)
         command("deploy-app", "badcfg", f"helper:{pattern_bin}", "config.noequals", ok=False)
         command("status\nshutdown", ok=False)
+        assert command("status")["catalog_revision"] == before_revision
         # Serialized lines of 1023 bytes survive reload; 1024 must fail
         # without publishing either a revision or a new persisted file.
         command("deploy-app", "line-boundary", f"helper:{pattern_bin}",
@@ -236,10 +242,20 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
         try:
             command("deploy-app", "lost", f"helper:{pattern_bin}", ok=False)
             assert not command("status")["has_staged"]
+            # A failed reload must neither create a stage nor replace one.
+            command("catalog-reload", str(saved), ok=False)
+            assert not command("status")["has_staged"]
+            command("catalog-stage", str(staged))
+            command("catalog-reload", str(saved), ok=False)
+            assert command("status")["has_staged"]
             assert [app["id"] for app in command("list")["apps"]] == ["first"]
         finally:
             catalog.rmdir()
             saved.rename(catalog)
+        command("catalog-activate")
+        assert [app["id"] for app in command("list")["apps"]] == ["later"]
+        command("catalog-rollback")
+        assert [app["id"] for app in command("list")["apps"]] == ["first"]
     finally:
         stop_host(proc, admin_bin, sock)
 
@@ -499,6 +515,37 @@ def check_exclusive_display_handoff(host_bin, admin_bin, root, env):
             lambda s: s["idle"] and s["display_state"] == "waiting" and s["waiting_pid"] > 0,
         )
         assert obs_pid > 0
+    finally:
+        stop_host(proc, admin_bin, sock)
+
+    # Inline selection can fail before or after retiring the active app.
+    inline = dict(excl_env, VULTITAP_APP_THREAD="0")
+    proc = start_host(host_bin, ["--state-dir", str(state)], inline)
+    try:
+        run_admin(
+            admin_bin,
+            local + ["deploy-app", "broken", f"helper:{pattern_bin}", "config.layout=invalid"],
+            inline,
+        )
+        selected = run_admin(admin_bin, local + ["select", "app-b"], inline)
+        assert not selected["pending"]
+        active = wait_status(
+            admin_bin,
+            local,
+            inline,
+            lambda s: s["display_state"] == "active" and s["observer"] == "obs-b",
+        )
+        run_admin(admin_bin, local + ["select", "missing"], inline, expect_ok=False)
+        st = run_admin(admin_bin, local + ["status"], inline)
+        assert st["app"] == "app-b" and st["observer_pid"] == active["observer_pid"], st
+        run_admin(admin_bin, local + ["select", "broken"], inline, expect_ok=False)
+        st = wait_status(
+            admin_bin,
+            local,
+            inline,
+            lambda s: s["idle"] and s["display_state"] == "waiting" and s["waiting_pid"] > 0,
+        )
+        assert st["observer_pid"] < 0 and st["selection"]["result"] == "failed", st
     finally:
         stop_host(proc, admin_bin, sock)
 

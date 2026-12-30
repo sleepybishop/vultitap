@@ -9,7 +9,7 @@
 #include "launcher/json_read.h"
 #include "launcher/manage.h"
 #include "launcher/run_here.h"
-#include "platform/json.h"
+#include "platform/mp_json.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -104,12 +104,18 @@ static bool prompt_replace(void *ctx, const char *running_app,
 }
 
 static void print_json_err(const char *err, bool displaced_declined) {
-  fputs("{\"ok\":false,\"error\":", stdout);
-  vt_json_fputs(stdout, err ? err : "failed");
-  if (displaced_declined) {
-    fputs(",\"displaced_declined\":true", stdout);
+  cmsgpack_arena_t *arena = cmsgpack_arena_create(1024);
+  cmsgpack_use_arena(arena);
+  cmsgpack *obj = cmsgpack_create_map();
+  if (obj) {
+    vt_mp_add_bool(obj, "ok", false);
+    vt_mp_add_str(obj, "error", err ? err : "failed");
+    if (displaced_declined) {
+      vt_mp_add_bool(obj, "displaced_declined", true);
+    }
+    (void)vt_mp_print_json_line(stdout, obj);
   }
-  fputs("}\n", stdout);
+  cmsgpack_arena_destroy(arena);
 }
 
 static int report_err(bool json_out, const char *err, bool displaced_declined) {
@@ -235,23 +241,23 @@ static int cmd_run(int argc, char *argv[]) {
     return report_err(json_out, err, result.displaced_declined);
   }
   if (json_out) {
-    fputs("{\"ok\":true,\"device_id\":", stdout);
-    vt_json_fputs(stdout, result.device_id);
-    fputs(",\"app\":", stdout);
-    vt_json_fputs(stdout, result.app_id);
-    fprintf(stdout,
-            ",\"generation\":%" PRIu64
-            ",\"reused_host\":%s,\"reused_app\":%s,\"observer\":",
-            result.generation, result.reused_host ? "true" : "false",
-            result.reused_app ? "true" : "false");
-    vt_json_fputs(stdout, result.observer);
-    fputs(",\"display_state\":", stdout);
-    vt_json_fputs(stdout, result.display_state);
-    fputs(",\"state_dir\":", stdout);
-    vt_json_fputs(stdout, result.state_dir);
-    fputs(",\"control_socket\":", stdout);
-    vt_json_fputs(stdout, result.control_socket);
-    fputs("}\n", stdout);
+    cmsgpack_arena_t *arena = cmsgpack_arena_create(2048);
+    cmsgpack_use_arena(arena);
+    cmsgpack *obj = cmsgpack_create_map();
+    if (obj) {
+      vt_mp_add_bool(obj, "ok", true);
+      vt_mp_add_str(obj, "device_id", result.device_id);
+      vt_mp_add_str(obj, "app", result.app_id);
+      vt_mp_add_u64(obj, "generation", result.generation);
+      vt_mp_add_bool(obj, "reused_host", result.reused_host);
+      vt_mp_add_bool(obj, "reused_app", result.reused_app);
+      vt_mp_add_str(obj, "observer", result.observer);
+      vt_mp_add_str(obj, "display_state", result.display_state);
+      vt_mp_add_str(obj, "state_dir", result.state_dir);
+      vt_mp_add_str(obj, "control_socket", result.control_socket);
+      (void)vt_mp_print_json_line(stdout, obj);
+    }
+    cmsgpack_arena_destroy(arena);
   } else {
     printf("%s %s (generation %" PRIu64 ", device %s, state %s)\n",
            result.reused_app ? "Already running" : "Running", result.app_id,
@@ -281,14 +287,12 @@ static int dispatch_invite_and_remember(vt_host_store *store,
 
   char rem_slug[VT_HOST_SLUG_MAX] = {0};
   char rem_path[640] = {0};
-  char rem_file[128] = {0};
   if (remember_label && *remember_label) {
     if (!vt_hosts_prepare_return_path(store, remember_label, rem_slug, rem_path,
                                       err, sizeof(err))) {
       fprintf(stderr, "%s\n", err);
       return EXIT_FAILURE;
     }
-    snprintf(rem_file, sizeof(rem_file), "%s.vtr", rem_slug);
     extra_argv[extra_argc++] = "--remember";
     extra_argv[extra_argc++] = rem_path;
   }
@@ -300,16 +304,12 @@ static int dispatch_invite_and_remember(vt_host_store *store,
     fprintf(stderr, "%s\n", err);
     return EXIT_FAILURE;
   }
-  /* for detached launches, vt_hosts_load discovers .vtr only if the child
-   * actually connected and wrote it, preventing phantom entries on rejection */
-  if (remember_label && *remember_label && !detach) {
-    vt_return_record saved;
-    if (vt_return_record_load(rem_path, &saved)) {
-      (void)vt_hosts_record_return(store, rem_slug, remember_label,
-                                   saved.address, saved.port, saved.tls_name,
-                                   saved.app_id, saved.app_profile, rem_file,
-                                   err, sizeof(err));
-      vt_return_record_cleanse(&saved);
+  /* Detached clients are discovered on the next host store read. */
+  if (rem_slug[0] && !detach) {
+    bool saved = vt_hosts_record_return(store, rem_slug, remember_label, err,
+                                        sizeof(err));
+    if (!saved && exit_code == 0) {
+      fprintf(stderr, "Could not remember host: %s.\n", err);
     }
   }
   return exit_code;
@@ -457,9 +457,12 @@ static int cmd_return(const char *config_dir, int argc, char *argv[]) {
   }
   /* exit code 3 means the host explicitly rejected or removed the membership */
   if (!detach && exit_code == 3) {
-    (void)vt_hosts_forget_return(&store, host_query, err, sizeof(err));
-    fputs("Session ended or access removed; cleared saved return record.\n",
-          stderr);
+    if (vt_hosts_forget_return(&store, host_query, err, sizeof(err))) {
+      fputs("Session ended or access removed; cleared saved return record.\n",
+            stderr);
+    } else {
+      fprintf(stderr, "Could not clear saved return record: %s.\n", err);
+    }
   }
   return exit_code;
 }
@@ -540,17 +543,20 @@ static int cmd_pair(const char *config_dir, int argc, char *argv[]) {
     return report_err(json_out, err, false);
   }
   if (json_out) {
-    fputs("{\"ok\":true,\"slug\":", stdout);
-    vt_json_fputs(stdout, host.slug);
-    fputs(",\"name\":", stdout);
-    vt_json_fputs(stdout, host.name);
-    fputs(",\"device_id\":", stdout);
-    vt_json_fputs(stdout, host.device_id);
-    fputs(",\"role\":", stdout);
-    vt_json_fputs(stdout, host.role);
-    fputs(",\"address\":", stdout);
-    vt_json_fputs(stdout, host.address);
-    fprintf(stdout, ",\"port\":%u}\n", (unsigned)host.port);
+    cmsgpack_arena_t *arena = cmsgpack_arena_create(1024);
+    cmsgpack_use_arena(arena);
+    cmsgpack *obj = cmsgpack_create_map();
+    if (obj) {
+      vt_mp_add_bool(obj, "ok", true);
+      vt_mp_add_str(obj, "slug", host.slug);
+      vt_mp_add_str(obj, "name", host.name);
+      vt_mp_add_str(obj, "device_id", host.device_id);
+      vt_mp_add_str(obj, "role", host.role);
+      vt_mp_add_str(obj, "address", host.address);
+      vt_mp_add_u64(obj, "port", host.port);
+      (void)vt_mp_print_json_line(stdout, obj);
+    }
+    cmsgpack_arena_destroy(arena);
   } else {
     printf("Paired %s (%s, role=%s, device=%s)\n", host.name, host.slug,
            host.role, host.device_id);
@@ -576,8 +582,17 @@ static int cmd_hosts(const char *config_dir, int argc, char *argv[]) {
   if (!vt_hosts_load(config_dir, &store, err, sizeof(err))) {
     return report_err(json_out, err, false);
   }
+  cmsgpack_arena_t *arena = NULL;
+  cmsgpack *root = NULL;
+  cmsgpack *hosts_arr = NULL;
   if (json_out) {
-    fputs("{\"ok\":true,\"hosts\":[", stdout);
+    arena = cmsgpack_arena_create(4096);
+    cmsgpack_use_arena(arena);
+    root = cmsgpack_create_map();
+    if (root) {
+      vt_mp_add_bool(root, "ok", true);
+      hosts_arr = vt_mp_add_array(root, "hosts");
+    }
   }
   for (size_t i = 0; i < store.count; i++) {
     const vt_known_host *h = &store.entries[i];
@@ -601,33 +616,25 @@ static int cmd_hosts(const char *config_dir, int argc, char *argv[]) {
       }
     }
     if (json_out) {
-      if (i) {
-        fputc(',', stdout);
+      cmsgpack *entry = hosts_arr ? cmsgpack_create_map() : NULL;
+      if (entry) {
+        vt_mp_add_str(entry, "slug", h->slug);
+        vt_mp_add_str(entry, "name", h->name);
+        vt_mp_add_str(entry, "device_id", h->device_id);
+        vt_mp_add_str(entry, "address", h->address);
+        vt_mp_add_u64(entry, "port", h->port);
+        vt_mp_add_bool(entry, "has_profile", h->has_profile);
+        vt_mp_add_bool(entry, "has_return", h->has_return);
+        vt_mp_add_bool(entry, "has_contact", h->has_contact);
+        vt_mp_add_str(entry, "role", role);
+        vt_mp_add_str(entry, "last_app", h->last_app);
+        vt_mp_add_str(entry, "last_profile", h->last_profile);
+        vt_mp_add_bool(entry, "online", online);
+        vt_mp_add_bool(entry, "idle", idle);
+        vt_mp_add_str(entry, "app", app);
+        vt_mp_add_u64(entry, "online_count", online_count);
+        (void)cmsgpack_add_item_to_array(hosts_arr, entry);
       }
-      fputs("{\"slug\":", stdout);
-      vt_json_fputs(stdout, h->slug);
-      fputs(",\"name\":", stdout);
-      vt_json_fputs(stdout, h->name);
-      fputs(",\"device_id\":", stdout);
-      vt_json_fputs(stdout, h->device_id);
-      fputs(",\"address\":", stdout);
-      vt_json_fputs(stdout, h->address);
-      fprintf(stdout,
-              ",\"port\":%u,\"has_profile\":%s,\"has_return\":%s,"
-              "\"has_contact\":%s,\"role\":",
-              (unsigned)h->port, h->has_profile ? "true" : "false",
-              h->has_return ? "true" : "false",
-              h->has_contact ? "true" : "false");
-      vt_json_fputs(stdout, role);
-      fputs(",\"last_app\":", stdout);
-      vt_json_fputs(stdout, h->last_app);
-      fputs(",\"last_profile\":", stdout);
-      vt_json_fputs(stdout, h->last_profile);
-      fprintf(stdout,
-              ",\"online\":%s,\"idle\":%s,\"app\":", online ? "true" : "false",
-              idle ? "true" : "false");
-      vt_json_fputs(stdout, app);
-      fprintf(stdout, ",\"online_count\":%" PRIu64 "}", online_count);
     } else {
       if (offline) {
         printf("%s (%s) %s:%u [%s]\n", h->name, h->slug, h->address,
@@ -644,7 +651,10 @@ static int cmd_hosts(const char *config_dir, int argc, char *argv[]) {
     }
   }
   if (json_out) {
-    fputs("]}\n", stdout);
+    if (root) {
+      (void)vt_mp_print_json_line(stdout, root);
+    }
+    cmsgpack_arena_destroy(arena);
   } else if (!store.count) {
     puts("No known hosts. Use 'vultitap pair <VTA1|file.vtp>' to pair one.");
   }
@@ -778,23 +788,23 @@ static int cmd_run_on(const char *config_dir, int argc, char *argv[]) {
     return report_err(json_out, err, res.displaced_declined);
   }
   if (json_out) {
-    fputs("{\"ok\":true,\"device_id\":", stdout);
-    vt_json_fputs(stdout, res.device_id);
-    fputs(",\"role\":", stdout);
-    vt_json_fputs(stdout, res.role);
-    fputs(",\"app\":", stdout);
-    vt_json_fputs(stdout, res.app_id);
-    fputs(",\"profile\":", stdout);
-    vt_json_fputs(stdout, res.profile);
-    fprintf(stdout,
-            ",\"generation\":%" PRIu64
-            ",\"deployed\":%s,\"reused_app\":%s,\"observer\":",
-            res.generation, res.deployed ? "true" : "false",
-            res.reused_app ? "true" : "false");
-    vt_json_fputs(stdout, res.observer);
-    fputs(",\"display_state\":", stdout);
-    vt_json_fputs(stdout, res.display_state);
-    fputs("}\n", stdout);
+    cmsgpack_arena_t *arena = cmsgpack_arena_create(2048);
+    cmsgpack_use_arena(arena);
+    cmsgpack *obj = cmsgpack_create_map();
+    if (obj) {
+      vt_mp_add_bool(obj, "ok", true);
+      vt_mp_add_str(obj, "device_id", res.device_id);
+      vt_mp_add_str(obj, "role", res.role);
+      vt_mp_add_str(obj, "app", res.app_id);
+      vt_mp_add_str(obj, "profile", res.profile);
+      vt_mp_add_u64(obj, "generation", res.generation);
+      vt_mp_add_bool(obj, "deployed", res.deployed);
+      vt_mp_add_bool(obj, "reused_app", res.reused_app);
+      vt_mp_add_str(obj, "observer", res.observer);
+      vt_mp_add_str(obj, "display_state", res.display_state);
+      (void)vt_mp_print_json_line(stdout, obj);
+    }
+    cmsgpack_arena_destroy(arena);
   } else {
     printf("%s %s on %s (generation %" PRIu64 ")\n",
            res.reused_app ? "Already running" : "Running", res.app_id, host,
@@ -1132,13 +1142,18 @@ static int cmd_contact_add(const char *config_dir, int argc, char *argv[]) {
     return report_err(json_out, err, false);
   }
   if (json_out) {
-    fputs("{\"ok\":true,\"slug\":", stdout);
-    vt_json_fputs(stdout, h.slug);
-    fputs(",\"name\":", stdout);
-    vt_json_fputs(stdout, h.name);
-    fputs(",\"address\":", stdout);
-    vt_json_fputs(stdout, h.address);
-    fprintf(stdout, ",\"port\":%u}\n", (unsigned)h.port);
+    cmsgpack_arena_t *arena = cmsgpack_arena_create(1024);
+    cmsgpack_use_arena(arena);
+    cmsgpack *obj = cmsgpack_create_map();
+    if (obj) {
+      vt_mp_add_bool(obj, "ok", true);
+      vt_mp_add_str(obj, "slug", h.slug);
+      vt_mp_add_str(obj, "name", h.name);
+      vt_mp_add_str(obj, "address", h.address);
+      vt_mp_add_u64(obj, "port", h.port);
+      (void)vt_mp_print_json_line(stdout, obj);
+    }
+    cmsgpack_arena_destroy(arena);
   } else {
     printf("Saved contact %s (%s)\n", h.name, h.slug);
   }

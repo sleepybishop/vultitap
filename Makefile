@@ -18,6 +18,9 @@ QLINQ_DIR ?= deps/qlinq
 QLINQ_LIB ?= $(QLINQ_DIR)/libqlinq.a
 CODEC_TARGET ?= portable
 QLINQ_INC = -isystem $(QLINQ_DIR)/src/common
+CMSGPACK_DIR ?= deps/cmsgpack
+CMSGPACK_INC = -isystem $(CMSGPACK_DIR)
+CMSGPACK_SOURCE = $(CMSGPACK_DIR)/cmsgpack.c
 
 ifeq ($(UNAME_S),Darwin)
 PLATFORM_DIR = src/platform/unix/apple
@@ -119,7 +122,7 @@ NETWORK_BENCH = $(BUILD_DIR)/network-bench
 HD_INTERACTIVE_BENCH = $(BUILD_DIR)/hd-interactive-bench
 UHD_PASSTHROUGH_TEST = $(BUILD_DIR)/uhd-passthrough-test
 CLIENT_UI_SOURCES = src/client/prefs.c src/client/ui_state.c
-CLIENT_RUNTIME_SOURCES = src/client/runtime.c src/client/streams.c src/client/ui_state.c src/client/return_store.c src/client/launch_args.c src/client/intent_cli.c
+CLIENT_RUNTIME_SOURCES = src/client/runtime.c src/client/streams.c src/client/ui_state.c src/client/return_store.c src/client/launch_args.c src/client/intent_cli.c $(CMSGPACK_SOURCE)
 CLIENT_SOURCES = src/client/main.c src/client/av_sync.c src/media/picture.c src/client/prefs.c src/client/sdl_common.c
 QLINQ_HOST = $(BUILD_DIR)/vultitap-host
 QLINQ_CLIENT = $(BUILD_DIR)/vultitap-client
@@ -131,7 +134,7 @@ TRANSFER_SOURCES = src/fabric/transfer.c
 QLINQ_COMMON_SOURCES = $(COMPACT_SOURCE) src/fabric/qlinq_protocol.c src/fabric/invite.c src/fabric/frame_worker.c src/media/codecs.c
 QLINQ_HOST_SOURCES = $(QLINQ_COMMON_SOURCES) $(TRANSFER_SOURCES) src/fabric/outputs.c src/fabric/qlinq_session.c src/fabric/invite_host.c src/fabric/join_requests.c src/host/provision.c
 QLINQ_HEADERS = $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/repair_policy.h $(QLINQ_DIR)/src/common/qlinq_scheduler.h
-HOST_PROVISION_SOURCES = src/host/display.c src/host/control.c src/host/app_upload.c
+HOST_PROVISION_SOURCES = src/host/display.c src/host/control.c src/host/app_upload.c $(CMSGPACK_SOURCE)
 
 CODEC_SENSITIVE = src/fabric/qlinq_session.c src/media/codecs.c src/client/runtime.c t/client_recovery.c t/passthrough_pacing_test.c
 SDL_SENSITIVE = src/client/sdl_common.c src/client/main.c
@@ -177,15 +180,15 @@ $(BUILD_DIR)/obj/t/vtap_test.o: private override CPPFLAGS += $(VTAP_ZSTD_CFLAGS)
 $(call to_objs,src/vtap/pack_main.c $(VTAP_SOURCES) src/host/vtap_store.c t/vtap_test.c): $(VTAP_STAMP)
 $(BUILD_DIR)/obj/%.o: %.c Makefile $(CONFIG_STAMP) $(QLINQ_HEADERS) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
+	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(CMSGPACK_INC) $(QLINQ_CPPFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
 
 $(BUILD_DIR)/codec/%.o: %.c Makefile $(CONFIG_STAMP) $(QLINQ_HEADERS) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
+	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(CMSGPACK_INC) $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
 
 $(BUILD_DIR)/sdl/%.o: %.c Makefile $(CONFIG_STAMP) $(SDL_STAMP) $(QLINQ_HEADERS) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(SDL_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
+	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(CMSGPACK_INC) $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(SDL_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
 
 .PHONY: all check clean indent
 all: $(TEST_APP_HELPER) $(SESSION_TEST) $(IPC_TEST)
@@ -366,7 +369,7 @@ ADMIN_CLIENT_SOURCES = src/admin/client.c
 $(ADMIN_CLI): $(call to_objs,src/admin/main.c $(ADMIN_CLIENT_SOURCES) src/admin/push_app.c $(TRANSFER_SOURCES) src/host/provision.c src/fabric/invite.c src/fabric/invite_host.c src/ipc/record.c $(PLATFORM_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(LDLIBS)
 
-LAUNCHER_SOURCES = src/launcher/main.c src/launcher/run_here.c src/launcher/json_read.c src/launcher/hosts.c src/launcher/dispatch.c src/launcher/manage.c src/launcher/join_client.c src/fabric/join_requests.c src/client/return_store.c
+LAUNCHER_SOURCES = src/launcher/main.c src/launcher/run_here.c src/launcher/json_read.c src/launcher/hosts.c src/launcher/dispatch.c src/launcher/manage.c src/launcher/join_client.c src/fabric/join_requests.c src/client/return_store.c $(CMSGPACK_SOURCE)
 $(LAUNCHER_CLI): $(call to_objs,$(LAUNCHER_SOURCES) $(ADMIN_CLIENT_SOURCES) src/host/provision.c src/fabric/invite.c src/fabric/invite_host.c src/ipc/record.c $(PLATFORM_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(LDLIBS)
 
@@ -471,7 +474,7 @@ check-build-config:
 	sh t/build_config.sh
 
 CLI_EMIT_TEST = $(BUILD_DIR)/intent-cli-emit-test
-$(CLI_EMIT_TEST): $(call to_objs,t/intent_cli_emit.c src/client/intent_cli.c $(PLATFORM_BASE)) | $(BUILD_DIR)
+$(CLI_EMIT_TEST): $(call to_objs,t/intent_cli_emit.c src/client/intent_cli.c $(CMSGPACK_SOURCE) $(PLATFORM_BASE)) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 .PHONY: check-intent-cli

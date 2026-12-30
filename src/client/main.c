@@ -13,7 +13,7 @@
 #include "media/codecs.h"
 #include "platform/base.h"
 #include "platform/file.h"
-#include "platform/json.h"
+#include "platform/mp_json.h"
 
 #include <SDL3/SDL.h>
 #include <errno.h>
@@ -125,10 +125,6 @@ static bool apply_logical_presentation(client *viewer, int w, int h) {
   return SDL_SetRenderLogicalPresentation(viewer->renderer, w, h, mode);
 }
 
-static void json_string(const char *value) {
-  (void)vt_json_fputs(stdout, value);
-}
-
 static bool save_sample(const char *path, const vt_video *frame) {
   char header[64];
   int hlen = snprintf(header, sizeof(header), "P6\n%u %u\n255\n", frame->width,
@@ -156,13 +152,25 @@ static bool save_sample(const char *path, const vt_video *frame) {
 }
 
 static void observe_state(const vt_net_state *state) {
-  printf("{\"v\":1,\"event\":\"state\",\"generation\":%" PRIu64
-         ",\"revision\":%" PRIu64
-         ",\"occupied\":%u,\"width\":%u,\"height\":%u,\"app\":",
-         state->generation, state->revision, state->occupied_endpoints,
-         state->manifest.width, state->manifest.height);
-  json_string(state->app_id);
-  puts("}");
+  cmsgpack_arena_t *arena = cmsgpack_arena_create(512);
+  if (!arena) {
+    return;
+  }
+  cmsgpack_use_arena(arena);
+  cmsgpack *m = cmsgpack_create_map();
+  if (m) {
+    vt_mp_add_u64(m, "v", 1);
+    vt_mp_add_str(m, "event", "state");
+    vt_mp_add_u64(m, "generation", state->generation);
+    vt_mp_add_u64(m, "revision", state->revision);
+    vt_mp_add_u64(m, "occupied", state->occupied_endpoints);
+    vt_mp_add_u64(m, "width", state->manifest.width);
+    vt_mp_add_u64(m, "height", state->manifest.height);
+    vt_mp_add_str(m, "app", state->app_id);
+    (void)vt_mp_print_json_line(stdout, m);
+  }
+  cmsgpack_use_arena(NULL);
+  cmsgpack_arena_destroy(arena);
 }
 
 static void trace_presentation(const client *viewer,
@@ -232,27 +240,38 @@ static bool observe_frame(client *viewer, const vt_video *frame,
   if (!sample_frame(viewer, frame)) {
     return false;
   }
-  printf("{\"v\":1,\"event\":\"frame\",\"generation\":%" PRIu64
-         ",\"frame\":%" PRIu64 ",\"pts_us\":%" PRIu64,
-         rt->state.generation, frame->index, frame->pts_ns / 1000);
-  printf(",\"stream\":\"%s\",\"app\":", vt_client_video_stream_name(rt));
-  json_string(rt->state.app_id);
-  if (viewer->sample_file) {
-    printf(",\"image\":");
-    json_string(viewer->sample_file);
+  cmsgpack_arena_t *arena = cmsgpack_arena_create(512);
+  if (arena) {
+    cmsgpack_use_arena(arena);
+    cmsgpack *m = cmsgpack_create_map();
+    if (m) {
+      vt_mp_add_u64(m, "v", 1);
+      vt_mp_add_str(m, "event", "frame");
+      vt_mp_add_u64(m, "generation", rt->state.generation);
+      vt_mp_add_u64(m, "frame", frame->index);
+      vt_mp_add_u64(m, "pts_us", frame->pts_ns / 1000);
+      vt_mp_add_str(m, "stream", vt_client_video_stream_name(rt));
+      vt_mp_add_str(m, "app", rt->state.app_id);
+      if (viewer->sample_file) {
+        vt_mp_add_str(m, "image", viewer->sample_file);
+      }
+      if (rt->multicast) {
+        vt_net_delivery_stats dstats = {0};
+        vt_client_get_delivery_stats(rt, &dstats);
+        const char *mode = dstats.group_packets_received > 0 ? "native"
+                           : dstats.group_fallbacks > 0      ? "fallback"
+                                                             : "unicast";
+        vt_mp_add_str(m, "delivery", mode);
+        vt_mp_add_u64(m, "group_packets_received",
+                      dstats.group_packets_received);
+        vt_mp_add_u64(m, "group_fallbacks", dstats.group_fallbacks);
+        vt_mp_add_u64(m, "active_group_flows", dstats.active_group_flows);
+      }
+      (void)vt_mp_print_json_line(stdout, m);
+    }
+    cmsgpack_use_arena(NULL);
+    cmsgpack_arena_destroy(arena);
   }
-  if (rt->multicast) {
-    vt_net_delivery_stats dstats = {0};
-    vt_client_get_delivery_stats(rt, &dstats);
-    const char *mode = dstats.group_packets_received > 0 ? "native"
-                       : dstats.group_fallbacks > 0      ? "fallback"
-                                                         : "unicast";
-    printf(",\"delivery\":\"%s\",\"group_packets_received\":%" PRIu64
-           ",\"group_fallbacks\":%" PRIu64 ",\"active_group_flows\":%zu",
-           mode, dstats.group_packets_received, dstats.group_fallbacks,
-           dstats.active_group_flows);
-  }
-  puts("}");
   viewer->frame_count++;
   return true;
 }

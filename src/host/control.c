@@ -3,7 +3,7 @@
 #include "host/control.h"
 #include "host/vtap_store.h"
 #include "ipc/wire.h"
-#include "platform/json.h"
+#include "platform/mp_json.h"
 #include "platform/platform.h"
 #include "platform/text.h"
 
@@ -14,8 +14,6 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <inttypes.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,87 +24,70 @@
 
 enum {
   CTL_MAX_CLIENTS = 8,
+  CTL_MAX_ARGS = 32,
   CTL_LINE_MAX = 8192,
   CTL_REPLY_MAX = 16384,
 };
 
 typedef struct {
+  cmsgpack_arena_t *arena;
+  cmsgpack *root;
   char *buf;
-  size_t len;
   size_t cap;
-  bool overflow;
-} json_buf;
+} reply_mp;
 
-static void jb_append_n(json_buf *jb, const char *s, size_t n) {
-  if (!s || !n) {
-    return;
+static bool reply_begin(reply_mp *r, char *reply, size_t cap, bool ok) {
+  r->buf = reply;
+  r->cap = cap;
+  r->arena = cmsgpack_arena_create(4096);
+  if (!r->arena) {
+    snprintf(reply, cap, "{\"ok\":false,\"error\":\"out of memory\"}");
+    r->root = NULL;
+    return false;
   }
-  if (jb->len >= jb->cap - 1 || n > jb->cap - 1 - jb->len) {
-    jb->overflow = true;
-    return;
+  cmsgpack_use_arena(r->arena);
+  r->root = cmsgpack_create_map();
+  if (!r->root || !cmsgpack_add_bool_to_map(r->root, "ok", ok ? 1 : 0)) {
+    cmsgpack_use_arena(NULL);
+    cmsgpack_arena_destroy(r->arena);
+    r->arena = NULL;
+    r->root = NULL;
+    snprintf(reply, cap, "{\"ok\":false,\"error\":\"out of memory\"}");
+    return false;
   }
-  memcpy(jb->buf + jb->len, s, n);
-  jb->len += n;
-  jb->buf[jb->len] = '\0';
+  return true;
 }
 
-static void jb_append(json_buf *jb, const char *s) {
-  if (s) {
-    jb_append_n(jb, s, strlen(s));
-  }
-}
-
-static void jb_printf(json_buf *jb, const char *fmt, ...) {
-  if (jb->len >= jb->cap - 1) {
-    jb->overflow = true;
+static void reply_end(reply_mp *r) {
+  if (!r->arena) {
     return;
   }
-  va_list args;
-  va_start(args, fmt);
-  int n = vsnprintf(jb->buf + jb->len, jb->cap - jb->len, fmt, args);
-  va_end(args);
-  if (n < 0 || (size_t)n >= jb->cap - jb->len) {
-    jb->overflow = true;
-    jb->buf[jb->len] = '\0';
-    return;
+  bool ok = vt_mp_render_json(r->root, r->buf, r->cap);
+  cmsgpack_use_arena(NULL);
+  cmsgpack_arena_destroy(r->arena);
+  r->arena = NULL;
+  r->root = NULL;
+  if (!ok) {
+    snprintf(r->buf, r->cap, "{\"ok\":false,\"error\":\"reply too large\"}");
   }
-  jb->len += (size_t)n;
-}
-
-static void jb_string(json_buf *jb, const char *s) {
-  jb_append_n(jb, "\"", 1);
-  for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p;) {
-    char esc[7];
-    size_t consumed = 0;
-    size_t n = vt_json_escape_next(p, &consumed, esc);
-    jb_append_n(jb, esc, n);
-    p += consumed;
-  }
-  jb_append_n(jb, "\"", 1);
 }
 
 static void reply_error(char *reply, size_t cap, const char *msg) {
-  json_buf jb = {reply, 0, cap, false};
-  jb_append(&jb, "{\"ok\":false,\"error\":");
-  jb_string(&jb, msg ? msg : "error");
-  jb_append(&jb, "}");
-  if (jb.overflow) {
-    snprintf(reply, cap, "{\"ok\":false,\"error\":\"error\"}");
+  reply_mp r;
+  if (!reply_begin(&r, reply, cap, false)) {
+    return;
   }
-}
-
-static void jb_finish(json_buf *jb) {
-  if (jb->overflow) {
-    reply_error(jb->buf, jb->cap, "reply too large");
-  }
+  vt_mp_add_str(r.root, "error", msg ? msg : "error");
+  reply_end(&r);
 }
 
 static void reply_ok_msg(char *reply, size_t cap, const char *msg) {
-  json_buf jb = {reply, 0, cap, false};
-  jb_append(&jb, "{\"ok\":true,\"message\":");
-  jb_string(&jb, msg ? msg : "ok");
-  jb_append(&jb, "}");
-  jb_finish(&jb);
+  reply_mp r;
+  if (!reply_begin(&r, reply, cap, true)) {
+    return;
+  }
+  vt_mp_add_str(r.root, "message", msg ? msg : "ok");
+  reply_end(&r);
 }
 
 static bool parse_u32_arg(const char *s, uint32_t *out) {
@@ -148,47 +129,12 @@ static bool copy_field(char *dst, size_t cap, const char *src) {
 
 static void reply_catalog_revision(char *reply, size_t reply_cap,
                                    const vt_catalog_store *catalog) {
-  json_buf jb = {.buf = reply, .cap = reply_cap};
-  jb_printf(&jb, "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
-            vt_catalog_store_revision(catalog));
-  jb_finish(&jb);
-}
-
-static void append_stream_stats(json_buf *jb, vt_stream_send_view view,
-                                const char *track) {
-  const vt_stream_catalog *catalog = view.catalog;
-  jb_printf(jb, ",\"generation\":%" PRIu64 ",\"streams\":[",
-            catalog ? catalog->generation : 0);
-  bool first = true, truncated = false;
-  for (size_t i = 0; catalog && i < catalog->count; i++) {
-    const vt_stream_offer *offer = &catalog->tracks[i];
-    if (track && strcmp(track, offer->name)) {
-      continue;
-    }
-    const vt_track_send_stats *s = &view.tracks[i];
-    const char *type = offer->type == QLINQ_CONTENT_VIDEO   ? "video"
-                       : offer->type == QLINQ_CONTENT_AUDIO ? "audio"
-                                                            : "data";
-    /* commit only whole rows; large catalogs can be queried by track */
-    json_buf row = *jb;
-    jb_append(&row, first ? "{\"track\":" : ",{\"track\":");
-    jb_string(&row, offer->name);
-    jb_printf(&row,
-              ",\"type\":\"%s\",\"binding\":%" PRIu64 ",\"sent\":%" PRIu64
-              ",\"partial\":%" PRIu64 ",\"blocked\":%" PRIu64
-              ",\"failed\":%" PRIu64 ",\"no_subscribers\":%" PRIu64
-              ",\"expired\":%" PRIu64 ",\"replaced\":%" PRIu64 "}",
-              type, offer->binding, s->sent, s->partial, s->blocked, s->failed,
-              s->no_subscribers, s->expired, s->replaced);
-    if (row.overflow ||
-        row.cap - row.len < sizeof("],\"streams_truncated\":false}")) {
-      truncated = true;
-      break;
-    }
-    *jb = row;
-    first = false;
+  reply_mp r;
+  if (!reply_begin(&r, reply, reply_cap, true)) {
+    return;
   }
-  jb_printf(jb, "],\"streams_truncated\":%s}", truncated ? "true" : "false");
+  vt_mp_add_u64(r.root, "catalog_revision", vt_catalog_store_revision(catalog));
+  reply_end(&r);
 }
 
 static void handle_stats(vt_net_host *network, const char *track, char *reply,
@@ -197,51 +143,104 @@ static void handle_stats(vt_net_host *network, const char *track, char *reply,
     reply_error(reply, cap, "network not active");
     return;
   }
-  json_buf jb = {.buf = reply, .cap = cap};
+  reply_mp r;
+  if (!reply_begin(&r, reply, cap, true)) {
+    return;
+  }
   vt_net_host_info info;
   vt_net_host_get_info(network, &info);
   const vt_net_delivery_stats *stats = &info.delivery;
-  jb_printf(&jb, "{\"ok\":true,\"multicast\":%s,\"group\":",
-            stats->multicast_enabled ? "true" : "false");
-  jb_string(&jb, stats->group_address);
-  jb_printf(&jb, ",\"port\":%u,\"interface\":", (unsigned)stats->group_port);
-  jb_string(&jb, stats->interface_address);
-  jb_printf(
-      &jb,
-      ",\"group_packets_sent\":%" PRIu64
-      ",\"group_native_packets_sent\":%" PRIu64 ",\"group_fallbacks\":%" PRIu64
-      ",\"group_rekeys\":%" PRIu64
-      ",\"active_group_flows\":%zu,\"active_group_members\":%zu"
-      ",\"active_connections\":%zu,\"udp_packets_sent\":%" PRIu64
-      ",\"udp_bytes_sent\":%" PRIu64 ",\"proactive_source_bytes_sent\":%" PRIu64
-      ",\"proactive_parity_bytes_sent\":%" PRIu64
-      ",\"reactive_repair_bytes_sent\":%" PRIu64
-      ",\"publish_blocked_path_budget\":%" PRIu64
-      ",\"publish_blocked_quic_datagram_queue\":%" PRIu64
-      ",\"publish_blocked_cwnd\":%" PRIu64
-      ",\"publish_blocked_sent_cache\":%" PRIu64
-      ",\"publish_expired_before_wire\":%" PRIu64
-      ",\"obsolete_repairs_dropped\":%" PRIu64
-      ",\"adapt_enabled\":%s,\"adapt_level\":%u"
-      ",\"adapt_step_downs\":%" PRIu64 ",\"adapt_recoveries\":%" PRIu64
-      ",\"video_fps_cap\":%u",
-      stats->group_packets_sent, stats->group_native_packets_sent,
-      stats->group_fallbacks, stats->group_rekeys, stats->active_group_flows,
-      stats->active_group_members, stats->active_connections,
-      stats->udp_packets_sent, stats->udp_bytes_sent,
-      stats->proactive_source_bytes_sent, stats->proactive_parity_bytes_sent,
-      stats->reactive_repair_bytes_sent, stats->publish_blocked_path_budget,
-      stats->publish_blocked_quic_datagram_queue, stats->publish_blocked_cwnd,
-      stats->publish_blocked_sent_cache, stats->publish_expired_before_wire,
-      stats->obsolete_repairs_dropped, info.adapt_enabled ? "true" : "false",
-      info.adapt_level, info.adapt_step_downs, info.adapt_recoveries,
-      info.video_fps_cap);
-  append_stream_stats(
-      &jb, vt_outputs_net_send_view(vt_net_host_outputs(network)), track);
-  jb_finish(&jb);
+  vt_mp_add_bool(r.root, "multicast", stats->multicast_enabled);
+  vt_mp_add_str(r.root, "group", stats->group_address);
+  vt_mp_add_u64(r.root, "port", stats->group_port);
+  vt_mp_add_str(r.root, "interface", stats->interface_address);
+  vt_mp_add_u64(r.root, "group_packets_sent", stats->group_packets_sent);
+  vt_mp_add_u64(r.root, "group_native_packets_sent",
+                stats->group_native_packets_sent);
+  vt_mp_add_u64(r.root, "group_fallbacks", stats->group_fallbacks);
+  vt_mp_add_u64(r.root, "group_rekeys", stats->group_rekeys);
+  vt_mp_add_u64(r.root, "active_group_flows", stats->active_group_flows);
+  vt_mp_add_u64(r.root, "active_group_members", stats->active_group_members);
+  vt_mp_add_u64(r.root, "active_connections", stats->active_connections);
+  vt_mp_add_u64(r.root, "udp_packets_sent", stats->udp_packets_sent);
+  vt_mp_add_u64(r.root, "udp_bytes_sent", stats->udp_bytes_sent);
+  vt_mp_add_u64(r.root, "proactive_source_bytes_sent",
+                stats->proactive_source_bytes_sent);
+  vt_mp_add_u64(r.root, "proactive_parity_bytes_sent",
+                stats->proactive_parity_bytes_sent);
+  vt_mp_add_u64(r.root, "reactive_repair_bytes_sent",
+                stats->reactive_repair_bytes_sent);
+  vt_mp_add_u64(r.root, "publish_blocked_path_budget",
+                stats->publish_blocked_path_budget);
+  vt_mp_add_u64(r.root, "publish_blocked_quic_datagram_queue",
+                stats->publish_blocked_quic_datagram_queue);
+  vt_mp_add_u64(r.root, "publish_blocked_cwnd", stats->publish_blocked_cwnd);
+  vt_mp_add_u64(r.root, "publish_blocked_sent_cache",
+                stats->publish_blocked_sent_cache);
+  vt_mp_add_u64(r.root, "publish_expired_before_wire",
+                stats->publish_expired_before_wire);
+  vt_mp_add_u64(r.root, "obsolete_repairs_dropped",
+                stats->obsolete_repairs_dropped);
+  vt_mp_add_bool(r.root, "adapt_enabled", info.adapt_enabled);
+  vt_mp_add_u64(r.root, "adapt_level", info.adapt_level);
+  vt_mp_add_u64(r.root, "adapt_step_downs", info.adapt_step_downs);
+  vt_mp_add_u64(r.root, "adapt_recoveries", info.adapt_recoveries);
+  vt_mp_add_u64(r.root, "video_fps_cap", info.video_fps_cap);
+
+  vt_stream_send_view view =
+      vt_outputs_net_send_view(vt_net_host_outputs(network));
+  const vt_stream_catalog *catalog = view.catalog;
+  vt_mp_add_u64(r.root, "generation", catalog ? catalog->generation : 0);
+  cmsgpack *streams = vt_mp_add_array(r.root, "streams");
+  cmsgpack *trunc = cmsgpack_add_bool_to_map(r.root, "streams_truncated", 0);
+  for (size_t i = 0; streams && catalog && i < catalog->count; i++) {
+    const vt_stream_offer *offer = &catalog->tracks[i];
+    if (track && strcmp(track, offer->name)) {
+      continue;
+    }
+    const vt_track_send_stats *s = &view.tracks[i];
+    const char *type = offer->type == QLINQ_CONTENT_VIDEO   ? "video"
+                       : offer->type == QLINQ_CONTENT_AUDIO ? "audio"
+                                                            : "data";
+    cmsgpack *row = cmsgpack_create_map();
+    if (!row) {
+      break;
+    }
+    vt_mp_add_str(row, "track", offer->name);
+    vt_mp_add_str(row, "type", type);
+    vt_mp_add_u64(row, "binding", offer->binding);
+    vt_mp_add_u64(row, "sent", s->sent);
+    vt_mp_add_u64(row, "partial", s->partial);
+    vt_mp_add_u64(row, "blocked", s->blocked);
+    vt_mp_add_u64(row, "failed", s->failed);
+    vt_mp_add_u64(row, "no_subscribers", s->no_subscribers);
+    vt_mp_add_u64(row, "expired", s->expired);
+    vt_mp_add_u64(row, "replaced", s->replaced);
+    (void)cmsgpack_add_item_to_array(streams, row);
+  }
+  /* trim whole trailing rows if a large catalog exceeds the reply buffer */
+  while (streams && !vt_mp_render_json(r.root, r.buf, r.cap)) {
+    int count = cmsgpack_get_array_size(streams);
+    if (count <= 0) {
+      reply_end(&r);
+      return;
+    }
+    cmsgpack_delete_item_from_array(streams, count - 1);
+    if (trunc) {
+      trunc->valueint = 1;
+    }
+  }
+  if (!streams) {
+    reply_end(&r);
+    return;
+  }
+  cmsgpack_use_arena(NULL);
+  cmsgpack_arena_destroy(r.arena);
+  r.arena = NULL;
+  r.root = NULL;
 }
 
-static void append_host_target(json_buf *jb) {
+static void add_host_target(cmsgpack *root) {
 #if defined(__linux__)
   const char *os = "linux";
 #elif defined(__APPLE__)
@@ -271,20 +270,26 @@ static void append_host_target(json_buf *jb) {
   const char *abi = "";
   const char *abi_version = "";
 #endif
-  jb_append(jb, ",\"target\":{\"os\":");
-  jb_string(jb, os);
-  jb_append(jb, ",\"arch\":");
-  jb_string(jb, arch);
-  jb_append(jb, ",\"abi\":");
-  jb_string(jb, abi);
-  jb_append(jb, ",\"abi_version\":");
-  jb_string(jb, abi_version ? abi_version : "");
+  cmsgpack *target = vt_mp_add_map(root, "target");
+  if (!target) {
+    return;
+  }
+  vt_mp_add_str(target, "os", os);
+  vt_mp_add_str(target, "arch", arch);
+  vt_mp_add_str(target, "abi", abi);
+  vt_mp_add_str(target, "abi_version", abi_version ? abi_version : "");
   bool ape = (strcmp(os, "linux") == 0 || strcmp(os, "macos") == 0) &&
              (strcmp(arch, "x86_64") == 0 || strcmp(arch, "aarch64") == 0);
-  jb_printf(jb,
-            ",\"ape\":%s,\"ipc_version\":%u,\"artifact_formats\":[\"%s\"%s]}",
-            ape ? "true" : "false", (unsigned)VT_IPC_VERSION, "raw",
-            vt_vtap_store_supported() ? ",\"vtap-v1\"" : "");
+  vt_mp_add_bool(target, "ape", ape);
+  vt_mp_add_u64(target, "ipc_version", VT_IPC_VERSION);
+  cmsgpack *formats = vt_mp_add_array(target, "artifact_formats");
+  if (formats) {
+    (void)cmsgpack_add_item_to_array(formats, cmsgpack_create_string("raw"));
+    if (vt_vtap_store_supported()) {
+      (void)cmsgpack_add_item_to_array(formats,
+                                       cmsgpack_create_string("vtap-v1"));
+    }
+  }
 }
 
 static void handle_status(vt_control_env *env, bool owner, char *reply,
@@ -292,66 +297,64 @@ static void handle_status(vt_control_env *env, bool owner, char *reply,
   vt_session_view view = vt_session_status(env->session);
   vt_display_status disp;
   vt_display_get_status(env->display, &disp);
-  json_buf jb = {.buf = reply, .cap = cap};
-  jb_append(&jb, "{\"ok\":true,\"role\":");
-  jb_string(&jb, owner ? "owner" : "operator");
-  jb_append(&jb, ",\"device_id\":");
-  jb_string(&jb, env->profile ? env->profile->device_id : "");
-  append_host_target(&jb);
-  jb_printf(&jb, ",\"idle\":%s,\"switching\":%s,\"app\":",
-            view.app_id ? "false" : "true", view.switching ? "true" : "false");
-  jb_string(&jb, view.app_id ? view.app_id : "");
-  if (view.definition && view.definition->artifact_sha256[0]) {
-    jb_append(&jb, ",\"running_artifact_sha256\":");
-    jb_string(&jb, view.definition->artifact_sha256);
+  reply_mp r;
+  if (!reply_begin(&r, reply, cap, true)) {
+    return;
   }
-  jb_append(&jb, ",\"profile\":");
-  jb_string(&jb, view.manifest ? view.manifest->profile : "");
-  jb_printf(
-      &jb,
-      ",\"generation\":%" PRIu64 ",\"revision\":%" PRIu64
-      ",\"catalog_revision\":%" PRIu64 ",\"has_staged\":%s,\"has_previous\":%s"
-      ",\"catalog_recovery_required\":%s,\"display_state\":",
-      view.generation, view.revision, vt_catalog_store_revision(env->catalog),
-      vt_catalog_store_has_staged(env->catalog) ? "true" : "false",
-      vt_catalog_store_has_previous(env->catalog) ? "true" : "false",
-      vt_catalog_store_needs_recovery(env->catalog) ? "true" : "false");
-  jb_string(&jb, vt_display_state_name(disp.state));
-  jb_append(&jb, ",\"observer\":");
-  jb_string(&jb, disp.observer_id);
-  jb_printf(&jb,
-            ",\"observer_pid\":%ld,\"waiting_pid\":%ld"
-            ",\"observer_ready_count\":%" PRIu64
-            ",\"observer_crash_count\":%" PRIu64 ",\"display_error\":",
-            (long)disp.observer_pid, (long)disp.waiting_pid, disp.ready_count,
-            disp.crash_count);
-  jb_string(&jb, disp.last_error);
+  vt_mp_add_str(r.root, "role", owner ? "owner" : "operator");
+  vt_mp_add_str(r.root, "device_id",
+                env->profile ? env->profile->device_id : "");
+  add_host_target(r.root);
+  vt_mp_add_bool(r.root, "idle", !view.app_id);
+  vt_mp_add_bool(r.root, "switching", view.switching);
+  vt_mp_add_str(r.root, "app", view.app_id ? view.app_id : "");
+  if (view.definition && view.definition->artifact_sha256[0]) {
+    vt_mp_add_str(r.root, "running_artifact_sha256",
+                  view.definition->artifact_sha256);
+  }
+  vt_mp_add_str(r.root, "profile", view.manifest ? view.manifest->profile : "");
+  vt_mp_add_u64(r.root, "generation", view.generation);
+  vt_mp_add_u64(r.root, "revision", view.revision);
+  vt_mp_add_u64(r.root, "catalog_revision",
+                vt_catalog_store_revision(env->catalog));
+  vt_mp_add_bool(r.root, "has_staged",
+                 vt_catalog_store_has_staged(env->catalog));
+  vt_mp_add_bool(r.root, "has_previous",
+                 vt_catalog_store_has_previous(env->catalog));
+  vt_mp_add_bool(r.root, "catalog_recovery_required",
+                 vt_catalog_store_needs_recovery(env->catalog));
+  vt_mp_add_str(r.root, "display_state", vt_display_state_name(disp.state));
+  vt_mp_add_str(r.root, "observer", disp.observer_id);
+  vt_mp_add_i64(r.root, "observer_pid", (int64_t)disp.observer_pid);
+  vt_mp_add_i64(r.root, "waiting_pid", (int64_t)disp.waiting_pid);
+  vt_mp_add_u64(r.root, "observer_ready_count", disp.ready_count);
+  vt_mp_add_u64(r.root, "observer_crash_count", disp.crash_count);
+  vt_mp_add_str(r.root, "display_error", disp.last_error);
   vt_selection_status selection = vt_session_selection_status(env->session);
-  jb_append(&jb, ",\"selection\":{\"app\":");
-  jb_string(&jb, selection.app_id);
-  jb_printf(&jb,
-            ",\"generation\":%" PRIu64 ",\"result\":", selection.generation);
-  jb_string(&jb, selection.result);
-  jb_append(&jb, ",\"error\":");
-  jb_string(&jb, selection.error);
-  jb_append(&jb, "}");
-  jb_append(&jb, ",\"checkpoint_result\":");
-  jb_string(&jb, env->checkpoint_result ? env->checkpoint_result : "none");
-  jb_append(&jb, ",\"last_notice\":");
-  jb_string(&jb, env->last_notice);
+  cmsgpack *sel = vt_mp_add_map(r.root, "selection");
+  if (sel) {
+    vt_mp_add_str(sel, "app", selection.app_id);
+    vt_mp_add_u64(sel, "generation", selection.generation);
+    vt_mp_add_str(sel, "result", selection.result);
+    vt_mp_add_str(sel, "error", selection.error);
+  }
+  vt_mp_add_str(r.root, "checkpoint_result",
+                env->checkpoint_result ? env->checkpoint_result : "none");
+  vt_mp_add_str(r.root, "last_notice", env->last_notice);
   if (env->network) {
     vt_net_host_info info;
     vt_net_host_get_info(env->network, &info);
     uint16_t join_port = 0;
     bool join_on = vt_net_host_join_requests_enabled(env->network, &join_port);
-    jb_printf(&jb,
-              ",\"online_count\":%zu,\"video_fps\":%.1f,"
-              "\"join_requests\":%s,\"join_port\":%u",
-              info.online_count, info.video_fps, join_on ? "true" : "false",
-              (unsigned)join_port);
+    vt_mp_add_u64(r.root, "online_count", info.online_count);
+    double fps = info.video_fps >= 0.0
+                     ? (double)(int64_t)(info.video_fps * 10.0 + 0.5) / 10.0
+                     : 0.0;
+    (void)cmsgpack_add_number_to_map(r.root, "video_fps", fps);
+    vt_mp_add_bool(r.root, "join_requests", join_on);
+    vt_mp_add_u64(r.root, "join_port", join_port);
   }
-  jb_append(&jb, "}");
-  jb_finish(&jb);
+  reply_end(&r);
 }
 
 static void handle_list(vt_control_env *env, const vt_catalog_store *catalog,
@@ -359,89 +362,83 @@ static void handle_list(vt_control_env *env, const vt_catalog_store *catalog,
                         size_t cap) {
   vt_session_view view = vt_session_status(env->session);
   const char *active = view.app_id;
-  json_buf jb = {.buf = reply, .cap = cap};
-  if (include_revision) {
-    jb_printf(&jb, "{\"ok\":true,\"catalog_revision\":%" PRIu64 ",\"apps\":[",
-              vt_catalog_store_revision(catalog));
-  } else {
-    jb_append(&jb, "{\"ok\":true,\"apps\":[");
+  reply_mp r;
+  if (!reply_begin(&r, reply, cap, true)) {
+    return;
   }
+  if (include_revision) {
+    vt_mp_add_u64(r.root, "catalog_revision",
+                  vt_catalog_store_revision(catalog));
+  }
+  cmsgpack *apps = vt_mp_add_array(r.root, "apps");
   if (catalog) {
     size_t n = vt_catalog_store_app_count(catalog);
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = 0; apps && i < n; i++) {
       const vt_app_def *a = vt_catalog_store_app_at(catalog, i);
-      if (i) {
-        jb_append(&jb, ",");
+      cmsgpack *entry = cmsgpack_create_map();
+      if (!entry) {
+        break;
       }
-      jb_append(&jb, "{\"id\":");
-      jb_string(&jb, a->id);
+      vt_mp_add_str(entry, "id", a->id);
       bool running = vt_catalog_store_app_active(catalog, &view, a->id);
-      jb_printf(&jb, ",\"type\":\"helper\",\"active\":%s,\"profile\":",
-                running ? "true" : "false");
-      jb_string(&jb, a->profile);
+      vt_mp_add_str(entry, "type", "helper");
+      vt_mp_add_bool(entry, "active", running);
+      vt_mp_add_str(entry, "profile", a->profile);
       int status = vt_catalog_store_artifact_state(catalog, a);
       bool available = a->artifact_sha256[0]
                            ? status == VT_ARTIFACT_INSTALLED
                            : vt_catalog_store_app_available(catalog, a->id);
-      jb_printf(&jb, ",\"available\":%s", available ? "true" : "false");
+      vt_mp_add_bool(entry, "available", available);
       if (a->artifact_sha256[0]) {
         if (a->artifact_format[0]) {
-          jb_append(&jb, ",\"artifact_format\":");
-          jb_string(&jb, a->artifact_format);
+          vt_mp_add_str(entry, "artifact_format", a->artifact_format);
         }
-        jb_printf(&jb,
-                  ",\"artifact_state\":\"%s\",\"artifact_bytes\":%" PRIu64
-                  ",\"artifact_sha256\":",
-                  status == VT_ARTIFACT_INSTALLED     ? "installed"
-                  : status == VT_ARTIFACT_STAGED      ? "staged"
-                  : status == VT_ARTIFACT_CHECKING    ? "checking"
-                  : status == VT_ARTIFACT_INVALID     ? "invalid"
-                  : status == VT_ARTIFACT_UNSUPPORTED ? "unsupported"
-                                                      : "missing",
-                  a->artifact_bytes);
-        jb_string(&jb, a->artifact_sha256);
+        vt_mp_add_str(entry, "artifact_state",
+                      status == VT_ARTIFACT_INSTALLED     ? "installed"
+                      : status == VT_ARTIFACT_STAGED      ? "staged"
+                      : status == VT_ARTIFACT_CHECKING    ? "checking"
+                      : status == VT_ARTIFACT_INVALID     ? "invalid"
+                      : status == VT_ARTIFACT_UNSUPPORTED ? "unsupported"
+                                                          : "missing");
+        vt_mp_add_u64(entry, "artifact_bytes", a->artifact_bytes);
+        vt_mp_add_str(entry, "artifact_sha256", a->artifact_sha256);
       }
-      jb_append(&jb, ",\"observer\":");
-      jb_string(&jb, a->default_observer);
-      jb_append(&jb, "}");
+      vt_mp_add_str(entry, "observer", a->default_observer);
+      (void)cmsgpack_add_item_to_array(apps, entry);
     }
   } else {
     size_t n = 0;
     const vt_catalog_entry *entries = vt_session_catalog(env->session, &n);
-    for (size_t i = 0; i < n; i++) {
-      if (i) {
-        jb_append(&jb, ",");
+    for (size_t i = 0; apps && i < n; i++) {
+      cmsgpack *entry = cmsgpack_create_map();
+      if (!entry) {
+        break;
       }
-      jb_append(&jb, "{\"id\":");
-      jb_string(&jb, entries[i].id);
-      jb_printf(&jb, ",\"active\":%s}",
-                (active && !strcmp(active, entries[i].id)) ? "true" : "false");
+      vt_mp_add_str(entry, "id", entries[i].id);
+      vt_mp_add_bool(entry, "active", active && !strcmp(active, entries[i].id));
+      (void)cmsgpack_add_item_to_array(apps, entry);
     }
   }
-  jb_append(&jb, "],\"observers\":[");
+  cmsgpack *observers = vt_mp_add_array(r.root, "observers");
   if (catalog) {
     size_t n = vt_catalog_store_observer_count(catalog);
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = 0; observers && i < n; i++) {
       const vt_observer_def *o = vt_catalog_store_observer_at(catalog, i);
-      if (i) {
-        jb_append(&jb, ",");
+      cmsgpack *entry = cmsgpack_create_map();
+      if (!entry) {
+        break;
       }
-      jb_append(&jb, "{\"id\":");
-      jb_string(&jb, o->id);
-      jb_printf(&jb, ",\"available\":%s",
-                vt_catalog_executable_available(o->executable) ? "true"
-                                                               : "false");
+      vt_mp_add_str(entry, "id", o->id);
+      vt_mp_add_bool(entry, "available",
+                     vt_catalog_executable_available(o->executable));
       if (owner) {
-        jb_append(&jb, ",\"executable\":");
-        jb_string(&jb, o->executable);
+        vt_mp_add_str(entry, "executable", o->executable);
       }
-      jb_append(&jb, ",\"profile\":");
-      jb_string(&jb, o->profile);
-      jb_append(&jb, "}");
+      vt_mp_add_str(entry, "profile", o->profile);
+      (void)cmsgpack_add_item_to_array(observers, entry);
     }
   }
-  jb_append(&jb, "]}");
-  jb_finish(&jb);
+  reply_end(&r);
 }
 
 /* only send this reply before any mutation; the admin may issue the
@@ -523,15 +520,21 @@ static void handle_select(vt_control_env *env, const char *app_id,
   if (res == VT_SELECT_OK || res == VT_SELECT_PENDING) {
     if (env->on_select_started)
       env->on_select_started(env->context, app_id, observer_override);
-    json_buf jb = {.buf = reply, .cap = cap};
-    jb_printf(&jb, "{\"ok\":true,\"pending\":%s,\"app\":",
-              res == VT_SELECT_PENDING ? "true" : "false");
-    jb_string(&jb, app_id);
-    jb_printf(&jb, ",\"generation\":%" PRIu64 "}",
-              vt_session_status(env->session).generation);
+    reply_mp r;
+    if (reply_begin(&r, reply, cap, true)) {
+      vt_mp_add_bool(r.root, "pending", res == VT_SELECT_PENDING);
+      vt_mp_add_str(r.root, "app", app_id);
+      vt_mp_add_u64(r.root, "generation",
+                    vt_session_status(env->session).generation);
+      reply_end(&r);
+    }
     return;
   }
   vt_selection_status sel = vt_session_selection_status(env->session);
+  /* A failed inline open has already retired the previous generation. */
+  if (res == VT_SELECT_FAILED && sel.generation) {
+    vt_display_stop_observer(env->display, env->network);
+  }
   const char *msg = (res == VT_SELECT_FAILED && sel.error[0])
                         ? sel.error
                         : "could not start app";
@@ -607,11 +610,15 @@ static void handle_artifact_gc(vt_control_env *env, char *reply, size_t cap) {
     reply_error(reply, cap, err[0] ? err : "artifact gc failed");
     return;
   }
-  json_buf jb = {.buf = reply, .cap = cap};
-  jb_printf(&jb,
-            "{\"ok\":true,\"removed\":%zu,\"kept\":%zu,\"skipped\":%zu,"
-            "\"reclaimed_bytes\":%" PRIu64 "}",
-            stats.removed, stats.kept, stats.skipped, stats.reclaimed_bytes);
+  reply_mp r;
+  if (!reply_begin(&r, reply, cap, true)) {
+    return;
+  }
+  vt_mp_add_u64(r.root, "removed", stats.removed);
+  vt_mp_add_u64(r.root, "kept", stats.kept);
+  vt_mp_add_u64(r.root, "skipped", stats.skipped);
+  vt_mp_add_u64(r.root, "reclaimed_bytes", stats.reclaimed_bytes);
+  reply_end(&r);
 }
 
 static bool read_approvals(vt_control_env *env, bool owner, char *reply,
@@ -714,9 +721,7 @@ static void handle_deploy_approved(vt_control_env *env, bool owner, bool is_app,
      * first so re-delivery of a missing binary can still repair the app */
     if (def && !vt_catalog_store_needs_recovery(env->catalog) &&
         vt_app_def_equal(def, vt_catalog_store_find_app(env->catalog, id))) {
-      snprintf(reply, reply_cap,
-               "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
-               vt_catalog_store_revision(env->catalog));
+      reply_catalog_revision(reply, reply_cap, env->catalog);
       return;
     }
     if (def)
@@ -736,9 +741,7 @@ static void handle_deploy_approved(vt_control_env *env, bool owner, bool is_app,
         !strcmp(def->executable, active->executable) &&
         !strcmp(def->args, active->args) &&
         !strcmp(def->profile, active->profile)) {
-      snprintf(reply, reply_cap,
-               "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
-               vt_catalog_store_revision(env->catalog));
+      reply_catalog_revision(reply, reply_cap, env->catalog);
       return;
     }
     if (def)
@@ -750,9 +753,7 @@ static void handle_deploy_approved(vt_control_env *env, bool owner, bool is_app,
     vt_catalog_store_discard(env->catalog);
     reply_error(reply, reply_cap, err[0] ? err : "unknown approved id");
   } else {
-    json_buf jb = {.buf = reply, .cap = reply_cap};
-    jb_printf(&jb, "{\"ok\":true,\"catalog_revision\":%" PRIu64 "}",
-              vt_catalog_store_revision(env->catalog));
+    reply_catalog_revision(reply, reply_cap, env->catalog);
   }
 }
 
@@ -795,10 +796,14 @@ static bool save_approval_entry(vt_control_env *env, const vt_app_def *app,
   return ok;
 }
 
-static bool parse_observer_opts(size_t start, size_t argc, char *argv[],
-                                vt_observer_def *def, bool strict, char *reply,
-                                size_t reply_cap, const char *unknown_msg) {
-  for (size_t i = start; i < argc; i++) {
+static bool parse_observer_def(size_t argc, char *argv[], vt_observer_def *def,
+                               char *reply, size_t reply_cap) {
+  if (!copy_field(def->id, sizeof(def->id), argv[1]) ||
+      !copy_field(def->executable, sizeof(def->executable), argv[2])) {
+    reply_error(reply, reply_cap, "observer field too long");
+    return false;
+  }
+  for (size_t i = 3; i < argc; i++) {
     if (!strncmp(argv[i], "profile=", 8)) {
       if (!copy_field(def->profile, sizeof(def->profile), argv[i] + 8)) {
         reply_error(reply, reply_cap, "observer profile too long");
@@ -809,8 +814,8 @@ static bool parse_observer_opts(size_t start, size_t argc, char *argv[],
         reply_error(reply, reply_cap, "observer args too long");
         return false;
       }
-    } else if (strict) {
-      reply_error(reply, reply_cap, unknown_msg);
+    } else {
+      reply_error(reply, reply_cap, "unknown observer option");
       return false;
     }
   }
@@ -893,23 +898,22 @@ static void handle_app_message_cmd(vt_control_env *env, size_t argc,
     resp_len = 0;
   }
   resp[resp_len] = '\0';
-  json_buf jb = {.buf = reply, .cap = reply_cap};
-  if (ok) {
-    jb_append(&jb, "{\"ok\":true,\"reply\":");
-    jb_string(&jb, (const char *)resp);
-    jb_append(&jb, "}");
-  } else {
-    jb_append(&jb, "{\"ok\":false,\"error\":");
-    jb_string(&jb, resp_len ? (const char *)resp
-                            : "active app rejected or does not support "
-                              "app-message");
-    if (resp_len) {
-      jb_append(&jb, ",\"reply\":");
-      jb_string(&jb, (const char *)resp);
-    }
-    jb_append(&jb, "}");
+  reply_mp r;
+  if (!reply_begin(&r, reply, reply_cap, ok)) {
+    return;
   }
-  jb_finish(&jb);
+  if (ok) {
+    vt_mp_add_str(r.root, "reply", (const char *)resp);
+  } else {
+    vt_mp_add_str(r.root, "error",
+                  resp_len ? (const char *)resp
+                           : "active app rejected or does not support "
+                             "app-message");
+    if (resp_len) {
+      vt_mp_add_str(r.root, "reply", (const char *)resp);
+    }
+  }
+  reply_end(&r);
 }
 
 static void handle_deploy_observer_cmd(vt_control_env *env, size_t argc,
@@ -932,13 +936,7 @@ static void handle_deploy_observer_cmd(vt_control_env *env, size_t argc,
     return;
   }
   vt_observer_def def = {0};
-  if (!copy_field(def.id, sizeof(def.id), argv[1]) ||
-      !copy_field(def.executable, sizeof(def.executable), argv[2])) {
-    reply_error(reply, reply_cap, "observer field too long");
-    return;
-  }
-  if (!parse_observer_opts(3, argc, argv, &def, false, reply, reply_cap,
-                           "unknown deploy-observer option")) {
+  if (!parse_observer_def(argc, argv, &def, reply, reply_cap)) {
     return;
   }
   char err[256] = {0};
@@ -992,6 +990,10 @@ static void handle_deploy_app_cmd(vt_control_env *env, size_t argc,
     if (!parse_app_common_opt(argv[i], &def, reply, reply_cap, &handled)) {
       return;
     }
+    if (!handled) {
+      reply_error(reply, reply_cap, "unknown deploy-app option");
+      return;
+    }
   }
   char err[256] = {0};
   if (!vt_catalog_store_stage_upsert_app(env->catalog, &def, err,
@@ -1015,24 +1017,18 @@ static void handle_approve_observer_cmd(vt_control_env *env, size_t argc,
     return;
   }
   vt_observer_def def = {0};
-  if (!copy_field(def.id, sizeof(def.id), argv[1]) ||
-      !copy_field(def.executable, sizeof(def.executable), argv[2])) {
-    reply_error(reply, reply_cap, "observer field too long");
-    return;
-  }
-  if (!parse_observer_opts(3, argc, argv, &def, true, reply, reply_cap,
-                           "unknown approve-observer option")) {
+  if (!parse_observer_def(argc, argv, &def, reply, reply_cap)) {
     return;
   }
   char err[256] = {0};
   if (!save_approval_entry(env, NULL, &def, err, sizeof(err))) {
     reply_error(reply, reply_cap, err);
   } else {
-    json_buf jb = {.buf = reply, .cap = reply_cap};
-    jb_append(&jb, "{\"ok\":true,\"approved_observer\":");
-    jb_string(&jb, def.id);
-    jb_append(&jb, "}");
-    jb_finish(&jb);
+    reply_mp r;
+    if (reply_begin(&r, reply, reply_cap, true)) {
+      vt_mp_add_str(r.root, "approved_observer", def.id);
+      reply_end(&r);
+    }
   }
 }
 
@@ -1102,11 +1098,11 @@ static void handle_approve_app_cmd(vt_control_env *env, size_t argc,
   if (!save_approval_entry(env, &def, NULL, err, sizeof(err))) {
     reply_error(reply, reply_cap, err);
   } else {
-    json_buf jb = {.buf = reply, .cap = reply_cap};
-    jb_append(&jb, "{\"ok\":true,\"approved\":");
-    jb_string(&jb, def.id);
-    jb_append(&jb, "}");
-    jb_finish(&jb);
+    reply_mp r;
+    if (reply_begin(&r, reply, reply_cap, true)) {
+      vt_mp_add_str(r.root, "approved", def.id);
+      reply_end(&r);
+    }
   }
 }
 
@@ -1207,11 +1203,12 @@ static void handle_invite_cmd(vt_control_env *env, size_t argc, char *argv[],
     reply_error(reply, reply_cap, "could not create invite");
     return;
   }
-  json_buf jb = {.buf = reply, .cap = reply_cap};
-  jb_printf(&jb, "{\"ok\":true,\"id\":%" PRIu32 ",\"token\":", inv_id);
-  jb_string(&jb, token);
-  jb_append(&jb, "}");
-  jb_finish(&jb);
+  reply_mp r;
+  if (reply_begin(&r, reply, reply_cap, true)) {
+    vt_mp_add_u64(r.root, "id", inv_id);
+    vt_mp_add_str(r.root, "token", token);
+    reply_end(&r);
+  }
   vt_secure_zero(token, sizeof(token));
 }
 
@@ -1222,30 +1219,29 @@ static void handle_invites_cmd(vt_control_env *env, char *reply,
     return;
   }
   uint64_t now = vt_ipc_now();
-  json_buf jb = {.buf = reply, .cap = reply_cap};
-  jb_append(&jb, "{\"ok\":true,\"invites\":[");
-  bool first = true;
-  for (size_t i = 0; i < VT_INVITE_CAPACITY; i++) {
+  reply_mp r;
+  if (!reply_begin(&r, reply, reply_cap, true)) {
+    return;
+  }
+  cmsgpack *invites = vt_mp_add_array(r.root, "invites");
+  for (size_t i = 0; invites && i < VT_INVITE_CAPACITY; i++) {
     const vt_invite_entry *e = &env->invites->entries[i];
     if (e->expires_ns > now) {
-      if (!first) {
-        jb_append(&jb, ",");
+      cmsgpack *entry = cmsgpack_create_map();
+      if (!entry) {
+        break;
       }
-      first = false;
-      jb_printf(&jb,
-                "{\"id\":%" PRIu32 ",\"player\":%s,\"ttl_s\":%" PRIu64
-                ",\"seat_hint\":%u,\"app\":",
-                e->id, e->player ? "true" : "false",
-                (e->expires_ns - now) / UINT64_C(1000000000),
-                (unsigned)e->seat_hint);
-      jb_string(&jb, e->app_id);
-      jb_append(&jb, ",\"name\":");
-      jb_string(&jb, e->nickname);
-      jb_append(&jb, "}");
+      vt_mp_add_u64(entry, "id", e->id);
+      vt_mp_add_bool(entry, "player", e->player);
+      vt_mp_add_u64(entry, "ttl_s",
+                    (e->expires_ns - now) / UINT64_C(1000000000));
+      vt_mp_add_u64(entry, "seat_hint", e->seat_hint);
+      vt_mp_add_str(entry, "app", e->app_id);
+      vt_mp_add_str(entry, "name", e->nickname);
+      (void)cmsgpack_add_item_to_array(invites, entry);
     }
   }
-  jb_append(&jb, "]}");
-  jb_finish(&jb);
+  reply_end(&r);
 }
 
 static void handle_members_cmd(vt_control_env *env, char *reply,
@@ -1256,30 +1252,34 @@ static void handle_members_cmd(vt_control_env *env, char *reply,
   }
   vt_net_host_info info;
   vt_net_host_get_info(env->network, &info);
-  json_buf jb = {reply, 0, reply_cap, false};
-  jb_append(&jb, "{\"ok\":true,\"members\":[");
-  for (size_t i = 0; i < info.roster.count; i++) {
-    const vt_net_participant *p = &info.roster.entries[i];
-    if (i) {
-      jb_append(&jb, ",");
-    }
-    jb_printf(&jb,
-              "{\"id\":%" PRIu32 ",\"online\":%s,\"player\":%s,\"seat\":%u,"
-              "\"name\":",
-              p->member_id, p->online ? "true" : "false",
-              p->player ? "true" : "false", (unsigned)p->seat);
-    jb_string(&jb, p->nickname);
-    jb_printf(&jb,
-              ",\"rtt_ms\":%" PRId32 ",\"has_quality\":%s,\"fps\":%.1f"
-              ",\"max_freeze_ms\":%u,\"freezes\":%u,\"audio_gaps\":%u"
-              ",\"video_dropped\":%u,\"quality\":\"%s\"}",
-              p->rtt_ms, p->has_quality ? "true" : "false",
-              (double)p->fps_tenths / 10.0, (unsigned)p->max_freeze_ms,
-              (unsigned)p->freeze_count, (unsigned)p->audio_gaps,
-              (unsigned)p->video_dropped, vt_net_quality_label(p));
+  reply_mp r;
+  if (!reply_begin(&r, reply, reply_cap, true)) {
+    return;
   }
-  jb_append(&jb, "]}");
-  jb_finish(&jb);
+  cmsgpack *members = vt_mp_add_array(r.root, "members");
+  for (size_t i = 0; members && i < info.roster.count; i++) {
+    const vt_net_participant *p = &info.roster.entries[i];
+    cmsgpack *entry = cmsgpack_create_map();
+    if (!entry) {
+      break;
+    }
+    vt_mp_add_u64(entry, "id", p->member_id);
+    vt_mp_add_bool(entry, "online", p->online);
+    vt_mp_add_bool(entry, "player", p->player);
+    vt_mp_add_u64(entry, "seat", p->seat);
+    vt_mp_add_str(entry, "name", p->nickname);
+    vt_mp_add_i64(entry, "rtt_ms", p->rtt_ms);
+    vt_mp_add_bool(entry, "has_quality", p->has_quality);
+    (void)cmsgpack_add_number_to_map(entry, "fps",
+                                     (double)p->fps_tenths / 10.0);
+    vt_mp_add_u64(entry, "max_freeze_ms", p->max_freeze_ms);
+    vt_mp_add_u64(entry, "freezes", p->freeze_count);
+    vt_mp_add_u64(entry, "audio_gaps", p->audio_gaps);
+    vt_mp_add_u64(entry, "video_dropped", p->video_dropped);
+    vt_mp_add_str(entry, "quality", vt_net_quality_label(p));
+    (void)cmsgpack_add_item_to_array(members, entry);
+  }
+  reply_end(&r);
 }
 
 static void handle_contact_cmd(vt_control_env *env, char *reply,
@@ -1304,13 +1304,13 @@ static void handle_contact_cmd(vt_control_env *env, char *reply,
     reply_error(reply, reply_cap, "could not encode host contact");
     return;
   }
-  json_buf jb = {.buf = reply, .cap = reply_cap};
-  jb_printf(&jb,
-            "{\"ok\":true,\"join_requests\":%s,\"join_port\":%u,\"contact\":",
-            join_on ? "true" : "false", (unsigned)join_port);
-  jb_string(&jb, token);
-  jb_append(&jb, "}");
-  jb_finish(&jb);
+  reply_mp r;
+  if (reply_begin(&r, reply, reply_cap, true)) {
+    vt_mp_add_bool(r.root, "join_requests", join_on);
+    vt_mp_add_u64(r.root, "join_port", join_port);
+    vt_mp_add_str(r.root, "contact", token);
+    reply_end(&r);
+  }
 }
 
 static void handle_join_requests_cmd(vt_control_env *env, size_t argc,
@@ -1336,10 +1336,12 @@ static void handle_join_requests_cmd(vt_control_env *env, size_t argc,
     }
     uint16_t bound = 0;
     bool active = vt_net_host_join_requests_enabled(env->network, &bound);
-    json_buf jb = {.buf = reply, .cap = reply_cap};
-    jb_printf(&jb, "{\"ok\":true,\"join_requests\":%s,\"join_port\":%u}",
-              active ? "true" : "false", (unsigned)bound);
-    jb_finish(&jb);
+    reply_mp r;
+    if (reply_begin(&r, reply, reply_cap, true)) {
+      vt_mp_add_bool(r.root, "join_requests", active);
+      vt_mp_add_u64(r.root, "join_port", bound);
+      reply_end(&r);
+    }
     return;
   }
   uint16_t bound = 0;
@@ -1348,29 +1350,30 @@ static void handle_join_requests_cmd(vt_control_env *env, size_t argc,
   size_t count =
       vt_net_host_list_join_requests(env->network, list, VT_JOIN_REQ_CAPACITY);
   uint64_t now = vt_ipc_now();
-  json_buf jb = {.buf = reply, .cap = reply_cap};
-  jb_printf(&jb,
-            "{\"ok\":true,\"join_requests\":%s,\"join_port\":%u,"
-            "\"requests\":[",
-            active ? "true" : "false", (unsigned)bound);
-  for (size_t i = 0; i < count; i++) {
-    if (i) {
-      jb_append(&jb, ",");
-    }
+  reply_mp r;
+  if (!reply_begin(&r, reply, reply_cap, true)) {
+    return;
+  }
+  vt_mp_add_bool(r.root, "join_requests", active);
+  vt_mp_add_u64(r.root, "join_port", bound);
+  cmsgpack *requests = vt_mp_add_array(r.root, "requests");
+  for (size_t i = 0; requests && i < count; i++) {
     uint64_t ttl_s = list[i].expires_ns > now
                          ? (list[i].expires_ns - now) / UINT64_C(1000000000)
                          : 0;
-    jb_printf(&jb,
-              "{\"id\":%" PRIu32 ",\"want_player\":%s,\"code\":", list[i].id,
-              list[i].want_player ? "true" : "false");
-    jb_string(&jb, list[i].code);
-    jb_append(&jb, ",\"name\":");
-    jb_string(&jb, list[i].name);
-    jb_printf(&jb, ",\"generation\":%" PRIu64 ",\"ttl_s\":%" PRIu64 "}",
-              list[i].generation, ttl_s);
+    cmsgpack *entry = cmsgpack_create_map();
+    if (!entry) {
+      break;
+    }
+    vt_mp_add_u64(entry, "id", list[i].id);
+    vt_mp_add_bool(entry, "want_player", list[i].want_player);
+    vt_mp_add_str(entry, "code", list[i].code);
+    vt_mp_add_str(entry, "name", list[i].name);
+    vt_mp_add_u64(entry, "generation", list[i].generation);
+    vt_mp_add_u64(entry, "ttl_s", ttl_s);
+    (void)cmsgpack_add_item_to_array(requests, entry);
   }
-  jb_append(&jb, "]}");
-  jb_finish(&jb);
+  reply_end(&r);
 }
 
 static void handle_pair_create_cmd(vt_control_env *env, size_t argc,
@@ -1398,13 +1401,13 @@ static void handle_pair_create_cmd(vt_control_env *env, size_t argc,
     reply_error(reply, reply_cap, "could not create pairing token");
     return;
   }
-  json_buf jb = {.buf = reply, .cap = reply_cap};
-  jb_printf(&jb,
-            "{\"ok\":true,\"id\":%" PRIu32 ",\"owner\":%s,\"token\":", pair_id,
-            grant_owner ? "true" : "false");
-  jb_string(&jb, token);
-  jb_append(&jb, "}");
-  jb_finish(&jb);
+  reply_mp r;
+  if (reply_begin(&r, reply, reply_cap, true)) {
+    vt_mp_add_u64(r.root, "id", pair_id);
+    vt_mp_add_bool(r.root, "owner", grant_owner);
+    vt_mp_add_str(r.root, "token", token);
+    reply_end(&r);
+  }
   vt_secure_zero(token, sizeof(token));
 }
 
@@ -1414,26 +1417,27 @@ static void handle_operators_cmd(vt_control_env *env, char *reply,
     reply_error(reply, reply_cap, "operators unavailable");
     return;
   }
-  json_buf jb = {.buf = reply, .cap = reply_cap};
-  jb_append(&jb, "{\"ok\":true,\"operators\":[");
-  bool first = true;
-  for (size_t i = 0; i < VT_OPERATOR_CAPACITY; i++) {
+  reply_mp r;
+  if (!reply_begin(&r, reply, reply_cap, true)) {
+    return;
+  }
+  cmsgpack *ops = vt_mp_add_array(r.root, "operators");
+  for (size_t i = 0; ops && i < VT_OPERATOR_CAPACITY; i++) {
     const vt_operator_entry *e = &env->operators->entries[i];
     if (!e->active) {
       continue;
     }
-    if (!first) {
-      jb_append(&jb, ",");
+    cmsgpack *entry = cmsgpack_create_map();
+    if (!entry) {
+      break;
     }
-    first = false;
-    jb_printf(&jb,
-              "{\"id\":%" PRIu32 ",\"online\":%s,\"owner\":%s,\"name\":", e->id,
-              e->peer_count ? "true" : "false", e->owner ? "true" : "false");
-    jb_string(&jb, e->name);
-    jb_append(&jb, "}");
+    vt_mp_add_u64(entry, "id", e->id);
+    vt_mp_add_bool(entry, "online", e->peer_count != 0);
+    vt_mp_add_bool(entry, "owner", e->owner);
+    vt_mp_add_str(entry, "name", e->name);
+    (void)cmsgpack_add_item_to_array(ops, entry);
   }
-  jb_append(&jb, "]}");
-  jb_finish(&jb);
+  reply_end(&r);
 }
 
 static void execute(vt_control_env *env, const char *command, char *reply,
@@ -1447,8 +1451,12 @@ static void execute(vt_control_env *env, const char *command, char *reply,
     return;
   }
   snprintf(copy, sizeof(copy), "%s", command);
-  char *argv[32];
-  size_t argc = vt_split_quoted_args(copy, argv, 32);
+  char *argv[CTL_MAX_ARGS + 1];
+  size_t argc = vt_split_quoted_args(copy, argv, CTL_MAX_ARGS + 1);
+  if (argc > CTL_MAX_ARGS) {
+    reply_error(reply, reply_cap, "too many command arguments");
+    return;
+  }
   if (!argc) {
     reply_error(reply, reply_cap, "empty command");
     return;
@@ -1750,10 +1758,12 @@ static void execute(vt_control_env *env, const char *command, char *reply,
                                           err, sizeof(err))) {
       reply_error(reply, reply_cap, err[0] ? err : "could not approve request");
     } else {
-      json_buf jb = {.buf = reply, .cap = reply_cap};
-      jb_printf(&jb, "{\"ok\":true,\"id\":%" PRIu32 ",\"player\":%s}", req_id,
-                grant_player ? "true" : "false");
-      jb_finish(&jb);
+      reply_mp r;
+      if (reply_begin(&r, reply, reply_cap, true)) {
+        vt_mp_add_u64(r.root, "id", req_id);
+        vt_mp_add_bool(r.root, "player", grant_player);
+        reply_end(&r);
+      }
     }
   } else if (!strcmp(cmd, "join-decline") && argc == 2) {
     uint32_t req_id = 0;

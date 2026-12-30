@@ -1,3 +1,6 @@
 [submodule "deps/qlinq"]
 	path = deps/qlinq
 	url = https://github.com/sleepybishop/qlinq
+[submodule "deps/cmsgpack"]
+	path = deps/cmsgpack
+	url = https://github.com/sleepybishop/cmsgpack
