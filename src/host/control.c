@@ -289,6 +289,12 @@ static void add_host_target(cmsgpack *root) {
   const char *os = "linux";
 #elif defined(__APPLE__)
   const char *os = "macos";
+#elif defined(__FreeBSD__)
+  const char *os = "freebsd";
+#elif defined(__OpenBSD__)
+  const char *os = "openbsd";
+#elif defined(__NetBSD__)
+  const char *os = "netbsd";
 #else
   const char *os = "unknown";
 #endif
@@ -327,7 +333,9 @@ static void add_host_target(cmsgpack *root) {
   vt_mp_add_str(target, "arch", arch);
   vt_mp_add_str(target, "abi", abi);
   vt_mp_add_str(target, "abi_version", abi_version ? abi_version : "");
-  bool ape = (strcmp(os, "linux") == 0 || strcmp(os, "macos") == 0) &&
+  bool ape = (strcmp(os, "linux") == 0 || strcmp(os, "macos") == 0 ||
+              strcmp(os, "freebsd") == 0 || strcmp(os, "openbsd") == 0 ||
+              strcmp(os, "netbsd") == 0) &&
              (strcmp(arch, "x86_64") == 0 || strcmp(arch, "aarch64") == 0);
   vt_mp_add_bool(target, "ape", ape);
   vt_mp_add_u64(target, "ipc_version", VT_IPC_VERSION);

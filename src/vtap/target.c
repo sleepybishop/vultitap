@@ -96,7 +96,10 @@ bool vt_vtap_target_validate(vt_vtap_target *target, char *err,
   }
   if (strcmp(target->abi, "ape") == 0) {
     if (strcmp(target->os, "any") != 0 && strcmp(target->os, "linux") != 0 &&
-        strcmp(target->os, "macos") != 0) {
+        strcmp(target->os, "macos") != 0 &&
+        strcmp(target->os, "freebsd") != 0 &&
+        strcmp(target->os, "openbsd") != 0 &&
+        strcmp(target->os, "netbsd") != 0) {
       return fail(err, err_cap, "unsupported target os");
     }
     if (strcmp(target->arch, "any") != 0 &&
@@ -297,6 +300,12 @@ bool vt_vtap_target_host_supports(const vt_vtap_target *target, char *err,
   const char *host_os = "linux";
 #elif defined(__APPLE__)
   const char *host_os = "macos";
+#elif defined(__FreeBSD__)
+  const char *host_os = "freebsd";
+#elif defined(__OpenBSD__)
+  const char *host_os = "openbsd";
+#elif defined(__NetBSD__)
+  const char *host_os = "netbsd";
 #else
   const char *host_os = "";
 #endif

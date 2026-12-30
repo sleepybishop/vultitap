@@ -685,6 +685,29 @@ static void test_ape_bundles(const char *tmp) {
 #endif
   vt_vtap_inventory_free(&inv);
 
+  /* BSD targets are accepted for APE bundles */
+  const char *const bsd_oses[] = {"freebsd", "openbsd", "netbsd"};
+  for (size_t i = 0; i < sizeof(bsd_oses) / sizeof(*bsd_oses); i++) {
+    char manifest[256];
+    snprintf(manifest, sizeof(manifest),
+             "[bundle]\nformat = 1\nid = ape-%s\nipc = 2\n[target]\n"
+             "os = %s\narch = any\nabi = ape\nabi_min = 1.0\n",
+             bsd_oses[i], bsd_oses[i]);
+    snprintf(src, sizeof(src), "%s/ape-%s", tmp, bsd_oses[i]);
+    snprintf(p, sizeof(p), "%s/manifest.ini", src);
+    write_text(p, manifest);
+    snprintf(p, sizeof(p), "%s/bin/app", src);
+    write_bytes(p, ape_mz, sizeof(ape_mz));
+    snprintf(out, sizeof(out), "%s/ape-%s.vtap", tmp, bsd_oses[i]);
+    CHECK(vt_vtap_pack_dir(src, out, &inv, err, sizeof(err)));
+    CHECK(strcmp(inv.manifest.target.os, bsd_oses[i]) == 0);
+#if defined(__linux__) || defined(__APPLE__)
+    CHECK(
+        !vt_vtap_target_host_supports(&inv.manifest.target, err, sizeof(err)));
+#endif
+    vt_vtap_inventory_free(&inv);
+  }
+
   /* reject ELF or shell script declared as APE */
   snprintf(src, sizeof(src), "%s/ape-elf", tmp);
   snprintf(p, sizeof(p), "%s/manifest.ini", src);
