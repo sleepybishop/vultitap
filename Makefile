@@ -3,6 +3,9 @@
 BUILD_DIR ?= build
 NM ?= nm
 STRIP ?= strip
+PROVE ?= prove
+PROVE_FLAGS ?= -j4
+PROVE_RUN = BUILD_DIR=$(call quote,$(BUILD_DIR)) NM=$(call quote,$(NM)) $(PROVE) -I. $(PROVE_FLAGS)
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 UNAME_S := $(shell uname -s)
@@ -190,14 +193,20 @@ $(BUILD_DIR)/sdl/%.o: %.c Makefile $(CONFIG_STAMP) $(SDL_STAMP) $(QLINQ_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(CMSGPACK_INC) $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(SDL_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
 
-.PHONY: all check clean indent
+.PHONY: all check test clean indent
 all: $(TEST_APP_HELPER) $(SESSION_TEST) $(IPC_TEST)
 
-check: all $(APP_RUNNER_TEST) $(AV_SYNC_TEST) check-output-pacing
-	$(APP_RUNNER_TEST)
-	$(AV_SYNC_TEST)
-	$(SESSION_TEST)
-	$(IPC_TEST) check
+check: all $(APP_RUNNER_TEST) $(AV_SYNC_TEST) $(OUTPUT_PACING_TEST)
+	$(PROVE_RUN) t/01_core.t
+
+test: all $(APP_RUNNER_TEST) $(AV_SYNC_TEST) $(OUTPUT_PACING_TEST) \
+      qlinq $(CLI_EMIT_TEST) $(PASSTHROUGH_PACING_TEST) $(BUILD_DIR)/client-recovery-test \
+      $(DISCOVERY_TEST) $(CLIENT_UI_TEST) $(CLIENT_RUNTIME_TEST) \
+      $(TRANSFER_TEST) $(SENDER_TEST) $(ARTIFACT_TEST) $(QLINQ_CLIENT)
+	$(PROVE_RUN) t/01_core.t t/02_discovery_ui.t t/03_transfer.t \
+		t/04_client_runtime.t t/05_qlinq_loopback.t t/06_host_startup.t \
+		t/07_shutdown.t t/08_transfer_smoke.t t/09_run_here.t \
+		t/10_launcher.t t/11_join_requests.t t/12_provision.t t/13_client.t
 
 clean:
 	rm -rf -- $(BUILD_DIR)
@@ -322,13 +331,8 @@ check-passthrough-pacing: $(PASSTHROUGH_PACING_TEST)
 $(DISCOVERY_TEST): $(call to_objs,t/discovery.c src/fabric/discovery.c src/ipc/record.c) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-check-qlinq: qlinq check-intent-cli check-passthrough-pacing $(BUILD_DIR)/client-recovery-test $(DISCOVERY_TEST) $(IPC_TEST) $(CLIENT_UI_TEST) $(CLIENT_RUNTIME_TEST)
-	python3 -B t/host_startup.py $(QLINQ_HOST) $(ADMIN_CLI)
-	$(DISCOVERY_TEST)
-	$(CLIENT_UI_TEST)
-	sh t/client_runtime_test.sh $(CLIENT_RUNTIME_TEST)
-	$(BUILD_DIR)/client-recovery-test
-	sh t/qlinq_loopback.sh $(QLINQ_LOOPBACK) $(IPC_TEST)
+check-qlinq: qlinq $(CLI_EMIT_TEST) $(PASSTHROUGH_PACING_TEST) $(BUILD_DIR)/client-recovery-test $(DISCOVERY_TEST) $(IPC_TEST) $(CLIENT_UI_TEST) $(CLIENT_RUNTIME_TEST)
+	$(PROVE_RUN) t/02_discovery_ui.t t/04_client_runtime.t t/05_qlinq_loopback.t t/06_host_startup.t
 
 check-network: $(NETWORK_BENCH)
 	sh t/network_bench.sh $(NETWORK_BENCH) 0
@@ -389,11 +393,11 @@ check-sdk-deps: $(CLIENT_SDK_LIB)
 check-client-deps: $(QLINQ_CLIENT) $(CLIENT_SDK_LIB)
 	sh t/client_deps.sh "$(NM)" $(QLINQ_CLIENT) $(CLIENT_SDK_LIB)
 
-check-client: check-client-deps $(QLINQ_HOST) $(TEST_APP_HELPER) $(ADMIN_CLI)
-	python3 -B t/client_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT)
+check-client: $(QLINQ_CLIENT) $(CLIENT_SDK_LIB) $(QLINQ_HOST) $(TEST_APP_HELPER) $(ADMIN_CLI)
+	$(PROVE_RUN) t/13_client.t
 
-check-client-codecs: $(QLINQ_CLIENT) $(QLINQ_HOST) $(TEST_APP_HELPER) $(ADMIN_CLI)
-	python3 -B t/client_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) --codecs
+check-client-codecs: $(QLINQ_CLIENT) $(CLIENT_SDK_LIB) $(QLINQ_HOST) $(TEST_APP_HELPER) $(ADMIN_CLI)
+	VULTITAP_TEST_CODECS=1 $(PROVE_RUN) t/13_client.t
 
 TRANSFER_TEST = $(BUILD_DIR)/transfer-protocol-test
 $(TRANSFER_TEST): $(call to_objs,t/transfer_protocol.c $(TRANSFER_SOURCES) $(PLATFORM_SOURCES)) $(OUTPUT_PACING_WIRE) | $(BUILD_DIR)
@@ -419,33 +423,33 @@ check-transfer-protocol: $(TRANSFER_TEST) $(SENDER_TEST)
 	$(TRANSFER_TEST)
 	$(SENDER_TEST)
 
-check-transfer: check-transfer-protocol check-artifact-store $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
-	python3 -B t/transfer_smoke.py $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
+check-transfer: $(TRANSFER_TEST) $(SENDER_TEST) $(ARTIFACT_TEST) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
+	$(PROVE_RUN) t/03_transfer.t t/08_transfer_smoke.t
 
 .PHONY: check-shutdown
 check-shutdown: $(QLINQ_HOST) $(ADMIN_CLI) $(TEST_APP_HELPER)
-	python3 -B t/shutdown_smoke.py $(QLINQ_HOST) $(ADMIN_CLI)
+	$(PROVE_RUN) t/07_shutdown.t
 
 check-run-here: $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(TEST_APP_HELPER)
-	python3 -B t/run_here_smoke.py $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(TEST_APP_HELPER)
+	$(PROVE_RUN) t/09_run_here.t
 
 check-launcher: $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
-	python3 -B t/launcher_smoke.py $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
+	$(PROVE_RUN) t/10_launcher.t
 
 check-join-requests: $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
-	python3 -B t/join_request_smoke.py $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
+	$(PROVE_RUN) t/11_join_requests.t
 
-check-provision: check-shutdown check-transfer check-run-here check-launcher check-join-requests $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
-	python3 -B t/provision_smoke.py $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
+check-provision: $(TRANSFER_TEST) $(SENDER_TEST) $(ARTIFACT_TEST) $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
+	$(PROVE_RUN) t/03_transfer.t t/07_shutdown.t t/08_transfer_smoke.t t/09_run_here.t t/10_launcher.t t/11_join_requests.t t/12_provision.t
 
 MULTICAST_TEST = $(BUILD_DIR)/multicast-test
 
 .PHONY: check-multicast check-multicast-client
 check-multicast: $(MULTICAST_TEST) $(QLINQ_HOST) $(TEST_APP_HELPER) $(ADMIN_CLI)
-	python3 -B t/multicast_test.py $(MULTICAST_TEST) $(QLINQ_HOST)
+	VULTITAP_TEST_MULTICAST_MODE=host $(PROVE_RUN) t/14_multicast.t
 
 check-multicast-client: $(QLINQ_HOST) $(QLINQ_CLIENT) $(TEST_APP_HELPER) $(ADMIN_CLI)
-	python3 -B t/multicast_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT)
+	VULTITAP_TEST_MULTICAST_MODE=client $(PROVE_RUN) t/14_multicast.t
 
 $(MULTICAST_TEST): $(call to_objs,t/multicast_test.c $(TEST_APP_SOURCE) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
@@ -460,8 +464,7 @@ $(VTAP_TEST): $(call to_objs,t/vtap_test.c $(VTAP_SOURCES) src/platform/file.c) 
 	$(CC) -pthread $(LDFLAGS) -o $@ $(filter %.o,$^) $(VTAP_ZSTD_LDLIBS) $(CRYPTO_LDLIBS) $(LDLIBS)
 
 check-vtap: $(VTAP_PACK) $(VTAP_TEST)
-	$(VTAP_TEST)
-	$(VTAP_PACK) --help >/dev/null
+	$(PROVE_RUN) t/15_vtap.t
 
 .PHONY: check-vtap-smoke
 check-vtap-smoke: $(VTAP_PACK) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER) $(APP_SDK_LIB)

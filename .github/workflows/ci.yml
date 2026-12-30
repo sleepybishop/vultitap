@@ -15,6 +15,7 @@ jobs:
         run: |
           dnf install -y --setopt=install_weak_deps=False \
             gcc gcc-c++ make git pkgconf-pkg-config curl python3 openssl openssl-devel \
+            perl-interpreter perl-Test-Harness perl-Test-Simple perl-File-Temp perl-IPC-Open3 \
             libasan libubsan clang-tools-extra
 
       - name: Checkout repository
