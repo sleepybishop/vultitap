@@ -440,6 +440,14 @@ static void test_extraction_retry(void) {
   assert(vt_artifact_check_fmt(checker, "retry", VT_ARTIFACT_FMT_VTAP_V1,
                                inv.archive_sha256,
                                inv.archive_bytes) == VT_ARTIFACT_INSTALLED);
+  uint64_t listing = 0;
+  int listed_state = VT_ARTIFACT_MISSING;
+  assert(!vt_artifact_list_bundle(checker, "retry", inv.archive_sha256,
+                                  inv.archive_bytes, &listing, &listed_state));
+  wait_checker(checker);
+  assert(vt_artifact_list_bundle(checker, "retry", inv.archive_sha256,
+                                 inv.archive_bytes, &listing, &listed_state));
+  assert(listed_state == VT_ARTIFACT_INSTALLED);
   assert(!vt_artifact_checker_error(checker, "retry", VT_ARTIFACT_FMT_VTAP_V1,
                                     inv.archive_sha256, inv.archive_bytes, msg,
                                     sizeof msg));

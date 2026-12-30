@@ -538,6 +538,12 @@ static int cmd_pair(const char *config_dir, int argc, char *argv[]) {
   if (!vt_hosts_pair(&store, token_or_path, name, VT_ADMIN_DEFAULT_TIMEOUT_MS,
                      &host, NULL, recovery, sizeof(recovery), err,
                      sizeof(err))) {
+    if (recovery[0] && !strstr(err, recovery)) {
+      char detail[sizeof(err) + sizeof(recovery) + 32];
+      snprintf(detail, sizeof(detail), "%s; recovery profile at %s", err,
+               recovery);
+      return report_err(json_out, detail, false);
+    }
     return report_err(json_out, err, false);
   }
   if (json_out) {

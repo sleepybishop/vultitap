@@ -238,14 +238,20 @@ static bool generate_self_signed_cert(const char *cert_path,
   if (dn < 0 || (size_t)dn >= sizeof(tmp_dir) || !mkdtemp(tmp_dir)) {
     return false;
   }
-  char tmp_key[544], tmp_cert[544];
+  char tmp_key[544], tmp_cert[576], cert_dir[544];
   int kn = snprintf(tmp_key, sizeof(tmp_key), "%s/device.key", tmp_dir);
-  int cn = snprintf(tmp_cert, sizeof(tmp_cert), "%s/device.crt", tmp_dir);
+  int cn = snprintf(cert_dir, sizeof(cert_dir), "%s.tmp.XXXXXX", cert_path);
   if (kn < 0 || (size_t)kn >= sizeof(tmp_key) || cn < 0 ||
-      (size_t)cn >= sizeof(tmp_cert)) {
+      (size_t)cn >= sizeof(cert_dir)) {
     rmdir(tmp_dir);
     return false;
   }
+
+  if (!mkdtemp(cert_dir)) {
+    rmdir(tmp_dir);
+    return false;
+  }
+  snprintf(tmp_cert, sizeof(tmp_cert), "%s/device.crt", cert_dir);
 
   bool ok = false;
   EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
@@ -302,15 +308,9 @@ static bool generate_self_signed_cert(const char *cert_path,
   }
   if (write_bio_file(tmp_key, key_bio, 0600) &&
       write_bio_file(tmp_cert, cert_bio, 0644) &&
-      rename(tmp_key, key_path) == 0) {
-    if (rename(tmp_cert, cert_path) == 0) {
+      link(tmp_key, key_path) == 0) {
+    if (link(tmp_cert, cert_path) == 0) {
       ok = true;
-    } else if (errno == EXDEV) {
-      size_t clen = 0;
-      void *cdata = vt_file_read(tmp_cert, 65536, &clen);
-      ok = cdata && vt_file_write(cert_path, cdata, clen) &&
-           chmod(cert_path, 0644) == 0;
-      free(cdata);
     }
     if (!ok) {
       unlink(key_path);
@@ -332,6 +332,7 @@ done:
   EVP_PKEY_CTX_free(kctx);
   unlink(tmp_key);
   unlink(tmp_cert);
+  rmdir(cert_dir);
   rmdir(tmp_dir);
   return ok;
 }
@@ -437,11 +438,12 @@ static bool is_default_subpath(const char *state_dir, const char *path,
   return n > 0 && (size_t)n < sizeof(def) && strcmp(path, def) == 0;
 }
 
-bool vt_provision_save_profile(const char *path, const vt_host_profile *p,
-                               char *err, size_t err_cap) {
+vt_write_result vt_provision_save_profile(const char *path,
+                                          const vt_host_profile *p, char *err,
+                                          size_t err_cap) {
   if (!path || !p) {
     set_err(err, err_cap, "invalid profile save arguments");
-    return false;
+    return VT_WRITE_FAILED;
   }
   const char *cert =
       is_default_subpath(p->state_dir, p->cert_path, "device.crt")
@@ -483,12 +485,14 @@ bool vt_provision_save_profile(const char *path, const vt_host_profile *p,
                    p->tls_name, (unsigned)p->port, cert, key, trust, cat, ctl,
                    store, p->default_app, p->display_enabled ? 1 : 0,
                    p->waiting_bin, p->display_driver);
-  if (n < 0 || (size_t)n >= sizeof(buf) ||
-      !vt_file_write(path, buf, (size_t)n)) {
+  vt_write_result result = VT_WRITE_FAILED;
+  if (n >= 0 && (size_t)n < sizeof(buf))
+    result = vt_file_replace(path, buf, (size_t)n, NULL, true, NULL);
+  if (result == VT_WRITE_FAILED)
     set_err(err, err_cap, "could not write host profile");
-    return false;
-  }
-  return true;
+  else if (result == VT_WRITE_UNCONFIRMED)
+    set_err(err, err_cap, "host profile published; directory sync failed");
+  return result;
 }
 
 bool vt_provision_init_dir(const char *state_dir, vt_host_profile *profile,
@@ -558,8 +562,16 @@ bool vt_provision_init_dir(const char *state_dir, vt_host_profile *profile,
                                           : (profile->advertise_address[0]
                                                  ? profile->advertise_address
                                                  : profile->bind_address);
-  if (access(profile->cert_path, R_OK) != 0 ||
-      access(profile->key_path, R_OK) != 0) {
+  struct stat cert_st, key_st;
+  bool cert_missing =
+      lstat(profile->cert_path, &cert_st) != 0 && errno == ENOENT;
+  bool key_missing = lstat(profile->key_path, &key_st) != 0 && errno == ENOENT;
+  if (cert_missing != key_missing) {
+    set_err(err, err_cap,
+            "incomplete TLS identity; restore certificate and key");
+    return false;
+  }
+  if (cert_missing && key_missing) {
     if (!generate_self_signed_cert(profile->cert_path, profile->key_path,
                                    profile->bind_address, name)) {
       set_err(err, err_cap, "could not generate device TLS certificate");
@@ -584,10 +596,11 @@ bool vt_provision_init_dir(const char *state_dir, vt_host_profile *profile,
             "device certificate does not match configured TLS name");
     return false;
   }
-  return vt_provision_save_profile(conf_path, profile, err, err_cap);
+  return vt_provision_save_profile(conf_path, profile, err, err_cap) ==
+         VT_WRITE_OK;
 }
 
-static bool save_operators(const vt_operators *ops) {
+static bool save_operators(vt_operators *ops) {
   if (!ops || !ops->store_path[0]) {
     return true;
   }
@@ -614,33 +627,40 @@ static bool save_operators(const vt_operators *ops) {
     }
     pos += (size_t)n;
   }
-  bool ok = vt_file_write(ops->store_path, buf, pos);
-  if (ok) {
-    (void)chmod(ops->store_path, 0600);
-  }
+  vt_write_result result =
+      vt_file_replace(ops->store_path, buf, pos, NULL, true, NULL);
   OPENSSL_cleanse(buf, sizeof(buf));
-  return ok;
+  if (result == VT_WRITE_FAILED)
+    return false;
+  /* Keep the live registry in step with the file after a successful rename.
+   * A pairing's status request confirms durability before its client commits.
+   */
+  ops->sync_pending = result == VT_WRITE_UNCONFIRMED;
+  return true;
 }
 
-static void load_operators(vt_operators *ops) {
-  if (!ops || !ops->store_path[0] || access(ops->store_path, R_OK) != 0) {
-    return;
+static bool load_operators(vt_operators *ops) {
+  struct stat st;
+  if (lstat(ops->store_path, &st) != 0) {
+    return errno == ENOENT;
   }
   size_t len = 0;
   void *raw = vt_file_read(ops->store_path, 65536, &len);
   if (!raw) {
-    return;
+    return false;
   }
   char *text = malloc(len + 1);
   if (!text) {
     free(raw);
-    return;
+    return false;
   }
   memcpy(text, raw, len);
   text[len] = '\0';
   OPENSSL_cleanse(raw, len);
   free(raw);
 
+  bool valid = len > 0 && !memchr(text, 0, len);
+  bool have_next = false;
   size_t idx = 0;
   char *p = text;
   while (*p) {
@@ -651,15 +671,21 @@ static void load_operators(vt_operators *ops) {
     char *line = vt_trim_ws(p);
     p = nl ? nl + 1 : p + strlen(p);
     if (!strncmp(line, "next_id=", 8)) {
-      unsigned long v = strtoul(line + 8, NULL, 10);
-      if (v <= UINT32_MAX) {
+      char *end = NULL;
+      unsigned long v = strtoul(line + 8, &end, 10);
+      if (!have_next && end != line + 8 && !*end && v <= UINT32_MAX) {
+        have_next = true;
         ops->next_operator = (uint32_t)v;
+      } else {
+        valid = false;
       }
     } else if (!strncmp(line, "op=", 3) && idx < VT_OPERATOR_CAPACITY) {
       char *first = strchr(line + 3, ':');
       char *second = first ? strchr(first + 1, ':') : NULL;
       if (!first || !second) {
-        continue;
+        OPENSSL_cleanse(text, len);
+        free(text);
+        return false;
       }
       *first = '\0';
       *second = '\0';
@@ -668,12 +694,22 @@ static void load_operators(vt_operators *ops) {
       if (third) {
         *third = '\0';
         is_owner = strcmp(third + 1, "owner") == 0;
+        if (!is_owner)
+          valid = false;
       }
-      unsigned long id = strtoul(line + 3, NULL, 10);
+      char *id_end = NULL;
+      unsigned long id = strtoul(line + 3, &id_end, 10);
       uint8_t key[VT_OPERATOR_KEY_SIZE];
-      if (!id || id > UINT32_MAX || !hex_decode(first + 1, key, sizeof(key)) ||
+      if (id_end == line + 3 || *id_end || !id || id > UINT32_MAX ||
+          !hex_decode(first + 1, key, sizeof(key)) ||
           all_zero(key, sizeof(key))) {
-        continue;
+        OPENSSL_cleanse(text, len);
+        free(text);
+        return false;
+      }
+      for (size_t j = 0; j < idx; j++) {
+        if (ops->entries[j].id == id)
+          valid = false;
       }
       vt_operator_entry *e = &ops->entries[idx++];
       *e = (vt_operator_entry){
@@ -683,10 +719,13 @@ static void load_operators(vt_operators *ops) {
       if (e->id > ops->next_operator) {
         ops->next_operator = e->id;
       }
+    } else if (*line) {
+      valid = false;
     }
   }
   OPENSSL_cleanse(text, len);
   free(text);
+  return valid && have_next;
 }
 
 bool vt_operators_init(vt_operators *ops, const char *store_path,
@@ -698,7 +737,10 @@ bool vt_operators_init(vt_operators *ops, const char *store_path,
   memset(ops, 0, sizeof(*ops));
   if (store_path && *store_path) {
     snprintf(ops->store_path, sizeof(ops->store_path), "%s", store_path);
-    load_operators(ops);
+    if (!load_operators(ops)) {
+      OPENSSL_cleanse(ops, sizeof(*ops));
+      return false;
+    }
   }
   if (address && *address && port && trust_file && *trust_file) {
     vt_invites tmp;

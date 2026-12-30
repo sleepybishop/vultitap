@@ -19,6 +19,7 @@ typedef struct {
   vt_catalog_store *catalog;
   /* owner-maintained definitions, reloaded strictly for each remote deploy */
   vt_catalog_store *approved;
+  uint64_t catalog_list_since, approved_list_since;
   vt_artifact_store *artifacts;
   const char *approved_path;
   vt_host_profile *profile;
@@ -40,8 +41,9 @@ bool vt_control_load_approvals(vt_catalog_store *, const char *, char *,
                                size_t);
 
 /* paired QLINQ operators have session authority unless granted owner role */
-size_t vt_control_execute_operator_mp(vt_control_env *env, const char *command,
-                                      uint8_t *reply, size_t reply_cap);
+size_t vt_control_execute_remote(vt_control_env *env, bool owner,
+                                 const char *command, uint8_t *reply,
+                                 size_t reply_cap);
 size_t vt_control_execute_owner_mp(vt_control_env *env, const char *command,
                                    uint8_t *reply, size_t reply_cap);
 void vt_control_execute_owner(vt_control_env *env, const char *command,

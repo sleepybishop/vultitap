@@ -162,7 +162,27 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
         dev_id = paired["device_id"]
         assert dev_id
         assert (cfg_dir / "hosts.ini").stat().st_mode & 0o777 == 0o600
-        assert (cfg_dir / "profiles" / "living-room.profile").stat().st_mode & 0o777 == 0o600
+        paired_profiles = list((cfg_dir / "profiles").iterdir())
+        assert len(paired_profiles) == 1
+        assert paired_profiles[0].stat().st_mode & 0o777 == 0o600
+
+        second_state = tmp / "second-device"
+        second = start_host(host_bin, admin_bin, second_state, free_udp_port(), env)
+        try:
+            local = [admin_bin, "--socket", str(second_state / "control.sock")]
+            second_id = run_json(local + ["status"], env=env)["device_id"]
+            token = run_json(local + ["pair-create", "test-operator"], env=env)["token"]
+            conflict = run_json(
+                [launcher_bin, "pair", token, "--name", "Living Room", "--json"],
+                env=env, expect_ok=False,
+            )
+            assert "another device" in conflict["error"], conflict
+            recovery = Path(conflict["error"].split("recovery profile at ", 1)[1])
+            assert run_json([admin_bin, "--profile", str(recovery), "status"], env=env)["device_id"] == second_id
+            assert run_json([launcher_bin, "status", "living-room", "--json"], env=env)["device_id"] == dev_id
+            recovery.unlink()
+        finally:
+            stop_host(second, admin_bin, second_state, env)
 
         hosts = run_json([launcher_bin, "hosts", "--json"], env=env)["hosts"]
         assert len(hosts) == 1 and hosts[0]["online"] and hosts[0]["idle"], hosts
@@ -768,7 +788,7 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
 
         # Forget host removes stored management profile cleanly.
         run_json([launcher_bin, "forget", "living-room", "--json"], env=env)
-        assert not (cfg_dir / "profiles" / "living-room.profile").exists()
+        assert not list((cfg_dir / "profiles").iterdir())
         assert run_json([launcher_bin, "hosts", "--offline", "--json"], env=env)["hosts"] == []
 
         print(

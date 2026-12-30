@@ -450,6 +450,10 @@ static bool hosts_save_locked(const vt_host_store *store, char *err,
     set_err(err, err_cap, "could not save hosts.ini");
     return false;
   }
+  if (!vt_file_sync_parent(path)) {
+    set_err(err, err_cap, "hosts.ini published; directory sync failed");
+    return false;
+  }
   return true;
 }
 
@@ -559,30 +563,27 @@ bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
   const char *label =
       friendly_name && *friendly_name ? friendly_name : (tls[0] ? tls : addr);
   char slug[VT_HOST_SLUG_MAX];
-  vt_known_host *existing_by_name = friendly_name && *friendly_name
-                                        ? vt_hosts_find(store, friendly_name)
-                                        : NULL;
-  if (existing_by_name) {
-    (void)copy_str(slug, sizeof(slug), existing_by_name->slug);
-  } else if (!choose_unique_slug(store, label, slug)) {
-    set_err(err, err_cap, "could not choose unique host slug");
-    return false;
-  }
-
   char profile_file[128];
   char profile_path[700];
-  snprintf(profile_file, sizeof(profile_file), "%s.profile", slug);
-  int pn = snprintf(profile_path, sizeof(profile_path), "%s/%s", profiles_dir,
-                    profile_file);
-  if (pn <= 0 || (size_t)pn >= sizeof(profile_path)) {
-    set_err(err, err_cap, "profile path too long");
+  snprintf(profile_path, sizeof(profile_path), "%s/pair-XXXXXX", profiles_dir);
+  int stage_fd = mkstemp(profile_path);
+  if (stage_fd < 0) {
+    set_err(err, err_cap, "could not stage paired profile");
     return false;
   }
+  close(stage_fd);
+  snprintf(profile_file, sizeof(profile_file), "%s",
+           strrchr(profile_path, '/') + 1);
 
   vt_admin_reply local_reply = {0};
   vt_admin_reply *reply_buf = status_reply ? status_reply : &local_reply;
   if (!vt_admin_pair(token_or_path, profile_path, timeout_ms, reply_buf,
                      recovery_out, recovery_cap, err, err_cap)) {
+    /* Remove only the empty reservation. A published credential remains
+     * usable if its final directory sync could not be confirmed. */
+    struct stat st;
+    if (lstat(profile_path, &st) == 0 && !st.st_size)
+      unlink(profile_path);
     return false;
   }
 
@@ -596,18 +597,44 @@ bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
 
   int lock_fd = lock_and_reload(store, err, err_cap);
   if (lock_fd < 0) {
+    if (recovery_out && recovery_cap)
+      copy_str(recovery_out, recovery_cap, profile_path);
     return false;
   }
+  vt_known_host *named = friendly_name && *friendly_name
+                             ? vt_hosts_find(store, friendly_name)
+                             : NULL;
+  if (named && (!dev_id[0] || strcmp(named->device_id, dev_id))) {
+    unlock_store(lock_fd);
+    if (recovery_out && recovery_cap)
+      copy_str(recovery_out, recovery_cap, profile_path);
+    set_err(err, err_cap, "host name already belongs to another device");
+    return false;
+  }
+  char old_path[700] = {0};
 
   /* group records by verified host identity when already known */
-  vt_known_host *target = dev_id[0] ? vt_hosts_find(store, dev_id) : NULL;
-  if (!target) {
-    target = vt_hosts_find(store, slug);
+  vt_known_host *target = NULL;
+  for (size_t i = 0; dev_id[0] && i < store->count; i++) {
+    if (!strcmp(store->entries[i].device_id, dev_id)) {
+      target = &store->entries[i];
+      break;
+    }
   }
+
   if (!target) {
     if (store->count >= VT_LAUNCHER_MAX_HOSTS) {
       unlock_store(lock_fd);
+      if (recovery_out && recovery_cap)
+        copy_str(recovery_out, recovery_cap, profile_path);
       set_err(err, err_cap, "known host list is full");
+      return false;
+    }
+    if (!choose_unique_slug(store, label, slug)) {
+      unlock_store(lock_fd);
+      if (recovery_out && recovery_cap)
+        copy_str(recovery_out, recovery_cap, profile_path);
+      set_err(err, err_cap, "could not choose unique host slug");
       return false;
     }
     target = &store->entries[store->count++];
@@ -620,10 +647,7 @@ bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
     }
     if (target->has_profile && target->profile_file[0] &&
         strcmp(target->profile_file, profile_file) != 0) {
-      char old_path[700];
-      if (vt_hosts_profile_path(store, target, old_path, sizeof(old_path))) {
-        unlink(old_path);
-      }
+      (void)vt_hosts_profile_path(store, target, old_path, sizeof(old_path));
     }
   }
   if (dev_id[0]) {
@@ -638,6 +662,11 @@ bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
                  profile_file);
 
   bool saved = hosts_save_locked(store, err, err_cap);
+  if (!saved && recovery_out && recovery_cap)
+    copy_str(recovery_out, recovery_cap, profile_path);
+  if (saved && old_path[0]) {
+    unlink(old_path);
+  }
   if (saved && host_out) {
     *host_out = *target;
   }

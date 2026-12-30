@@ -158,6 +158,20 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
         command("default-app", "none")
         command("remove-app", "temp-app")
         assert [app["id"] for app in command("list")["apps"]] == ["first"]
+        # Write + search permits rename, but opening the directory for fsync
+        # also requires read access. Privileged test users can bypass this.
+        mode = state.stat().st_mode & 0o777
+        state.chmod(0o300)
+        try:
+            if not os.access(state, os.R_OK):
+                reply = command("deploy-app", "published", f"helper:{pattern_bin}", ok=False)
+                assert "directory sync failed" in reply["error"], reply
+                assert "published" in {app["id"] for app in command("list")["apps"]}
+                assert "[app.published]" in (state / "catalog.ini").read_text()
+        finally:
+            state.chmod(mode)
+        if any(app["id"] == "published" for app in command("list")["apps"]):
+            command("remove-app", "published")
         # Staging a helper must not create its save_dir until activated.
         staged_helper = root / "staged-helper.ini"
         staged_helper.write_text(
@@ -210,6 +224,19 @@ def check_local_service(host_bin, admin_bin, client_bin, root, env):
         assert not (invalid_state / "host.conf").exists()
         assert not (invalid_state / "device.crt").exists()
         assert not (invalid_state / "device.key").exists()
+    # Partial TLS restores must fail without replacing the surviving identity.
+    for surviving in ["device.key", "device.crt"]:
+        partial = root / ("partial-" + surviving)
+        partial.mkdir()
+        original = b"preserve existing identity\n"
+        (partial / surviving).write_bytes(original)
+        result = subprocess.run(
+            [host_bin, "--state-dir", str(partial), "--port", pick_port()],
+            env=env, capture_output=True, text=True, timeout=5)
+        assert result.returncode != 0, (result.stdout, result.stderr)
+        assert (partial / surviving).read_bytes() == original
+        other = "device.crt" if surviving == "device.key" else "device.key"
+        assert not (partial / other).exists()
     for args in [
         ["--port", pick_port()],
         ["--listen-invites", pick_port(), "absent.crt", "absent.key", "absent.crt",
@@ -958,7 +985,7 @@ def main(host_bin, admin_bin, client_bin, stream_helper):
             )
             run_admin(
                 admin_bin,
-                remote + ["reconfigure", "mode=front"],
+                remote + ["reconfigure", "padding=" + "x" * 1300, "mode=front"],
                 env,
             )
             run_admin(

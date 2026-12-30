@@ -447,8 +447,10 @@ bool vt_vtap_pack_dir(const char *src_dir, const char *out_path,
       vt_vtap_inventory_free(&verified);
       ok = fail(err, err_cap, "could not rename bundle into place");
     } else {
-      vt_file_sync_parent(out_path);
-      if (summary) {
+      if (!vt_file_sync_parent(out_path)) {
+        vt_vtap_inventory_free(&verified);
+        ok = fail(err, err_cap, "bundle published; directory sync failed");
+      } else if (summary) {
         *summary = verified;
       } else {
         vt_vtap_inventory_free(&verified);

@@ -61,9 +61,10 @@ void *vt_file_read(const char *path, size_t max_size, size_t *length) {
   return bytes;
 }
 
-void vt_file_sync_parent(const char *path) {
+bool vt_file_sync_parent(const char *path) {
   if (!path || !*path) {
-    return;
+    errno = EINVAL;
+    return false;
   }
   const char *slash = strrchr(path, '/');
   int dir_fd = -1;
@@ -81,19 +82,28 @@ void vt_file_sync_parent(const char *path) {
       free(dir);
     }
   }
-  if (dir_fd >= 0) {
-    (void)fsync(dir_fd);
-    close(dir_fd);
-  }
+  if (dir_fd < 0)
+    return false;
+  int rc;
+  do {
+    rc = fsync(dir_fd);
+  } while (rc < 0 && errno == EINTR);
+  int sync_error = errno;
+  if (close(dir_fd) != 0 && rc == 0)
+    return false;
+  if (rc != 0)
+    errno = sync_error;
+  return rc == 0;
 }
 
-bool vt_file_write_atomic(const char *path, const void *data, size_t size,
-                          const char *suffix, bool durable, char **recovery) {
+vt_write_result vt_file_replace(const char *path, const void *data, size_t size,
+                                const char *suffix, bool durable,
+                                char **recovery) {
   if (recovery) {
     *recovery = NULL;
   }
   if (!path || !*path || (size && !data)) {
-    return false;
+    return VT_WRITE_FAILED;
   }
   if (!suffix) {
     suffix = recovery ? ".recovery.XXXXXX" : ".tmp.XXXXXX";
@@ -102,14 +112,14 @@ bool vt_file_write_atomic(const char *path, const void *data, size_t size,
   size_t length = strlen(path);
   char *temp = malloc(length + suffix_size);
   if (!temp) {
-    return false;
+    return VT_WRITE_FAILED;
   }
   memcpy(temp, path, length);
   memcpy(temp + length, suffix, suffix_size);
   int fd = mkstemp(temp);
   if (fd < 0) {
     free(temp);
-    return false;
+    return VT_WRITE_FAILED;
   }
   (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
   FILE *file = fdopen(fd, "wb");
@@ -131,11 +141,12 @@ bool vt_file_write_atomic(const char *path, const void *data, size_t size,
           vt_file_sync_parent(temp);
         }
         errno = error;
-        return false;
+        return VT_WRITE_FAILED;
       }
       if (saved) {
-        if (durable) {
-          vt_file_sync_parent(path);
+        if (durable && !vt_file_sync_parent(path)) {
+          free(temp);
+          return VT_WRITE_UNCONFIRMED;
         }
       } else {
         error = errno;
@@ -152,7 +163,13 @@ bool vt_file_write_atomic(const char *path, const void *data, size_t size,
     errno = error;
   }
   free(temp);
-  return saved;
+  return saved ? VT_WRITE_OK : VT_WRITE_FAILED;
+}
+
+bool vt_file_write_atomic(const char *path, const void *data, size_t size,
+                          const char *suffix, bool durable, char **recovery) {
+  return vt_file_replace(path, data, size, suffix, durable, recovery) ==
+         VT_WRITE_OK;
 }
 
 bool vt_file_write(const char *path, const void *data, size_t size) {

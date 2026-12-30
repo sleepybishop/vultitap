@@ -820,6 +820,20 @@ int vt_catalog_store_artifact_state(const vt_catalog_store *store,
   return artifact_state_query(store, def, false);
 }
 
+bool vt_catalog_store_list_state(const vt_catalog_store *store,
+                                 const vt_app_def *def, uint64_t *since,
+                                 int *state) {
+  if (store->checker && def->artifact_sha256[0] &&
+      vt_artifact_format_code(def->artifact_format) ==
+          VT_ARTIFACT_FMT_VTAP_V1 &&
+      vt_artifact_format_supported(VT_ARTIFACT_FMT_VTAP_V1))
+    return vt_artifact_list_bundle(store->checker, def->id,
+                                   def->artifact_sha256, def->artifact_bytes,
+                                   since, state);
+  *state = vt_catalog_store_artifact_state(store, def);
+  return true;
+}
+
 int vt_catalog_store_artifact_install_async(const vt_catalog_store *store,
                                             const vt_app_def *def) {
   return artifact_state_query(store, def, true);
@@ -830,13 +844,16 @@ void vt_catalog_store_set_path(vt_catalog_store *store, const char *path) {
            path ? path : "");
 }
 
-static bool write_revision(const vt_catalog_rev *rev, const char *path,
-                           char *err, size_t err_cap);
+static vt_write_result write_revision(const vt_catalog_rev *rev,
+                                      const char *path, char *err,
+                                      size_t err_cap);
 
-static bool persist_revision(vt_catalog_store *store, vt_catalog_rev *rev,
-                             char *err, size_t cap) {
-  return !store->persist_path[0] ||
-         write_revision(rev, store->persist_path, err, cap);
+static vt_write_result persist_revision(vt_catalog_store *store,
+                                        vt_catalog_rev *rev, char *err,
+                                        size_t cap) {
+  return store->persist_path[0]
+             ? write_revision(rev, store->persist_path, err, cap)
+             : VT_WRITE_OK;
 }
 
 void vt_catalog_store_discard(vt_catalog_store *store) {
@@ -868,14 +885,17 @@ static bool provision_rev_storage(const vt_catalog_store *store,
   return true;
 }
 
-/* On success, take ownership of next and clear any pending edits. */
-static bool activate_revision(vt_catalog_store *store, vt_catalog_rev *next,
-                              vt_session *session, bool initial, char *err,
-                              size_t err_cap) {
-  if (!provision_rev_storage(store, next, err, err_cap) ||
-      (!initial && !persist_revision(store, next, err, err_cap))) {
-    return false;
-  }
+/* Once published, take ownership of next even if directory sync failed. */
+static vt_write_result activate_revision(vt_catalog_store *store,
+                                         vt_catalog_rev *next,
+                                         vt_session *session, bool initial,
+                                         char *err, size_t err_cap) {
+  if (!provision_rev_storage(store, next, err, err_cap))
+    return VT_WRITE_FAILED;
+  vt_write_result result =
+      initial ? VT_WRITE_OK : persist_revision(store, next, err, err_cap);
+  if (result == VT_WRITE_FAILED)
+    return result;
   if (next != store->staged)
     rev_release(store->staged);
   store->staged = NULL;
@@ -890,7 +910,7 @@ static bool activate_revision(vt_catalog_store *store, vt_catalog_rev *next,
   store->active = next;
   store->recovery_required = false;
   vt_catalog_store_bind_session(store, session);
-  return true;
+  return result;
 }
 
 bool vt_catalog_store_activate(vt_catalog_store *store, vt_session *session,
@@ -900,18 +920,21 @@ bool vt_catalog_store_activate(vt_catalog_store *store, vt_session *session,
     return false;
   }
   return edits_allowed(store, err, err_cap) &&
-         activate_revision(store, store->staged, session, false, err, err_cap);
+         activate_revision(store, store->staged, session, false, err,
+                           err_cap) == VT_WRITE_OK;
 }
 
 bool vt_catalog_store_reload_file(vt_catalog_store *store, const char *path,
                                   vt_session *session, char *err,
                                   size_t err_cap) {
   vt_catalog_rev *next = read_revision(store, path, false, err, err_cap);
-  if (!next || !activate_revision(store, next, session, false, err, err_cap)) {
-    rev_release(next);
+  if (!next)
     return false;
-  }
-  return true;
+  vt_write_result result =
+      activate_revision(store, next, session, false, err, err_cap);
+  if (result == VT_WRITE_FAILED)
+    rev_release(next);
+  return result == VT_WRITE_OK;
 }
 
 bool vt_catalog_store_load_initial_file(vt_catalog_store *store,
@@ -937,8 +960,10 @@ bool vt_catalog_store_rollback(vt_catalog_store *store, vt_session *session,
     return false;
   }
   vt_catalog_rev *target = store->previous;
-  if (!provision_rev_storage(store, target, err, err_cap) ||
-      !persist_revision(store, target, err, err_cap))
+  if (!provision_rev_storage(store, target, err, err_cap))
+    return false;
+  vt_write_result result = persist_revision(store, target, err, err_cap);
+  if (result == VT_WRITE_FAILED)
     return false;
   store->previous = store->active;
   store->active = target;
@@ -947,7 +972,7 @@ bool vt_catalog_store_rollback(vt_catalog_store *store, vt_session *session,
   if (session) {
     vt_catalog_store_bind_session(store, session);
   }
-  return true;
+  return result == VT_WRITE_OK;
 }
 
 bool vt_catalog_store_save_file(const vt_catalog_store *store, const char *path,
@@ -958,7 +983,7 @@ bool vt_catalog_store_save_file(const vt_catalog_store *store, const char *path,
   }
   if (!edits_allowed(store, err, err_cap))
     return false;
-  return write_revision(store->active, path, err, err_cap);
+  return write_revision(store->active, path, err, err_cap) == VT_WRITE_OK;
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -977,21 +1002,31 @@ static bool rev_appendf(char *buf, size_t cap, size_t *pos, const char *fmt,
   return true;
 }
 
-static bool write_revision(const vt_catalog_rev *rev, const char *path,
-                           char *err, size_t err_cap) {
+static vt_write_result publish_catalog_file(const char *path, const char *data,
+                                            size_t length, char *err,
+                                            size_t cap) {
+  vt_write_result result =
+      vt_file_replace(path, data, length, NULL, true, NULL);
+  if (result == VT_WRITE_UNCONFIRMED)
+    set_err(err, cap, "catalog published; directory sync failed");
+  else if (result == VT_WRITE_FAILED)
+    set_err(err, cap, "could not write catalog file");
+  return result;
+}
+
+static vt_write_result write_revision(const vt_catalog_rev *rev,
+                                      const char *path, char *err,
+                                      size_t err_cap) {
   /* an empty catalog must also be a readable, nonempty state file */
   if (!rev->app_count && !rev->observer_count) {
     static const char empty[] = "# Empty Vultitap catalog\n";
-    if (vt_file_write(path, empty, sizeof(empty) - 1))
-      return true;
-    set_err(err, err_cap, "could not write empty catalog");
-    return false;
+    return publish_catalog_file(path, empty, sizeof(empty) - 1, err, err_cap);
   }
   size_t cap = 256 * 1024;
   char *buf = malloc(cap);
   if (!buf) {
     set_err(err, err_cap, "out of memory");
-    return false;
+    return VT_WRITE_FAILED;
   }
   size_t pos = 0;
   for (size_t i = 0; i < rev->observer_count; i++) {
@@ -1056,21 +1091,18 @@ static bool write_revision(const vt_catalog_rev *rev, const char *path,
     if (len >= VT_INI_LINE_MAX) {
       free(buf);
       set_err(err, err_cap, "serialized catalog line too long");
-      return false;
+      return VT_WRITE_FAILED;
     }
     line += len + (nl != NULL);
   }
-  bool ok = vt_file_write(path, buf, pos);
+  vt_write_result result = publish_catalog_file(path, buf, pos, err, err_cap);
   free(buf);
-  if (!ok) {
-    set_err(err, err_cap, "could not write catalog file");
-  }
-  return ok;
+  return result;
 
 overflow:
   free(buf);
   set_err(err, err_cap, "serialized catalog exceeds buffer");
-  return false;
+  return VT_WRITE_FAILED;
 }
 
 uint64_t vt_catalog_store_revision(const vt_catalog_store *store) {

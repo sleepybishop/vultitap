@@ -65,6 +65,8 @@ void vt_catalog_store_set_artifacts(vt_catalog_store *,
 void vt_catalog_store_set_checker(vt_catalog_store *, vt_artifact_checker *);
 int vt_catalog_store_artifact_state(const vt_catalog_store *,
                                     const vt_app_def *);
+bool vt_catalog_store_list_state(const vt_catalog_store *, const vt_app_def *,
+                                 uint64_t *since, int *state);
 int vt_catalog_store_artifact_install_async(const vt_catalog_store *,
                                             const vt_app_def *);
 void vt_catalog_store_set_path(vt_catalog_store *, const char *path);

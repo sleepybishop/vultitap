@@ -336,6 +336,14 @@ static void add_host_target(cmsgpack *root) {
 
 static void handle_status(vt_control_env *env, bool owner, char *reply,
                           size_t cap) {
+  if (env->operators && env->operators->sync_pending) {
+    if (!vt_file_sync_parent(env->operators->store_path)) {
+      reply_error(reply, cap,
+                  "operator registry published; directory sync failed");
+      return;
+    }
+    env->operators->sync_pending = false;
+  }
   vt_session_view view = vt_session_status(env->session);
   vt_display_status disp;
   vt_display_get_status(env->display, &disp);
@@ -399,11 +407,28 @@ static void handle_status(vt_control_env *env, bool owner, char *reply,
   reply_end(&r);
 }
 
+static void reply_checking(char *reply, size_t cap);
+
 static void handle_list(vt_control_env *env, const vt_catalog_store *catalog,
                         bool owner, bool include_revision, char *reply,
                         size_t cap) {
   vt_session_view view = vt_session_status(env->session);
   const char *active = view.app_id;
+  int states[VT_CATALOG_MAX_APPS];
+  size_t app_count = catalog ? vt_catalog_store_app_count(catalog) : 0;
+  uint64_t *since =
+      include_revision ? &env->catalog_list_since : &env->approved_list_since;
+  bool ready = true;
+  for (size_t i = 0; i < app_count; ++i) {
+    const vt_app_def *a = vt_catalog_store_app_at(catalog, i);
+    if (!vt_catalog_store_list_state(catalog, a, since, &states[i]))
+      ready = false;
+  }
+  if (!ready) {
+    reply_checking(reply, cap);
+    return;
+  }
+  *since = 0;
   reply_mp r;
   if (!reply_begin(&r, reply, cap, true)) {
     return;
@@ -414,8 +439,7 @@ static void handle_list(vt_control_env *env, const vt_catalog_store *catalog,
   }
   cmsgpack *apps = vt_mp_add_array(r.root, "apps");
   if (catalog) {
-    size_t n = vt_catalog_store_app_count(catalog);
-    for (size_t i = 0; apps && i < n; i++) {
+    for (size_t i = 0; apps && i < app_count; i++) {
       const vt_app_def *a = vt_catalog_store_app_at(catalog, i);
       cmsgpack *entry = cmsgpack_create_map();
       if (!entry) {
@@ -426,7 +450,7 @@ static void handle_list(vt_control_env *env, const vt_catalog_store *catalog,
       vt_mp_add_str(entry, "type", "helper");
       vt_mp_add_bool(entry, "active", running);
       vt_mp_add_str(entry, "profile", a->profile);
-      int status = vt_catalog_store_artifact_state(catalog, a);
+      int status = states[i];
       bool available = a->artifact_sha256[0]
                            ? status == VT_ARTIFACT_INSTALLED
                            : vt_catalog_store_app_available(catalog, a->id);
@@ -1178,9 +1202,12 @@ static void handle_default_app_cmd(vt_control_env *env, size_t argc,
     char conf[600];
     char err[256] = {0};
     snprintf(conf, sizeof(conf), "%s/host.conf", env->profile->state_dir);
-    if (!vt_provision_save_profile(conf, env->profile, err, sizeof(err))) {
-      snprintf(env->profile->default_app, sizeof(env->profile->default_app),
-               "%s", prev);
+    vt_write_result result =
+        vt_provision_save_profile(conf, env->profile, err, sizeof(err));
+    if (result != VT_WRITE_OK) {
+      if (result == VT_WRITE_FAILED)
+        snprintf(env->profile->default_app, sizeof(env->profile->default_app),
+                 "%s", prev);
       reply_error(reply, reply_cap, err);
       return;
     }
@@ -1590,11 +1617,15 @@ static void execute(vt_control_env *env, const char *command, char *reply,
       reply_error(reply, reply_cap, "usage: reconfigure <key=value|directive>");
       return;
     }
-    char cfg[1024] = {0};
-    for (size_t i = 1; i < argc; i++) {
-      size_t cur = strlen(cfg);
-      snprintf(cfg + cur, sizeof(cfg) - cur, "%s%s", i > 1 ? "\n" : "",
-               argv[i]);
+    /* The tokenized command fits CTL_LINE_MAX, including its separators.
+     * Reuse its storage so a long argument reaches the app intact. */
+    char *cfg = argv[1];
+    char *end = cfg + strlen(cfg);
+    for (size_t i = 2; i < argc; i++) {
+      *end++ = '\n';
+      size_t len = strlen(argv[i]);
+      memmove(end, argv[i], len + 1);
+      end += len;
     }
     if (!vt_session_reconfigure(env->session, cfg)) {
       reply_error(reply, reply_cap,
@@ -1838,6 +1869,8 @@ static void execute(vt_control_env *env, const char *command, char *reply,
     if (!env->network || !parse_u32_arg(argv[1], &id) || !id ||
         !vt_net_host_revoke_operator(env->network, id)) {
       reply_error(reply, reply_cap, "operator not found");
+    } else if (env->operators && env->operators->sync_pending) {
+      reply_error(reply, reply_cap, "operator revoked; directory sync failed");
     } else {
       reply_ok_msg(reply, reply_cap, "operator revoked");
     }
@@ -1857,26 +1890,34 @@ static void execute(vt_control_env *env, const char *command, char *reply,
   }
 }
 
-size_t vt_control_execute_operator_mp(vt_control_env *env, const char *command,
-                                      uint8_t *reply, size_t reply_cap) {
+static size_t execute_mp(vt_control_env *env, bool owner, const char *command,
+                         uint8_t *reply, size_t reply_cap) {
   reply_binary_mode = true;
   reply_binary_len = 0;
-  execute(env, command, (char *)reply, reply_cap, false);
+  if (command)
+    execute(env, command, (char *)reply, reply_cap, owner);
+  else
+    reply_ok_msg((char *)reply, reply_cap, "msgpack-v1");
   size_t len = reply_binary_len;
   reply_binary_mode = false;
   reply_binary_len = 0;
   return len;
 }
 
+size_t vt_control_execute_remote(vt_control_env *env, bool owner,
+                                 const char *command, uint8_t *reply,
+                                 size_t reply_cap) {
+  if ((uint8_t)command[0] == VT_ADMIN_MSGPACK_PREFIX)
+    return execute_mp(env, owner, command[1] ? command + 1 : NULL, reply,
+                      reply_cap);
+  reply_binary_mode = false;
+  execute(env, command, (char *)reply, reply_cap, owner);
+  return strnlen((const char *)reply, reply_cap);
+}
+
 size_t vt_control_execute_owner_mp(vt_control_env *env, const char *command,
                                    uint8_t *reply, size_t reply_cap) {
-  reply_binary_mode = true;
-  reply_binary_len = 0;
-  execute(env, command, (char *)reply, reply_cap, true);
-  size_t len = reply_binary_len;
-  reply_binary_mode = false;
-  reply_binary_len = 0;
-  return len;
+  return execute_mp(env, true, command, reply, reply_cap);
 }
 
 void vt_control_execute_owner(vt_control_env *env, const char *command,
@@ -2063,7 +2104,7 @@ static bool dispatch_pending_line(ctl_client *c, vt_control_env *env) {
     return false;
   }
   *nl = '\0';
-  if (line_len > 0 && (uint8_t)c->in_buf[0] == 0x01) {
+  if (line_len > 0 && (uint8_t)c->in_buf[0] == VT_ADMIN_MSGPACK_PREFIX) {
     size_t mp_len = vt_control_execute_owner_mp(
         env, c->in_buf + 1, (uint8_t *)c->out_buf + 4, CTL_REPLY_MAX);
     if (!mp_len) {

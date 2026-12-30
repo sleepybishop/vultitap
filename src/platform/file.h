@@ -13,7 +13,17 @@ FILE *vt_file_open_read(const char *path, size_t max_size, bool allow_empty,
 void *vt_file_read(const char *path, size_t max_size, size_t *length);
 
 /* fsync the parent directory of path */
-void vt_file_sync_parent(const char *path);
+bool vt_file_sync_parent(const char *path);
+
+typedef enum {
+  VT_WRITE_FAILED, /* destination unchanged */
+  VT_WRITE_OK,
+  VT_WRITE_UNCONFIRMED /* rename succeeded, directory sync failed */
+} vt_write_result;
+
+vt_write_result vt_file_replace(const char *path, const void *data, size_t size,
+                                const char *suffix, bool durable,
+                                char **recovery);
 
 /* write data to a sibling temp file and atomically rename into place;
  * when recovery is non-NULL and rename fails, return the caller-owned path

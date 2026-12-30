@@ -246,7 +246,8 @@ static int exec_local_once(const char *sock_path, const char *command,
     }
   }
   char line[8193];
-  int n = snprintf(line, sizeof(line), "\x01%s\n", command);
+  int n = snprintf(line, sizeof(line), "%c%s\n", (char)VT_ADMIN_MSGPACK_PREFIX,
+                   command);
   if (n <= 0 || (size_t)n >= sizeof(line)) {
     set_err(err, err_cap, "command too long");
     close(fd);
@@ -384,6 +385,10 @@ bool vt_admin_exec_qlinq_auth(const vt_admin_profile *profile,
 
   uint64_t deadline = vt_ipc_now() + timeout_ms * UINT64_C(1000000);
   uint64_t req_id = 1, retry_at = 0;
+  /* A marker on its own negotiates the reply format before any command runs.
+   * Older MessagePack hosts answer the probe with a binary command error. */
+  bool negotiating = true;
+  bool marked = true;
   bool ready = false;
   bool sent = false;
   bool got_reply = false;
@@ -424,8 +429,20 @@ bool vt_admin_exec_qlinq_auth(const vt_admin_profile *profile,
           memcpy(reply->bytes, (const uint8_t *)ev.record.data + 8, len);
           reply->len = len;
           if (!reply_valid(reply)) {
+            bool legacy_json = negotiating && reply->bytes[0] == '{';
             reply->len = 0;
-            set_err(err, err_cap, "invalid admin reply");
+            set_err(err, err_cap,
+                    legacy_json ? "host uses legacy JSON management; "
+                                  "update the host or use its matching admin"
+                                : "invalid admin reply");
+          } else if (negotiating) {
+            marked = vt_admin_reply_ok(reply);
+            negotiating = false;
+            reply->len = 0;
+            sent = false;
+            ++req_id;
+            qlinq_event_release(&ev);
+            continue;
           } else if (reply_checking(reply) &&
                      vt_ipc_now() + UINT64_C(200000000) < deadline) {
             reply->len = 0;
@@ -444,19 +461,22 @@ bool vt_admin_exec_qlinq_auth(const vt_admin_profile *profile,
       qlinq_event_release(&ev);
     }
     if (ready && !sent && vt_ipc_now() >= retry_at) {
-      size_t clen = strlen(command);
-      uint8_t *buf = malloc(8 + clen);
+      size_t clen = negotiating ? 0 : strlen(command);
+      size_t command_at = marked ? 9 : 8;
+      uint8_t *buf = malloc(command_at + clen);
       if (!buf) {
         break;
       }
       vt_put64(buf, req_id);
+      if (marked)
+        buf[8] = VT_ADMIN_MSGPACK_PREFIX;
       if (clen) {
-        memcpy(buf + 8, command, clen);
+        memcpy(buf + command_at, command, clen);
       }
       qlinq_record_t rec = {.sequence = req_id,
                             .group_id = req_id,
                             .data = buf,
-                            .size = 8 + clen,
+                            .size = command_at + clen,
                             .priority = 128};
       qlinq_send_result_t sres = qlinq_stream_send(req, &rec);
       free(buf);
@@ -591,6 +611,12 @@ bool vt_admin_pair(const char *token_or_path, const char *profile_path,
       snprintf(err, err_cap,
                "could not finalize pairing, recovery profile at %s", pending);
     }
+  } else if (!vt_file_sync_parent(profile_path)) {
+    if (recovery_out && recovery_cap)
+      snprintf(recovery_out, recovery_cap, "%s", profile_path);
+    if (err && err_cap)
+      snprintf(err, err_cap, "profile saved at %s; directory sync failed",
+               profile_path);
   } else {
     ok = true;
   }

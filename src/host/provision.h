@@ -2,6 +2,7 @@
 #define VULTITAP_PROVISION_H
 
 #include "fabric/invite.h"
+#include "platform/file.h"
 #include "qlinq.h"
 
 #include <stdbool.h>
@@ -16,6 +17,7 @@ enum {
   VT_OPERATOR_AUTH_PAIR_SIZE = 4 + VT_OPERATOR_KEY_SIZE * 2,
   VT_OPERATOR_AUTH_KEY_SIZE = 4 + VT_OPERATOR_KEY_SIZE,
   VT_DEVICE_ID_SIZE = 33,
+  VT_ADMIN_MSGPACK_PREFIX = 1, /* by itself, query remote reply format */
 };
 
 extern const qlinq_stream_config_t vt_net_admin_request_stream,
@@ -60,6 +62,7 @@ typedef struct {
 
 typedef struct {
   char store_path[512];
+  bool sync_pending;
   vt_invite profile; /* host address, port, tls_name, trust cert for VTA1 */
   vt_operator_entry entries[VT_OPERATOR_CAPACITY];
   vt_pair_entry pending[VT_PAIR_CAPACITY];
@@ -78,8 +81,9 @@ bool vt_provision_init_dir(const char *state_dir, vt_host_profile *profile,
                            char *err, size_t err_cap);
 bool vt_provision_load_profile(const char *path, vt_host_profile *profile,
                                char *err, size_t err_cap);
-bool vt_provision_save_profile(const char *path, const vt_host_profile *profile,
-                               char *err, size_t err_cap);
+vt_write_result vt_provision_save_profile(const char *path,
+                                          const vt_host_profile *profile,
+                                          char *err, size_t err_cap);
 
 /* operator pairing and persistent trust store */
 bool vt_operators_init(vt_operators *, const char *store_path,
