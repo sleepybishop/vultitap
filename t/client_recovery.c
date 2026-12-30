@@ -87,7 +87,22 @@ static void test_checkpoint_index_rewind(void) {
   vt_client_destroy(rt);
 }
 
+static void test_raw_codec_transition(void) {
+  vt_client_runtime *rt = vt_client_create(NULL);
+  assert(rt);
+  rt->codec_mode = VT_VIDEO_H264;
+  uint8_t bytes[4];
+  vt_put16(bytes, 1);
+  vt_put16(bytes + 2, 25);
+  qlinq_record_t record = {.data = bytes, .size = sizeof(bytes)};
+  assert(vt_net_advertises_raw_video(&record));
+  assert(handle_control_record(rt, &record));
+  assert(rt->codec_mode == VT_VIDEO_RAW);
+  vt_client_destroy(rt);
+}
+
 int main(void) {
+  test_raw_codec_transition();
   test_checkpoint_index_rewind();
   if (!vt_predictive_available(VT_VIDEO_H264))
     return 0;

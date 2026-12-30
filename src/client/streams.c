@@ -1,4 +1,5 @@
 #include "client/streams.h"
+#include "client/video_assembly.h"
 #include "ipc/codec.h"
 #include "media/compact.h"
 #include <stdio.h>
@@ -12,6 +13,7 @@ typedef struct {
   uint64_t last_sequence, last_keyframe_sequence, last_decoded_sequence;
   uint64_t last_arrival_ns, started_ns, max_gap_ns;
   uint64_t skew_seq, skew_ns;
+  vt_video_assembly assembly;
   vt_predictive *decoder;
   uint32_t decoder_w, decoder_h;
 } subscription;
@@ -86,6 +88,7 @@ static void release(subscription *sub, const vt_client_runtime *rt) {
   if (sub->handle && (!rt || sub->handle != rt->audio_stream))
     qlinq_stream_close(sub->handle);
   vt_predictive_close(&sub->decoder);
+  free(sub->assembly.bytes);
   *sub = (subscription){0};
 }
 
@@ -524,9 +527,10 @@ static int decode_predictive_sample(vt_client_streams *s, vt_client_runtime *rt,
                                     const vt_stream_offer *o, subscription *sub,
                                     vt_video_codec mode, bool use_yuv,
                                     vt_stream_sample sample, vt_video *frame) {
-  if (legacy(o) &&
-      !vt_net_predictive_payload(&rt->state, sample.data, sample.size, frame,
-                                 &sample.data, &sample.size, &sample.keyframe))
+  bool more = false;
+  if (legacy(o) && !vt_net_predictive_payload_ex(
+                       &rt->state, sample.data, sample.size, frame,
+                       &sample.data, &sample.size, &sample.keyframe, &more))
     return 0;
   uint32_t fw = frame->width, fh = frame->height;
   if (!ensure_video_buf(s, use_yuv, fw, fh))
@@ -538,6 +542,16 @@ static int decode_predictive_sample(vt_client_streams *s, vt_client_runtime *rt,
   bool seq_gap = sub->last_sequence && sample.sequence > sub->last_sequence + 1;
   if (sample.sequence > sub->last_sequence)
     sub->last_sequence = sample.sequence;
+  uint64_t assembled_arrival = 0;
+  if (legacy(o) &&
+      !vt_video_assemble(&sub->assembly, frame->index, sample.sequence, mode,
+                         seq_gap, more, sample.keyframe, assembled_arrival,
+                         &sample.data, &sample.size, &sample.keyframe,
+                         &assembled_arrival)) {
+    if (sub->assembly.discontinuity)
+      vt_client_note_keyframe_state(rt, sample.sequence, false, true);
+    return 0;
+  }
   if (sample.keyframe) {
     sub->last_keyframe_sequence = sample.sequence;
     if (legacy(o))
@@ -549,7 +563,8 @@ static int decode_predictive_sample(vt_client_streams *s, vt_client_runtime *rt,
       sample.sequence <= sub->last_decoded_sequence)
     return 0;
   if ((sub->last_decoded_sequence &&
-       sample.sequence != sub->last_decoded_sequence + 1) ||
+       (legacy(o) ? seq_gap || sub->assembly.recovered
+                  : sample.sequence != sub->last_decoded_sequence + 1)) ||
       sub->decoder_w != fw || sub->decoder_h != fh) {
     vt_predictive_close(&sub->decoder);
     sub->decoder_w = fw;

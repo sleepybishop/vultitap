@@ -2,6 +2,7 @@
 
 #include "client/runtime.h"
 #include "client/streams.h"
+#include "client/video_assembly.h"
 
 #include "fabric/stream_source.h"
 #include "ipc/codec.h"
@@ -110,14 +111,7 @@ struct vt_client_priv {
   uint64_t predictive_epoch;
   uint64_t predictive_last_decoded;
   uint64_t assembled_seq;
-  uint8_t *slice_buf;
-  size_t slice_size;
-  size_t slice_cap;
-  uint64_t slice_index;
-  uint64_t slice_last_seq;
-  uint64_t slice_first_arrival;
-  vt_video_codec slice_codec;
-  bool slice_key;
+  vt_video_assembly assembly;
   bool have_audio_sample;
   bool hello_dirty;
   bool occupied_notified;
@@ -461,7 +455,8 @@ static bool refresh_playback(vt_client_runtime *rt) {
   }
   p->video_epoch++;
   clear_predictive_queue(rt);
-  p->slice_size = 0;
+  p->assembly.size = 0;
+  p->assembly.dropping = p->assembly.need_key = p->assembly.completed = false;
   p->last_received_sequence = 0;
   p->have_audio_sample = false;
   p->audio_reorder_count = 0;
@@ -786,7 +781,8 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   }
   clear_deferred_ctrl(rt);
   clear_predictive_queue(rt);
-  p->slice_size = 0;
+  p->assembly.size = 0;
+  p->assembly.dropping = p->assembly.need_key = p->assembly.completed = false;
   vt_opus_close(&p->opus_decoder);
   clear_grant(rt);
   rt->state = (vt_net_state){0};
@@ -834,7 +830,7 @@ void vt_client_destroy(vt_client_runtime *rt) {
     vt_streams_destroy(rt->priv->streams);
     vt_frame_worker_close(rt->priv->decoder);
     vt_predictive_close(&rt->priv->predictive_decoder);
-    free(rt->priv->slice_buf);
+    free(rt->priv->assembly.bytes);
     free(rt->priv);
   }
   free(rt);
@@ -2484,34 +2480,6 @@ static bool deliver_raw_encoded_video(vt_client_runtime *rt,
   return true;
 }
 
-static bool append_slice_bytes(vt_client_priv *p, const uint8_t *data,
-                               size_t len) {
-  const size_t max_au = (size_t)VT_VIDEO_ENCODED_MAX * 8u;
-  if (!len || len > max_au || p->slice_size > max_au - len) {
-    return false;
-  }
-  size_t need = p->slice_size + len;
-  if (need > p->slice_cap) {
-    size_t cap = p->slice_cap ? p->slice_cap : (size_t)VT_VIDEO_ENCODED_MAX;
-    while (cap < need) {
-      cap *= 2;
-      if (cap > max_au) {
-        cap = max_au;
-        break;
-      }
-    }
-    uint8_t *grown = realloc(p->slice_buf, cap);
-    if (!grown) {
-      return false;
-    }
-    p->slice_buf = grown;
-    p->slice_cap = cap;
-  }
-  memcpy(p->slice_buf + p->slice_size, data, len);
-  p->slice_size += len;
-  return true;
-}
-
 static bool receive_media(vt_client_runtime *rt, const qlinq_event_t *event) {
   vt_client_priv *p = rt->priv;
   if (event->content_type == QLINQ_CONTENT_VIDEO) {
@@ -2557,57 +2525,24 @@ static bool receive_media(vt_client_runtime *rt, const qlinq_event_t *event) {
       if (!valid_pred) {
         return true;
       }
-      if (is_key) {
-        p->last_keyframe_sequence = sequence;
-        p->keyframe_gap_sequence = 0;
-      } else if (seq_gap) {
-        /* request a recovery IDR immediately rather than waiting for decoder */
-        p->keyframe_gap_sequence = sequence;
-      }
-
       /* reassemble multi-slice access units before handing to decoder or app */
-      bool multi_slice = slice_more || p->slice_size > 0;
+      bool multi_slice = slice_more || p->assembly.size > 0;
       const uint8_t *au_bytes = payload;
       size_t au_size = payload_length;
       bool au_key = is_key;
       uint64_t au_arrival = arrival;
       bool frame_gap = seq_gap;
-      if (multi_slice) {
-        bool continuing = p->slice_size > 0 && !seq_gap &&
-                          sequence == p->slice_last_seq + 1 &&
-                          probe.index == p->slice_index &&
-                          codec_mode == p->slice_codec;
-        if (p->slice_size > 0 && !continuing) {
-          /* incomplete prior multi-slice frame: drop it and request a keyframe
-           */
-          p->slice_size = 0;
-          frame_gap = true;
-          if (!is_key) {
-            p->keyframe_gap_sequence = sequence;
-          }
-        }
-        if (p->slice_size == 0) {
-          p->slice_index = probe.index;
-          p->slice_codec = codec_mode;
-          p->slice_key = is_key;
-          p->slice_first_arrival = arrival;
-        } else {
-          p->slice_key |= is_key;
-        }
-        if (!append_slice_bytes(p, payload, payload_length)) {
-          p->slice_size = 0;
+      if (!vt_video_assemble(&p->assembly, probe.index, sequence, codec_mode,
+                             seq_gap, slice_more, is_key, arrival, &au_bytes,
+                             &au_size, &au_key, &au_arrival)) {
+        if (p->assembly.discontinuity)
           p->keyframe_gap_sequence = sequence;
-          return true;
-        }
-        p->slice_last_seq = sequence;
-        if (slice_more) {
-          return true;
-        }
-        au_bytes = p->slice_buf;
-        au_size = p->slice_size;
-        au_key = p->slice_key;
-        au_arrival = p->slice_first_arrival;
-        p->slice_size = 0;
+        return true;
+      }
+      frame_gap |= p->assembly.recovered;
+      if (au_key) {
+        p->last_keyframe_sequence = sequence;
+        p->keyframe_gap_sequence = 0;
       }
 
       if (rt->raw_encoded_video && rt->callbacks.on_encoded_video &&
@@ -2801,10 +2736,12 @@ static bool handle_control_record(vt_client_runtime *rt,
     return true;
   }
   vt_video_codec mode = vt_net_advertised_codec(rec);
-  if (mode != VT_VIDEO_RAW) {
+  bool raw_announcement = vt_net_advertises_raw_video(rec);
+  if (mode != VT_VIDEO_RAW || raw_announcement) {
     bool raw_ok = rt->raw_encoded_video &&
                   (mode == VT_VIDEO_H264 || mode == VT_VIDEO_HEVC);
-    if (rt->codec_mode != mode && (vt_predictive_can_decode(mode) || raw_ok)) {
+    if (rt->codec_mode != mode &&
+        (mode == VT_VIDEO_RAW || vt_predictive_can_decode(mode) || raw_ok)) {
       rt->codec_mode = mode;
       if (rt->video_stream) {
         qlinq_stream_close(rt->video_stream);
@@ -2987,7 +2924,9 @@ static bool receive(vt_client_runtime *rt, const qlinq_event_t *event) {
       }
       clear_deferred_ctrl(rt);
       clear_predictive_queue(rt);
-      p->slice_size = 0;
+      p->assembly.size = 0;
+      p->assembly.dropping = p->assembly.need_key = p->assembly.completed =
+          false;
       vt_opus_close(&p->opus_decoder);
       clear_grant(rt);
       p->pending = (vt_net_request){0};

@@ -66,7 +66,11 @@ bool vt_sdl_audio_clock_ns(const vt_sdl_audio *audio, uint64_t *clock_ns) {
     return false;
   }
   int queued = SDL_GetAudioStreamQueued(audio->stream);
-  uint64_t queued_samples = queued > 0 ? (uint64_t)queued / 4u : 0;
+  if (queued <= 0) {
+    /* The local playout clock continues from the last audio anchor. */
+    return false;
+  }
+  uint64_t queued_samples = (uint64_t)queued / 4u;
   uint64_t queued_ns = samples_to_ns(queued_samples, audio->sample_rate);
   *clock_ns =
       audio->pushed_end_ns > queued_ns ? audio->pushed_end_ns - queued_ns : 0;

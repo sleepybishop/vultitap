@@ -237,6 +237,7 @@ bool vt_net_decode_roster(const qlinq_record_t *, vt_net_roster *);
 bool vt_net_advertises_catalog(const qlinq_record_t *);
 bool vt_net_advertises_compact_video(const qlinq_record_t *);
 bool vt_net_advertises_protected_audio(const qlinq_record_t *);
+bool vt_net_advertises_raw_video(const qlinq_record_t *);
 vt_video_codec vt_net_advertised_codec(const qlinq_record_t *);
 qlinq_send_result_t vt_net_request_keyframe(qlinq_stream_t *, uint64_t sequence,
                                             uint64_t generation);

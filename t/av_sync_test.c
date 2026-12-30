@@ -1,4 +1,6 @@
 #include "client/av_sync.h"
+#include "client/video_assembly.h"
+#include <assert.h>
 
 #include <stdint.h>
 #include <stdio.h>
@@ -197,7 +199,52 @@ static void test_full_queue(void) {
   vt_av_sync_destroy(sync);
 }
 
+static void test_video_assembly(void) {
+  vt_video_assembly a = {0};
+  const uint8_t data[] = {1, 2};
+  const uint8_t *bytes = data;
+  size_t n = sizeof(data);
+  bool key = false;
+  uint64_t arrival = 0;
+  assert(!vt_video_assemble(&a, 1, 1, 1, false, true, true, 100, &bytes, &n,
+                            &key, &arrival));
+  bytes = data;
+  n = sizeof(data);
+  assert(vt_video_assemble(&a, 1, 2, 1, false, false, true, 200, &bytes, &n,
+                           &key, &arrival));
+  assert(n == 4 && key && arrival == 100);
+  bytes = data;
+  n = sizeof(data);
+  assert(!vt_video_assemble(&a, 2, 3, 1, false, true, true, 300, &bytes, &n,
+                            &key, &arrival));
+  bytes = data;
+  n = sizeof(data);
+  assert(!vt_video_assemble(&a, 2, 5, 1, true, false, true, 500, &bytes, &n,
+                            &key, &arrival));
+  bytes = data;
+  n = sizeof(data);
+  assert(!vt_video_assemble(&a, 2, 6, 1, false, false, true, 600, &bytes, &n,
+                            &key, &arrival));
+  bytes = data;
+  n = sizeof(data);
+  assert(!vt_video_assemble(&a, 3, 7, 1, false, false, false, 700, &bytes, &n,
+                            &key, &arrival));
+  bytes = data;
+  n = sizeof(data);
+  assert(vt_video_assemble(&a, 4, 8, 1, false, false, true, 800, &bytes, &n,
+                           &key, &arrival));
+  assert(n == 2 && key && arrival == 800);
+  assert(bytes == data && a.recovered);
+  bytes = data;
+  n = sizeof(data);
+  assert(!vt_video_assemble(&a, 4, 9, 1, false, false, true, 900, &bytes, &n,
+                            &key, &arrival));
+  assert(!a.discontinuity);
+  free(a.bytes);
+}
+
 int main(void) {
+  test_video_assembly();
   test_video_only_schedule();
   test_long_delay();
   test_audio_clock_and_yuv_and_gen_flush();

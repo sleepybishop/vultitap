@@ -689,6 +689,12 @@ bool vt_net_advertises_protected_audio(const qlinq_record_t *record) {
          vt_get16(bytes + 2) == PROTECTED_AUDIO;
 }
 
+bool vt_net_advertises_raw_video(const qlinq_record_t *record) {
+  const uint8_t *bytes = record ? record->data : NULL;
+  return bytes && record->size == 4 && vt_get16(bytes) == VERSION &&
+         vt_get16(bytes + 2) == CODEC_MEDIA_RAW;
+}
+
 vt_video_codec vt_net_advertised_codec(const qlinq_record_t *record) {
   const uint8_t *bytes = record->data;
   if (!bytes || record->size != 4 || vt_get16(bytes) != VERSION) {
