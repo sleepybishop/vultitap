@@ -2,6 +2,7 @@
 #define vt_outputs_net_declared_slot pacing_declared_slot
 #define vt_outputs_net_binding_publisher pacing_binding_publisher
 #define vt_session_reconfigure_defer pacing_reconfigure_defer
+#define vt_session_reconfigure_keyframe_defer pacing_reconfigure_keyframe_defer
 #define vt_session_status pacing_session_status
 #define vt_ipc_now pacing_now
 #define qlinq_stream_send pacing_send
@@ -12,6 +13,7 @@
 #undef vt_outputs_net_declared_slot
 #undef vt_outputs_net_binding_publisher
 #undef vt_session_reconfigure_defer
+#undef vt_session_reconfigure_keyframe_defer
 #undef vt_session_status
 #undef vt_ipc_now
 #undef qlinq_stream_send
@@ -44,6 +46,13 @@ bool pacing_reconfigure_defer(vt_session *session, const char *text) {
                            : "keyframe=1\nkeyframe_slot=1\n"));
   keyframe_reconfigures++;
   return true;
+}
+bool pacing_reconfigure_keyframe_defer(vt_session *session, uint64_t binding,
+                                       size_t fallback_slot) {
+  (void)binding;
+  char cfg[96];
+  snprintf(cfg, sizeof(cfg), "keyframe=1\nkeyframe_slot=%zu\n", fallback_slot);
+  return pacing_reconfigure_defer(session, cfg);
 }
 
 static vt_session_view keyframe_view;
@@ -217,9 +226,167 @@ static vt_net_host host_new(vt_outputs_net *outputs) {
                        .passthrough_pending_seq = 9,
                        .passthrough_pending_captured_ns = now_ns};
 }
+bool vt_session_reconfigure_defer(vt_session *, const char *config_text);
+bool vt_session_reconfigure_keyframe_defer(vt_session *, uint64_t binding,
+                                           size_t fallback_slot);
+
+typedef struct {
+  vt_stream_source *streams;
+  unsigned slot0_calls;
+  unsigned slot1_calls;
+  unsigned base_kf_calls;
+  unsigned br_calls;
+  bool reject_slot0;
+} reconfig_probe_app;
+
+static int rprobe_open(const vt_config *cfg, const vt_outputs *out,
+                       vt_app **app) {
+  (void)out;
+  *app = (vt_app *)cfg->options;
+  return 0;
+}
+
+static int rprobe_describe(vt_app *app, vt_manifest *manifest) {
+  (void)app;
+  *manifest = (vt_manifest){
+      .width = 16,
+      .height = 16,
+      .ticks_per_second = 60,
+      .reconfigure = true,
+      .encoded_video = true,
+  };
+  return 0;
+}
+
+static void rprobe_close(vt_app *app) { (void)app; }
+
+static bool rprobe_input(vt_app *app, const vt_input *input) {
+  (void)app;
+  (void)input;
+  return true;
+}
+
+static int rprobe_step(vt_app *app, uint64_t step_ns, uint64_t *next_ns) {
+  (void)app;
+  *next_ns = step_ns + 16666667;
+  return 0;
+}
+
+static int rprobe_reset_seat(vt_app *app, uint32_t seat) {
+  (void)app;
+  (void)seat;
+  return 0;
+}
+
+static bool rprobe_reconfigure(vt_app *app, const char *text) {
+  reconfig_probe_app *a = (reconfig_probe_app *)app;
+  if (strstr(text, "keyframe_slot=0")) {
+    a->slot0_calls++;
+    return !a->reject_slot0;
+  }
+  if (strstr(text, "keyframe_slot=1")) {
+    a->slot1_calls++;
+    return true;
+  }
+  if (strstr(text, "bitrate_kbps=")) {
+    a->br_calls++;
+    return true;
+  }
+  if (strstr(text, "keyframe=1")) {
+    a->base_kf_calls++;
+    return true;
+  }
+  return true;
+}
+
+static const vt_app_ops_v1 rprobe_ops = {
+    .version = VT_APP_VERSION,
+    .open = rprobe_open,
+    .describe = rprobe_describe,
+    .close = rprobe_close,
+    .input = rprobe_input,
+    .step = rprobe_step,
+    .reset_seat = rprobe_reset_seat,
+    .reconfigure = rprobe_reconfigure,
+};
+
+static void test_sync_reject_and_binding_resolution(void) {
+  vt_stream_source *streams = vt_stream_source_create();
+  assert(streams);
+  reconfig_probe_app probe = {
+      .streams = streams,
+      .reject_slot0 = true,
+  };
+  vt_stream_offer offers[2] = {
+      {.name = "cam/a",
+       .stream = "cam/a",
+       .label = "Cam A",
+       .purpose = "camera",
+       .schema = "video-v1",
+       .codec = "h264",
+       .type = QLINQ_CONTENT_VIDEO,
+       .delivery = QLINQ_DELIVERY_FIXEDRATE,
+       .width = 16,
+       .height = 16,
+       .binding = 101},
+      {.name = "cam/b",
+       .stream = "cam/b",
+       .label = "Cam B",
+       .purpose = "camera",
+       .schema = "video-v1",
+       .codec = "h264",
+       .type = QLINQ_CONTENT_VIDEO,
+       .delivery = QLINQ_DELIVERY_FIXEDRATE,
+       .width = 16,
+       .height = 16,
+       .binding = 202},
+  };
+  vt_catalog_entry entry = {
+      .id = "rprobe",
+      .ops = &rprobe_ops,
+      .config = {.streams = streams, .options = &probe},
+  };
+  vt_session *session = vt_session_create(&entry, 1);
+  assert(session && vt_session_select(session, "rprobe") == VT_SELECT_OK);
+  assert(vt_stream_source_declare(streams, 1, offers, 2));
+  bool changed = false;
+  vt_stream_catalog declared = {0};
+  vt_stream_sample_buf bufs[VT_CATALOG_TRACKS] = {0};
+  size_t bcount = 0;
+  assert(
+      vt_stream_source_take(streams, 1, 0, &changed, &declared, bufs, &bcount));
+  assert(changed && declared.count == 2);
+  uint64_t b0 = declared.tracks[0].binding;
+  uint64_t b1 = declared.tracks[1].binding;
+  assert(b0 && b1 && b0 != b1);
+
+  /* sync rejection of slot 0 is final and must not starve other controls */
+  assert(vt_session_reconfigure_keyframe_defer(session, b0, 0));
+  assert(vt_session_reconfigure_keyframe_defer(session, b1, 1));
+  assert(vt_session_reconfigure_defer(session, "keyframe=1\n"));
+  assert(vt_session_reconfigure_defer(session, "bitrate_kbps=2000\n"));
+  assert(probe.slot0_calls == 1 && probe.slot1_calls == 1 &&
+         probe.base_kf_calls == 1 && probe.br_calls == 1);
+
+  /* reordered declaration routes binding b0 to its updated slot 1 */
+  vt_stream_offer swapped[2] = {offers[1], offers[0]};
+  assert(vt_stream_source_declare(streams, 1, swapped, 2));
+  assert(vt_session_reconfigure_keyframe_defer(session, b0, 0));
+  assert(probe.slot0_calls == 1 && probe.slot1_calls == 2);
+
+  /* removed track drops stale binding instead of hitting another camera */
+  assert(vt_stream_source_declare(streams, 1, &offers[1], 1));
+  assert(vt_session_reconfigure_keyframe_defer(session, b0, 0));
+  assert(probe.slot0_calls == 1 && probe.slot1_calls == 2);
+
+  vt_session_destroy(session);
+  vt_stream_source_destroy(streams);
+}
+
 int main(void) {
   test_base_audio_rates();
   test_declared_keyframe_requests();
+  test_sync_reject_and_binding_resolution();
   vt_outputs_net *outputs = vt_outputs_net_open(NULL);
   vt_stream_catalog base = {.generation = 5, .revision = 1};
   vt_manifest manifest = {.width = 1920, .height = 1080};

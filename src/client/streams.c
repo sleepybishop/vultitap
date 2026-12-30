@@ -432,7 +432,8 @@ static bool resolve(vt_client_streams *s, vt_client_runtime *rt,
       video = true;
     }
   }
-  if (s->explicit_discover && !video) {
+  if ((s->explicit_discover && !video) ||
+      (!s->explicit_discover && next_video < 0)) {
     rt->have_video = false;
   }
   memcpy(s->user_selected, user_wanted, sizeof(s->user_selected));
@@ -562,11 +563,26 @@ bool vt_streams_ready(vt_client_streams *s, vt_client_runtime *rt,
     fprintf(stderr, "%s\n", message);
     return false;
   }
-  /* reserve session/state and vultitap/catalog */
+  /* reserve session/state and vultitap/catalog; playback needs video too */
   const size_t reserved = 2;
+  bool playback = !s->explicit_discover || s->allow_play;
+  size_t required = playback ? reserved + 1 : reserved;
+  if (playback && have_limits && limits.max_subscriptions_per_peer < required) {
+    char message[160];
+    snprintf(message, sizeof(message),
+             "incompatible subscription limit: negotiated %zu slots, "
+             "playback requires at least %zu slots",
+             (size_t)limits.max_subscriptions_per_peer, required);
+    rt->ready = rt->joined = false;
+    if (rt->callbacks.on_disconnected) {
+      return rt->callbacks.on_disconnected(rt->callbacks.opaque, message, "");
+    }
+    fprintf(stderr, "%s\n", message);
+    return false;
+  }
   s->compatible = have_limits &&
                   limits.max_reliable_record_bytes >= VT_CATALOG_BYTES &&
-                  limits.max_subscriptions_per_peer >= reserved;
+                  limits.max_subscriptions_per_peer >= required;
   if (s->compatible) {
     s->budget = limits.max_subscriptions_per_peer - reserved;
   }
@@ -797,6 +813,12 @@ static int decode_predictive_sample(vt_client_streams *s, vt_client_runtime *rt,
           : (!sample.slice_more && !sub->assembly.size
                  ? VT_VIDEO_BOUNDARY_FIRST
                  : VT_VIDEO_BOUNDARY_LEGACY);
+  frame->index =
+      vt_video_assemble_index(&sub->assembly, boundary, sample.has_frame_index,
+                              sample.frame_index, sample.sequence);
+  if (!sub->last_decoded_sequence && !sub->decoder && !sub->assembly.size) {
+    sub->assembly.need_key = true;
+  }
   if (!vt_video_assemble_framed(
           &sub->assembly, boundary, frame->index, sample.sequence, mode,
           seq_gap, sample.slice_more, sample.keyframe, assembled_arrival,

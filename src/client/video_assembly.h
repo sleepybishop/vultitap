@@ -17,6 +17,24 @@ typedef struct {
   unsigned codec;
   bool key, dropping, need_key, completed, discontinuity, recovered;
 } vt_video_assembly;
+/* derive a stable picture index when a sliced sample omits frame_index */
+static inline uint64_t vt_video_assemble_index(const vt_video_assembly *a,
+                                               vt_video_boundary boundary,
+                                               bool has_frame_index,
+                                               uint64_t frame_index,
+                                               uint64_t sequence) {
+  if (has_frame_index) {
+    return frame_index;
+  }
+  if (a->size && boundary != VT_VIDEO_BOUNDARY_FIRST &&
+      sequence == a->sequence + 1) {
+    return a->index;
+  }
+  if (a->dropping && boundary == VT_VIDEO_BOUNDARY_CONTINUATION) {
+    return a->index;
+  }
+  return sequence;
+}
 /* A gap may remove the beginning of an access unit; discard that index. */
 static inline bool
 vt_video_assemble_framed(vt_video_assembly *a, vt_video_boundary boundary,

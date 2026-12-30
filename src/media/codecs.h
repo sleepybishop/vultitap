@@ -3,7 +3,12 @@
 
 #include "apps/app.h"
 
-enum { VT_OPUS_RATE = 48000, VT_OPUS_SAMPLES = 480, VT_OPUS_PACKET_MAX = 1275 };
+enum {
+  VT_OPUS_RATE = 48000,
+  VT_OPUS_SAMPLES = 480,
+  VT_OPUS_MAX_FRAMES = 2880,
+  VT_OPUS_PACKET_MAX = 1275
+};
 
 typedef struct vt_predictive vt_predictive;
 typedef struct vt_opus vt_opus;
@@ -38,11 +43,12 @@ vt_decode_result vt_predictive_decode_yuv_ex(vt_predictive **codec,
                                              uint8_t *yuv, size_t yuv_cap);
 
 typedef bool (*vt_opus_packet)(void *context, uint64_t first_sample,
-                               const uint8_t *bytes, size_t length);
+                               uint64_t pts_ns, const uint8_t *bytes,
+                               size_t length);
 void vt_opus_close(vt_opus **codec);
 bool vt_opus_encode(vt_opus **codec, unsigned rate, const vt_audio *audio,
                     vt_opus_packet send, void *context);
-bool vt_opus_decode(vt_opus **codec, const uint8_t *bytes, size_t length,
-                    int16_t *pcm);
+size_t vt_opus_decode(vt_opus **codec, const uint8_t *bytes, size_t length,
+                      int16_t *pcm, size_t max_frames);
 
 #endif

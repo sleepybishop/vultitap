@@ -34,6 +34,9 @@ typedef struct app_call {
   vt_media_endpoint endpoint;
   const vt_media_input *input;
   const char *reconfig_text;
+  vt_reconfig_resolve reconfig_resolve;
+  void *reconfig_ctx;
+  uint64_t reconfig_binding;
   const uint8_t *msg_req;
   size_t msg_req_len;
   uint8_t *msg_reply;
@@ -297,6 +300,15 @@ static bool run_control(vt_app_runner *runner, app_call *call) {
     }
     return ops->message(runner->app, call->msg_req, call->msg_req_len,
                         call->msg_reply, call->msg_reply_len);
+  }
+  if (call->reconfig_resolve) {
+    char resolved[96];
+    if (!call->reconfig_resolve(call->reconfig_ctx, runner->generation,
+                                call->reconfig_binding, resolved,
+                                sizeof(resolved))) {
+      return false;
+    }
+    return ops->reconfigure && ops->reconfigure(runner->app, resolved);
   }
   if (call->reconfig_text) {
     return ops->reconfigure &&
@@ -647,7 +659,7 @@ static bool call_app(vt_app_runner *runner, app_call *call) {
  * for the app's control slot. Keep admission bounded for a stalled helper. */
 static bool defer_app(vt_app_runner *r, app_call call) {
   const char *text = call.input_name ? call.input_name : call.reconfig_text;
-  size_t n = strlen(text) + 1;
+  size_t n = text ? strlen(text) + 1 : 0;
   app_call *queued = malloc(sizeof(*queued) + n + call.input_size);
   if (!queued)
     return false;
@@ -655,11 +667,13 @@ static bool defer_app(vt_app_runner *r, app_call call) {
   queued->owned = true;
   queued->next = NULL;
   char *copy = (char *)(queued + 1);
-  memcpy(copy, text, n);
-  if (call.input_name)
-    queued->input_name = copy;
-  else
-    queued->reconfig_text = copy;
+  if (text) {
+    memcpy(copy, text, n);
+    if (call.input_name)
+      queued->input_name = copy;
+    else
+      queued->reconfig_text = copy;
+  }
   if (call.input_size) {
     memcpy(copy + n, call.input_bytes, call.input_size);
     queued->input_bytes = (const uint8_t *)copy + n;
@@ -695,6 +709,17 @@ bool vt_app_runner_reconfigure_defer(vt_app_runner *runner, const char *text) {
   if (!runner || !text)
     return false;
   return defer_app(runner, (app_call){.reconfig_text = text});
+}
+
+bool vt_app_runner_reconfigure_defer_resolved(vt_app_runner *runner,
+                                              uint64_t binding,
+                                              vt_reconfig_resolve resolve,
+                                              void *context) {
+  if (!runner || !binding || !resolve)
+    return false;
+  return defer_app(runner, (app_call){.reconfig_resolve = resolve,
+                                      .reconfig_ctx = context,
+                                      .reconfig_binding = binding});
 }
 
 bool vt_app_runner_message(vt_app_runner *runner, const uint8_t *request,

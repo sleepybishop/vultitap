@@ -927,6 +927,54 @@ static void test_small_record_limit(const char *cert, const char *key) {
   puts("Incompatible 8 KiB playback record limit reported.");
 }
 
+static bool incompatible_sub_limit(void *opaque, const char *reason,
+                                   const char *detail) {
+  (void)detail;
+  bool *called = opaque;
+  assert(strstr(reason, "subscription limit") && strstr(reason, "2"));
+  *called = true;
+  return false;
+}
+
+static void test_small_subscription_limit(const char *cert, const char *key) {
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  qlinq_endpoint_config_t cfg = {.bind_addresses = {"127.0.0.1"},
+                                 .bind_address_count = 1,
+                                 .port = pick_udp_port(),
+                                 .security = {.certificate_file = cert,
+                                              .private_key_file = key,
+                                              .trust_store_file = cert,
+                                              .verify_peer = true,
+                                              .shared_secret = "test",
+                                              .shared_secret_size = 4},
+                                 .limits = {.max_subscriptions_per_peer = 2}};
+  assert(qlinq_listen(ctx, &cfg));
+  bool called = false;
+  vt_client_config config = {
+      .observe = true,
+      .callbacks = {.opaque = &called,
+                    .on_disconnected = incompatible_sub_limit}};
+  vt_client_runtime *rt = vt_client_create(&config);
+  cfg.remote_addresses[0] = "127.0.0.1";
+  cfg.remote_address_count = 1;
+  assert(rt &&
+         vt_client_connect_config(rt, &cfg, NULL, false, 0, false, NULL, 0));
+  uint64_t deadline = vt_ipc_now() + UINT64_C(3000000000);
+  while (!called) {
+    assert(vt_ipc_now() < deadline);
+    assert(qlinq_service(ctx, 1) >= 0);
+    qlinq_event_t event;
+    while (qlinq_next_event(ctx, &event))
+      qlinq_event_release(&event);
+    bool ok = vt_client_step(rt, 1);
+    assert(ok || called);
+  }
+  assert(!rt->ready && !rt->joined);
+  vt_client_destroy(rt);
+  qlinq_context_destroy(ctx);
+  puts("Incompatible 2-slot playback subscription limit reported.");
+}
+
 static void test_catalog_recovery(const char *cert, const char *key) {
   qlinq_context_t *ctx = qlinq_context_create(NULL);
   qlinq_endpoint_config_t cfg = {.bind_addresses = {"127.0.0.1"},
@@ -3132,6 +3180,7 @@ int main(int argc, char **argv) {
   assert(!vt_predictive_dimensions_supported(VT_VIDEO_RAW, 1280, 720));
   test_data_contracts(argv[1], argv[2], self_exe);
   test_small_record_limit(argv[1], argv[2]);
+  test_small_subscription_limit(argv[1], argv[2]);
   test_catalog_recovery(argv[1], argv[2]);
   test_stream_discovery(argv[1], argv[2]);
   test_dual_screen_touch_mic(argv[1], argv[2]);

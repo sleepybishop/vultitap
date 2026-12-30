@@ -2093,8 +2093,7 @@ static bool run(client *viewer, uint64_t frame_limit) {
     }
     if (!viewer->discover && frame_limit &&
         viewer->frame_count >= frame_limit &&
-        (rt->observe || rt->mute || !rt->state.manifest.audio_rate ||
-         rt->blocks)) {
+        (rt->observe || rt->mute || !rt->audio_stream || rt->blocks)) {
       if (!rt->observe) {
         printf("Presented %" PRIu64 " frames and received %" PRIu64
                " %s blocks.\n",

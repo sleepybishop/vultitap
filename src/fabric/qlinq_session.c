@@ -3888,7 +3888,7 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
   return true;
 }
 
-static bool publish_opus(void *context, uint64_t first_sample,
+static bool publish_opus(void *context, uint64_t first_sample, uint64_t pts_ns,
                          const uint8_t *packet, size_t length) {
   vt_net_host *host = context;
   const qlinq_stream_config_t *cfg =
@@ -3899,9 +3899,6 @@ static bool publish_opus(void *context, uint64_t first_sample,
   }
   uint8_t bytes[VT_SAMPLE_HEADER + VT_AUDIO_V1_HEADER + VT_OPUS_PACKET_MAX];
   uint64_t seq = ++host->opus_sequence;
-  uint64_t pts_ns =
-      first_sample / VT_OPUS_RATE * UINT64_C(1000000000) +
-      (first_sample % VT_OPUS_RATE) * UINT64_C(1000000000) / VT_OPUS_RATE;
   size_t total = vt_audio_v1_encode_opus(bytes, sizeof(bytes),
                                          host->opus_generation, binding, seq,
                                          first_sample, pts_ns, packet, length);
@@ -3948,9 +3945,8 @@ static void flush_app_reconfigure(vt_net_host *host, vt_session_view view) {
         host->declared_keyframes[i].pending = false;
         continue;
       }
-      char cfg[96];
-      snprintf(cfg, sizeof(cfg), "keyframe=1\nkeyframe_slot=%zu\n", slot);
-      if (!vt_session_reconfigure_defer(host->session, cfg))
+      if (!vt_session_reconfigure_keyframe_defer(
+              host->session, host->declared_keyframes[i].binding, slot))
         return;
       host->declared_keyframes[i].pending = false;
     }

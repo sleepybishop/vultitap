@@ -70,6 +70,8 @@ size_t vt_stream_source_take_ordered(vt_stream_source *, uint64_t generation,
 size_t vt_stream_source_take_ordered_checked(
     vt_stream_source *, uint64_t generation, uint64_t revision,
     uint64_t binding, size_t slot, vt_stream_sample_buf *out, size_t max_count);
+bool vt_stream_source_resolve_binding(vt_stream_source *, uint64_t generation,
+                                      uint64_t binding, size_t *slot);
 bool vt_stream_source_retire(vt_stream_source *, uint64_t generation,
                              uint64_t revision);
 #endif

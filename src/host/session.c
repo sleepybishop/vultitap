@@ -2,6 +2,7 @@
 
 #include "host/session.h"
 #include "apps/checkpoint.h"
+#include "fabric/stream_source.h"
 #include "host/app_runner.h"
 #include "ipc/adapter.h"
 #include "ipc/record.h"
@@ -678,14 +679,61 @@ bool vt_session_reconfigure(vt_session *session, const char *config_text) {
   return session->entry->ops->reconfigure(session->app, config_text);
 }
 
+static bool resolve_keyframe_binding(void *context, uint64_t generation,
+                                     uint64_t binding, char *buf, size_t cap) {
+  vt_stream_source *streams = context;
+  size_t slot = 0;
+  if (!vt_stream_source_resolve_binding(streams, generation, binding, &slot)) {
+    return false;
+  }
+  int n = snprintf(buf, cap, "keyframe=1\nkeyframe_slot=%zu\n", slot);
+  return n > 0 && (size_t)n < cap;
+}
+
 bool vt_session_reconfigure_defer(vt_session *session, const char *text) {
   if (!session || !text || !session->entry || session->checkpoint_path ||
       session->transition.entry || !session->router.manifest.reconfigure ||
       !session->entry->ops->reconfigure)
     return false;
-  return session->runner
-             ? vt_app_runner_reconfigure_defer(session->runner, text)
-             : session->entry->ops->reconfigure(session->app, text);
+  if (session->runner) {
+    return vt_app_runner_reconfigure_defer(session->runner, text);
+  }
+  /* a synchronous rejection is final for this request; do not retry forever */
+  (void)session->entry->ops->reconfigure(session->app, text);
+  return true;
+}
+
+bool vt_session_reconfigure_keyframe_defer(vt_session *session,
+                                           uint64_t binding,
+                                           size_t fallback_slot) {
+  if (!session || !binding || !session->entry || session->checkpoint_path ||
+      session->transition.entry || !session->router.manifest.reconfigure ||
+      !session->entry->ops->reconfigure) {
+    return false;
+  }
+  vt_stream_source *streams = session->entry->config.streams;
+  if (session->runner) {
+    if (streams) {
+      return vt_app_runner_reconfigure_defer_resolved(
+          session->runner, binding, resolve_keyframe_binding, streams);
+    }
+    char cfg[96];
+    snprintf(cfg, sizeof(cfg), "keyframe=1\nkeyframe_slot=%zu\n",
+             fallback_slot);
+    return vt_app_runner_reconfigure_defer(session->runner, cfg);
+  }
+  char cfg[96];
+  if (streams) {
+    if (!resolve_keyframe_binding(streams, session->router.generation, binding,
+                                  cfg, sizeof(cfg))) {
+      return true;
+    }
+  } else {
+    snprintf(cfg, sizeof(cfg), "keyframe=1\nkeyframe_slot=%zu\n",
+             fallback_slot);
+  }
+  (void)session->entry->ops->reconfigure(session->app, cfg);
+  return true;
 }
 
 bool vt_session_message(vt_session *session, const uint8_t *request,

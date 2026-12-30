@@ -448,6 +448,26 @@ size_t vt_stream_source_take_ordered(vt_stream_source *s, uint64_t generation,
                                                max_count);
 }
 
+bool vt_stream_source_resolve_binding(vt_stream_source *s, uint64_t generation,
+                                      uint64_t binding, size_t *slot) {
+  if (!s || !binding || !slot) {
+    return false;
+  }
+  pthread_mutex_lock(&s->lock);
+  bool found = false;
+  if (s->declared.generation == generation) {
+    for (size_t i = 0; i < s->declared.count; i++) {
+      if (s->declared.tracks[i].binding == binding) {
+        *slot = i;
+        found = true;
+        break;
+      }
+    }
+  }
+  pthread_mutex_unlock(&s->lock);
+  return found;
+}
+
 /* retire only the declaration rejected by publication, never a newer one */
 bool vt_stream_source_retire(vt_stream_source *s, uint64_t generation,
                              uint64_t revision) {
