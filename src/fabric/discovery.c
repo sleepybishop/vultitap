@@ -1,4 +1,5 @@
 #include "fabric/discovery.h"
+#include "ipc/record.h"
 #include "platform/text.h"
 
 #include <stdlib.h>
@@ -40,33 +41,6 @@ enum {
   CTAG_REQ_SCHEMA = 4,
   CTAG_RESP_SCHEMA = 5,
 };
-
-static void put16(uint8_t *p, uint16_t v) {
-  p[0] = (uint8_t)(v >> 8);
-  p[1] = (uint8_t)v;
-}
-
-static void put32(uint8_t *p, uint32_t v) {
-  put16(p, (uint16_t)(v >> 16));
-  put16(p + 2, (uint16_t)v);
-}
-
-static void put64(uint8_t *p, uint64_t v) {
-  put32(p, (uint32_t)(v >> 32));
-  put32(p + 4, (uint32_t)v);
-}
-
-static uint16_t get16(const uint8_t *p) {
-  return (uint16_t)((uint16_t)p[0] << 8 | p[1]);
-}
-
-static uint32_t get32(const uint8_t *p) {
-  return (uint32_t)get16(p) << 16 | get16(p + 2);
-}
-
-static uint64_t get64(const uint8_t *p) {
-  return (uint64_t)get32(p) << 32 | get32(p + 4);
-}
 
 static bool valid_type(qlinq_content_type_t type) {
   return type == QLINQ_CONTENT_VIDEO || type == QLINQ_CONTENT_AUDIO ||
@@ -252,7 +226,7 @@ static bool write_tlv(writer *w, uint8_t tag, const void *val, size_t len) {
     return false;
   }
   w->buf[w->len] = tag;
-  put16(w->buf + w->len + 1, (uint16_t)len);
+  vt_put16(w->buf + w->len + 1, (uint16_t)len);
   if (len) {
     memcpy(w->buf + w->len + TLV_HEADER_SIZE, val, len);
   }
@@ -271,24 +245,37 @@ static bool write_u8_tlv(writer *w, uint8_t tag, uint8_t v) {
 
 static bool write_u32_tlv(writer *w, uint8_t tag, uint32_t v) {
   uint8_t tmp[4];
-  put32(tmp, v);
+  vt_put32(tmp, v);
   return write_tlv(w, tag, tmp, sizeof(tmp));
 }
 
 static bool write_u64_tlv(writer *w, uint8_t tag, uint64_t v) {
   uint8_t tmp[8];
-  put64(tmp, v);
+  vt_put64(tmp, v);
   return write_tlv(w, tag, tmp, sizeof(tmp));
 }
 
-static bool encode_offer(writer *w, const vt_stream_offer *o) {
+static bool block_begin(writer *w, size_t *len_pos) {
   if (w->cap - w->len < 2) {
     return false;
   }
-  size_t len_pos = w->len;
+  *len_pos = w->len;
   w->len += 2;
-  size_t body_start = w->len;
-  if (!write_str_tlv(w, TAG_NAME, o->name) ||
+  return true;
+}
+
+static bool block_end(writer *w, size_t len_pos) {
+  size_t body_len = w->len - (len_pos + 2);
+  if (body_len > UINT16_MAX) {
+    return false;
+  }
+  vt_put16(w->buf + len_pos, (uint16_t)body_len);
+  return true;
+}
+
+static bool encode_offer(writer *w, const vt_stream_offer *o) {
+  size_t len_pos = 0;
+  if (!block_begin(w, &len_pos) || !write_str_tlv(w, TAG_NAME, o->name) ||
       !write_u8_tlv(w, TAG_TYPE, (uint8_t)o->type) ||
       !write_u8_tlv(w, TAG_DELIVERY, (uint8_t)o->delivery) ||
       !write_str_tlv(w, TAG_STREAM, o->stream) ||
@@ -310,22 +297,12 @@ static bool encode_offer(writer *w, const vt_stream_offer *o) {
       !write_u8_tlv(w, TAG_QUEUE_MODE, (uint8_t)o->queue_mode)) {
     return false;
   }
-  size_t body_len = w->len - body_start;
-  if (body_len > UINT16_MAX) {
-    return false;
-  }
-  put16(w->buf + len_pos, (uint16_t)body_len);
-  return true;
+  return block_end(w, len_pos);
 }
 
 static bool encode_input_offer(writer *w, const vt_input_offer *in) {
-  if (w->cap - w->len < 2) {
-    return false;
-  }
-  size_t len_pos = w->len;
-  w->len += 2;
-  size_t body_start = w->len;
-  if (!write_str_tlv(w, ITAG_NAME, in->name) ||
+  size_t len_pos = 0;
+  if (!block_begin(w, &len_pos) || !write_str_tlv(w, ITAG_NAME, in->name) ||
       !write_u64_tlv(w, ITAG_BINDING, in->binding) ||
       !write_str_tlv(w, ITAG_LABEL, in->label) ||
       !write_str_tlv(w, ITAG_PURPOSE, in->purpose) ||
@@ -339,34 +316,19 @@ static bool encode_input_offer(writer *w, const vt_input_offer *in) {
   if (in->max_bytes && !write_u32_tlv(w, ITAG_MAX_BYTES, in->max_bytes)) {
     return false;
   }
-  size_t body_len = w->len - body_start;
-  if (body_len > UINT16_MAX) {
-    return false;
-  }
-  put16(w->buf + len_pos, (uint16_t)body_len);
-  return true;
+  return block_end(w, len_pos);
 }
 
 static bool encode_command_offer(writer *w, const vt_command_offer *cmd) {
-  if (w->cap - w->len < 2) {
-    return false;
-  }
-  size_t len_pos = w->len;
-  w->len += 2;
-  size_t body_start = w->len;
-  if (!write_str_tlv(w, CTAG_NAME, cmd->name) ||
+  size_t len_pos = 0;
+  if (!block_begin(w, &len_pos) || !write_str_tlv(w, CTAG_NAME, cmd->name) ||
       !write_u64_tlv(w, CTAG_BINDING, cmd->binding) ||
       !write_str_tlv(w, CTAG_LABEL, cmd->label) ||
       !write_str_tlv(w, CTAG_REQ_SCHEMA, cmd->req_schema) ||
       !write_str_tlv(w, CTAG_RESP_SCHEMA, cmd->resp_schema)) {
     return false;
   }
-  size_t body_len = w->len - body_start;
-  if (body_len > UINT16_MAX) {
-    return false;
-  }
-  put16(w->buf + len_pos, (uint16_t)body_len);
-  return true;
+  return block_end(w, len_pos);
 }
 
 size_t vt_catalog_encode(const vt_stream_catalog *c, uint8_t *bytes,
@@ -382,12 +344,12 @@ size_t vt_catalog_encode(const vt_stream_catalog *c, uint8_t *bytes,
   }
   bool has_ext = c->input_count > 0 || c->command_count > 0;
   memcpy(bytes, "VTC1", 4);
-  put16(bytes + 4, CATALOG_VERSION);
-  put16(bytes + 6, has_ext ? CATALOG_FLAG_EXTENSIONS : 0);
-  put64(bytes + 8, c->generation);
-  put64(bytes + 16, c->revision);
-  put16(bytes + 24, (uint16_t)c->count);
-  put16(bytes + 26, 0);
+  vt_put16(bytes + 4, CATALOG_VERSION);
+  vt_put16(bytes + 6, has_ext ? CATALOG_FLAG_EXTENSIONS : 0);
+  vt_put64(bytes + 8, c->generation);
+  vt_put64(bytes + 16, c->revision);
+  vt_put16(bytes + 24, (uint16_t)c->count);
+  vt_put16(bytes + 26, 0);
   writer w = {.buf = bytes, .len = CATALOG_HEADER_SIZE, .cap = capacity};
   for (size_t i = 0; i < c->count; ++i) {
     if (!encode_offer(&w, &c->tracks[i])) {
@@ -398,8 +360,8 @@ size_t vt_catalog_encode(const vt_stream_catalog *c, uint8_t *bytes,
     if (w.cap - w.len < 4) {
       return 0;
     }
-    put16(w.buf + w.len, (uint16_t)c->input_count);
-    put16(w.buf + w.len + 2, (uint16_t)c->command_count);
+    vt_put16(w.buf + w.len, (uint16_t)c->input_count);
+    vt_put16(w.buf + w.len + 2, (uint16_t)c->command_count);
     w.len += 4;
     for (size_t i = 0; i < c->input_count; ++i) {
       if (!encode_input_offer(&w, &c->inputs[i])) {
@@ -432,7 +394,7 @@ static bool tlv_next(const uint8_t *buf, size_t len, size_t *pos,
     return false;
   }
   uint8_t t = buf[*pos];
-  uint16_t vl = get16(buf + *pos + 1);
+  uint16_t vl = vt_get16(buf + *pos + 1);
   *pos += TLV_HEADER_SIZE;
   if (len - *pos < vl || t == 0) {
     return false;
@@ -456,7 +418,7 @@ static bool read_len_slice(const uint8_t *bytes, size_t size, size_t *pos,
   if (size - *pos < 2) {
     return false;
   }
-  size_t n = get16(bytes + *pos);
+  size_t n = vt_get16(bytes + *pos);
   *pos += 2;
   if (size - *pos < n) {
     return false;
@@ -506,7 +468,7 @@ static bool decode_offer(const uint8_t *buf, size_t len, vt_stream_offer *o) {
       if (vlen != 8) {
         return false;
       }
-      o->binding = get64(val);
+      o->binding = vt_get64(val);
       break;
     case TAG_LABEL:
       if (!copy_str(val, vlen, o->label, sizeof(o->label))) {
@@ -542,13 +504,13 @@ static bool decode_offer(const uint8_t *buf, size_t len, vt_stream_offer *o) {
       if (vlen != 4) {
         return false;
       }
-      o->width = get32(val);
+      o->width = vt_get32(val);
       break;
     case TAG_HEIGHT:
       if (vlen != 4) {
         return false;
       }
-      o->height = get32(val);
+      o->height = vt_get32(val);
       break;
     case TAG_QUEUE_MODE:
       if (vlen != 1 || val[0] != VT_STREAM_QUEUE_ORDERED) {
@@ -599,7 +561,7 @@ static bool decode_input_offer(const uint8_t *buf, size_t len,
       if (vlen != 8) {
         return false;
       }
-      in->binding = get64(val);
+      in->binding = vt_get64(val);
       break;
     case ITAG_LABEL:
       if (!copy_str(val, vlen, in->label, sizeof(in->label))) {
@@ -626,7 +588,7 @@ static bool decode_input_offer(const uint8_t *buf, size_t len,
       if (vlen != 4) {
         return false;
       }
-      in->expiry_ms = get32(val);
+      in->expiry_ms = vt_get32(val);
       if (!in->expiry_ms) {
         return false;
       }
@@ -635,7 +597,7 @@ static bool decode_input_offer(const uint8_t *buf, size_t len,
       if (vlen != 4) {
         return false;
       }
-      in->max_bytes = get32(val);
+      in->max_bytes = vt_get32(val);
       if (!in->max_bytes) {
         return false;
       }
@@ -674,7 +636,7 @@ static bool decode_command_offer(const uint8_t *buf, size_t len,
       if (vlen != 8) {
         return false;
       }
-      cmd->binding = get64(val);
+      cmd->binding = vt_get64(val);
       break;
     case CTAG_LABEL:
       if (!copy_str(val, vlen, cmd->label, sizeof(cmd->label))) {
@@ -708,14 +670,14 @@ bool vt_catalog_decode(const uint8_t *bytes, size_t size,
   if (!bytes || size < CATALOG_HEADER_SIZE || size > VT_CATALOG_BYTES || !out) {
     return false;
   }
-  uint16_t flags = get16(bytes + 6);
-  if (memcmp(bytes, "VTC1", 4) != 0 || get16(bytes + 4) != CATALOG_VERSION ||
-      (flags & ~CATALOG_FLAG_EXTENSIONS) != 0 || get16(bytes + 26) != 0) {
+  uint16_t flags = vt_get16(bytes + 6);
+  if (memcmp(bytes, "VTC1", 4) != 0 || vt_get16(bytes + 4) != CATALOG_VERSION ||
+      (flags & ~CATALOG_FLAG_EXTENSIONS) != 0 || vt_get16(bytes + 26) != 0) {
     return false;
   }
-  uint64_t generation = get64(bytes + 8);
-  uint64_t revision = get64(bytes + 16);
-  size_t count = get16(bytes + 24);
+  uint64_t generation = vt_get64(bytes + 8);
+  uint64_t revision = vt_get64(bytes + 16);
+  size_t count = vt_get16(bytes + 24);
   if (!revision || count > VT_CATALOG_TRACKS) {
     return false;
   }
@@ -738,8 +700,8 @@ bool vt_catalog_decode(const uint8_t *bytes, size_t size,
     if (size - pos < 4) {
       ok = false;
     } else {
-      size_t input_count = get16(bytes + pos);
-      size_t command_count = get16(bytes + pos + 2);
+      size_t input_count = vt_get16(bytes + pos);
+      size_t command_count = vt_get16(bytes + pos + 2);
       pos += 4;
       if ((!input_count && !command_count) || input_count > VT_CATALOG_INPUTS ||
           command_count > VT_CATALOG_COMMANDS) {
@@ -881,25 +843,26 @@ bool vt_stream_sample_decode(const qlinq_record_t *record, uint64_t generation,
   const uint8_t *p = record ? record->data : NULL;
   if (!p || !out || record->size < VT_SAMPLE_HEADER ||
       record->size > QLINQ_MAX_FEC_OBJECT_BYTES || memcmp(p, "VTS1", 4) ||
-      get64(p + 8) != generation || get64(p + 16) != binding ||
-      !get64(p + 24)) {
+      vt_get64(p + 8) != generation || vt_get64(p + 16) != binding ||
+      !vt_get64(p + 24)) {
     return false;
   }
-  uint32_t flags = get32(p + 4);
+  uint32_t flags = vt_get32(p + 4);
   if (flags == VT_SAMPLE_FLAG_OVERRUN) {
     if (record->size != VT_SAMPLE_HEADER) {
       return false;
     }
-    *out = (vt_stream_sample){
-        .sequence = get64(p + 24), .pts_ns = get64(p + 32), .overrun = true};
+    *out = (vt_stream_sample){.sequence = vt_get64(p + 24),
+                              .pts_ns = vt_get64(p + 32),
+                              .overrun = true};
     return true;
   }
   if ((flags & ~VT_SAMPLE_FLAG_KEYFRAME) != 0 ||
       record->size == VT_SAMPLE_HEADER) {
     return false;
   }
-  *out = (vt_stream_sample){.sequence = get64(p + 24),
-                            .pts_ns = get64(p + 32),
+  *out = (vt_stream_sample){.sequence = vt_get64(p + 24),
+                            .pts_ns = vt_get64(p + 32),
                             .keyframe = (flags & VT_SAMPLE_FLAG_KEYFRAME) != 0,
                             .data = p + VT_SAMPLE_HEADER,
                             .size = record->size - VT_SAMPLE_HEADER};

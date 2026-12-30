@@ -316,7 +316,7 @@ $(PASSTHROUGH_PACING_TEST): $(call to_objs,t/passthrough_pacing_test.c $(filter-
 check-passthrough-pacing: $(PASSTHROUGH_PACING_TEST)
 	$(PASSTHROUGH_PACING_TEST)
 
-$(DISCOVERY_TEST): $(call to_objs,t/discovery.c src/fabric/discovery.c) | $(BUILD_DIR)
+$(DISCOVERY_TEST): $(call to_objs,t/discovery.c src/fabric/discovery.c src/ipc/record.c) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 check-qlinq: qlinq check-intent-cli check-passthrough-pacing $(BUILD_DIR)/client-recovery-test $(DISCOVERY_TEST) $(IPC_TEST) $(CLIENT_UI_TEST) $(CLIENT_RUNTIME_TEST)
