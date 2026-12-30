@@ -54,7 +54,6 @@ jobs:
           make check-qlinq
           make check-uhd
           make check-client
-          make check-invite
           make check-provision
           make check-multicast
           make check-multicast-client
@@ -62,7 +61,7 @@ jobs:
 
       - name: Test compact video and mixed client and host builds
         run: |
-          make BUILD_DIR=build-zstd ZSTD=1 sdk check-qlinq check-invite check-multicast check-network
+          make BUILD_DIR=build-zstd ZSTD=1 sdk check-qlinq check-launcher check-multicast check-network
           python3 -B t/client_smoke.py build-zstd/vultitap-host build/vultitap-client
           python3 -B t/client_smoke.py build/vultitap-host build-zstd/vultitap-client
           rm -rf build-zstd
@@ -111,5 +110,4 @@ jobs:
           make check-qlinq
           make check-uhd
           make check-client
-          make check-invite
           make check-provision

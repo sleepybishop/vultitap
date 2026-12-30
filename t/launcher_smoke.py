@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end check for Slice C (vultitap launcher: pair, run-on, open, play/watch, members)."""
 
+import base64
 import json
 import os
 import shutil
@@ -39,6 +40,32 @@ def run_json(cmd, env=None, expect_ok=True, timeout=25):
     data = json.loads(proc.stdout)
     assert bool(data.get("ok")) is expect_ok, data
     return data
+
+
+def check_invite_export(invite, tmp, env):
+    script = Path(__file__).resolve().parents[1] / "scripts" / "share-invite.py"
+
+    def export(reply, target, expect_ok):
+        res = subprocess.run(
+            [sys.executable, script, "-", "--save", target],
+            input=json.dumps(reply),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert (res.returncode == 0) == expect_ok
+        assert reply["token"] not in res.stdout + res.stderr
+
+    shared = tmp / "shared.vti"
+    export(invite, shared, True)
+    assert shared.stat().st_mode & 0o777 == 0o600
+    export(dict(invite, token="VT1-other"), shared, False)
+    assert shared.read_text() == invite["token"] + "\n"
+    rejected = tmp / "rejected.vti"
+    export(dict(invite, token="VTA1-pairing"), rejected, False)
+    export(dict(invite, ok=False), rejected, False)
+    assert not rejected.exists()
 
 
 def start_host(host_bin, admin_bin, state_dir, port, env):
@@ -121,6 +148,20 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
     port = free_udp_port()
     host = None
     try:
+        # Unlinking a directory fails even when the test runs as root.
+        blocked = tmp / "blocked"
+        (blocked / "returns" / "room.vtr").mkdir(parents=True)
+        index = blocked / "hosts.ini"
+        original = "[host.room]\nreturn_file = room.vtr\n"
+        index.write_text(original)
+        failed = run_json(
+            [launcher_bin, "--config-dir", str(blocked), "forget-return", "room", "--json"],
+            env=env,
+            expect_ok=False,
+        )
+        assert "could not remove" in failed["error"], failed
+        assert index.read_text() == original
+
         host = start_host(host_bin, admin_bin, state_dir, port, env)
         sock = state_dir / "control.sock"
 
@@ -398,6 +439,20 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
         hosts_with_ret = run_json([launcher_bin, "hosts", "--json"], env=env)["hosts"]
         assert hosts_with_ret[0]["has_profile"] and hosts_with_ret[0]["has_return"], hosts_with_ret
         assert hosts_with_ret[0]["last_app"] == "quad-pad", hosts_with_ret
+        assert hosts_with_ret[0]["last_profile"] == "av-v1", hosts_with_ret
+
+        # Replace the VTR1 record with one omitting both optional app hints.
+        # The launcher must clear the indexed hints and still allow return.
+        record = bytearray(ret_file.read_bytes())
+        assert record[:4] == b"VTR1"
+        address_len, tls_len, app_len, profile_len = record[15:19]
+        app_offset = 54 + address_len + tls_len  # VTR1 header is 54 bytes
+        del record[app_offset : app_offset + app_len + profile_len]
+        record[17:19] = b"\0\0"
+        ret_file.write_bytes(record)
+        refreshed = run_json([launcher_bin, "hosts", "--offline", "--json"], env=env)["hosts"][0]
+        assert refreshed["has_return"], refreshed
+        assert not refreshed["last_app"] and not refreshed["last_profile"], refreshed
 
         # Locate Jordan's single roster entry.
         members_before = run_json(
@@ -477,7 +532,7 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
                 "open",
                 w_inv["token"],
                 "--remember",
-                "Living Room",
+                dev_id,  # existing host alias must reuse the same slug
                 "--",
                 "--observe",
                 "--frames",
@@ -513,7 +568,9 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
             expect_ok=False,
         )
 
-        # Detached guest open --remember must index the return record immediately.
+        # A distinct label that normalizes to living-room needs a new file.
+        # Detached open must still index it immediately.
+        original_return = ret_file.stat().st_ino
         d_inv = run_json(
             [
                 launcher_bin,
@@ -533,7 +590,7 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
                 "open",
                 d_inv["token"],
                 "--remember",
-                "Detached Room",
+                "Living_Room",
                 "--detach",
                 "--",
                 "--observe",
@@ -542,21 +599,26 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
             ],
             env=env,
         )
-        det_file = cfg_dir / "returns" / "detached-room.vtr"
+        det_file = cfg_dir / "returns" / "living-room-2.vtr"
         wait_det = time.monotonic() + 8.0
         while not det_file.exists() and time.monotonic() < wait_det:
             time.sleep(0.05)
         assert det_file.exists(), "detached --remember did not write .vtr"
+        assert ret_file.stat().st_ino == original_return
         det_hosts = run_json([launcher_bin, "hosts", "--offline", "--json"], env=env)["hosts"]
         assert any(
-            h["slug"] == "detached-room" and h["has_return"] for h in det_hosts
+            h["slug"] == "living-room-2" and h["has_return"] for h in det_hosts
+        ), det_hosts
+        assert any(
+            h["name"] == "Living Room" and h["has_return"] and h["has_profile"]
+            for h in det_hosts
         ), det_hosts
         time.sleep(0.2)
         d_ret = run_cmd(
             [
                 launcher_bin,
                 "return",
-                "detached-room",
+                "living-room-2",
                 "--",
                 "--observe",
                 "--frames",
@@ -565,7 +627,7 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
             env=env,
         )
         assert '"event":"frame"' in d_ret.stdout, d_ret.stdout
-        run_json([launcher_bin, "forget-return", "detached-room", "--json"], env=env)
+        run_json([launcher_bin, "forget-return", "living-room-2", "--json"], env=env)
 
         # Rejected detached open --remember must NOT create a phantom host/return entry.
         run_cmd(
@@ -644,6 +706,69 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
         assert conc_slugs["concurrent-b"]["name"] == "Concurrent B", conc_hosts
         run_json([launcher_bin, "forget-return", "concurrent-a", "--json"], env=env)
         run_json([launcher_bin, "forget-return", "concurrent-b", "--json"], env=env)
+
+        # Malformed, tampered-TLS, revoked, and raced single-use VT1 invites.
+        for bad_tok in ("VT2-abcd", "VT1-!", "VT1-" + "A" * 7000):
+            bad_file = tmp / "bad.vti"
+            bad_file.write_text(bad_tok)
+            failed = run_cmd(
+                [client_bin, "--invite-file", str(bad_file), "--frames", "2"],
+                env=env,
+                expect_ok=False,
+            )
+            assert "VT1 invite" in failed.stderr, failed.stderr
+
+        # Tampered TLS name inside an otherwise valid VT1 token must fail TLS.
+        tls_inv = run_json(
+            [launcher_bin, "invite", "living-room", "watch", "quad-pad", "--json"],
+            env=env,
+        )
+        raw = bytearray(
+            base64.urlsafe_b64decode(
+                tls_inv["token"][4:] + "=" * (-len(tls_inv["token"][4:]) % 4)
+            )
+        )
+        tls_off = 39 + raw[2]
+        raw[tls_off : tls_off + raw[3]] = b"wrong.host.x"[: raw[3]]
+        bad_tls_tok = "VT1-" + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+        bad_tls = run_cmd(
+            [client_bin, bad_tls_tok, "--mute", "--frames", "2"],
+            env=env,
+            expect_ok=False,
+        )
+        assert "QLINQ connected" not in bad_tls.stdout, bad_tls.stdout
+
+        check_invite_export(tls_inv, tmp, env)
+
+        # Revoked invite is rejected by the live host.
+        run_json(
+            [launcher_bin, "revoke-invite", "living-room", str(tls_inv["id"]), "--json"],
+            env=env,
+        )
+        rev_res = run_cmd(
+            [client_bin, tls_inv["token"], "--mute", "--frames", "2"],
+            env=env,
+            expect_ok=False,
+        )
+        assert "expired, revoked, or already used" in rev_res.stderr, rev_res.stderr
+
+        # Concurrent race on a single-use VT1 token admits exactly one client.
+        race_inv = run_json(
+            [launcher_bin, "invite", "living-room", "watch", "quad-pad", "--json"],
+            env=env,
+        )
+        race_cmd = [client_bin, race_inv["token"], "--mute", "--frames", "6"]
+        with subprocess.Popen(
+            race_cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        ) as pa, subprocess.Popen(
+            race_cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        ) as pb:
+            outs = [pa.communicate(timeout=15), pb.communicate(timeout=15)]
+            assert sorted((pa.returncode, pb.returncode)) == [0, 1], outs
+            assert sum("Presented 6 frames" in o for o, _ in outs) == 1, outs
+            assert sum(
+                "expired, revoked, or already used" in e for _, e in outs
+            ) == 1, outs
 
         # Reboot host: operator pairing survives, guest return is rejected & cleared!
         stop_host(host, admin_bin, state_dir, env)

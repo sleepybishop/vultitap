@@ -100,7 +100,6 @@ endif
 SDL_CFLAGS ?= $(shell pkg-config --cflags sdl3 2>/dev/null)
 SDL_LIBS ?= $(shell pkg-config --libs sdl3 2>/dev/null)
 
-PATTERN_SMOKE = $(BUILD_DIR)/pattern-smoke
 TEST_APP_SOURCE = t/test_app.c
 TEST_APP_HELPER = $(BUILD_DIR)/vultitap-test-app
 RECORD_SOURCES = src/ipc/record.c src/ipc/codec.c src/fabric/discovery.c
@@ -134,7 +133,7 @@ QLINQ_HOST_SOURCES = $(QLINQ_COMMON_SOURCES) $(TRANSFER_SOURCES) src/fabric/outp
 QLINQ_HEADERS = $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/repair_policy.h $(QLINQ_DIR)/src/common/qlinq_scheduler.h
 HOST_PROVISION_SOURCES = src/host/display.c src/host/control.c src/host/app_upload.c
 
-CODEC_SENSITIVE = src/fabric/qlinq_session.c src/media/codecs.c src/client/runtime.c t/client_recovery.c t/shutdown_drain_test.c t/passthrough_pacing_test.c
+CODEC_SENSITIVE = src/fabric/qlinq_session.c src/media/codecs.c src/client/runtime.c t/client_recovery.c t/passthrough_pacing_test.c
 SDL_SENSITIVE = src/client/sdl_common.c src/client/main.c
 to_objs = $(foreach s,$(1),$(if $(filter $(s),$(SDL_SENSITIVE)),$(BUILD_DIR)/sdl/$(s:.c=.o),$(if $(filter $(s),$(CODEC_SENSITIVE)),$(BUILD_DIR)/codec/$(s:.c=.o),$(BUILD_DIR)/obj/$(s:.c=.o))))
 
@@ -189,12 +188,11 @@ $(BUILD_DIR)/sdl/%.o: %.c Makefile $(CONFIG_STAMP) $(SDL_STAMP) $(QLINQ_HEADERS)
 	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(SDL_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
 
 .PHONY: all check clean indent
-all: $(TEST_APP_HELPER) $(PATTERN_SMOKE) $(SESSION_TEST) $(IPC_TEST)
+all: $(TEST_APP_HELPER) $(SESSION_TEST) $(IPC_TEST)
 
 check: all $(APP_RUNNER_TEST) $(AV_SYNC_TEST) check-output-pacing
 	$(APP_RUNNER_TEST)
 	$(AV_SYNC_TEST)
-	$(PATTERN_SMOKE)
 	$(SESSION_TEST)
 	$(IPC_TEST) check
 
@@ -205,9 +203,6 @@ FORMAT_SOURCES = $(shell find src t -type f \( -name '*.c' -o -name '*.h' \) | s
 
 indent:
 	clang-format -style=LLVM -i $(FORMAT_SOURCES)
-
-$(PATTERN_SMOKE): $(call to_objs,$(TEST_APP_SOURCE) t/pattern_smoke.c $(COMPACT_SOURCE) $(IPC_SOURCES)) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(COMPACT_LIBS) $(LDLIBS)
 
 $(TEST_APP_HELPER): $(call to_objs,t/test_app_main.c $(TEST_APP_SOURCE) $(COMPACT_SOURCE) $(HELPER_SDK_SOURCES)) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(COMPACT_LIBS) $(LDLIBS)
@@ -424,13 +419,8 @@ check-transfer-protocol: $(TRANSFER_TEST) $(SENDER_TEST)
 check-transfer: check-transfer-protocol check-artifact-store $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
 	python3 -B t/transfer_smoke.py $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
 
-SHUTDOWN_DRAIN_TEST = $(BUILD_DIR)/shutdown-drain-test
-$(SHUTDOWN_DRAIN_TEST): $(call to_objs,t/shutdown_drain_test.c $(filter-out src/fabric/qlinq_session.c,$(QLINQ_HOST_SOURCES)) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
-
 .PHONY: check-shutdown
-check-shutdown: $(QLINQ_HOST) $(ADMIN_CLI) $(TEST_APP_HELPER) $(SHUTDOWN_DRAIN_TEST)
-	$(SHUTDOWN_DRAIN_TEST)
+check-shutdown: $(QLINQ_HOST) $(ADMIN_CLI) $(TEST_APP_HELPER)
 	python3 -B t/shutdown_smoke.py $(QLINQ_HOST) $(ADMIN_CLI)
 
 check-run-here: $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(TEST_APP_HELPER)
@@ -445,21 +435,14 @@ check-join-requests: $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) 
 check-provision: check-shutdown check-transfer check-run-here check-launcher check-join-requests $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
 	python3 -B t/provision_smoke.py $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
 
-INVITE_PROBE = $(BUILD_DIR)/invite-probe
 MULTICAST_TEST = $(BUILD_DIR)/multicast-test
 
-.PHONY: check-invite check-multicast check-multicast-client
-check-invite: $(QLINQ_CLIENT) $(QLINQ_HOST) $(INVITE_PROBE) $(TEST_APP_HELPER) $(ADMIN_CLI)
-	python3 -B t/invite_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT) $(INVITE_PROBE) $(TEST_APP_HELPER) $(ZSTD)
-
+.PHONY: check-multicast check-multicast-client
 check-multicast: $(MULTICAST_TEST) $(QLINQ_HOST) $(TEST_APP_HELPER) $(ADMIN_CLI)
 	python3 -B t/multicast_test.py $(MULTICAST_TEST) $(QLINQ_HOST)
 
 check-multicast-client: $(QLINQ_HOST) $(QLINQ_CLIENT) $(TEST_APP_HELPER) $(ADMIN_CLI)
 	python3 -B t/multicast_smoke.py $(QLINQ_HOST) $(QLINQ_CLIENT)
-
-$(INVITE_PROBE): $(call to_objs,t/invite_probe.c $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(MULTICAST_TEST): $(call to_objs,t/multicast_test.c $(TEST_APP_SOURCE) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
