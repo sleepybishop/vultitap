@@ -237,9 +237,41 @@ static void test_video_assembly(void) {
   assert(bytes == data && a.recovered);
   bytes = data;
   n = sizeof(data);
+  assert(vt_video_assemble(&a, 4, 9, 1, false, false, true, 900, &bytes, &n,
+                           &key, &arrival));
+  assert(!a.discontinuity);
+  /* A replay of the same transport object is still suppressed. */
   assert(!vt_video_assemble(&a, 4, 9, 1, false, false, true, 900, &bytes, &n,
                             &key, &arrival));
-  assert(!a.discontinuity);
+  /* Tagged suffixes cannot masquerade as complete keyframes at first sight. */
+  vt_video_assembly framed = {0};
+  bytes = data;
+  n = sizeof(data);
+  assert(!vt_video_assemble_framed(&framed, VT_VIDEO_BOUNDARY_CONTINUATION, 7,
+                                   11, 1, false, false, true, 1000, &bytes, &n,
+                                   &key, &arrival));
+  bytes = data;
+  n = sizeof(data);
+  assert(vt_video_assemble_framed(&framed, VT_VIDEO_BOUNDARY_FIRST, 7, 12, 1,
+                                  true, false, true, 1100, &bytes, &n, &key,
+                                  &arrival));
+  assert(key && framed.recovered);
+  bytes = data;
+  n = sizeof(data);
+  assert(!vt_video_assemble_framed(&framed, VT_VIDEO_BOUNDARY_FIRST, 8, 13, 1,
+                                   false, true, true, 1200, &bytes, &n, &key,
+                                   &arrival));
+  bytes = data;
+  n = sizeof(data);
+  assert(!vt_video_assemble_framed(&framed, VT_VIDEO_BOUNDARY_FIRST, 7, 12, 1,
+                                   false, false, true, 1250, &bytes, &n, &key,
+                                   &arrival));
+  assert(framed.size == sizeof(data));
+  assert(vt_video_assemble_framed(&framed, VT_VIDEO_BOUNDARY_CONTINUATION, 8,
+                                  14, 1, false, false, true, 1300, &bytes, &n,
+                                  &key, &arrival));
+  assert(n == 4 && arrival == 1200);
+  free(framed.bytes);
   free(a.bytes);
 }
 

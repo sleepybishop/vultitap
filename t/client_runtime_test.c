@@ -1951,6 +1951,11 @@ static void run_data_contracts_case(const char *cert, const char *key,
   do {                                                                         \
     uint64_t end = vt_ipc_now() + UINT64_C(8000000000);                        \
     while (!(cond)) {                                                          \
+      if (vt_ipc_now() >= end)                                                 \
+        fprintf(stderr,                                                        \
+                "DATA burst=%zu/%zu gap=%" PRIu64 "/%" PRIu64 " pad=%u\n",     \
+                healthy.burst_count, stalled.burst_count, healthy.gap_count,   \
+                stalled.gap_count, healthy.last_pad);                          \
       assert(vt_ipc_now() < end);                                              \
       pump_all(hctx, host, session, list, nlist);                              \
     }                                                                          \
@@ -2253,6 +2258,9 @@ static void on_app_msg_reply(void *opaque, uint64_t req_id, bool ok,
 
 static void test_app_messages_over_qlinq(const char *cert, const char *key) {
   vt_session *session = vt_session_create(vt_test_catalog, 1);
+  vt_wake app_wake;
+  assert(vt_wake_open(&app_wake));
+  vt_session_use_app_thread(session, app_wake.write_fd);
   assert(session &&
          vt_session_select(session, vt_test_catalog[0].id) == VT_SELECT_OK);
   uint16_t port = pick_udp_port();
@@ -2388,12 +2396,37 @@ static void test_app_messages_over_qlinq(const char *cert, const char *key) {
          player.last_reply[0] == (char)('!' + 31));
   assert(watcher.count == 1);
 
+  /* Accept a request into the transport queue without dispatching it, then
+   * replace the app. The original caller must receive a terminal reply. */
+  unsigned before_cancel = player.count;
+  uint64_t cancelled_id = vt_client_send_app_message(
+      player.client.rt, (const uint8_t *)"echo cancelled", 14);
+  assert(cancelled_id);
+  for (unsigned i = 0; i < 32; i++) {
+    assert(qlinq_service(player.client.rt->context, 1) >= 0);
+    assert(qlinq_service(hctx, 1) >= 0);
+    qlinq_event_t ev;
+    while (qlinq_next_event(hctx, &ev)) {
+      vt_net_host_event(host, &ev);
+      qlinq_event_release(&ev);
+    }
+  }
+  assert(vt_session_select(session, vt_test_catalog[0].id) == VT_SELECT_OK);
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  while (player.count == before_cancel) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 2);
+  }
+  assert(player.last_id == cancelled_id && !player.last_ok);
+  assert(strstr(player.last_reply, "cancelled before dispatch"));
+
   vt_client_destroy(player.client.rt);
   vt_client_destroy(watcher.client.rt);
   vt_net_host_close(host);
   qlinq_context_destroy(hctx);
   vt_invites_clear(&invites);
   vt_session_destroy(session);
+  vt_wake_close(&app_wake);
   puts("QLINQ in-session app messages and private replies passed.");
 }
 

@@ -227,9 +227,15 @@ bool vt_client_uses_opus(const vt_client_runtime *rt) {
   if (!rt) {
     return false;
   }
+#ifndef VT_WITH_CODECS
+  return false;
+#else
   unsigned rate = rt->state.manifest.audio_rate;
-  return (rt->codec_mode != VT_VIDEO_RAW || rt->protected_audio) &&
+  return (rt->protected_audio ||
+          vt_streams_offers(rt->priv ? rt->priv->streams : NULL,
+                            rt->state.generation, &vt_net_opus_stream)) &&
          rate >= 8000 && rate <= 192000;
+#endif
 }
 
 static const qlinq_stream_config_t *
@@ -433,7 +439,13 @@ static void reset_report_window(vt_client_priv *p) {
  * selected displays; discard queued audio when playback is suspended */
 static bool sync_stream_audio(vt_client_runtime *rt) {
   vt_client_priv *p = rt->priv;
-  if (!vt_client_can_present(rt) || !app_has_audio(rt) || rt->mute) {
+  const qlinq_stream_config_t *desired =
+      vt_client_uses_opus(rt)
+          ? (rt->protected_audio ? &vt_net_protected_audio_stream
+                                 : &vt_net_opus_stream)
+          : &vt_net_audio_stream;
+  if (!vt_client_can_present(rt) || !app_has_audio(rt) || rt->mute ||
+      (rt->audio_stream && p->audio_config != desired)) {
     if (rt->audio_stream) {
       close_audio_stream(rt);
       p->have_audio_sample = false;
@@ -2532,9 +2544,15 @@ static bool receive_media(vt_client_runtime *rt, const qlinq_event_t *event) {
       bool au_key = is_key;
       uint64_t au_arrival = arrival;
       bool frame_gap = seq_gap;
-      if (!vt_video_assemble(&p->assembly, probe.index, sequence, codec_mode,
-                             seq_gap, slice_more, is_key, arrival, &au_bytes,
-                             &au_size, &au_key, &au_arrival)) {
+      if (!vt_video_assemble_framed(
+              &p->assembly,
+              (event->record.group_id & VT_NET_VIDEO_FRAMED)
+                  ? ((event->record.priority & VT_NET_VIDEO_FIRST)
+                         ? VT_VIDEO_BOUNDARY_FIRST
+                         : VT_VIDEO_BOUNDARY_CONTINUATION)
+                  : VT_VIDEO_BOUNDARY_LEGACY,
+              probe.index, sequence, codec_mode, seq_gap, slice_more, is_key,
+              arrival, &au_bytes, &au_size, &au_key, &au_arrival)) {
         if (p->assembly.discontinuity)
           p->keyframe_gap_sequence = sequence;
         return true;

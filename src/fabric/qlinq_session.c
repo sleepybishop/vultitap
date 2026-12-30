@@ -16,6 +16,7 @@
 enum {
   PEER_MAP_SIZE = 2048,
   PEER_PRIVATE_REQ_LIMIT = 256,
+  APP_MESSAGE_QUEUE_LIMIT = 128,
   PEER_PRIVATE_MAX = 320,
 };
 
@@ -115,7 +116,7 @@ struct vt_net_host {
     uint64_t pid, id, generation;
     size_t length;
     uint8_t request[VT_APP_MSG_MAX];
-  } message_queue[16];
+  } message_queue[APP_MESSAGE_QUEUE_LIMIT];
   size_t message_head, message_count;
   bool message_pending;
   uint32_t message_peer;
@@ -145,9 +146,11 @@ struct vt_net_host {
   bool passthrough_pending;
   bool passthrough_pending_hevc;
   bool passthrough_pending_key;
-  bool passthrough_pending_slice_more;
+  bool passthrough_pending_slice_more, passthrough_pending_first;
   size_t passthrough_pending_size;
   uint64_t passthrough_pending_seq;
+  uint64_t passthrough_input_index, passthrough_input_pts;
+  bool passthrough_input_more;
   uint64_t passthrough_pending_gen;
   uint64_t passthrough_pending_index;
   uint64_t passthrough_pending_captured_ns;
@@ -1870,8 +1873,10 @@ static bool handle_app_message_req(vt_net_host *host,
     resp_len = sizeof(msg) - 1;
   } else {
     if (vt_session_message_threaded(host->session) && view.manifest &&
-        view.manifest->app_messages && host->message_count < 16) {
-      size_t slot = (host->message_head + host->message_count++) % 16;
+        view.manifest->app_messages &&
+        host->message_count < APP_MESSAGE_QUEUE_LIMIT) {
+      size_t slot = (host->message_head + host->message_count++) %
+                    APP_MESSAGE_QUEUE_LIMIT;
       host->message_queue[slot].peer = event->peer_id;
       host->message_queue[slot].pid = msg_pid;
       host->message_queue[slot].id = msg_id;
@@ -3320,6 +3325,7 @@ void vt_net_host_checkpoint_loaded(vt_net_host *host, uint64_t floor_ns) {
   host->capture_floor =
       floor_ns > host->capture_floor ? floor_ns : host->capture_floor + 1;
   host->video_due = 0;
+  host->passthrough_input_more = false;
   if (host->passthrough_pending &&
       host->passthrough_pending_captured_ns < host->capture_floor) {
     clear_passthrough_pending(host);
@@ -3360,12 +3366,13 @@ static void flush_passthrough_pending(vt_net_host *host, uint64_t generation) {
   }
   qlinq_record_t record = {
       .sequence = host->passthrough_pending_seq,
-      .group_id = generation,
+      .group_id = VT_NET_VIDEO_FRAMED | generation,
       .data = host->passthrough_buf,
       .size = host->passthrough_pending_size,
       .keyframe = host->passthrough_pending_key,
-      .priority =
-          host->passthrough_pending_key ? VT_NET_PRIO_HIGH : VT_NET_PRIO_DELTA,
+      .priority = (host->passthrough_pending_key ? VT_NET_PRIO_HIGH
+                                                 : VT_NET_PRIO_DELTA) |
+                  (host->passthrough_pending_first ? VT_NET_VIDEO_FIRST : 0),
   };
   vt_track_send_stats *stats = vt_outputs_net_media_stats(
       host->outputs, host->passthrough_pending_hevc ? &vt_net_hevc_stream
@@ -3406,18 +3413,26 @@ static bool send_passthrough_video(vt_net_host *host, const vt_video *video,
   }
   bool hevc = video->format == VT_PIXFMT_HEVC;
   qlinq_stream_t *pub = ensure_passthrough_video(host, hevc);
-  if (!pub || !has_subscribers(pub)) {
-    return true;
-  }
   if (host->video_generation != generation) {
     host->video_generation = generation;
+    host->passthrough_input_more = false;
     host->passthrough_drop_until_key = false;
     host->passthrough_drop_has_index = false;
     clear_passthrough_pending(host);
   }
+  bool first = !host->passthrough_input_more ||
+               host->passthrough_input_index != video->index ||
+               host->passthrough_input_pts != video->pts_ns;
+  host->passthrough_input_more = video->slice_more;
+  host->passthrough_input_index = video->index;
+  host->passthrough_input_pts = video->pts_ns;
+  uint64_t input_sequence = ++host->predictive_sequence;
+  if (!pub || !has_subscribers(pub))
+    return true;
   if (host->passthrough_drop_until_key) {
-    if (!video->keyframe || (host->passthrough_drop_has_index &&
-                             video->index == host->passthrough_drop_index)) {
+    if (!video->keyframe || !first ||
+        (host->passthrough_drop_has_index &&
+         video->index == host->passthrough_drop_index)) {
       return true;
     }
     host->passthrough_drop_until_key = false;
@@ -3454,8 +3469,9 @@ static bool send_passthrough_video(vt_net_host *host, const vt_video *video,
   host->passthrough_pending_hevc = hevc;
   host->passthrough_pending_key = video->keyframe;
   host->passthrough_pending_slice_more = video->slice_more;
+  host->passthrough_pending_first = first;
   host->passthrough_pending_size = total;
-  host->passthrough_pending_seq = ++host->predictive_sequence;
+  host->passthrough_pending_seq = input_sequence;
   host->passthrough_pending_gen = generation;
   host->passthrough_pending_index = video->index;
   host->passthrough_pending_captured_ns =
@@ -3721,11 +3737,12 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
   if (host->predictive_send == QLINQ_SEND_WOULD_BLOCK) {
     qlinq_record_t record = {
         .sequence = frame->predictive_sequence,
-        .group_id = generation,
+        .group_id = VT_NET_VIDEO_FRAMED | generation,
         .data = frame->predictive,
         .size = frame->predictive_size,
         .keyframe = frame->keyframe,
-        .priority = frame->keyframe ? VT_NET_PRIO_HIGH : VT_NET_PRIO_DELTA,
+        .priority = (frame->keyframe ? VT_NET_PRIO_HIGH : VT_NET_PRIO_DELTA) |
+                    VT_NET_VIDEO_FIRST,
     };
     predictive = vt_outputs_net_media_stats(host->outputs, &vt_net_h264_stream);
     host->predictive_send =
@@ -3844,6 +3861,12 @@ int vt_net_host_publish(vt_net_host *host) {
     size_t length = sizeof(reply);
     bool ok = false;
     if (view.generation != host->message_generation) {
+      participant *peer = find_peer(host, host->message_peer);
+      static const uint8_t unknown[] = "app changed; operation outcome unknown";
+      if (peer && peer->state.stream && peer->participant == host->message_pid)
+        reply_app_message(host, peer, host->message_pid, host->message_id,
+                          host->message_generation, false, unknown,
+                          sizeof(unknown) - 1);
       host->message_pending = false;
     } else if (vt_session_message_take(host->session, reply, &length, &ok)) {
       participant *peer = find_peer(host, host->message_peer);
@@ -3861,6 +3884,15 @@ int vt_net_host_publish(vt_net_host *host) {
     bool current = host->message_queue[slot].generation == view.generation &&
                    peer && peer->participant == host->message_queue[slot].pid &&
                    can_play(host, host->message_queue[slot].peer);
+    if (!current && peer && peer->state.stream &&
+        peer->participant == host->message_queue[slot].pid) {
+      static const uint8_t cancelled[] =
+          "app changed; request cancelled before dispatch";
+      reply_app_message(host, peer, host->message_queue[slot].pid,
+                        host->message_queue[slot].id,
+                        host->message_queue[slot].generation, false, cancelled,
+                        sizeof(cancelled) - 1);
+    }
     if (current && !vt_session_message_available(host->session)) {
       reply_app_message(host, peer, host->message_queue[slot].pid,
                         host->message_queue[slot].id, view.generation, false,
@@ -3876,7 +3908,7 @@ int vt_net_host_publish(vt_net_host *host) {
       host->message_id = host->message_queue[slot].id;
       host->message_generation = view.generation;
     }
-    host->message_head = (slot + 1) % 16;
+    host->message_head = (slot + 1) % APP_MESSAGE_QUEUE_LIMIT;
     host->message_count--;
   }
   if (host->join_listener) {
@@ -3942,16 +3974,17 @@ int vt_net_host_publish(vt_net_host *host) {
     if (host->app_keyframe_pending &&
         (!host->last_app_keyframe_ns ||
          now - host->last_app_keyframe_ns >= keyframe_interval_ns)) {
-      host->app_keyframe_pending = false;
-      host->last_app_keyframe_ns = now;
-      (void)vt_session_reconfigure(host->session, "keyframe=1\n");
+      if (vt_session_reconfigure_defer(host->session, "keyframe=1\n")) {
+        host->app_keyframe_pending = false;
+        host->last_app_keyframe_ns = now;
+      }
     }
     if (host->app_bitrate_pending && host->app_target_bitrate_kbps) {
       char cfg[48];
       snprintf(cfg, sizeof(cfg), "bitrate_kbps=%u\n",
                host->app_target_bitrate_kbps);
-      host->app_bitrate_pending = false;
-      (void)vt_session_reconfigure(host->session, cfg);
+      if (vt_session_reconfigure_defer(host->session, cfg))
+        host->app_bitrate_pending = false;
     }
   }
   if (!publish_video(host, view.generation)) {

@@ -5,6 +5,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+typedef enum {
+  VT_VIDEO_BOUNDARY_LEGACY,
+  VT_VIDEO_BOUNDARY_FIRST,
+  VT_VIDEO_BOUNDARY_CONTINUATION
+} vt_video_boundary;
 typedef struct {
   uint8_t *bytes;
   size_t size, capacity;
@@ -13,22 +18,34 @@ typedef struct {
   bool key, dropping, need_key, completed, discontinuity, recovered;
 } vt_video_assembly;
 /* A gap may remove the beginning of an access unit; discard that index. */
-static inline bool vt_video_assemble(vt_video_assembly *a, uint64_t index,
-                                     uint64_t sequence, unsigned codec,
-                                     bool gap, bool more, bool key,
-                                     uint64_t arrival, const uint8_t **bytes,
-                                     size_t *size, bool *out_key,
-                                     uint64_t *out_arrival) {
+static inline bool
+vt_video_assemble_framed(vt_video_assembly *a, vt_video_boundary boundary,
+                         uint64_t index, uint64_t sequence, unsigned codec,
+                         bool gap, bool more, bool key, uint64_t arrival,
+                         const uint8_t **bytes, size_t *size, bool *out_key,
+                         uint64_t *out_arrival) {
   a->discontinuity = a->recovered = false;
   bool same = a->index == index && a->codec == codec;
-  if ((a->dropping || a->completed) && same)
+  /* Repaired older fragments cannot interrupt a newer partial access unit. */
+  if (a->sequence && sequence <= a->sequence)
     return false;
+  bool first = boundary == VT_VIDEO_BOUNDARY_FIRST;
+  if (boundary == VT_VIDEO_BOUNDARY_CONTINUATION && !a->size) {
+    a->need_key = a->discontinuity = true;
+    return false;
+  }
+  if (a->dropping && same && !first)
+    return false;
+  if (first && a->size) {
+    a->size = 0;
+    a->need_key = a->discontinuity = true;
+  }
   if (a->dropping)
     a->dropping = false;
   if (gap || (a->size && (!same || sequence != a->sequence + 1))) {
     a->size = 0;
     a->need_key = a->discontinuity = true;
-    if (gap || same) {
+    if ((gap || same) && !first) {
       a->dropping = true;
       a->index = index;
       a->codec = codec;
@@ -91,4 +108,16 @@ static inline bool vt_video_assemble(vt_video_assembly *a, uint64_t index,
   a->need_key = false;
   return true;
 }
+/* Untagged legacy senders cannot identify an absent first slice. */
+static inline bool vt_video_assemble(vt_video_assembly *a, uint64_t index,
+                                     uint64_t sequence, unsigned codec,
+                                     bool gap, bool more, bool key,
+                                     uint64_t arrival, const uint8_t **bytes,
+                                     size_t *size, bool *out_key,
+                                     uint64_t *out_arrival) {
+  return vt_video_assemble_framed(a, VT_VIDEO_BOUNDARY_LEGACY, index, sequence,
+                                  codec, gap, more, key, arrival, bytes, size,
+                                  out_key, out_arrival);
+}
+
 #endif

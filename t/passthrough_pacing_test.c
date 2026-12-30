@@ -24,6 +24,8 @@ bool pacing_worker_busy(vt_frame_worker *w) {
 
 static uint64_t now_ns = 1000000000, sequence, expires_ns;
 static unsigned sends;
+static uint64_t sent_group;
+static uint8_t sent_priority;
 static bool subscribed = true;
 static qlinq_send_result_t result = QLINQ_SEND_WOULD_BLOCK;
 uint64_t pacing_now(void) { return now_ns; }
@@ -35,6 +37,8 @@ bool pacing_stats(qlinq_stream_t *stream, qlinq_stream_stats_t *stats) {
 qlinq_send_result_t pacing_send(qlinq_stream_t *stream,
                                 const qlinq_record_t *rec) {
   (void)stream;
+  sent_group = rec->group_id;
+  sent_priority = rec->priority;
   if (!sends) {
     sequence = rec->sequence;
     expires_ns = now_ns + rec->deadline_budget_us * 1000;
@@ -140,7 +144,9 @@ int main(void) {
                     .encoded_size = 1};
   assert(queue_video(&host, &frame, 5) && !sends);
   frame.keyframe = true;
-  assert(queue_video(&host, &frame, 5) && sends == 1 && sequence == 10);
+  assert(queue_video(&host, &frame, 5) && sends == 1 && sequence == 11);
+  assert(sent_group == (VT_NET_VIDEO_FRAMED | 5));
+  assert(sent_priority == (VT_NET_PRIO_HIGH | VT_NET_VIDEO_FIRST));
   free(host.passthrough_buf);
   vt_outputs_net_close(outputs);
   puts("passthrough pacing: ok");

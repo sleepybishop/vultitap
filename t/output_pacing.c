@@ -16,8 +16,8 @@ static unsigned calls[3];
 static uint64_t sequences[3], budgets[3];
 static qlinq_send_result_t results[3];
 static qlinq_send_result_t peer_results[8];
-static uint64_t peer_seqs[8][128];
-static uint32_t peer_flags[8][128];
+static uint64_t peer_seqs[8][256];
+static uint32_t peer_flags[8][256];
 static size_t peer_counts[8];
 static vt_stream_source *replace_during_publish;
 static vt_stream_offer replacement;
@@ -53,7 +53,7 @@ qlinq_send_result_t qlinq_stream_send_peer(qlinq_stream_t *s, uint32_t peer_id,
   qlinq_send_result_t r = peer_results[peer_id];
   if (r == QLINQ_SEND_SENT || r == QLINQ_SEND_BUFFERED) {
     size_t idx = peer_counts[peer_id];
-    assert(idx < 128);
+    assert(idx < 256);
     peer_seqs[peer_id][idx] = vt_get64((const uint8_t *)rec->data + 24);
     peer_flags[peer_id][idx] = vt_get32((const uint8_t *)rec->data + 4);
     peer_counts[peer_id]++;
@@ -348,7 +348,7 @@ static void ordered_contracts(void) {
   update(n, s);
   assert(peer_counts[1] == 5 && peer_counts[2] == 0);
   vt_stream_send_view view = vt_outputs_net_send_view(n);
-  assert(view.tracks[0].sent == 5 && view.tracks[0].blocked == 1);
+  assert(view.tracks[0].sent == 5 && view.tracks[0].blocked >= 1);
   assert(vt_outputs_net_retry_at(n) == now + 1000000);
   peer_results[2] = QLINQ_SEND_SENT;
   now += 1000000;
@@ -362,14 +362,14 @@ static void ordered_contracts(void) {
   /* prolonged stall past history window overruns peer 2 without stalling 1 */
   peer_results[2] = QLINQ_SEND_WOULD_BLOCK;
   uint64_t first_missed = next_seq + 1;
-  for (int i = 0; i < 74; i++) {
+  for (int i = 0; i < 138; i++) {
     assert(vt_stream_source_post_ex(s, 1, 0, ++next_seq, 0, false, "ok", 2) ==
            VT_STREAM_POST_OK);
     now += 10000;
     update(n, s);
   }
-  assert(peer_counts[1] == 5 + 74);
-  for (size_t i = 0; i < 74; i++) {
+  assert(peer_counts[1] == 5 + 138);
+  for (size_t i = 0; i < 138; i++) {
     assert(peer_seqs[1][5 + i] == first_missed + i &&
            peer_flags[1][5 + i] == 0);
   }
@@ -387,7 +387,7 @@ static void ordered_contracts(void) {
   assert(vt_stream_source_post_ex(s, 1, 0, ++next_seq, 0, false, "ok", 2) ==
          VT_STREAM_POST_OK);
   update(n, s);
-  assert(peer_counts[1] == 5 + 75 && peer_counts[2] == 6);
+  assert(peer_counts[1] == 5 + 139 && peer_counts[2] == 6);
 
   /* a failed record and failed marker retry without another producer post */
   vt_outputs_net_subscriber(n, &streams[2], 3, true);

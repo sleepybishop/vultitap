@@ -131,6 +131,19 @@ qlinq_stream_t *vt_streams_find_handle(const vt_client_streams *s,
   return NULL;
 }
 
+bool vt_streams_offers(const vt_client_streams *s, uint64_t generation,
+                       const qlinq_stream_config_t *cfg) {
+  if (!s || !cfg || s->catalog.generation != generation)
+    return false;
+  for (size_t i = 0; i < s->catalog.count; ++i) {
+    const vt_stream_offer *o = &s->catalog.tracks[i];
+    if (o->type == cfg->content_type && o->delivery == cfg->delivery &&
+        !strcmp(o->name, cfg->name))
+      return true;
+  }
+  return false;
+}
+
 bool vt_streams_uses_handle(const vt_client_streams *s,
                             const qlinq_stream_t *handle) {
   if (!s || !handle)
@@ -526,7 +539,8 @@ static bool ensure_video_buf(vt_client_streams *s, bool use_yuv, uint32_t w,
 static int decode_predictive_sample(vt_client_streams *s, vt_client_runtime *rt,
                                     const vt_stream_offer *o, subscription *sub,
                                     vt_video_codec mode, bool use_yuv,
-                                    vt_stream_sample sample, vt_video *frame) {
+                                    vt_stream_sample sample, uint64_t group,
+                                    uint8_t priority, vt_video *frame) {
   bool more = false;
   if (legacy(o) && !vt_net_predictive_payload_ex(
                        &rt->state, sample.data, sample.size, frame,
@@ -544,10 +558,15 @@ static int decode_predictive_sample(vt_client_streams *s, vt_client_runtime *rt,
     sub->last_sequence = sample.sequence;
   uint64_t assembled_arrival = 0;
   if (legacy(o) &&
-      !vt_video_assemble(&sub->assembly, frame->index, sample.sequence, mode,
-                         seq_gap, more, sample.keyframe, assembled_arrival,
-                         &sample.data, &sample.size, &sample.keyframe,
-                         &assembled_arrival)) {
+      !vt_video_assemble_framed(
+          &sub->assembly,
+          (group & VT_NET_VIDEO_FRAMED) ? ((priority & VT_NET_VIDEO_FIRST)
+                                               ? VT_VIDEO_BOUNDARY_FIRST
+                                               : VT_VIDEO_BOUNDARY_CONTINUATION)
+                                        : VT_VIDEO_BOUNDARY_LEGACY,
+          frame->index, sample.sequence, mode, seq_gap, more, sample.keyframe,
+          assembled_arrival, &sample.data, &sample.size, &sample.keyframe,
+          &assembled_arrival)) {
     if (sub->assembly.discontinuity)
       vt_client_note_keyframe_state(rt, sample.sequence, false, true);
     return 0;
@@ -615,8 +634,9 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
                     .index = sample.sequence,
                     .pts_ns = sample.pts_ns};
   if (mode != VT_VIDEO_RAW) {
-    int rc =
-        decode_predictive_sample(s, rt, o, sub, mode, use_yuv, sample, &frame);
+    int rc = decode_predictive_sample(s, rt, o, sub, mode, use_yuv, sample,
+                                      event->record.group_id,
+                                      event->record.priority, &frame);
     if (rc <= 0)
       return rc == 0;
   } else if (legacy(o)) {

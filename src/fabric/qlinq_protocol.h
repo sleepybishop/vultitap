@@ -8,8 +8,12 @@
 #include "qlinq.h"
 
 #define VT_NET_APP_ID_MAX 63
-
 enum { VT_NET_KEY_BYTES = 32 };
+/* A stable tagged group advertises AU boundary priority: 0/1 for delta
+ * continuation/first, 2/3 for key continuation/first. Key priority stays >=2.
+ * Existing receivers ignore group IDs; payload generation is unchanged. */
+#define VT_NET_VIDEO_FRAMED (UINT64_C(1) << 29)
+#define VT_NET_VIDEO_FIRST 1u
 
 #define VT_NET_INPUT_INTERVAL_NS UINT64_C(25000000)
 

@@ -18,6 +18,8 @@ void vt_streams_health_reset_window(vt_client_streams *);
 bool vt_streams_playable(const vt_client_streams *);
 qlinq_stream_t *vt_streams_find_handle(const vt_client_streams *,
                                        const qlinq_stream_config_t *);
+bool vt_streams_offers(const vt_client_streams *, uint64_t generation,
+                       const qlinq_stream_config_t *);
 bool vt_streams_uses_handle(const vt_client_streams *, const qlinq_stream_t *);
 bool vt_client_audio_matches(const vt_client_runtime *,
                              const vt_stream_offer *);

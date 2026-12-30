@@ -67,7 +67,7 @@ static int mock_open(const vt_config *cfg, const vt_outputs *out,
       .width = opts->width,
       .height = opts->height,
       .ticks_per_second = 60,
-      .audio_rate = 0,
+      .audio_rate = 48000,
       .endpoint_count = opts->with_pointer ? 1 : 0,
       .native_video_fps = 60,
       .reconfigure = true,
@@ -199,6 +199,12 @@ static int mock_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
       };
       app->outputs.video(app->outputs.context, app->outputs.generation, &f);
     }
+    int16_t samples[480 * 2] = {0};
+    vt_audio audio = {.samples = samples,
+                      .frame_count = 480,
+                      .first_sample = idx * 480,
+                      .pts_ns = now_ns};
+    app->outputs.audio(app->outputs.context, app->outputs.generation, &audio);
     app->next_wake_ns = now_ns + UINT64_C(30000000);
   }
   *next_wake_ns = app->next_wake_ns;
@@ -235,7 +241,7 @@ typedef struct {
   uint64_t frames;
   uint64_t keyframes;
   uint64_t pframes;
-  uint64_t resized_frames;
+  uint64_t resized_frames, audio_blocks;
   size_t max_au_bytes;
 } rx_state;
 
@@ -282,6 +288,23 @@ static bool on_encoded_cb(void *opaque, const vt_video *frame,
     rx->pframes++;
   }
   rx->frames++;
+  return true;
+}
+
+static bool on_audio_cb(void *opaque, const vt_audio *audio, uint32_t rate,
+                        bool opus, bool protected_audio, bool concealed,
+                        uint64_t missing, size_t wire_bytes) {
+  (void)protected_audio;
+  (void)concealed;
+  (void)missing;
+  (void)wire_bytes;
+  assert(rate == 48000 && audio->frame_count && audio->samples);
+#ifndef VT_WITH_CODECS
+  assert(!opus);
+#else
+  (void)opus;
+#endif
+  ((rx_state *)opaque)->audio_blocks++;
   return true;
 }
 
@@ -380,6 +403,7 @@ static void run_case(const char *cert, const char *key, const char *label,
           {
               .opaque = &rx,
               .on_encoded_video = on_encoded_cb,
+              .on_audio_block = on_audio_cb,
               .on_disconnected = on_disc_cb,
           },
   };
@@ -442,7 +466,7 @@ static void run_case(const char *cert, const char *key, const char *label,
 
   /* each keyframe is delivered in several records on one encoded track */
   vt_stream_send_view tx = vt_outputs_net_send_view(vt_net_host_outputs(host));
-  assert(tx.catalog && tx.catalog->count == 1);
+  assert(tx.catalog && tx.catalog->count == 2);
   assert(!strcmp(tx.catalog->tracks[0].name, vt_client_video_stream_name(rt)));
   assert(tx.tracks[0].sent + tx.tracks[0].partial >=
          rx.keyframes * slices + rx.pframes);
@@ -525,13 +549,14 @@ static void run_resize_and_pointer_case(const char *cert, const char *key) {
       .allow_play = true,
       .observe = false,
       .follow = true,
-      .mute = true,
+      .mute = false,
       .seat = 1,
       .raw_encoded_video = true,
       .callbacks =
           {
               .opaque = &rx,
               .on_encoded_video = on_encoded_cb,
+              .on_audio_block = on_audio_cb,
               .on_disconnected = on_disc_cb,
           },
   };
@@ -563,7 +588,8 @@ static void run_resize_and_pointer_case(const char *cert, const char *key) {
       sent_pointer = true;
     }
     if (sent_pointer && atomic_load(&opts.got_abs_pointer) &&
-        atomic_load(&opts.got_wheel) && rx.resized_frames >= 2) {
+        atomic_load(&opts.got_wheel) && rx.resized_frames >= 2 &&
+        rx.audio_blocks >= 2) {
       break;
     }
   }
@@ -575,6 +601,8 @@ static void run_resize_and_pointer_case(const char *cert, const char *key) {
   assert(atomic_load(&opts.got_abs_pointer));
   assert(atomic_load(&opts.got_wheel));
   assert(rx.resized_frames >= 2);
+  assert(rx.audio_blocks >= 2);
+  printf("Portable passthrough audio blocks: %" PRIu64 "\n", rx.audio_blocks);
 
   vt_client_destroy(rt);
   vt_net_host_close(host);

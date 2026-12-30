@@ -8,7 +8,8 @@
 #include <string.h>
 
 enum {
-  VT_OUTPUTS_ORDERED_HISTORY = 64,
+  VT_OUTPUTS_ORDERED_HISTORY = 128,
+  VT_OUTPUTS_ORDERED_BATCH = 8,
   VT_OUTPUTS_ORDERED_MAX_BYTES = 4 * 1024 * 1024,
   VT_OUTPUTS_ORDERED_BACKOFF_MIN_NS = 1000000,
   VT_OUTPUTS_ORDERED_BACKOFF_MAX_NS = 32000000,
@@ -670,15 +671,21 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
     size_t index = n->base_count + i;
     if (!n->suspended && index < n->catalog.count &&
         n->catalog.tracks[index].queue_mode == VT_STREAM_QUEUE_ORDERED) {
-      vt_stream_sample_buf batch[VT_OUTPUTS_ORDERED_HISTORY];
+      vt_stream_sample_buf batch[VT_OUTPUTS_ORDERED_BATCH];
       size_t got = vt_stream_source_take_ordered_checked(
           s, generation, n->catalog.revision, n->catalog.tracks[index].binding,
-          i, batch, VT_OUTPUTS_ORDERED_HISTORY);
+          i, batch, VT_OUTPUTS_ORDERED_BATCH);
       ordered_track *ot = n->ordered[index];
       if (got) {
         if (ot && ot->sub_count) {
+          /* New source work gives backed-off readers one admission retry. */
+          for (size_t reader = 0; reader < ot->sub_count; reader++)
+            if (!ot->subs[reader].overrun)
+              ot->subs[reader].retry_at = 0;
           for (size_t k = 0; k < got; k++) {
+            flush_ordered_track(n, index, generation, vt_ipc_now());
             ordered_push(ot, batch[k]);
+            flush_ordered_track(n, index, generation, vt_ipc_now());
           }
         } else {
           for (size_t k = 0; k < got; k++) {
@@ -689,6 +696,10 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
       if (ot) {
         flush_ordered_track(n, index, generation, vt_ipc_now());
       }
+      /* A full batch may leave source records behind. Yield to transport,
+       * then resume even when the app has no further wake scheduled. */
+      if (got == VT_OUTPUTS_ORDERED_BATCH)
+        note_retry(n, vt_ipc_now() + VT_OUTPUTS_ORDERED_BACKOFF_MIN_NS);
       free(samples[i].bytes);
       continue;
     }
