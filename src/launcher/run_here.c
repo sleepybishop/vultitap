@@ -4,6 +4,7 @@
 #include "admin/client.h"
 #include "ipc/record.h"
 #include "launcher/json_read.h"
+#include "platform/ini.h"
 #include "platform/platform.h"
 
 #include <ctype.h>
@@ -38,18 +39,6 @@ static bool copy_str(char *dst, size_t cap, const char *src) {
   }
   memcpy(dst, src, n + 1);
   return true;
-}
-
-static char *trim_ws(char *s) {
-  while (*s && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) {
-    s++;
-  }
-  size_t len = strlen(s);
-  while (len && (s[len - 1] == ' ' || s[len - 1] == '\t' ||
-                 s[len - 1] == '\r' || s[len - 1] == '\n')) {
-    s[--len] = '\0';
-  }
-  return s;
 }
 
 static bool resolve_rel_path(const char *base_dir, const char *raw, char *out,
@@ -156,12 +145,142 @@ static void read_last_log_line(const char *log_path, char *out, size_t cap) {
   }
   char line[512];
   while (fgets(line, sizeof(line), f)) {
-    char *t = trim_ws(line);
+    char *t = vt_trim_ws(line);
     if (*t) {
       (void)copy_str(out, cap, t);
     }
   }
   fclose(f);
+}
+
+typedef struct {
+  const char *path;
+  const char *base_dir;
+  vt_run_here_spec *spec;
+  char *err;
+  size_t err_cap;
+  enum { RH_SEC_NONE = 0, RH_SEC_APP, RH_SEC_OBS } section;
+} shortcut_ini_ctx;
+
+static bool shortcut_ini_cb(void *opaque, unsigned lineno, vt_ini_event ev,
+                            const char *sec_name, const char *key,
+                            const char *val) {
+  (void)sec_name;
+  shortcut_ini_ctx *c = opaque;
+  if (ev == VT_INI_LINE_TOO_LONG) {
+    if (c->err && c->err_cap) {
+      snprintf(c->err, c->err_cap, "%s:%u: line too long", c->path, lineno);
+    }
+    return false;
+  }
+  if (ev == VT_INI_BAD_SECTION) {
+    if (c->err && c->err_cap) {
+      snprintf(c->err, c->err_cap, "%s:%u: invalid section header", c->path,
+               lineno);
+    }
+    return false;
+  }
+  if (ev == VT_INI_BAD_LINE) {
+    if (c->err && c->err_cap) {
+      snprintf(c->err, c->err_cap, "%s:%u: expected key = value", c->path,
+               lineno);
+    }
+    return false;
+  }
+  if (ev == VT_INI_SECTION) {
+    if (!strcmp(key, "app")) {
+      c->section = RH_SEC_APP;
+    } else if (!strncmp(key, "app.", 4) && key[4]) {
+      c->section = RH_SEC_APP;
+      if (!copy_str(c->spec->app_id, sizeof(c->spec->app_id), key + 4)) {
+        set_err(c->err, c->err_cap, "app id too long");
+        return false;
+      }
+    } else if (!strcmp(key, "observer")) {
+      c->section = RH_SEC_OBS;
+      c->spec->has_observer = true;
+    } else if (!strncmp(key, "observer.", 9) && key[9]) {
+      c->section = RH_SEC_OBS;
+      c->spec->has_observer = true;
+      if (!copy_str(c->spec->observer_id, sizeof(c->spec->observer_id),
+                    key + 9)) {
+        set_err(c->err, c->err_cap, "observer id too long");
+        return false;
+      }
+    } else {
+      if (c->err && c->err_cap) {
+        snprintf(c->err, c->err_cap, "%s:%u: unsupported section [%s]", c->path,
+                 lineno, key);
+      }
+      return false;
+    }
+    return true;
+  }
+  bool ok = true;
+  if (c->section == RH_SEC_APP) {
+    if (!strcmp(key, "id")) {
+      ok = copy_str(c->spec->app_id, sizeof(c->spec->app_id), val);
+    } else if (!strcmp(key, "executable") || !strcmp(key, "helper")) {
+      ok = resolve_rel_path(c->base_dir, val, c->spec->helper_path,
+                            sizeof(c->spec->helper_path));
+    } else if (!strcmp(key, "type")) {
+      if (strcmp(val, "helper") != 0) {
+        set_err(c->err, c->err_cap,
+                "only type = helper is supported in shortcuts");
+        ok = false;
+      }
+    } else if (!strcmp(key, "profile")) {
+      ok = copy_str(c->spec->profile, sizeof(c->spec->profile), val);
+    } else if (!strcmp(key, "observer")) {
+      ok = copy_str(c->spec->app_observer, sizeof(c->spec->app_observer), val);
+    } else if (!strncmp(key, "config.", 7) && key[7]) {
+      if (c->spec->config_count >= VT_RUN_HERE_MAX_CONFIGS) {
+        set_err(c->err, c->err_cap, "too many config entries in shortcut");
+        ok = false;
+      } else {
+        int n = snprintf(c->spec->configs[c->spec->config_count],
+                         sizeof(c->spec->configs[0]), "%s=%s", key, val);
+        if (n <= 0 || (size_t)n >= sizeof(c->spec->configs[0])) {
+          set_err(c->err, c->err_cap, "config entry too long");
+          ok = false;
+        } else {
+          c->spec->config_count++;
+        }
+      }
+    } else {
+      if (c->err && c->err_cap) {
+        snprintf(c->err, c->err_cap, "%s:%u: unknown app key '%s'", c->path,
+                 lineno, key);
+      }
+      ok = false;
+    }
+  } else if (c->section == RH_SEC_OBS) {
+    if (!strcmp(key, "id")) {
+      ok = copy_str(c->spec->observer_id, sizeof(c->spec->observer_id), val);
+    } else if (!strcmp(key, "executable")) {
+      ok = resolve_rel_path(c->base_dir, val, c->spec->observer_exec,
+                            sizeof(c->spec->observer_exec));
+    } else if (!strcmp(key, "profile")) {
+      ok = copy_str(c->spec->observer_profile,
+                    sizeof(c->spec->observer_profile), val);
+    } else if (!strcmp(key, "args")) {
+      ok =
+          copy_str(c->spec->observer_args, sizeof(c->spec->observer_args), val);
+    } else {
+      if (c->err && c->err_cap) {
+        snprintf(c->err, c->err_cap, "%s:%u: unknown observer key '%s'",
+                 c->path, lineno, key);
+      }
+      ok = false;
+    }
+  } else {
+    set_err(c->err, c->err_cap, "key outside [app] or [observer] section");
+    ok = false;
+  }
+  if (!ok && c->err && !c->err[0]) {
+    set_err(c->err, c->err_cap, "shortcut field too long");
+  }
+  return ok;
 }
 
 bool vt_run_here_load_shortcut(const char *path, vt_run_here_spec *spec,
@@ -171,18 +290,10 @@ bool vt_run_here_load_shortcut(const char *path, vt_run_here_spec *spec,
     return false;
   }
   memset(spec, 0, sizeof(*spec));
-  FILE *f = fopen(path, "r");
-  if (!f) {
-    if (err && err_cap) {
-      snprintf(err, err_cap, "could not open %s: %s", path, strerror(errno));
-    }
-    return false;
-  }
   char base_dir[PATH_MAX];
   char abs_shortcut[PATH_MAX];
   const char *src_path = realpath(path, abs_shortcut) ? abs_shortcut : path;
   if (!copy_str(base_dir, sizeof(base_dir), src_path)) {
-    fclose(f);
     set_err(err, err_cap, "shortcut path too long");
     return false;
   }
@@ -196,136 +307,18 @@ bool vt_run_here_load_shortcut(const char *path, vt_run_here_spec *spec,
   } else {
     (void)copy_str(base_dir, sizeof(base_dir), ".");
   }
-
-  enum { SEC_NONE = 0, SEC_APP, SEC_OBS } section = SEC_NONE;
-  char line[1024];
-  unsigned lineno = 0;
-  bool ok = true;
-  while (fgets(line, sizeof(line), f)) {
-    lineno++;
-    char *t = trim_ws(line);
-    if (!*t || *t == '#' || *t == ';') {
-      continue;
+  shortcut_ini_ctx ctx = {
+      .path = path,
+      .base_dir = base_dir,
+      .spec = spec,
+      .err = err,
+      .err_cap = err_cap,
+  };
+  int err_no = 0;
+  if (!vt_ini_parse_file(path, 65536, shortcut_ini_cb, &ctx, &err_no)) {
+    if (err_no && err && err_cap && !err[0]) {
+      snprintf(err, err_cap, "could not open %s: %s", path, strerror(err_no));
     }
-    if (*t == '[') {
-      char *close = strchr(t + 1, ']');
-      if (!close || close[1] != '\0') {
-        if (err && err_cap) {
-          snprintf(err, err_cap, "%s:%u: invalid section header", path, lineno);
-        }
-        ok = false;
-        break;
-      }
-      *close = '\0';
-      char *sec = t + 1;
-      if (!strcmp(sec, "app")) {
-        section = SEC_APP;
-      } else if (!strncmp(sec, "app.", 4) && sec[4]) {
-        section = SEC_APP;
-        if (!copy_str(spec->app_id, sizeof(spec->app_id), sec + 4)) {
-          set_err(err, err_cap, "app id too long");
-          ok = false;
-          break;
-        }
-      } else if (!strcmp(sec, "observer")) {
-        section = SEC_OBS;
-        spec->has_observer = true;
-      } else if (!strncmp(sec, "observer.", 9) && sec[9]) {
-        section = SEC_OBS;
-        spec->has_observer = true;
-        if (!copy_str(spec->observer_id, sizeof(spec->observer_id), sec + 9)) {
-          set_err(err, err_cap, "observer id too long");
-          ok = false;
-          break;
-        }
-      } else {
-        if (err && err_cap) {
-          snprintf(err, err_cap, "%s:%u: unsupported section [%s]", path,
-                   lineno, sec);
-        }
-        ok = false;
-        break;
-      }
-      continue;
-    }
-    char *eq = strchr(t, '=');
-    if (!eq) {
-      if (err && err_cap) {
-        snprintf(err, err_cap, "%s:%u: expected key = value", path, lineno);
-      }
-      ok = false;
-      break;
-    }
-    *eq = '\0';
-    char *key = trim_ws(t);
-    char *val = trim_ws(eq + 1);
-    if (section == SEC_APP) {
-      if (!strcmp(key, "id")) {
-        ok = copy_str(spec->app_id, sizeof(spec->app_id), val);
-      } else if (!strcmp(key, "executable") || !strcmp(key, "helper")) {
-        ok = resolve_rel_path(base_dir, val, spec->helper_path,
-                              sizeof(spec->helper_path));
-      } else if (!strcmp(key, "type")) {
-        if (strcmp(val, "helper") != 0) {
-          set_err(err, err_cap, "only type = helper is supported in shortcuts");
-          ok = false;
-        }
-      } else if (!strcmp(key, "profile")) {
-        ok = copy_str(spec->profile, sizeof(spec->profile), val);
-      } else if (!strcmp(key, "observer")) {
-        ok = copy_str(spec->app_observer, sizeof(spec->app_observer), val);
-      } else if (!strncmp(key, "config.", 7) && key[7]) {
-        if (spec->config_count >= VT_RUN_HERE_MAX_CONFIGS) {
-          set_err(err, err_cap, "too many config entries in shortcut");
-          ok = false;
-        } else {
-          int n = snprintf(spec->configs[spec->config_count],
-                           sizeof(spec->configs[0]), "%s=%s", key, val);
-          if (n <= 0 || (size_t)n >= sizeof(spec->configs[0])) {
-            set_err(err, err_cap, "config entry too long");
-            ok = false;
-          } else {
-            spec->config_count++;
-          }
-        }
-      } else {
-        if (err && err_cap) {
-          snprintf(err, err_cap, "%s:%u: unknown app key '%s'", path, lineno,
-                   key);
-        }
-        ok = false;
-      }
-    } else if (section == SEC_OBS) {
-      if (!strcmp(key, "id")) {
-        ok = copy_str(spec->observer_id, sizeof(spec->observer_id), val);
-      } else if (!strcmp(key, "executable")) {
-        ok = resolve_rel_path(base_dir, val, spec->observer_exec,
-                              sizeof(spec->observer_exec));
-      } else if (!strcmp(key, "profile")) {
-        ok = copy_str(spec->observer_profile, sizeof(spec->observer_profile),
-                      val);
-      } else if (!strcmp(key, "args")) {
-        ok = copy_str(spec->observer_args, sizeof(spec->observer_args), val);
-      } else {
-        if (err && err_cap) {
-          snprintf(err, err_cap, "%s:%u: unknown observer key '%s'", path,
-                   lineno, key);
-        }
-        ok = false;
-      }
-    } else {
-      set_err(err, err_cap, "key outside [app] or [observer] section");
-      ok = false;
-    }
-    if (!ok) {
-      if (err && !err[0]) {
-        set_err(err, err_cap, "shortcut field too long");
-      }
-      break;
-    }
-  }
-  fclose(f);
-  if (!ok) {
     return false;
   }
   if (!spec->app_id[0] || !spec->helper_path[0]) {

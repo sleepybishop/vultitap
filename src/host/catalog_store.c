@@ -5,6 +5,7 @@
 #include "host/artifact.h"
 #include "ipc/adapter.h"
 #include "platform/file.h"
+#include "platform/ini.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -37,7 +38,6 @@ struct vt_catalog_store {
   vt_artifact_store artifacts;
   vt_artifact_checker *checker;
   bool allow_missing_observers;
-  bool loading_initial;
   bool recovery_required;
   uint64_t next_revision;
   vt_catalog_rev *active;
@@ -148,7 +148,8 @@ static bool edits_allowed(const vt_catalog_store *store, char *err,
 }
 
 static bool build_rev_entries(const vt_catalog_store *store,
-                              vt_catalog_rev *rev, char *err, size_t err_cap) {
+                              vt_catalog_rev *rev, bool initial, char *err,
+                              size_t err_cap) {
   for (size_t i = 0; i < rev->observer_count; i++) {
     const vt_observer_def *obs = &rev->observers[i];
     if (!valid_id(obs->id) || !strcmp(obs->id, "none")) {
@@ -249,10 +250,9 @@ static bool build_rev_entries(const vt_catalog_store *store,
         return false;
       }
     }
-    if (!managed &&
-        (!def->executable[0] ||
-         (!store->loading_initial && !app_unchanged_from_active(store, def) &&
-          !vt_catalog_executable_available(def->executable)))) {
+    if (!managed && (!def->executable[0] ||
+                     (!initial && !app_unchanged_from_active(store, def) &&
+                      !vt_catalog_executable_available(def->executable)))) {
       if (err && err_cap) {
         snprintf(err, err_cap, "app %s executable not runnable: %s", def->id,
                  def->executable);
@@ -312,18 +312,11 @@ vt_catalog_store *vt_catalog_store_create(void) {
     return NULL;
   }
   store->next_revision = 1;
-  vt_catalog_rev *initial = rev_alloc(store->next_revision++);
-  if (!initial) {
+  store->active = rev_alloc(store->next_revision++);
+  if (!store->active) {
     free(store);
     return NULL;
   }
-  char err[128];
-  if (!build_rev_entries(store, initial, err, sizeof(err))) {
-    rev_release(initial);
-    free(store);
-    return NULL;
-  }
-  store->active = initial;
   return store;
 }
 
@@ -335,17 +328,6 @@ void vt_catalog_store_destroy(vt_catalog_store *store) {
   rev_release(store->previous);
   rev_release(store->staged);
   free(store);
-}
-
-static char *trim(char *s) {
-  while (*s && isspace((unsigned char)*s)) {
-    s++;
-  }
-  size_t n = strlen(s);
-  while (n && isspace((unsigned char)s[n - 1])) {
-    s[--n] = '\0';
-  }
-  return s;
 }
 
 static bool append_config_kv(vt_app_def *def, const char *key,
@@ -369,217 +351,192 @@ static bool catalog_field(char *dest, size_t cap, const char *value) {
   return true;
 }
 
-enum { CATALOG_LINE_CAPACITY = 1024 };
+typedef struct {
+  vt_catalog_rev *rev;
+  char *err;
+  size_t err_cap;
+  enum { CAT_SEC_NONE, CAT_SEC_APP, CAT_SEC_OBSERVER } sec;
+  vt_app_def *cur_app;
+  vt_observer_def *cur_obs;
+} catalog_ini_ctx;
 
-static bool parse_catalog_ini(const char *text, vt_catalog_rev *rev, char *err,
-                              size_t err_cap) {
-  enum { SEC_NONE, SEC_APP, SEC_OBSERVER } sec = SEC_NONE;
-  vt_app_def *cur_app = NULL;
-  vt_observer_def *cur_obs = NULL;
-  const char *p = text ? text : "";
-  unsigned line_no = 0;
-
-  while (*p) {
-    line_no++;
-    const char *nl = strchr(p, '\n');
-    size_t len = nl ? (size_t)(nl - p) : strlen(p);
-    p = nl ? nl + 1 : p + len;
-    if (len >= CATALOG_LINE_CAPACITY) {
-      if (err && err_cap) {
-        snprintf(err, err_cap, "line %u: line too long", line_no);
+static bool catalog_ini_cb(void *opaque, unsigned line_no, vt_ini_event ev,
+                           const char *sec_name, const char *key,
+                           const char *val) {
+  (void)sec_name;
+  catalog_ini_ctx *c = opaque;
+  if (ev == VT_INI_LINE_TOO_LONG) {
+    if (c->err && c->err_cap) {
+      snprintf(c->err, c->err_cap, "line %u: line too long", line_no);
+    }
+    return false;
+  }
+  if (ev == VT_INI_BAD_SECTION) {
+    if (c->err && c->err_cap) {
+      snprintf(c->err, c->err_cap, "line %u: malformed section header",
+               line_no);
+    }
+    return false;
+  }
+  if (ev == VT_INI_SECTION) {
+    if (!strncmp(key, "app.", 4)) {
+      if (c->rev->app_count >= VT_CATALOG_MAX_APPS) {
+        set_err(c->err, c->err_cap, "too many apps in catalog");
+        return false;
+      }
+      c->cur_app = &c->rev->app_defs[c->rev->app_count++];
+      *c->cur_app = (vt_app_def){0};
+      if (!catalog_field(c->cur_app->id, sizeof(c->cur_app->id), key + 4))
+        goto too_long;
+      c->cur_obs = NULL;
+      c->sec = CAT_SEC_APP;
+    } else if (!strncmp(key, "observer.", 9)) {
+      if (c->rev->observer_count >= VT_CATALOG_MAX_OBSERVERS) {
+        set_err(c->err, c->err_cap, "too many observers in catalog");
+        return false;
+      }
+      c->cur_obs = &c->rev->observers[c->rev->observer_count++];
+      *c->cur_obs = (vt_observer_def){0};
+      if (!catalog_field(c->cur_obs->id, sizeof(c->cur_obs->id), key + 9))
+        goto too_long;
+      c->cur_app = NULL;
+      c->sec = CAT_SEC_OBSERVER;
+    } else {
+      if (c->err && c->err_cap) {
+        snprintf(c->err, c->err_cap, "line %u: unknown section [%s]", line_no,
+                 key);
       }
       return false;
     }
-    char buf[CATALOG_LINE_CAPACITY];
-    memcpy(buf, nl ? (p - len - 1) : (p - len), len);
-    buf[len] = '\0';
-    char *line = trim(buf);
-    if (!*line || *line == '#' || *line == ';') {
-      continue;
+    return true;
+  }
+  if (ev == VT_INI_BAD_LINE || c->sec == CAT_SEC_NONE) {
+    if (c->err && c->err_cap) {
+      snprintf(c->err, c->err_cap,
+               "line %u: expected key = value inside section", line_no);
     }
-    if (*line == '[') {
-      size_t slen = strlen(line);
-      if (slen < 3 || line[slen - 1] != ']') {
-        if (err && err_cap) {
-          snprintf(err, err_cap, "line %u: malformed section header", line_no);
+    return false;
+  }
+  if (c->sec == CAT_SEC_APP) {
+    if (!strcmp(key, "type")) {
+      if (strcmp(val, "helper") != 0) {
+        if (c->err && c->err_cap) {
+          snprintf(c->err, c->err_cap, "line %u: unknown app type: %s", line_no,
+                   val);
         }
         return false;
       }
-      line[slen - 1] = '\0';
-      char *name = trim(line + 1);
-      if (!strncmp(name, "app.", 4)) {
-        if (rev->app_count >= VT_CATALOG_MAX_APPS) {
-          set_err(err, err_cap, "too many apps in catalog");
-          return false;
-        }
-        cur_app = &rev->app_defs[rev->app_count++];
-        *cur_app = (vt_app_def){0};
-        if (!catalog_field(cur_app->id, sizeof(cur_app->id), name + 4))
-          goto too_long;
-        cur_obs = NULL;
-        sec = SEC_APP;
-      } else if (!strncmp(name, "observer.", 9)) {
-        if (rev->observer_count >= VT_CATALOG_MAX_OBSERVERS) {
-          set_err(err, err_cap, "too many observers in catalog");
-          return false;
-        }
-        cur_obs = &rev->observers[rev->observer_count++];
-        *cur_obs = (vt_observer_def){0};
-        if (!catalog_field(cur_obs->id, sizeof(cur_obs->id), name + 9))
-          goto too_long;
-        cur_app = NULL;
-        sec = SEC_OBSERVER;
-      } else {
-        if (err && err_cap) {
-          snprintf(err, err_cap, "line %u: unknown section [%s]", line_no,
-                   name);
+    } else if (!strcmp(key, "executable")) {
+      if (!catalog_field(c->cur_app->executable, sizeof(c->cur_app->executable),
+                         val))
+        goto too_long;
+    } else if (!strcmp(key, "artifact_format")) {
+      if (!val[0] || strcmp(val, "vtap-v1") != 0) {
+        set_err(c->err, c->err_cap, "unsupported artifact format");
+        return false;
+      }
+      if (!catalog_field(c->cur_app->artifact_format,
+                         sizeof(c->cur_app->artifact_format), val))
+        goto too_long;
+    } else if (!strcmp(key, "artifact_sha256")) {
+      if (!val[0]) {
+        set_err(c->err, c->err_cap, "missing artifact digest");
+        return false;
+      }
+      if (!catalog_field(c->cur_app->artifact_sha256,
+                         sizeof(c->cur_app->artifact_sha256), val))
+        goto too_long;
+      for (char *h = c->cur_app->artifact_sha256; *h; h++)
+        *h = (char)tolower((unsigned char)*h);
+    } else if (!strcmp(key, "artifact_bytes")) {
+      char *end;
+      errno = 0;
+      unsigned long long bytes = strtoull(val, &end, 10);
+      if (!isdigit((unsigned char)*val) || errno || *end || !bytes ||
+          bytes > VT_ARTIFACT_MAX_BYTES) {
+        set_err(c->err, c->err_cap, "invalid artifact byte count");
+        return false;
+      }
+      c->cur_app->artifact_bytes = (uint64_t)bytes;
+    } else if (!strcmp(key, "save_dir")) {
+      if (!catalog_field(c->cur_app->save_dir, sizeof(c->cur_app->save_dir),
+                         val))
+        goto too_long;
+    } else if (!strcmp(key, "profile")) {
+      if (!catalog_field(c->cur_app->profile, sizeof(c->cur_app->profile), val))
+        goto too_long;
+    } else if (!strcmp(key, "observer")) {
+      if (!catalog_field(c->cur_app->default_observer,
+                         sizeof(c->cur_app->default_observer), val))
+        goto too_long;
+    } else if (!strcmp(key, "width")) {
+      if (!parse_u32(val, &c->cur_app->width)) {
+        if (c->err && c->err_cap) {
+          snprintf(c->err, c->err_cap, "line %u: invalid width: %s", line_no,
+                   val);
         }
         return false;
       }
-      continue;
-    }
-    char *eq = strchr(line, '=');
-    if (!eq || sec == SEC_NONE) {
-      if (err && err_cap) {
-        snprintf(err, err_cap, "line %u: expected key = value inside section",
-                 line_no);
+    } else if (!strcmp(key, "height")) {
+      if (!parse_u32(val, &c->cur_app->height)) {
+        if (c->err && c->err_cap) {
+          snprintf(c->err, c->err_cap, "line %u: invalid height: %s", line_no,
+                   val);
+        }
+        return false;
+      }
+    } else if (!strncmp(key, "config.", 7) && key[7]) {
+      if (!append_config_kv(c->cur_app, key + 7, val)) {
+        set_err(c->err, c->err_cap, "app config exceeds capacity");
+        return false;
+      }
+    } else {
+      if (c->err && c->err_cap) {
+        snprintf(c->err, c->err_cap, "line %u: unknown app key: %s", line_no,
+                 key);
       }
       return false;
     }
-    *eq = '\0';
-    char *key = trim(line);
-    char *val = trim(eq + 1);
-    if (sec == SEC_APP) {
-      if (!strcmp(key, "type")) {
-        if (strcmp(val, "helper") != 0) {
-          if (err && err_cap) {
-            snprintf(err, err_cap, "line %u: unknown app type: %s", line_no,
-                     val);
-          }
-          return false;
-        }
-      } else if (!strcmp(key, "executable")) {
-        if (!catalog_field(cur_app->executable, sizeof(cur_app->executable),
-                           val))
-          goto too_long;
-      } else if (!strcmp(key, "artifact_format")) {
-        if (!val[0] || strcmp(val, "vtap-v1") != 0) {
-          set_err(err, err_cap, "unsupported artifact format");
-          return false;
-        }
-        if (!catalog_field(cur_app->artifact_format,
-                           sizeof(cur_app->artifact_format), val))
-          goto too_long;
-      } else if (!strcmp(key, "artifact_sha256")) {
-        if (!val[0]) {
-          set_err(err, err_cap, "missing artifact digest");
-          return false;
-        }
-        if (!catalog_field(cur_app->artifact_sha256,
-                           sizeof(cur_app->artifact_sha256), val))
-          goto too_long;
-        for (char *h = cur_app->artifact_sha256; *h; h++)
-          *h = (char)tolower((unsigned char)*h);
-      } else if (!strcmp(key, "artifact_bytes")) {
-        char *end;
-        errno = 0;
-        unsigned long long bytes = strtoull(val, &end, 10);
-        if (!isdigit((unsigned char)*val) || errno || *end || !bytes ||
-            bytes > VT_ARTIFACT_MAX_BYTES) {
-          set_err(err, err_cap, "invalid artifact byte count");
-          return false;
-        }
-        cur_app->artifact_bytes = (uint64_t)bytes;
-      } else if (!strcmp(key, "save_dir")) {
-        if (!catalog_field(cur_app->save_dir, sizeof(cur_app->save_dir), val))
-          goto too_long;
-      } else if (!strcmp(key, "profile")) {
-        if (!catalog_field(cur_app->profile, sizeof(cur_app->profile), val))
-          goto too_long;
-      } else if (!strcmp(key, "observer")) {
-        if (!catalog_field(cur_app->default_observer,
-                           sizeof(cur_app->default_observer), val))
-          goto too_long;
-      } else if (!strcmp(key, "width")) {
-        if (!parse_u32(val, &cur_app->width)) {
-          if (err && err_cap) {
-            snprintf(err, err_cap, "line %u: invalid width: %s", line_no, val);
-          }
-          return false;
-        }
-      } else if (!strcmp(key, "height")) {
-        if (!parse_u32(val, &cur_app->height)) {
-          if (err && err_cap) {
-            snprintf(err, err_cap, "line %u: invalid height: %s", line_no, val);
-          }
-          return false;
-        }
-      } else if (!strncmp(key, "config.", 7) && key[7]) {
-        if (!append_config_kv(cur_app, key + 7, val)) {
-          set_err(err, err_cap, "app config exceeds capacity");
-          return false;
-        }
-      } else {
-        if (err && err_cap) {
-          snprintf(err, err_cap, "line %u: unknown app key: %s", line_no, key);
-        }
-        return false;
+  } else if (c->sec == CAT_SEC_OBSERVER) {
+    if (!strcmp(key, "executable")) {
+      if (!catalog_field(c->cur_obs->executable, sizeof(c->cur_obs->executable),
+                         val))
+        goto too_long;
+    } else if (!strcmp(key, "args")) {
+      if (!catalog_field(c->cur_obs->args, sizeof(c->cur_obs->args), val))
+        goto too_long;
+    } else if (!strcmp(key, "profile")) {
+      if (!catalog_field(c->cur_obs->profile, sizeof(c->cur_obs->profile), val))
+        goto too_long;
+    } else {
+      if (c->err && c->err_cap) {
+        snprintf(c->err, c->err_cap, "line %u: unknown observer key: %s",
+                 line_no, key);
       }
-    } else if (sec == SEC_OBSERVER) {
-      if (!strcmp(key, "executable")) {
-        if (!catalog_field(cur_obs->executable, sizeof(cur_obs->executable),
-                           val))
-          goto too_long;
-      } else if (!strcmp(key, "args")) {
-        if (!catalog_field(cur_obs->args, sizeof(cur_obs->args), val))
-          goto too_long;
-      } else if (!strcmp(key, "profile")) {
-        if (!catalog_field(cur_obs->profile, sizeof(cur_obs->profile), val))
-          goto too_long;
-      } else {
-        if (err && err_cap) {
-          snprintf(err, err_cap, "line %u: unknown observer key: %s", line_no,
-                   key);
-        }
-        return false;
-      }
+      return false;
     }
   }
   return true;
 
 too_long:
-  if (err && err_cap)
-    snprintf(err, err_cap, "line %u: catalog field too long", line_no);
+  if (c->err && c->err_cap)
+    snprintf(c->err, c->err_cap, "line %u: catalog field too long", line_no);
   return false;
 }
 
-static bool vt_catalog_store_stage_text(vt_catalog_store *store,
-                                        const char *text, char *err,
-                                        size_t err_cap) {
-  if (!store || !text) {
-    set_err(err, err_cap, "invalid arguments");
-    return false;
-  }
-  vt_catalog_rev *cand = rev_alloc(store->next_revision);
-  if (!cand) {
-    set_err(err, err_cap, "out of memory");
-    return false;
-  }
-  if (!parse_catalog_ini(text, cand, err, err_cap) ||
-      !build_rev_entries(store, cand, err, err_cap)) {
-    rev_release(cand);
-    return false;
-  }
-  rev_release(store->staged);
-  store->staged = cand;
-  return true;
+static bool parse_catalog_ini(const char *text, vt_catalog_rev *rev, char *err,
+                              size_t err_cap) {
+  catalog_ini_ctx ctx = {.rev = rev, .err = err, .err_cap = err_cap};
+  return vt_ini_parse(text, catalog_ini_cb, &ctx);
 }
 
-bool vt_catalog_store_stage_file(vt_catalog_store *store, const char *path,
-                                 char *err, size_t err_cap) {
+/* A reload must not replace pending edits until it can publish the file. */
+static vt_catalog_rev *read_revision(const vt_catalog_store *store,
+                                     const char *path, bool initial, char *err,
+                                     size_t err_cap) {
   if (!store || !path || !*path) {
     set_err(err, err_cap, "missing catalog path");
-    return false;
+    return NULL;
   }
   size_t len = 0;
   void *raw = vt_file_read(path, 256 * 1024, &len);
@@ -587,25 +544,40 @@ bool vt_catalog_store_stage_file(vt_catalog_store *store, const char *path,
     if (err && err_cap) {
       snprintf(err, err_cap, "could not read catalog file: %s", path);
     }
-    return false;
+    return NULL;
   }
   if (memchr(raw, 0, len)) {
     free(raw);
     set_err(err, err_cap, "invalid NUL in catalog");
-    return false;
+    return NULL;
   }
-  char *text = malloc(len + 1);
+  char *text = realloc(raw, len + 1);
   if (!text) {
     free(raw);
     set_err(err, err_cap, "out of memory");
-    return false;
+    return NULL;
   }
-  memcpy(text, raw, len);
   text[len] = '\0';
-  free(raw);
-  bool ok = vt_catalog_store_stage_text(store, text, err, err_cap);
+  vt_catalog_rev *cand = rev_alloc(store->next_revision);
+  if (!cand) {
+    set_err(err, err_cap, "out of memory");
+  } else if (!parse_catalog_ini(text, cand, err, err_cap) ||
+             !build_rev_entries(store, cand, initial, err, err_cap)) {
+    rev_release(cand);
+    cand = NULL;
+  }
   free(text);
-  return ok;
+  return cand;
+}
+
+bool vt_catalog_store_stage_file(vt_catalog_store *store, const char *path,
+                                 char *err, size_t err_cap) {
+  vt_catalog_rev *cand = read_revision(store, path, false, err, err_cap);
+  if (!cand)
+    return false;
+  rev_release(store->staged);
+  store->staged = cand;
+  return true;
 }
 
 static vt_catalog_rev *stage_begin(vt_catalog_store *store, char *err,
@@ -623,7 +595,7 @@ static vt_catalog_rev *stage_begin(vt_catalog_store *store, char *err,
 
 static bool stage_commit(vt_catalog_store *store, vt_catalog_rev *cand,
                          char *err, size_t err_cap) {
-  if (!build_rev_entries(store, cand, err, err_cap)) {
+  if (!build_rev_entries(store, cand, false, err, err_cap)) {
     rev_release(cand);
     return false;
   }
@@ -896,49 +868,48 @@ static bool provision_rev_storage(const vt_catalog_store *store,
   return true;
 }
 
+/* On success, take ownership of next and clear any pending edits. */
+static bool activate_revision(vt_catalog_store *store, vt_catalog_rev *next,
+                              vt_session *session, bool initial, char *err,
+                              size_t err_cap) {
+  if (!provision_rev_storage(store, next, err, err_cap) ||
+      (!initial && !persist_revision(store, next, err, err_cap))) {
+    return false;
+  }
+  if (next != store->staged)
+    rev_release(store->staged);
+  store->staged = NULL;
+  next->revision = store->next_revision++;
+  rev_release(store->previous);
+  if (initial || store->recovery_required) {
+    rev_release(store->active);
+    store->previous = NULL;
+  } else {
+    store->previous = store->active;
+  }
+  store->active = next;
+  store->recovery_required = false;
+  vt_catalog_store_bind_session(store, session);
+  return true;
+}
+
 bool vt_catalog_store_activate(vt_catalog_store *store, vt_session *session,
                                char *err, size_t err_cap) {
   if (!store || !store->staged) {
     set_err(err, err_cap, "no staged catalog revision to activate");
     return false;
   }
-  if (!edits_allowed(store, err, err_cap)) {
-    return false;
-  }
-  vt_catalog_rev *next = store->staged;
-  if (!provision_rev_storage(store, next, err, err_cap) ||
-      !persist_revision(store, next, err, err_cap)) {
-    return false;
-  }
-  store->staged = NULL;
-  next->revision = store->next_revision++;
-  rev_release(store->previous);
-  store->previous = store->active;
-  store->active = next;
-  if (session) {
-    vt_catalog_store_bind_session(store, session);
-  }
-  return true;
+  return edits_allowed(store, err, err_cap) &&
+         activate_revision(store, store->staged, session, false, err, err_cap);
 }
 
 bool vt_catalog_store_reload_file(vt_catalog_store *store, const char *path,
                                   vt_session *session, char *err,
                                   size_t err_cap) {
-  if (!store) {
-    set_err(err, err_cap, "invalid catalog store");
+  vt_catalog_rev *next = read_revision(store, path, false, err, err_cap);
+  if (!next || !activate_revision(store, next, session, false, err, err_cap)) {
+    rev_release(next);
     return false;
-  }
-  if (!vt_catalog_store_stage_file(store, path, err, err_cap))
-    return false;
-  bool blocked = store->recovery_required;
-  store->recovery_required = false;
-  if (!vt_catalog_store_activate(store, session, err, err_cap)) {
-    store->recovery_required = blocked;
-    return false;
-  }
-  if (blocked) {
-    rev_release(store->previous);
-    store->previous = NULL;
   }
   return true;
 }
@@ -950,26 +921,12 @@ bool vt_catalog_store_load_initial_file(vt_catalog_store *store,
     set_err(err, err_cap, "invalid catalog store");
     return false;
   }
-  store->loading_initial = true;
-  bool ok = vt_catalog_store_stage_file(store, path, err, err_cap);
-  store->loading_initial = false;
-  if (!ok) {
+  vt_catalog_rev *next = read_revision(store, path, true, err, err_cap);
+  if (!next || !activate_revision(store, next, session, true, err, err_cap)) {
+    rev_release(next);
     store->recovery_required = true;
     return false;
   }
-  if (!provision_rev_storage(store, store->staged, err, err_cap)) {
-    vt_catalog_store_discard(store);
-    store->recovery_required = true;
-    return false;
-  }
-  rev_release(store->active);
-  rev_release(store->previous);
-  store->previous = NULL;
-  store->active = store->staged;
-  store->staged = NULL;
-  store->active->revision = store->next_revision++;
-  store->recovery_required = false;
-  vt_catalog_store_bind_session(store, session);
   return true;
 }
 
@@ -1096,7 +1053,7 @@ static bool write_revision(const vt_catalog_rev *rev, const char *path,
   for (const char *line = buf; *line;) {
     const char *nl = strchr(line, '\n');
     size_t len = nl ? (size_t)(nl - line) : strlen(line);
-    if (len >= CATALOG_LINE_CAPACITY) {
+    if (len >= VT_INI_LINE_MAX) {
       free(buf);
       set_err(err, err_cap, "serialized catalog line too long");
       return false;

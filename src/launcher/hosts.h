@@ -49,9 +49,6 @@ bool vt_hosts_resolve_dir(const char *override_dir, char *out, size_t cap);
 bool vt_hosts_load(const char *store_dir, vt_host_store *store, char *err,
                    size_t err_cap);
 
-/* atomically save known hosts to <store_dir>/hosts.ini (mode 0600) */
-bool vt_hosts_save(const vt_host_store *store, char *err, size_t err_cap);
-
 /* find a host by slug, friendly name, or verified device_id */
 vt_known_host *vt_hosts_find(vt_host_store *store, const char *query);
 const vt_known_host *vt_hosts_find_const(const vt_host_store *store,
@@ -85,13 +82,9 @@ bool vt_hosts_prepare_return_path(vt_host_store *store, const char *label,
                                   char path_out[640], char *err,
                                   size_t err_cap);
 
-/* record a saved guest return file in hosts.ini without altering any
- * management profile */
+/* index the child's saved guest return and preserve its friendly name */
 bool vt_hosts_record_return(vt_host_store *store, const char *slug,
-                            const char *label, const char *address,
-                            uint16_t port, const char *tls_name,
-                            const char *last_app, const char *last_profile,
-                            const char *return_file, char *err, size_t err_cap);
+                            const char *label, char *err, size_t err_cap);
 
 /* remove a host's management profile without affecting guest return records */
 bool vt_hosts_forget_profile(vt_host_store *store, const char *query, char *err,

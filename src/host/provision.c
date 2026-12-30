@@ -4,6 +4,7 @@
 #include "ipc/wire.h"
 #include "platform/base.h"
 #include "platform/file.h"
+#include "platform/ini.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -335,15 +336,65 @@ done:
   return ok;
 }
 
-static char *trim_ws(char *s) {
-  while (*s && isspace((unsigned char)*s)) {
-    s++;
+typedef struct {
+  vt_host_profile *profile;
+  char *err;
+  size_t err_cap;
+} profile_ini_ctx;
+
+static bool profile_ini_cb(void *opaque, unsigned line_no, vt_ini_event ev,
+                           const char *sec, const char *k, const char *v) {
+  (void)line_no;
+  (void)sec;
+  if (ev != VT_INI_KV) {
+    return true;
   }
-  size_t n = strlen(s);
-  while (n && isspace((unsigned char)s[n - 1])) {
-    s[--n] = '\0';
+  profile_ini_ctx *c = opaque;
+  vt_host_profile *profile = c->profile;
+  if (!strcmp(k, "device_id")) {
+    snprintf(profile->device_id, sizeof(profile->device_id), "%s", v);
+  } else if (!strcmp(k, "bind_address")) {
+    snprintf(profile->bind_address, sizeof(profile->bind_address), "%s", v);
+  } else if (!strcmp(k, "advertise_address")) {
+    snprintf(profile->advertise_address, sizeof(profile->advertise_address),
+             "%s", v);
+  } else if (!strcmp(k, "tls_name")) {
+    snprintf(profile->tls_name, sizeof(profile->tls_name), "%s", v);
+  } else if (!strcmp(k, "port")) {
+    if (!isdigit((unsigned char)v[0])) {
+      set_err(c->err, c->err_cap, "invalid port in host profile");
+      return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long port = strtoul(v, &end, 10);
+    if (errno != 0 || !end || *end || port > UINT16_MAX) {
+      set_err(c->err, c->err_cap, "invalid port in host profile");
+      return false;
+    }
+    profile->port = (uint16_t)port;
+  } else if (!strcmp(k, "cert_path")) {
+    snprintf(profile->cert_path, sizeof(profile->cert_path), "%s", v);
+  } else if (!strcmp(k, "key_path")) {
+    snprintf(profile->key_path, sizeof(profile->key_path), "%s", v);
+  } else if (!strcmp(k, "trust_path")) {
+    snprintf(profile->trust_path, sizeof(profile->trust_path), "%s", v);
+  } else if (!strcmp(k, "catalog_path")) {
+    snprintf(profile->catalog_path, sizeof(profile->catalog_path), "%s", v);
+  } else if (!strcmp(k, "control_socket")) {
+    snprintf(profile->control_socket, sizeof(profile->control_socket), "%s", v);
+  } else if (!strcmp(k, "storage_root")) {
+    snprintf(profile->storage_root, sizeof(profile->storage_root), "%s", v);
+  } else if (!strcmp(k, "default_app")) {
+    snprintf(profile->default_app, sizeof(profile->default_app), "%s", v);
+  } else if (!strcmp(k, "display_enabled")) {
+    profile->display_enabled = !strcmp(v, "1") || !strcmp(v, "true");
+  } else if (!strcmp(k, "waiting_bin")) {
+    snprintf(profile->waiting_bin, sizeof(profile->waiting_bin), "%s", v);
+  } else if (!strcmp(k, "display_driver")) {
+    snprintf(profile->display_driver, sizeof(profile->display_driver), "%s", v);
   }
-  return s;
+  return true;
 }
 
 bool vt_provision_load_profile(const char *path, vt_host_profile *profile,
@@ -367,74 +418,10 @@ bool vt_provision_load_profile(const char *path, vt_host_profile *profile,
   text[len] = '\0';
   free(raw);
 
-  char *p = text;
-  while (*p) {
-    char *nl = strchr(p, '\n');
-    if (nl) {
-      *nl = '\0';
-    }
-    char *line = trim_ws(p);
-    p = nl ? nl + 1 : p + strlen(p);
-    if (!*line || *line == '#') {
-      continue;
-    }
-    char *eq = strchr(line, '=');
-    if (!eq) {
-      continue;
-    }
-    *eq = '\0';
-    char *k = trim_ws(line);
-    char *v = trim_ws(eq + 1);
-    if (!strcmp(k, "device_id")) {
-      snprintf(profile->device_id, sizeof(profile->device_id), "%s", v);
-    } else if (!strcmp(k, "bind_address")) {
-      snprintf(profile->bind_address, sizeof(profile->bind_address), "%s", v);
-    } else if (!strcmp(k, "advertise_address")) {
-      snprintf(profile->advertise_address, sizeof(profile->advertise_address),
-               "%s", v);
-    } else if (!strcmp(k, "tls_name")) {
-      snprintf(profile->tls_name, sizeof(profile->tls_name), "%s", v);
-    } else if (!strcmp(k, "port")) {
-      if (!isdigit((unsigned char)v[0])) {
-        free(text);
-        set_err(err, err_cap, "invalid port in host profile");
-        return false;
-      }
-      errno = 0;
-      char *end = NULL;
-      unsigned long port = strtoul(v, &end, 10);
-      if (errno != 0 || !end || *end || port > UINT16_MAX) {
-        free(text);
-        set_err(err, err_cap, "invalid port in host profile");
-        return false;
-      }
-      profile->port = (uint16_t)port;
-    } else if (!strcmp(k, "cert_path")) {
-      snprintf(profile->cert_path, sizeof(profile->cert_path), "%s", v);
-    } else if (!strcmp(k, "key_path")) {
-      snprintf(profile->key_path, sizeof(profile->key_path), "%s", v);
-    } else if (!strcmp(k, "trust_path")) {
-      snprintf(profile->trust_path, sizeof(profile->trust_path), "%s", v);
-    } else if (!strcmp(k, "catalog_path")) {
-      snprintf(profile->catalog_path, sizeof(profile->catalog_path), "%s", v);
-    } else if (!strcmp(k, "control_socket")) {
-      snprintf(profile->control_socket, sizeof(profile->control_socket), "%s",
-               v);
-    } else if (!strcmp(k, "storage_root")) {
-      snprintf(profile->storage_root, sizeof(profile->storage_root), "%s", v);
-    } else if (!strcmp(k, "default_app")) {
-      snprintf(profile->default_app, sizeof(profile->default_app), "%s", v);
-    } else if (!strcmp(k, "display_enabled")) {
-      profile->display_enabled = !strcmp(v, "1") || !strcmp(v, "true");
-    } else if (!strcmp(k, "waiting_bin")) {
-      snprintf(profile->waiting_bin, sizeof(profile->waiting_bin), "%s", v);
-    } else if (!strcmp(k, "display_driver")) {
-      snprintf(profile->display_driver, sizeof(profile->display_driver), "%s",
-               v);
-    }
-  }
+  profile_ini_ctx ctx = {.profile = profile, .err = err, .err_cap = err_cap};
+  bool ok = vt_ini_parse(text, profile_ini_cb, &ctx);
   free(text);
-  return true;
+  return ok;
 }
 
 static bool is_default_subpath(const char *state_dir, const char *path,
@@ -661,7 +648,7 @@ static void load_operators(vt_operators *ops) {
     if (nl) {
       *nl = '\0';
     }
-    char *line = trim_ws(p);
+    char *line = vt_trim_ws(p);
     p = nl ? nl + 1 : p + strlen(p);
     if (!strncmp(line, "next_id=", 8)) {
       unsigned long v = strtoul(line + 8, NULL, 10);
@@ -783,7 +770,7 @@ static bool read_prefixed_token(const char *path, const char prefix[5],
   buf[len] = '\0';
   OPENSSL_cleanse(raw, len);
   free(raw);
-  char *trimmed = trim_ws(buf);
+  char *trimmed = vt_trim_ws(buf);
   bool ok = decode_prefixed_token(trimmed, prefix, out);
   OPENSSL_cleanse(buf, sizeof(buf));
   return ok;

@@ -1,6 +1,7 @@
 #define _XOPEN_SOURCE 700
 
 #include "launcher/dispatch.h"
+#include "platform/ini.h"
 #include "platform/platform.h"
 
 #include <errno.h>
@@ -33,18 +34,6 @@ static bool copy_str(char *dst, size_t cap, const char *src) {
   }
   memcpy(dst, src, len + 1);
   return true;
-}
-
-static char *trim_ws(char *s) {
-  while (*s && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) {
-    s++;
-  }
-  size_t len = strlen(s);
-  while (len && (s[len - 1] == ' ' || s[len - 1] == '\t' ||
-                 s[len - 1] == '\r' || s[len - 1] == '\n')) {
-    s[--len] = '\0';
-  }
-  return s;
 }
 
 static bool find_executable(const char *candidate, char *out, size_t cap) {
@@ -112,6 +101,55 @@ static vt_client_handler *find_or_add_handler(vt_handler_registry *reg,
   return h;
 }
 
+typedef struct {
+  vt_handler_registry *reg;
+  enum { SEC_NONE = 0, SEC_HANDLER, SEC_DEFAULTS } section;
+  vt_client_handler *cur;
+} handlers_ini_ctx;
+
+static bool handlers_ini_cb(void *opaque, unsigned line_no, vt_ini_event ev,
+                            const char *sec, const char *key, const char *val) {
+  (void)line_no;
+  (void)sec;
+  handlers_ini_ctx *c = opaque;
+  if (ev == VT_INI_BAD_SECTION) {
+    c->section = SEC_NONE;
+    c->cur = NULL;
+    return true;
+  }
+  if (ev == VT_INI_SECTION) {
+    if (!strcmp(key, "defaults")) {
+      c->section = SEC_DEFAULTS;
+      c->cur = NULL;
+    } else if (!strncmp(key, "handler.", 8) && key[8]) {
+      c->section = SEC_HANDLER;
+      c->cur = find_or_add_handler(c->reg, key + 8);
+    } else {
+      c->section = SEC_NONE;
+      c->cur = NULL;
+    }
+    return true;
+  }
+  if (ev != VT_INI_KV) {
+    return true;
+  }
+  if (c->section == SEC_HANDLER && c->cur) {
+    if (!strcmp(key, "profile")) {
+      (void)copy_str(c->cur->profile, sizeof(c->cur->profile), val);
+    } else if (!strcmp(key, "executable")) {
+      (void)copy_str(c->cur->executable, sizeof(c->cur->executable), val);
+    }
+  } else if (c->section == SEC_DEFAULTS) {
+    for (size_t i = 0; i < c->reg->count; i++) {
+      if (!strcmp(c->reg->entries[i].profile, key) &&
+          !strcmp(c->reg->entries[i].name, val)) {
+        c->reg->entries[i].preferred = true;
+      }
+    }
+  }
+  return true;
+}
+
 void vt_handlers_load(const char *store_dir, vt_handler_registry *reg) {
   memset(reg, 0, sizeof(*reg));
   vt_client_handler *av = find_or_add_handler(reg, "vultitap-client");
@@ -128,61 +166,8 @@ void vt_handlers_load(const char *store_dir, vt_handler_registry *reg) {
   if (n <= 0 || (size_t)n >= sizeof(path)) {
     return;
   }
-  FILE *f = fopen(path, "r");
-  if (!f) {
-    return;
-  }
-  enum { SEC_NONE = 0, SEC_HANDLER, SEC_DEFAULTS } section = SEC_NONE;
-  vt_client_handler *cur = NULL;
-  char line[1024];
-  while (fgets(line, sizeof(line), f)) {
-    char *t = trim_ws(line);
-    if (!*t || *t == '#' || *t == ';') {
-      continue;
-    }
-    if (*t == '[') {
-      char *close = strchr(t + 1, ']');
-      if (!close || close[1] != '\0') {
-        section = SEC_NONE;
-        cur = NULL;
-        continue;
-      }
-      *close = '\0';
-      if (!strcmp(t + 1, "defaults")) {
-        section = SEC_DEFAULTS;
-        cur = NULL;
-      } else if (!strncmp(t + 1, "handler.", 8) && t[9]) {
-        section = SEC_HANDLER;
-        cur = find_or_add_handler(reg, t + 9);
-      } else {
-        section = SEC_NONE;
-        cur = NULL;
-      }
-      continue;
-    }
-    char *eq = strchr(t, '=');
-    if (!eq) {
-      continue;
-    }
-    *eq = '\0';
-    char *key = trim_ws(t);
-    char *val = trim_ws(eq + 1);
-    if (section == SEC_HANDLER && cur) {
-      if (!strcmp(key, "profile")) {
-        (void)copy_str(cur->profile, sizeof(cur->profile), val);
-      } else if (!strcmp(key, "executable")) {
-        (void)copy_str(cur->executable, sizeof(cur->executable), val);
-      }
-    } else if (section == SEC_DEFAULTS) {
-      for (size_t i = 0; i < reg->count; i++) {
-        if (!strcmp(reg->entries[i].profile, key) &&
-            !strcmp(reg->entries[i].name, val)) {
-          reg->entries[i].preferred = true;
-        }
-      }
-    }
-  }
-  fclose(f);
+  handlers_ini_ctx ctx = {.reg = reg};
+  (void)vt_ini_parse_file(path, 65536, handlers_ini_cb, &ctx, NULL);
 }
 
 bool vt_handlers_select(const vt_handler_registry *reg, const char *profile,

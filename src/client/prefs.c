@@ -3,6 +3,7 @@
 #include "client/prefs.h"
 #include "platform/base.h"
 #include "platform/file.h"
+#include "platform/ini.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -101,6 +102,46 @@ static void clean_nickname(char dest[VT_INVITE_NICK_SIZE], const char *src) {
   dest[out] = '\0';
 }
 
+static bool prefs_ini_cb(void *ctx, unsigned line_no, vt_ini_event ev,
+                         const char *section, const char *key,
+                         const char *val) {
+  (void)line_no;
+  (void)section;
+  if (ev != VT_INI_KV) {
+    return true;
+  }
+  vt_client_prefs *prefs = ctx;
+  long num;
+  if (!strcmp(key, "nickname")) {
+    clean_nickname(prefs->nickname, val);
+  } else if (!strcmp(key, "volume") && parse_long(val, 0, 100, &num)) {
+    prefs->volume = (int)num;
+  } else if (!strcmp(key, "mute") && parse_long(val, 0, 1, &num)) {
+    prefs->mute = num != 0;
+  } else if (!strcmp(key, "fullscreen") && parse_long(val, 0, 1, &num)) {
+    prefs->fullscreen = num != 0;
+  } else if (!strcmp(key, "integer_scale") && parse_long(val, 0, 1, &num)) {
+    prefs->integer_scale = num != 0;
+  } else if (!strcmp(key, "pixel_art") && parse_long(val, 0, 1, &num)) {
+    prefs->pixel_art = num != 0;
+  } else if (!strcmp(key, "perf_hud") && parse_long(val, 0, 1, &num)) {
+    prefs->perf_hud = num != 0;
+  } else if (!strncmp(key, "pad_key_", 8)) {
+    long idx;
+    if (parse_long(key + 8, 0, VT_PAD_BUTTON_COUNT - 1, &idx) &&
+        parse_long(val, 0, 511, &num)) {
+      prefs->pad_keys[idx] = (uint16_t)num;
+    }
+  } else if (!strncmp(key, "pad_btn_", 8)) {
+    long idx;
+    if (parse_long(key + 8, 0, VT_PAD_BUTTON_COUNT - 1, &idx) &&
+        parse_long(val, -1, 31, &num)) {
+      prefs->pad_buttons[idx] = (int8_t)num;
+    }
+  }
+  return true;
+}
+
 bool vt_client_prefs_load(vt_client_prefs *prefs, const char *path_override) {
   vt_client_prefs_defaults(prefs);
   char path_buf[512];
@@ -111,64 +152,7 @@ bool vt_client_prefs_load(vt_client_prefs *prefs, const char *path_override) {
     }
     path = path_buf;
   }
-  FILE *file = vt_file_open_read(path, 65536, true, NULL);
-  if (!file) {
-    return false;
-  }
-  char line[256];
-  while (fgets(line, sizeof(line), file)) {
-    size_t len = strlen(line);
-    if (len == sizeof(line) - 1 && line[len - 1] != '\n') {
-      /* discard overlong line instead of parsing its tail as a new directive */
-      int ch;
-      while ((ch = fgetc(file)) != EOF && ch != '\n') {
-      }
-      continue;
-    }
-    while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
-      line[--len] = '\0';
-    }
-    if (!len || line[0] == '#') {
-      continue;
-    }
-    char *eq = strchr(line, '=');
-    if (!eq) {
-      continue;
-    }
-    *eq = '\0';
-    const char *key = line;
-    const char *val = eq + 1;
-    long num;
-    if (!strcmp(key, "nickname")) {
-      clean_nickname(prefs->nickname, val);
-    } else if (!strcmp(key, "volume") && parse_long(val, 0, 100, &num)) {
-      prefs->volume = (int)num;
-    } else if (!strcmp(key, "mute") && parse_long(val, 0, 1, &num)) {
-      prefs->mute = num != 0;
-    } else if (!strcmp(key, "fullscreen") && parse_long(val, 0, 1, &num)) {
-      prefs->fullscreen = num != 0;
-    } else if (!strcmp(key, "integer_scale") && parse_long(val, 0, 1, &num)) {
-      prefs->integer_scale = num != 0;
-    } else if (!strcmp(key, "pixel_art") && parse_long(val, 0, 1, &num)) {
-      prefs->pixel_art = num != 0;
-    } else if (!strcmp(key, "perf_hud") && parse_long(val, 0, 1, &num)) {
-      prefs->perf_hud = num != 0;
-    } else if (!strncmp(key, "pad_key_", 8)) {
-      long idx;
-      if (parse_long(key + 8, 0, VT_PAD_BUTTON_COUNT - 1, &idx) &&
-          parse_long(val, 0, 511, &num)) {
-        prefs->pad_keys[idx] = (uint16_t)num;
-      }
-    } else if (!strncmp(key, "pad_btn_", 8)) {
-      long idx;
-      if (parse_long(key + 8, 0, VT_PAD_BUTTON_COUNT - 1, &idx) &&
-          parse_long(val, -1, 31, &num)) {
-        prefs->pad_buttons[idx] = (int8_t)num;
-      }
-    }
-  }
-  fclose(file);
-  return true;
+  return vt_ini_parse_file(path, 65536, prefs_ini_cb, prefs, NULL);
 }
 
 bool vt_client_prefs_save(const vt_client_prefs *prefs,

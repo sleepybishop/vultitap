@@ -6,6 +6,7 @@
 #include "launcher/json_read.h"
 #include "platform/base.h"
 #include "platform/file.h"
+#include "platform/ini.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -26,23 +27,6 @@ static void set_err(char *err, size_t cap, const char *msg) {
 
 static bool copy_str(char *dst, size_t cap, const char *src) {
   return vt_str_copy(dst, cap, src);
-}
-
-static char *trim_ws(char *s) {
-  while (*s && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) {
-    s++;
-  }
-  size_t len = strlen(s);
-  while (len && (s[len - 1] == ' ' || s[len - 1] == '\t' ||
-                 s[len - 1] == '\r' || s[len - 1] == '\n')) {
-    s[--len] = '\0';
-  }
-  return s;
-}
-
-static bool mkdir_p(const char *path, mode_t mode) {
-  (void)mode;
-  return vt_file_mkdir_p(path);
 }
 
 static void compact_if_empty(vt_host_store *store, vt_known_host *h) {
@@ -114,7 +98,7 @@ static int lock_store(const char *store_dir, bool exclusive, char *err,
     set_err(err, err_cap, "invalid host store directory");
     return -1;
   }
-  if (exclusive && !mkdir_p(store_dir, 0700)) {
+  if (exclusive && !vt_file_mkdir_p(store_dir)) {
     set_err(err, err_cap, "could not create launcher config directory");
     return -1;
   }
@@ -163,7 +147,7 @@ static void reconcile_returns(vt_host_store *store) {
     if (h->has_return) {
       char rpath[700];
       if (!vt_hosts_return_path(store, h, rpath, sizeof(rpath)) ||
-          access(rpath, R_OK) != 0) {
+          (access(rpath, F_OK) != 0 && errno == ENOENT)) {
         h->has_return = false;
         h->return_file[0] = '\0';
         h->last_app[0] = '\0';
@@ -235,153 +219,139 @@ static void reconcile_returns(vt_host_store *store) {
       }
       h->has_return = true;
       (void)copy_str(h->return_file, sizeof(h->return_file), name);
-      if (!h->last_app[0] && rec.app_id[0]) {
-        (void)copy_str(h->last_app, sizeof(h->last_app), rec.app_id);
-      }
-      if (!h->last_profile[0] && rec.app_profile[0]) {
-        (void)copy_str(h->last_profile, sizeof(h->last_profile),
-                       rec.app_profile);
-      }
+      (void)copy_str(h->last_app, sizeof(h->last_app), rec.app_id);
+      (void)copy_str(h->last_profile, sizeof(h->last_profile), rec.app_profile);
     }
     vt_return_record_cleanse(&rec);
   }
   closedir(dir);
 }
 
-static bool hosts_load_unlocked(const char *store_dir, vt_host_store *store,
-                                char *err, size_t err_cap) {
-  if (!store) {
-    set_err(err, err_cap, "missing host store");
-    return false;
+typedef struct {
+  vt_host_store *store;
+  vt_known_host *cur;
+} hosts_ini_ctx;
+
+static bool hosts_ini_cb(void *opaque, unsigned line_no, vt_ini_event ev,
+                         const char *sec, const char *key, const char *val) {
+  (void)line_no;
+  (void)sec;
+  hosts_ini_ctx *c = opaque;
+  if (ev == VT_INI_BAD_SECTION) {
+    c->cur = NULL;
+    return true;
   }
-  memset(store, 0, sizeof(*store));
-  if (!vt_hosts_resolve_dir(store_dir, store->store_dir,
-                            sizeof(store->store_dir))) {
-    set_err(err, err_cap, "could not resolve launcher config directory");
-    return false;
+  if (ev == VT_INI_SECTION) {
+    if (!strncmp(key, "host.", 5) && key[5] &&
+        c->store->count < VT_LAUNCHER_MAX_HOSTS) {
+      c->cur = &c->store->entries[c->store->count++];
+      memset(c->cur, 0, sizeof(*c->cur));
+      (void)copy_str(c->cur->slug, sizeof(c->cur->slug), key + 5);
+      (void)copy_str(c->cur->name, sizeof(c->cur->name), key + 5);
+    } else {
+      c->cur = NULL;
+    }
+    return true;
   }
+  if (ev != VT_INI_KV || !c->cur) {
+    return true;
+  }
+  vt_known_host *cur = c->cur;
+  if (!strcmp(key, "name")) {
+    (void)copy_str(cur->name, sizeof(cur->name), val);
+  } else if (!strcmp(key, "device_id")) {
+    (void)copy_str(cur->device_id, sizeof(cur->device_id), val);
+  } else if (!strcmp(key, "address")) {
+    (void)copy_str(cur->address, sizeof(cur->address), val);
+  } else if (!strcmp(key, "tls_name")) {
+    (void)copy_str(cur->tls_name, sizeof(cur->tls_name), val);
+  } else if (!strcmp(key, "port")) {
+    unsigned long p = strtoul(val, NULL, 10);
+    if (p > 0 && p <= 65535) {
+      cur->port = (uint16_t)p;
+    }
+  } else if (!strcmp(key, "role")) {
+    (void)copy_str(cur->role, sizeof(cur->role), val);
+  } else if (!strcmp(key, "profile_file")) {
+    if (copy_str(cur->profile_file, sizeof(cur->profile_file), val) &&
+        cur->profile_file[0]) {
+      cur->has_profile = true;
+    }
+  } else if (!strcmp(key, "return_file")) {
+    if (copy_str(cur->return_file, sizeof(cur->return_file), val) &&
+        cur->return_file[0]) {
+      cur->has_return = true;
+    }
+  } else if (!strcmp(key, "last_app")) {
+    (void)copy_str(cur->last_app, sizeof(cur->last_app), val);
+  } else if (!strcmp(key, "last_profile")) {
+    (void)copy_str(cur->last_profile, sizeof(cur->last_profile), val);
+  } else if (!strcmp(key, "contact_file")) {
+    if (copy_str(cur->contact_file, sizeof(cur->contact_file), val) &&
+        cur->contact_file[0]) {
+      cur->has_contact = true;
+    }
+  }
+  return true;
+}
+
+static bool hosts_load_unlocked(vt_host_store *store, char *err,
+                                size_t err_cap) {
+  store->count = 0;
   char path[600];
   int n = snprintf(path, sizeof(path), "%s/hosts.ini", store->store_dir);
   if (n <= 0 || (size_t)n >= sizeof(path)) {
     set_err(err, err_cap, "hosts.ini path too long");
     return false;
   }
-  FILE *f = fopen(path, "r");
-  if (!f) {
-    if (errno == ENOENT) {
+  hosts_ini_ctx ctx = {.store = store};
+  int err_no = 0;
+  if (!vt_ini_parse_file(path, 256 * 1024, hosts_ini_cb, &ctx, &err_no)) {
+    if (err_no == ENOENT) {
       reconcile_returns(store);
       return true;
     }
     if (err && err_cap) {
-      snprintf(err, err_cap, "could not open %s: %s", path, strerror(errno));
+      snprintf(err, err_cap, "could not open %s: %s", path, strerror(err_no));
     }
     return false;
   }
-  vt_known_host *cur = NULL;
-  char line[1024];
-  while (fgets(line, sizeof(line), f)) {
-    char *t = trim_ws(line);
-    if (!*t || *t == '#' || *t == ';') {
-      continue;
-    }
-    if (*t == '[') {
-      char *close = strchr(t + 1, ']');
-      if (!close || close[1] != '\0') {
-        cur = NULL;
-        continue;
-      }
-      *close = '\0';
-      if (!strncmp(t + 1, "host.", 5) && t[6] &&
-          store->count < VT_LAUNCHER_MAX_HOSTS) {
-        cur = &store->entries[store->count++];
-        memset(cur, 0, sizeof(*cur));
-        (void)copy_str(cur->slug, sizeof(cur->slug), t + 6);
-        (void)copy_str(cur->name, sizeof(cur->name), t + 6);
-      } else {
-        cur = NULL;
-      }
-      continue;
-    }
-    if (!cur) {
-      continue;
-    }
-    char *eq = strchr(t, '=');
-    if (!eq) {
-      continue;
-    }
-    *eq = '\0';
-    char *key = trim_ws(t);
-    char *val = trim_ws(eq + 1);
-    if (!strcmp(key, "name")) {
-      (void)copy_str(cur->name, sizeof(cur->name), val);
-    } else if (!strcmp(key, "device_id")) {
-      (void)copy_str(cur->device_id, sizeof(cur->device_id), val);
-    } else if (!strcmp(key, "address")) {
-      (void)copy_str(cur->address, sizeof(cur->address), val);
-    } else if (!strcmp(key, "tls_name")) {
-      (void)copy_str(cur->tls_name, sizeof(cur->tls_name), val);
-    } else if (!strcmp(key, "port")) {
-      unsigned long p = strtoul(val, NULL, 10);
-      if (p > 0 && p <= 65535) {
-        cur->port = (uint16_t)p;
-      }
-    } else if (!strcmp(key, "role")) {
-      (void)copy_str(cur->role, sizeof(cur->role), val);
-    } else if (!strcmp(key, "profile_file")) {
-      if (copy_str(cur->profile_file, sizeof(cur->profile_file), val) &&
-          cur->profile_file[0]) {
-        cur->has_profile = true;
-      }
-    } else if (!strcmp(key, "return_file")) {
-      if (copy_str(cur->return_file, sizeof(cur->return_file), val) &&
-          cur->return_file[0]) {
-        cur->has_return = true;
-      }
-    } else if (!strcmp(key, "last_app")) {
-      (void)copy_str(cur->last_app, sizeof(cur->last_app), val);
-    } else if (!strcmp(key, "last_profile")) {
-      (void)copy_str(cur->last_profile, sizeof(cur->last_profile), val);
-    } else if (!strcmp(key, "contact_file")) {
-      if (copy_str(cur->contact_file, sizeof(cur->contact_file), val) &&
-          cur->contact_file[0]) {
-        cur->has_contact = true;
-      }
-    }
-  }
-  fclose(f);
   reconcile_returns(store);
   return true;
 }
 
 bool vt_hosts_load(const char *store_dir, vt_host_store *store, char *err,
                    size_t err_cap) {
-  char resolved[512];
   if (!store) {
     set_err(err, err_cap, "missing host store");
     return false;
   }
-  if (!vt_hosts_resolve_dir(store_dir, resolved, sizeof(resolved))) {
+  if (!vt_hosts_resolve_dir(store_dir, store->store_dir,
+                            sizeof(store->store_dir))) {
     set_err(err, err_cap, "could not resolve launcher config directory");
     return false;
   }
-  int lock_fd = lock_store(resolved, false, err, err_cap);
+  int lock_fd = lock_store(store->store_dir, false, err, err_cap);
   if (lock_fd == -1) {
     return false;
   }
-  bool ok = hosts_load_unlocked(resolved, store, err, err_cap);
+  bool ok = hosts_load_unlocked(store, err, err_cap);
   unlock_store(lock_fd);
   return ok;
 }
 
-bool vt_hosts_save(const vt_host_store *store, char *err, size_t err_cap) {
-  if (!store || !store->store_dir[0]) {
-    set_err(err, err_cap, "invalid host store");
-    return false;
+/* Reload under the write lock so updates preserve concurrent launcher edits. */
+static int lock_and_reload(vt_host_store *store, char *err, size_t err_cap) {
+  int fd = lock_store(store->store_dir, true, err, err_cap);
+  if (fd >= 0 && !hosts_load_unlocked(store, err, err_cap)) {
+    unlock_store(fd);
+    return -1;
   }
-  if (!mkdir_p(store->store_dir, 0700)) {
-    set_err(err, err_cap, "could not create launcher config directory");
-    return false;
-  }
+  return fd;
+}
+
+static bool hosts_save_locked(const vt_host_store *store, char *err,
+                              size_t err_cap) {
   char path[600];
   char tmp_path[640];
   int n = snprintf(path, sizeof(path), "%s/hosts.ini", store->store_dir);
@@ -582,7 +552,7 @@ bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
   int dn = snprintf(profiles_dir, sizeof(profiles_dir), "%s/profiles",
                     store->store_dir);
   if (dn <= 0 || (size_t)dn >= sizeof(profiles_dir) ||
-      !mkdir_p(store->store_dir, 0700) || !mkdir_p(profiles_dir, 0700)) {
+      !vt_file_mkdir_p(profiles_dir)) {
     set_err(err, err_cap, "could not create launcher profiles directory");
     return false;
   }
@@ -628,16 +598,8 @@ bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
     (void)copy_str(role, sizeof(role), "operator");
   }
 
-  /* lock and reload so concurrent launcher sessions cannot clobber each other
-   */
-  char dir_copy[sizeof(store->store_dir)];
-  (void)copy_str(dir_copy, sizeof(dir_copy), store->store_dir);
-  int lock_fd = lock_store(dir_copy, true, err, err_cap);
+  int lock_fd = lock_and_reload(store, err, err_cap);
   if (lock_fd < 0) {
-    return false;
-  }
-  if (!hosts_load_unlocked(dir_copy, store, err, err_cap)) {
-    unlock_store(lock_fd);
     return false;
   }
 
@@ -679,7 +641,7 @@ bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
   (void)copy_str(target->profile_file, sizeof(target->profile_file),
                  profile_file);
 
-  bool saved = vt_hosts_save(store, err, err_cap);
+  bool saved = hosts_save_locked(store, err, err_cap);
   if (saved && host_out) {
     *host_out = *target;
   }
@@ -705,15 +667,19 @@ bool vt_hosts_prepare_return_path(vt_host_store *store, const char *label,
   int dn = snprintf(returns_dir, sizeof(returns_dir), "%s/returns",
                     store->store_dir);
   if (dn <= 0 || (size_t)dn >= sizeof(returns_dir) ||
-      !mkdir_p(store->store_dir, 0700) || !mkdir_p(returns_dir, 0700)) {
+      !vt_file_mkdir_p(returns_dir)) {
     set_err(err, err_cap, "could not create launcher returns directory");
     return false;
   }
   vt_known_host *existing = vt_hosts_find(store, label);
   if (existing) {
     (void)copy_str(slug_out, VT_HOST_SLUG_MAX, existing->slug);
-  } else {
-    make_slug(label, slug_out);
+  } else if (store->count >= VT_LAUNCHER_MAX_HOSTS) {
+    set_err(err, err_cap, "known host list is full");
+    return false;
+  } else if (!choose_unique_slug(store, label, slug_out)) {
+    set_err(err, err_cap, "could not choose unique host slug");
+    return false;
   }
   int pn = snprintf(path_out, 640, "%s/%s.vtr", returns_dir, slug_out);
   if (pn <= 0 || (size_t)pn >= 640) {
@@ -724,70 +690,47 @@ bool vt_hosts_prepare_return_path(vt_host_store *store, const char *label,
 }
 
 bool vt_hosts_record_return(vt_host_store *store, const char *slug,
-                            const char *label, const char *address,
-                            uint16_t port, const char *tls_name,
-                            const char *last_app, const char *last_profile,
-                            const char *return_file, char *err,
-                            size_t err_cap) {
-  if (!store || !slug || !*slug || !return_file || !*return_file) {
+                            const char *label, char *err, size_t err_cap) {
+  if (!store || !slug || !*slug || !label || !*label) {
     set_err(err, err_cap, "invalid guest return metadata");
     return false;
   }
-  char dir_copy[sizeof(store->store_dir)];
-  (void)copy_str(dir_copy, sizeof(dir_copy), store->store_dir);
-  int lock_fd = lock_store(dir_copy, true, err, err_cap);
+  /* A join via a saved contact may borrow the label from store->entries. */
+  char name[VT_HOST_NAME_MAX];
+  (void)copy_str(name, sizeof(name), label);
+  int lock_fd = lock_and_reload(store, err, err_cap);
   if (lock_fd < 0) {
     return false;
   }
-  if (!hosts_load_unlocked(dir_copy, store, err, err_cap)) {
+  /* Reconciliation already loaded the child's record, if it still exists. */
+  vt_known_host *h = vt_hosts_find(store, slug);
+  if (!h || !h->has_return) {
     unlock_store(lock_fd);
+    set_err(err, err_cap, "no saved guest return for host");
     return false;
   }
-  vt_known_host *h = vt_hosts_find(store, slug);
-  if (!h && label && *label) {
-    h = vt_hosts_find(store, label);
+  if (!strcmp(h->name, h->slug) && strcmp(name, h->device_id)) {
+    (void)copy_str(h->name, sizeof(h->name), name);
   }
-  if (!h) {
-    if (store->count >= VT_LAUNCHER_MAX_HOSTS) {
-      unlock_store(lock_fd);
-      set_err(err, err_cap, "known host list is full");
-      return false;
-    }
-    h = &store->entries[store->count++];
-    memset(h, 0, sizeof(*h));
-    (void)copy_str(h->slug, sizeof(h->slug), slug);
-    (void)copy_str(h->name, sizeof(h->name), label && *label ? label : slug);
-  } else if (label && *label && !strcmp(h->name, h->slug)) {
-    (void)copy_str(h->name, sizeof(h->name), label);
-  }
-  if (!h->address[0] && address && *address) {
-    (void)copy_str(h->address, sizeof(h->address), address);
-  }
-  if (!h->port && port) {
-    h->port = port;
-  }
-  if (!h->tls_name[0] && tls_name && *tls_name) {
-    (void)copy_str(h->tls_name, sizeof(h->tls_name), tls_name);
-  }
-  h->has_return = true;
-  (void)copy_str(h->return_file, sizeof(h->return_file), return_file);
-  if (last_app) {
-    (void)copy_str(h->last_app, sizeof(h->last_app), last_app);
-  }
-  if (last_profile) {
-    (void)copy_str(h->last_profile, sizeof(h->last_profile), last_profile);
-  }
-  bool saved = vt_hosts_save(store, err, err_cap);
+  bool saved = hosts_save_locked(store, err, err_cap);
   unlock_store(lock_fd);
   return saved;
 }
 
-static void unlink_entry_file(const vt_host_store *store, bool present,
-                              const char *subdir, const char *file) {
+static bool unlink_entry_file(const vt_host_store *store, const char *subdir,
+                              const char *file, char *err, size_t err_cap) {
   char path[700];
-  if (store_entry_path(store, present, subdir, file, path, sizeof(path))) {
-    unlink(path);
+  if (!store_entry_path(store, true, subdir, file, path, sizeof(path))) {
+    set_err(err, err_cap, "invalid host entry path");
+    return false;
   }
+  if (unlink(path) != 0 && errno != ENOENT) {
+    if (err && err_cap) {
+      snprintf(err, err_cap, "could not remove %s: %s", file, strerror(errno));
+    }
+    return false;
+  }
+  return true;
 }
 
 bool vt_hosts_forget_profile(vt_host_store *store, const char *query, char *err,
@@ -796,14 +739,8 @@ bool vt_hosts_forget_profile(vt_host_store *store, const char *query, char *err,
     set_err(err, err_cap, "unknown host");
     return false;
   }
-  char dir_copy[sizeof(store->store_dir)];
-  (void)copy_str(dir_copy, sizeof(dir_copy), store->store_dir);
-  int lock_fd = lock_store(dir_copy, true, err, err_cap);
+  int lock_fd = lock_and_reload(store, err, err_cap);
   if (lock_fd < 0) {
-    return false;
-  }
-  if (!hosts_load_unlocked(dir_copy, store, err, err_cap)) {
-    unlock_store(lock_fd);
     return false;
   }
   vt_known_host *h = vt_hosts_find(store, query);
@@ -812,13 +749,17 @@ bool vt_hosts_forget_profile(vt_host_store *store, const char *query, char *err,
     set_err(err, err_cap, "unknown host");
     return false;
   }
-  unlink_entry_file(store, h->has_profile, "profiles", h->profile_file);
+  if (h->has_profile &&
+      !unlink_entry_file(store, "profiles", h->profile_file, err, err_cap)) {
+    unlock_store(lock_fd);
+    return false;
+  }
   h->has_profile = false;
   h->profile_file[0] = '\0';
   h->role[0] = '\0';
   /* keep the host entry if a guest return or contact record still exists */
   compact_if_empty(store, h);
-  bool saved = vt_hosts_save(store, err, err_cap);
+  bool saved = hosts_save_locked(store, err, err_cap);
   unlock_store(lock_fd);
   return saved;
 }
@@ -829,14 +770,8 @@ bool vt_hosts_forget_return(vt_host_store *store, const char *query, char *err,
     set_err(err, err_cap, "no saved guest return for host");
     return false;
   }
-  char dir_copy[sizeof(store->store_dir)];
-  (void)copy_str(dir_copy, sizeof(dir_copy), store->store_dir);
-  int lock_fd = lock_store(dir_copy, true, err, err_cap);
+  int lock_fd = lock_and_reload(store, err, err_cap);
   if (lock_fd < 0) {
-    return false;
-  }
-  if (!hosts_load_unlocked(dir_copy, store, err, err_cap)) {
-    unlock_store(lock_fd);
     return false;
   }
   vt_known_host *h = vt_hosts_find(store, query);
@@ -845,14 +780,17 @@ bool vt_hosts_forget_return(vt_host_store *store, const char *query, char *err,
     set_err(err, err_cap, "no saved guest return for host");
     return false;
   }
-  unlink_entry_file(store, h->has_return, "returns", h->return_file);
+  if (!unlink_entry_file(store, "returns", h->return_file, err, err_cap)) {
+    unlock_store(lock_fd);
+    return false;
+  }
   h->has_return = false;
   h->return_file[0] = '\0';
   h->last_app[0] = '\0';
   h->last_profile[0] = '\0';
   /* keep the host entry if a management profile or contact still exists */
   compact_if_empty(store, h);
-  bool saved = vt_hosts_save(store, err, err_cap);
+  bool saved = hosts_save_locked(store, err, err_cap);
   unlock_store(lock_fd);
   return saved;
 }
@@ -883,21 +821,15 @@ bool vt_hosts_save_contact(vt_host_store *store, const char *token_or_path,
     set_err(err, err_cap, "could not encode host contact");
     return false;
   }
-  char dir_copy[sizeof(store->store_dir)];
-  (void)copy_str(dir_copy, sizeof(dir_copy), store->store_dir);
-  int lock_fd = lock_store(dir_copy, true, err, err_cap);
+  int lock_fd = lock_and_reload(store, err, err_cap);
   if (lock_fd < 0) {
-    return false;
-  }
-  if (!hosts_load_unlocked(dir_copy, store, err, err_cap)) {
-    unlock_store(lock_fd);
     return false;
   }
   char contacts_dir[600];
   int dn = snprintf(contacts_dir, sizeof(contacts_dir), "%s/contacts",
                     store->store_dir);
   if (dn <= 0 || (size_t)dn >= sizeof(contacts_dir) ||
-      !mkdir_p(store->store_dir, 0700) || !mkdir_p(contacts_dir, 0700)) {
+      !vt_file_mkdir_p(contacts_dir)) {
     unlock_store(lock_fd);
     set_err(err, err_cap, "could not create launcher contacts directory");
     return false;
@@ -946,7 +878,7 @@ bool vt_hosts_save_contact(vt_host_store *store, const char *token_or_path,
   }
   h->has_contact = true;
   (void)copy_str(h->contact_file, sizeof(h->contact_file), cfile);
-  bool saved = vt_hosts_save(store, err, err_cap);
+  bool saved = hosts_save_locked(store, err, err_cap);
   if (saved && host_out) {
     *host_out = *h;
   }
@@ -975,14 +907,8 @@ bool vt_hosts_forget_contact(vt_host_store *store, const char *query, char *err,
     set_err(err, err_cap, "no saved host contact");
     return false;
   }
-  char dir_copy[sizeof(store->store_dir)];
-  (void)copy_str(dir_copy, sizeof(dir_copy), store->store_dir);
-  int lock_fd = lock_store(dir_copy, true, err, err_cap);
+  int lock_fd = lock_and_reload(store, err, err_cap);
   if (lock_fd < 0) {
-    return false;
-  }
-  if (!hosts_load_unlocked(dir_copy, store, err, err_cap)) {
-    unlock_store(lock_fd);
     return false;
   }
   vt_known_host *h = vt_hosts_find(store, query);
@@ -991,11 +917,14 @@ bool vt_hosts_forget_contact(vt_host_store *store, const char *query, char *err,
     set_err(err, err_cap, "no saved host contact");
     return false;
   }
-  unlink_entry_file(store, h->has_contact, "contacts", h->contact_file);
+  if (!unlink_entry_file(store, "contacts", h->contact_file, err, err_cap)) {
+    unlock_store(lock_fd);
+    return false;
+  }
   h->has_contact = false;
   h->contact_file[0] = '\0';
   compact_if_empty(store, h);
-  bool saved = vt_hosts_save(store, err, err_cap);
+  bool saved = hosts_save_locked(store, err, err_cap);
   unlock_store(lock_fd);
   return saved;
 }

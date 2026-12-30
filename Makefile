@@ -25,7 +25,7 @@ VULTITAP_CFLAGS += -D_DARWIN_C_SOURCE
 else
 PLATFORM_DIR = src/platform/unix/linux
 endif
-PLATFORM_BASE = $(PLATFORM_DIR)/base.c src/platform/file.c
+PLATFORM_BASE = $(PLATFORM_DIR)/base.c src/platform/file.c src/platform/ini.c
 PLATFORM_SOURCES = $(PLATFORM_BASE) $(PLATFORM_DIR)/os.c
 
 ifeq ($(UNAME_S),Darwin)
