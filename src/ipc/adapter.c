@@ -573,13 +573,18 @@ static int request(uds_app *app, vt_ipc_kind kind, const uint8_t *data,
 
 static void reap_child(pid_t child, bool acknowledged) {
   uint64_t deadline = vt_ipc_now() + 20000000;
-  pid_t result;
   do {
-    result = waitpid(child, NULL, WNOHANG);
-    if (result > 0 || (result < 0 && errno == ECHILD)) {
-      return;
+    /* Keep the leader waitable until its group has been signalled. */
+    siginfo_t info = {0};
+    if (waitid(P_PID, (id_t)child, &info, WEXITED | WNOHANG | WNOWAIT) < 0) {
+      if (errno == EINTR)
+        continue;
+      if (errno == ECHILD)
+        return;
+      break;
     }
-    if (!acknowledged || vt_ipc_poll_ms(deadline) == 0) {
+    if (info.si_pid == child || !acknowledged ||
+        vt_ipc_poll_ms(deadline) == 0) {
       break;
     }
     poll(NULL, 0, 1);

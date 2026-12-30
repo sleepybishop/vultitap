@@ -703,6 +703,22 @@ bool vt_session_message(vt_session *session, const uint8_t *request,
                                       reply_len);
 }
 
+bool vt_session_message_available(const vt_session *s) {
+  return s && s->entry && s->runner && s->router.manifest.app_messages &&
+         !vt_app_runner_failed(s->runner);
+}
+bool vt_session_message_threaded(const vt_session *s) { return s && s->runner; }
+bool vt_session_message_start(vt_session *s, const uint8_t *req, size_t len) {
+  return s && s->runner && !s->checkpoint_path && !s->transition.entry &&
+         s->router.manifest.app_messages &&
+         vt_app_runner_message_start(s->runner, req, len);
+}
+bool vt_session_message_take(vt_session *s, uint8_t *reply, size_t *len,
+                             bool *ok) {
+  return s && s->runner &&
+         vt_app_runner_message_take(s->runner, reply, len, ok);
+}
+
 bool vt_session_take_notice(vt_session *session, vt_notice_level *level,
                             char *message, size_t capacity) {
   if (!session || !level || !message || capacity < 2) {

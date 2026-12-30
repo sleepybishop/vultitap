@@ -60,7 +60,7 @@ bool vt_join_client_request(const vt_host_contact *contact, const char *name,
       .remote_addresses = {contact->address},
       .remote_address_count = 1,
       .port = contact->join_port,
-      .idle_timeout_ms = 10000,
+      .idle_timeout_ms = VT_JOIN_IDLE_MS,
       .security =
           {
               .trust_store_pem = {.data = contact->trust,

@@ -105,7 +105,8 @@ static bool receive(client *viewer, qlinq_event_t *event) {
         CHECK(vt_compact_available());
         return false;
       }
-      if (vt_net_advertises_protected_audio(&event->record)) {
+      if (vt_net_advertises_raw_video(&event->record) ||
+          vt_net_advertises_protected_audio(&event->record)) {
         return false;
       }
       if (vt_net_decode_state(&event->record, &state)) {

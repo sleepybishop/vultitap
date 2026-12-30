@@ -60,6 +60,7 @@ typedef struct {
   char nickname[VT_INVITE_NICK_SIZE];
   vt_net_decision decision;
   uint16_t announced_codec_kind;
+  bool announced_encoded_codec;
   peer_private_msg *private_q;
   size_t private_cap, private_head, private_count;
 } participant;
@@ -109,6 +110,16 @@ enum { ADMIN_REPLY_SLOTS = VT_OPERATOR_CAPACITY * 2 };
 
 struct vt_net_host {
   vt_session *session;
+  struct {
+    uint32_t peer;
+    uint64_t pid, id, generation;
+    size_t length;
+    uint8_t request[VT_APP_MSG_MAX];
+  } message_queue[16];
+  size_t message_head, message_count;
+  bool message_pending;
+  uint32_t message_peer;
+  uint64_t message_pid, message_id, message_generation;
   qlinq_endpoint_t *listener;
   qlinq_stream_t *catalog;
   qlinq_stream_t *admin_request, *admin_response;
@@ -1805,6 +1816,24 @@ static void handle_keyframe_req(vt_net_host *host, const qlinq_event_t *event,
   }
 }
 
+static void reply_app_message(vt_net_host *host, participant *peer,
+                              uint64_t pid, uint64_t id, uint64_t generation,
+                              bool ok, const uint8_t *reply, size_t length) {
+  uint8_t wire[APP_MESSAGE_RESP_HEADER + VT_APP_MSG_MAX];
+  if (length > VT_APP_MSG_MAX) {
+    length = 0;
+    ok = false;
+  }
+  size_t n = vt_net_encode_app_message_resp(wire, sizeof(wire), pid, id, ok,
+                                            reply, length);
+  if (n > peer->record_limit)
+    n = vt_net_encode_app_message_resp(wire, sizeof(wire), pid, id, false, NULL,
+                                       0);
+  if (!n || n > peer->record_limit ||
+      !enqueue_peer_private(peer, generation, wire, n, false))
+    close_peer(host, peer->peer_id, 0, "private reply queue overflow");
+}
+
 static bool handle_app_message_req(vt_net_host *host,
                                    const qlinq_event_t *event) {
   uint64_t msg_pid = 0, msg_id = 0, msg_gen = 0;
@@ -1828,7 +1857,7 @@ static bool handle_app_message_req(vt_net_host *host,
   }
   peer->participant = msg_pid;
   vt_session_view view = vt_session_status(host->session);
-  uint8_t resp[VT_APP_MSG_MAX];
+  uint8_t resp[VT_APP_MSG_MAX] = {0};
   size_t resp_len = sizeof(resp);
   bool ok = false;
   if (!can_play(host, event->peer_id)) {
@@ -1840,20 +1869,33 @@ static bool handle_app_message_req(vt_net_host *host,
     memcpy(resp, msg, sizeof(msg) - 1);
     resp_len = sizeof(msg) - 1;
   } else {
-    ok = vt_session_message(host->session, msg_req, msg_req_len, resp,
-                            &resp_len);
+    if (vt_session_message_threaded(host->session) && view.manifest &&
+        view.manifest->app_messages && host->message_count < 16) {
+      size_t slot = (host->message_head + host->message_count++) % 16;
+      host->message_queue[slot].peer = event->peer_id;
+      host->message_queue[slot].pid = msg_pid;
+      host->message_queue[slot].id = msg_id;
+      host->message_queue[slot].generation = view.generation;
+      host->message_queue[slot].length = msg_req_len;
+      if (msg_req_len)
+        memcpy(host->message_queue[slot].request, msg_req, msg_req_len);
+      return true;
+    }
+    if (!vt_session_message_threaded(host->session)) {
+      ok = vt_session_message(host->session, msg_req, msg_req_len, resp,
+                              &resp_len);
+    } else {
+      static const char busy[] = "app message worker busy";
+      memcpy(resp, busy, sizeof(busy) - 1);
+      resp_len = sizeof(busy) - 1;
+    }
     if (resp_len > VT_APP_MSG_MAX) {
       resp_len = 0;
       ok = false;
     }
   }
-  uint8_t wire[APP_MESSAGE_RESP_HEADER + VT_APP_MSG_MAX];
-  size_t wire_len = vt_net_encode_app_message_resp(wire, sizeof(wire), msg_pid,
-                                                   msg_id, ok, resp, resp_len);
-  if (wire_len && host->state &&
-      !enqueue_peer_private(peer, view.generation, wire, wire_len, false)) {
-    close_peer(host, event->peer_id, 0, "private reply queue overflow");
-  }
+  reply_app_message(host, peer, msg_pid, msg_id, view.generation, ok, resp,
+                    resp_len);
   return true;
 }
 
@@ -2322,7 +2364,7 @@ bool vt_net_host_set_join_requests(vt_net_host *host, bool enabled,
         .bind_addresses = {bind},
         .bind_address_count = 1,
         .port = try_ports[i],
-        .idle_timeout_ms = 10000,
+        .idle_timeout_ms = VT_JOIN_IDLE_MS,
         .security =
             {
                 .certificate_file = host->cert_file,
@@ -2911,15 +2953,15 @@ static uint16_t desired_codec_announcement(vt_net_host *host,
     if (ensure_passthrough_video(host, hevc)) {
       return hevc ? CODEC_MEDIA_HEVC : CODEC_MEDIA;
     }
-    return 0;
+    return CODEC_MEDIA_RAW;
   }
   vt_video_codec mode = active_video_codec(host, view.manifest);
   if (mode == VT_VIDEO_RAW) {
-    return 0;
+    return CODEC_MEDIA_RAW;
   }
   if (!host->predictive &&
       (mode != VT_VIDEO_H264 || !ensure_predictive_h264(host))) {
-    return 0;
+    return CODEC_MEDIA_RAW;
   }
   return CODEC_MEDIA;
 }
@@ -3025,7 +3067,11 @@ static bool publish_control(vt_net_host *host, vt_session_view view) {
         !send_announcements(host, peer, view.generation)) {
       continue;
     }
-    if (desired_codec && peer->announced_codec_kind != desired_codec) {
+    bool announce_raw =
+        desired_codec == CODEC_MEDIA_RAW &&
+        (peer->announced_encoded_codec || host->codec_mode == VT_VIDEO_HEVC);
+    if (desired_codec && (desired_codec != CODEC_MEDIA_RAW || announce_raw) &&
+        peer->announced_codec_kind != desired_codec) {
       uint8_t bytes[4];
       vt_put16(bytes, VERSION);
       vt_put16(bytes + 2, desired_codec);
@@ -3034,6 +3080,8 @@ static bool publish_control(vt_net_host *host, vt_session_view view) {
         continue;
       }
       peer->announced_codec_kind = desired_codec;
+      peer->announced_encoded_codec |=
+          desired_codec == CODEC_MEDIA || desired_codec == CODEC_MEDIA_HEVC;
     }
     if (needs_snapshot(&peer->state, view.generation, view.revision)) {
       if (!state_size) {
@@ -3791,6 +3839,46 @@ static bool publish_opus(void *context, uint64_t first_sample,
 int vt_net_host_publish(vt_net_host *host) {
   close_displaced_peers(host);
   vt_session_view view = vt_session_status(host->session);
+  if (host->message_pending) {
+    uint8_t reply[VT_APP_MSG_MAX];
+    size_t length = sizeof(reply);
+    bool ok = false;
+    if (view.generation != host->message_generation) {
+      host->message_pending = false;
+    } else if (vt_session_message_take(host->session, reply, &length, &ok)) {
+      participant *peer = find_peer(host, host->message_peer);
+      if (peer && peer->state.stream &&
+          peer->participant == host->message_pid) {
+        reply_app_message(host, peer, host->message_pid, host->message_id,
+                          view.generation, ok, reply, length);
+      }
+      host->message_pending = false;
+    }
+  }
+  while (!host->message_pending && host->message_count) {
+    size_t slot = host->message_head;
+    participant *peer = find_peer(host, host->message_queue[slot].peer);
+    bool current = host->message_queue[slot].generation == view.generation &&
+                   peer && peer->participant == host->message_queue[slot].pid &&
+                   can_play(host, host->message_queue[slot].peer);
+    if (current && !vt_session_message_available(host->session)) {
+      reply_app_message(host, peer, host->message_queue[slot].pid,
+                        host->message_queue[slot].id, view.generation, false,
+                        NULL, 0);
+    } else if (current) {
+      if (!vt_session_message_start(host->session,
+                                    host->message_queue[slot].request,
+                                    host->message_queue[slot].length))
+        break;
+      host->message_pending = true;
+      host->message_peer = host->message_queue[slot].peer;
+      host->message_pid = host->message_queue[slot].pid;
+      host->message_id = host->message_queue[slot].id;
+      host->message_generation = view.generation;
+    }
+    host->message_head = (slot + 1) % 16;
+    host->message_count--;
+  }
   if (host->join_listener) {
     uint64_t now = vt_ipc_now();
     sync_join_generation(host, view.generation, now);

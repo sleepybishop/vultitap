@@ -37,6 +37,7 @@ typedef struct {
   uint8_t *msg_reply;
   size_t *msg_reply_len;
   bool is_message;
+  bool dispatched;
   const char *input_name;
   uint64_t input_binding;
   uint64_t input_sequence;
@@ -95,6 +96,10 @@ struct vt_app_runner {
   app_notice notices[NOTICE_SLOTS];
   size_t notice_head, notice_count;
   app_call *control;
+  app_call message_call;
+  uint8_t message_request[VT_APP_MSG_MAX], message_reply[VT_APP_MSG_MAX];
+  size_t message_length;
+  bool message_pending, message_done;
   app_checkpoint *checkpoint;
   vt_app_thread_stats stats;
 };
@@ -254,7 +259,7 @@ static void close_app(vt_app_runner *runner) {
   }
 }
 
-static bool run_control(vt_app_runner *runner, const app_call *call) {
+static bool run_control(vt_app_runner *runner, app_call *call) {
   const vt_app_ops_v1 *ops = runner->entry->ops;
   if (call->is_input_data) {
     return ops->input_data &&
@@ -269,6 +274,7 @@ static bool run_control(vt_app_runner *runner, const app_call *call) {
     return true;
   }
   if (call->is_message) {
+    call->dispatched = true;
     if (!ops->message) {
       if (call->msg_reply_len) {
         *call->msg_reply_len = 0;
@@ -421,6 +427,10 @@ static void *run_app(void *opaque) {
     pthread_mutex_lock(&runner->lock);
     if (call) {
       call->ok = control_ok;
+      if (call == &runner->message_call) {
+        runner->message_done = true;
+        notify(runner);
+      }
       runner->control = NULL;
       vt_cond_broadcast(runner->wake);
     }
@@ -628,10 +638,54 @@ bool vt_app_runner_message(vt_app_runner *runner, const uint8_t *request,
       .is_message = true,
   };
   bool ok = call_app(runner, &call);
-  if (!ok && reply_len && *reply_len > VT_APP_MSG_MAX) {
+  if (reply_len && (!call.dispatched || *reply_len > VT_APP_MSG_MAX)) {
     *reply_len = 0;
   }
   return ok;
+}
+
+bool vt_app_runner_message_start(vt_app_runner *r, const uint8_t *req,
+                                 size_t len) {
+  if (!r || len > VT_APP_MSG_MAX || (len && !req))
+    return false;
+  pthread_mutex_lock(&r->lock);
+  bool ready = !r->failed && !r->stopping && !r->control && !r->message_pending;
+  if (ready) {
+    if (len)
+      memcpy(r->message_request, req, len);
+    memset(r->message_reply, 0, sizeof(r->message_reply));
+    r->message_length = sizeof(r->message_reply);
+    r->message_call = (app_call){.is_message = true,
+                                 .msg_req = r->message_request,
+                                 .msg_req_len = len,
+                                 .msg_reply = r->message_reply,
+                                 .msg_reply_len = &r->message_length};
+    r->message_pending = true;
+    r->message_done = false;
+    r->control = &r->message_call;
+    wake_app(r);
+  }
+  pthread_mutex_unlock(&r->lock);
+  return ready;
+}
+bool vt_app_runner_message_take(vt_app_runner *r, uint8_t *reply, size_t *len,
+                                bool *ok) {
+  if (!r || !len || !ok || (*len && !reply))
+    return false;
+  pthread_mutex_lock(&r->lock);
+  bool done = r->message_pending && (r->message_done || r->failed);
+  if (done) {
+    size_t n = r->message_call.dispatched ? r->message_length : 0;
+    if (n > *len || n > VT_APP_MSG_MAX)
+      n = 0;
+    if (n)
+      memcpy(reply, r->message_reply, n);
+    *len = n;
+    *ok = r->message_call.ok;
+    r->message_pending = r->message_done = false;
+  }
+  pthread_mutex_unlock(&r->lock);
+  return done;
 }
 
 bool vt_app_runner_input_data(vt_app_runner *runner, const char *name,

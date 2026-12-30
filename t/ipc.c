@@ -11,6 +11,7 @@
 #include "test_catalog.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -508,6 +509,78 @@ static const vt_app_ops_v1 burst_ops = {.version = VT_APP_VERSION,
                                         .step = burst_step,
                                         .close = burst_close};
 
+/* A private fd wakes the second step. A descendant keeps the reporting FIFO
+ * open until the adapter cleans up the process group. */
+typedef struct {
+  int wake[2], report;
+  bool armed;
+} wake_app;
+
+static int wake_open(const vt_config *cfg, const vt_outputs *outputs,
+                     vt_app **out) {
+  (void)outputs;
+  wake_app *app = calloc(1, sizeof(*app));
+  CHECK(app && pipe(app->wake) == 0);
+  app->report = open(cfg->config_text, O_WRONLY | O_NONBLOCK);
+  CHECK(app->report >= 0);
+  *out = (vt_app *)app;
+  return 0;
+}
+
+static int wake_step(vt_app *opaque, uint64_t now, uint64_t *next) {
+  wake_app *app = (wake_app *)opaque;
+  *next = now + UINT64_C(30000000000);
+  if (!app->armed) {
+    CHECK(write(app->wake[1], "w", 1) == 1);
+    app->armed = true;
+  } else {
+    char byte;
+    CHECK(read(app->wake[0], &byte, 1) == 1);
+    CHECK(write(app->report, &byte, 1) == 1);
+  }
+  return 0;
+}
+
+static int wake_fd(vt_app *opaque) { return ((wake_app *)opaque)->wake[0]; }
+
+static void wake_close(vt_app *opaque) {
+  wake_app *app = (wake_app *)opaque;
+  pid_t child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    poll(NULL, 0, 5000);
+    _exit(0);
+  }
+  close(app->wake[0]);
+  close(app->wake[1]);
+  close(app->report);
+  free(app);
+}
+
+static void check_wake_and_descendant_cleanup(void) {
+  char directory[] = "/tmp/vultitap-wake.XXXXXX";
+  char executable[1024], helper[128], report[128];
+  CHECK(mkdtemp(directory) &&
+        vt_executable_path(executable, sizeof(executable)));
+  snprintf(helper, sizeof(helper), "%s/wake-helper", directory);
+  snprintf(report, sizeof(report), "%s/report", directory);
+  CHECK(symlink(executable, helper) == 0 && mkfifo(report, 0600) == 0);
+  struct pollfd reader = {open(report, O_RDONLY | O_NONBLOCK | O_CLOEXEC),
+                          POLLIN, 0};
+  CHECK(reader.fd >= 0);
+  vt_catalog_entry entry = {
+      "wake", &vt_uds_ops, {.helper_path = helper, .config_text = report}};
+  vt_session *session = vt_session_create(&entry, 1);
+  CHECK(session && vt_session_select(session, "wake") == VT_SELECT_OK);
+  char byte;
+  CHECK(poll(&reader, 1, 2000) == 1 && read(reader.fd, &byte, 1) == 1 &&
+        byte == 'w');
+  vt_session_destroy(session);
+  CHECK(poll(&reader, 1, 2000) == 1 && (reader.revents & POLLHUP));
+  CHECK(close(reader.fd) == 0 && unlink(helper) == 0 && unlink(report) == 0 &&
+        rmdir(directory) == 0);
+}
+
 static void check_burst_replay(bool manual) {
   char directory[] = "/tmp/vultitap-burst.XXXXXX";
   CHECK(mkdtemp(directory));
@@ -564,6 +637,14 @@ static void check_burst_replay(bool manual) {
 }
 
 static void fake_peer(const char *name) {
+  if (strstr(name, "wake-helper")) {
+    vt_app_ops_v1 ops = burst_ops;
+    ops.open = wake_open;
+    ops.step = wake_step;
+    ops.wait_fd = wake_fd;
+    ops.close = wake_close;
+    exit(vt_helper_run(&ops, 2));
+  }
   if (strstr(name, "burst-helper")) {
     exit(vt_helper_run(&burst_ops, 2));
   }
@@ -1271,6 +1352,7 @@ int main(int argc, char **argv) {
   check_ordered_fairness();
   check_burst_replay(true);
   check_burst_replay(false);
+  check_wake_and_descendant_cleanup();
   const char *layouts[] = {"layout=dual-pad\n", "layout=keyboard-pointer\n"};
   for (size_t index = 0; index < 2; index++) {
     check_replay((vt_config){.width = 256,

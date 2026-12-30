@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -182,6 +183,40 @@ static void check_wait_fd_wakeup(void) {
   vt_wake_close(&host_wake);
 }
 
+static bool message(vt_app *a, const uint8_t *req, size_t len, uint8_t *reply,
+                    size_t *reply_len) {
+  (void)a;
+  assert(*reply_len >= len);
+  memcpy(reply, req, len);
+  *reply_len = len;
+  return false; /* Error payloads still belong to the caller. */
+}
+static int failed_step(vt_app *a, uint64_t now, uint64_t *next) {
+  (void)a;
+  (void)now;
+  (void)next;
+  return -1;
+}
+static void check_failed_message(void) {
+  const vt_app_ops_v1 ops = {.version = VT_APP_VERSION,
+                             .open = open_app,
+                             .describe = describe,
+                             .step = failed_step,
+                             .close = close_app,
+                             .message = message};
+  const vt_catalog_entry entry = {.ops = &ops};
+  vt_manifest manifest;
+  vt_app_runner *r = vt_app_runner_open(&entry, 1, -1, NULL, &manifest);
+  assert(r);
+  while (!vt_app_runner_failed(r))
+    poll(NULL, 0, 1);
+  uint8_t reply[64];
+  size_t n = sizeof(reply);
+  assert(!vt_app_runner_message(r, NULL, 0, reply, &n));
+  assert(n == 0);
+  vt_app_runner_close(r);
+}
+
 int main(void) {
   alarm(10); /* bound failure if delivery ever becomes synchronous */
   const vt_app_ops_v1 ops = {.version = VT_APP_VERSION,
@@ -191,7 +226,8 @@ int main(void) {
                              .reset_seat = reset,
                              .bind_media = bind,
                              .media = media,
-                             .close = close_app};
+                             .close = close_app,
+                             .message = message};
   const vt_catalog_entry entry = {.ops = &ops};
   vt_manifest manifest;
   vt_app_runner *runner = vt_app_runner_open(&entry, 1, -1, NULL, &manifest);
@@ -208,6 +244,12 @@ int main(void) {
   while (vt_app_runner_media(runner, 10, &input))
     assert(++queued < 1024);
   assert(queued > 0);
+  uint8_t req[] = {10, 20}, reply[64];
+  size_t reply_len = sizeof(reply);
+  bool message_ok = true;
+  assert(vt_app_runner_message_start(runner, req, sizeof(req)));
+  req[0] = 99;
+  assert(!vt_app_runner_message_take(runner, reply, &reply_len, &message_ok));
   pcm[0] = 999;
   /* a lease change discards old owned blocks; stale deliveries are rejected */
   assert(vt_app_runner_bind_media(runner, VT_MEDIA_MICROPHONE, 11));
@@ -222,7 +264,11 @@ int main(void) {
     pthread_cond_wait(&wake, &lock);
   assert(received == 4321);
   pthread_mutex_unlock(&lock);
+  while (!vt_app_runner_message_take(runner, reply, &reply_len, &message_ok))
+    poll(NULL, 0, 1);
+  assert(!message_ok && reply_len == 2 && reply[0] == 10 && reply[1] == 20);
   vt_app_runner_close(runner);
+  check_failed_message();
   check_wait_fd_wakeup();
   alarm(0);
   puts("Slow app microphone delivery and wait_fd wakeup work as expected.");

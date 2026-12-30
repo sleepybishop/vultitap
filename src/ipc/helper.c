@@ -763,7 +763,7 @@ static int handle_control(helper_ctx *h, const vt_ipc_rx *rx) {
     break;
   case VT_IPC_MESSAGE:
     if (h->running && h->ops->message && rx->header.length <= VT_APP_MSG_MAX) {
-      uint8_t *buf = malloc(4 + VT_APP_MSG_MAX);
+      uint8_t *buf = calloc(1, 4 + VT_APP_MSG_MAX);
       if (buf) {
         size_t reply_len = VT_APP_MSG_MAX;
         bool ok = h->ops->message(h->app, payload, rx->header.length, buf + 4,
@@ -863,6 +863,7 @@ static int handle_control(helper_ctx *h, const vt_ipc_rx *rx) {
 static int run_loop(helper_ctx *h) {
   uint64_t next = UINT64_MAX;
   bool stepped = false;
+  bool app_ready = false;
   while (!h->closed) {
     bool had_event = false;
     for (unsigned budget = 0; budget < 16 && !h->closed; budget++) {
@@ -885,7 +886,7 @@ static int run_loop(helper_ctx *h) {
       return -1;
     }
     if (h->running && !h->manual_clock &&
-        ((next == UINT64_MAX && (!stepped || had_event)) ||
+        (app_ready || (next == UINT64_MAX && (!stepped || had_event)) ||
          (next != UINT64_MAX && vt_ipc_now() >= next))) {
       stepped = true;
       if (h->ops->step(h->app, vt_ipc_now(), &next) != 0) {
@@ -895,14 +896,20 @@ static int run_loop(helper_ctx *h) {
     if (h->failed || vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) < 0) {
       return -1;
     }
+    int app_fd = h->running && !h->manual_clock && h->ops->wait_fd
+                     ? h->ops->wait_fd(h->app)
+                     : -1;
     struct pollfd events[] = {
         {VT_IPC_CONTROL_FD, POLLIN, 0},
         {VT_IPC_MEDIA_FD, POLLIN | (vt_ipc_pending(&h->output) ? POLLOUT : 0),
          0},
+        {app_fd, POLLIN, 0},
     };
-    if (poll(events, 2, vt_ipc_poll_ms(next)) < 0 && errno != EINTR) {
+    int ready = poll(events, 3, vt_ipc_poll_ms(next));
+    if ((ready < 0 && errno != EINTR) || (events[2].revents & POLLNVAL)) {
       return -1;
     }
+    app_ready = ready > 0 && (events[2].revents & (POLLIN | POLLERR | POLLHUP));
   }
   return 0;
 }

@@ -34,6 +34,8 @@ bool vt_app_runner_reconfigure(vt_app_runner *, const char *config_text);
 bool vt_app_runner_message(vt_app_runner *, const uint8_t *request,
                            size_t request_len, uint8_t *reply,
                            size_t *reply_len);
+bool vt_app_runner_message_start(vt_app_runner *, const uint8_t *, size_t);
+bool vt_app_runner_message_take(vt_app_runner *, uint8_t *, size_t *, bool *);
 bool vt_app_runner_input_data(vt_app_runner *, const char *name,
                               uint64_t binding, uint64_t sequence,
                               const uint8_t *data, size_t size);

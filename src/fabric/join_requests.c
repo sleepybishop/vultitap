@@ -449,7 +449,7 @@ void vt_join_queue_init(vt_join_queue *q) {
   const char *ttl_env = getenv("VULTITAP_JOIN_REQUEST_TTL_MS");
   if (ttl_env && *ttl_env) {
     unsigned long ms = strtoul(ttl_env, NULL, 10);
-    if (ms >= 200 && ms <= 300000) {
+    if (ms >= 200 && ms <= VT_JOIN_MAX_REQUEST_MS) {
       q->request_ttl_ns = (uint64_t)ms * UINT64_C(1000000);
     }
   }
@@ -491,8 +491,11 @@ void vt_join_queue_expire(vt_join_queue *q, vt_invites *invites,
       if (!e->notify_pending) {
         clear_entry(e, invites, now_ns);
       }
-    } else if (e->state != VT_JOIN_STATUS_PENDING && !e->notify_pending &&
-               now_ns >= e->expires_ns) {
+    } else if (e->state != VT_JOIN_STATUS_PENDING && now_ns >= e->expires_ns &&
+               (!e->notify_pending || e->state == VT_JOIN_STATUS_APPROVED ||
+                now_ns - e->expires_ns >= q->approval_ttl_ns)) {
+      /* An expired approval is unusable. Give a terminal status a bounded
+       * delivery window when its recipient is still connected. */
       clear_entry(e, invites, now_ns);
     }
   }
@@ -644,7 +647,7 @@ bool vt_join_queue_approve(vt_join_queue *q, uint32_t req_id, bool grant_player,
     e->expires_ns = now_ns + q->approval_ttl_ns;
     memcpy(e->approval_token, token, sizeof(e->approval_token));
     OPENSSL_cleanse(token, sizeof(token));
-    e->notify_pending = true;
+    e->notify_pending = e->peer_id != 0;
     return true;
   }
   if (err && err_cap) {
