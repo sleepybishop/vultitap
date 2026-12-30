@@ -158,11 +158,15 @@ qlinq_endpoint_config_t vt_admin_endpoint_config(const vt_admin_profile *p,
       .remote_address_count = 1,
       .port = p->port,
       .idle_timeout_ms = idle_ms,
-      .security = {.trust_store_pem = {.data = p->trust, .size = p->trust_size},
-                   .tls_server_name = p->tls_name,
-                   .verify_peer = true,
-                   .shared_secret = (const char *)auth,
-                   .shared_secret_size = auth_size}};
+      .security = {
+          .trust_store_pem = {.data = p->trust, .size = p->trust_size},
+          .tls_server_name = p->tls_name,
+          .peer_spki_sha256 =
+              {.data = p->has_peer_pin ? p->peer_spki_sha256 : NULL,
+               .size = p->has_peer_pin ? sizeof(p->peer_spki_sha256) : 0},
+          .verify_peer = true,
+          .shared_secret = (const char *)auth,
+          .shared_secret_size = auth_size}};
   if (strchr(p->address, ':')) {
     cfg.bind_addresses[0] = "::";
   }
@@ -608,8 +612,12 @@ bool vt_admin_pair(const char *token_or_path, const char *profile_path,
       snprintf(recovery_out, recovery_cap, "%s", pending);
     }
     if (err && err_cap) {
+      char detail[256];
+      snprintf(detail, sizeof(detail), "%s",
+               err[0] ? err : "could not finalize pairing");
       snprintf(err, err_cap,
-               "could not finalize pairing, recovery profile at %s", pending);
+               "host enrolled the operator (%s), recovery profile at %s",
+               detail, pending);
     }
   } else if (!vt_file_sync_parent(profile_path)) {
     if (recovery_out && recovery_cap)

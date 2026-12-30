@@ -150,6 +150,9 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
         )
 
         # 1. Pair once as operator, save private profile, survive host reboot.
+        contact = run_json([admin_bin, "--socket", str(sock), "contact"], env=env)
+        run_json([launcher_bin, "contact-add", contact["contact"],
+                  "--name", "Living Room", "--json"], env=env)
         pair_res = run_json(
             [admin_bin, "--socket", str(sock), "pair-create", "living-ops"], env=env
         )
@@ -165,6 +168,7 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
         paired_profiles = list((cfg_dir / "profiles").iterdir())
         assert len(paired_profiles) == 1
         assert paired_profiles[0].stat().st_mode & 0o777 == 0o600
+        run_json([launcher_bin, "forget-contact", "living-room", "--json"], env=env)
 
         second_state = tmp / "second-device"
         second = start_host(host_bin, admin_bin, second_state, free_udp_port(), env)
@@ -181,6 +185,28 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
             assert run_json([admin_bin, "--profile", str(recovery), "status"], env=env)["device_id"] == second_id
             assert run_json([launcher_bin, "status", "living-room", "--json"], env=env)["device_id"] == dev_id
             recovery.unlink()
+        finally:
+            stop_host(second, admin_bin, second_state, env)
+
+        # A restored host.conf may reuse an ID on a host with its own key.
+        conf = second_state / "host.conf"
+        conf.write_text(conf.read_text().replace(second_id, dev_id))
+        second = start_host(host_bin, admin_bin, second_state, free_udp_port(), env)
+        try:
+            assert run_json(local + ["status"], env=env)["device_id"] == dev_id
+            token = run_json(local + ["pair-create", "clone"], env=env)["token"]
+            conflict = run_json(
+                [launcher_bin, "pair", token, "--name", "Clone", "--json"],
+                env=env, expect_ok=False,
+            )
+            assert "different saved TLS identity" in conflict["error"], conflict
+            assert paired_profiles[0].exists()
+            recovery = Path(conflict["error"].split("recovery profile at ", 1)[1])
+            assert run_json([admin_bin, "--profile", str(recovery), "status"],
+                            env=env)["device_id"] == dev_id
+            recovery.unlink()
+            assert run_json([launcher_bin, "status", "living-room", "--json"],
+                            env=env)["device_id"] == dev_id
         finally:
             stop_host(second, admin_bin, second_state, env)
 

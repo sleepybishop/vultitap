@@ -117,6 +117,9 @@ typedef struct {
   uint8_t key[VT_OPERATOR_KEY_SIZE];
   uint8_t trust[VT_INVITE_TRUST_SIZE];
   size_t trust_size;
+  /* Optional connection pin; profile serialization stays compatible. */
+  uint8_t peer_spki_sha256[32];
+  bool has_peer_pin;
 } vt_admin_profile;
 
 bool vt_admin_profile_save(const char *path, const vt_admin_profile *);

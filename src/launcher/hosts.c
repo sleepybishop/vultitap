@@ -3,15 +3,20 @@
 #include "launcher/hosts.h"
 #include "admin/client.h"
 #include "client/return_store.h"
+#include "ipc/record.h"
 #include "platform/base.h"
 #include "platform/file.h"
 #include "platform/ini.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/crypto.h>
+#include <openssl/err.h>
+#include <openssl/pem.h>
+#include <openssl/x509v3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -527,6 +532,118 @@ static bool choose_unique_slug(const vt_host_store *store, const char *base,
   return false;
 }
 
+/* A CA/name pair identifies an authorization scope, not one server leaf.
+ * A named certificate in saved trust supplies only a candidate SPKI; the
+ * pinned TLS connection below proves that the new endpoint owns that key. */
+static bool saved_leaf_pin(const uint8_t *trust, size_t size, const char *name,
+                           uint8_t digest[32]) {
+  BIO *bio = size ? BIO_new_mem_buf(trust, (int)size) : NULL;
+  X509 *cert;
+  unsigned matches = 0;
+  bool valid = true;
+  unsigned char address[16];
+  bool ip = inet_pton(AF_INET, name, address) == 1 ||
+            inet_pton(AF_INET6, name, address) == 1;
+  while (bio && (cert = PEM_read_bio_X509(bio, NULL, NULL, NULL))) {
+    bool named =
+        (ip ? X509_check_ip_asc(cert, name, 0)
+            : X509_check_host(cert, name, 0,
+                              X509_CHECK_FLAG_NEVER_CHECK_SUBJECT, NULL)) == 1;
+    if (named) {
+      unsigned int digest_size = 0;
+      X509_PUBKEY *spki = X509_get_X509_PUBKEY(cert);
+      ++matches;
+      valid = valid && spki &&
+              ASN1_item_digest(ASN1_ITEM_rptr(X509_PUBKEY), EVP_sha256(), spki,
+                               digest, &digest_size) &&
+              digest_size == 32;
+    }
+    X509_free(cert);
+  }
+  BIO_free(bio);
+  ERR_clear_error();
+  return valid && matches == 1;
+}
+
+static bool saved_identity_pin(const vt_host_store *store,
+                               const vt_known_host *entry, const char *tls_name,
+                               uint8_t pin[32]) {
+  bool have_pin = false, valid = true;
+  if (entry->has_profile) {
+    vt_admin_profile saved = {0};
+    valid = vt_hosts_load_profile(store, entry, &saved, NULL, 0) &&
+            !strcmp(saved.tls_name, tls_name) &&
+            saved_leaf_pin(saved.trust, saved.trust_size, saved.tls_name, pin);
+    have_pin = valid;
+    OPENSSL_cleanse(&saved, sizeof(saved));
+  }
+  if (valid && entry->has_contact) {
+    vt_host_contact contact;
+    uint8_t contact_pin[32];
+    valid = vt_hosts_load_contact(store, entry, &contact, NULL, 0) &&
+            !strcmp(contact.tls_name, tls_name) &&
+            saved_leaf_pin(contact.trust, contact.trust_size, contact.tls_name,
+                           contact_pin) &&
+            (!have_pin ||
+             CRYPTO_memcmp(contact_pin, pin, sizeof(contact_pin)) == 0);
+    if (valid) {
+      memcpy(pin, contact_pin, sizeof(contact_pin));
+      have_pin = true;
+    }
+  }
+  return valid && have_pin;
+}
+
+static bool
+saved_identity_matches(vt_host_store *store, const vt_known_host *entry,
+                       const vt_admin_profile *profile, const char *staged_path,
+                       uint64_t deadline_ns, int *lock_fd, bool *changed) {
+  /* A public contact has no existing credential/profile to redirect. Exact
+   * endpoint promotion honors the saved CA/name authorization as written. */
+  if (!entry->has_profile && !entry->device_id[0] && entry->has_contact) {
+    vt_host_contact contact;
+    if (vt_hosts_load_contact(store, entry, &contact, NULL, 0) &&
+        !strcmp(contact.address, profile->address) &&
+        !strcmp(contact.tls_name, profile->tls_name) &&
+        contact.port == profile->port &&
+        contact.trust_size == profile->trust_size &&
+        !memcmp(contact.trust, profile->trust, profile->trust_size))
+      return true;
+  }
+  uint8_t saved_pin[32], current_pin[32];
+  if (!saved_identity_pin(store, entry, profile->tls_name, saved_pin))
+    return false;
+  vt_known_host snapshot[VT_LAUNCHER_MAX_HOSTS];
+  size_t count = store->count;
+  memcpy(snapshot, store->entries, count * sizeof(*snapshot));
+  vt_known_host saved = *entry;
+  unlock_store(*lock_fd);
+  vt_admin_profile probe = {0};
+  bool loaded = vt_admin_profile_load(staged_path, &probe);
+  memcpy(probe.peer_spki_sha256, saved_pin, sizeof(saved_pin));
+  probe.has_peer_pin = true;
+  uint64_t now_ns = vt_ipc_now();
+  uint64_t remaining_ms =
+      now_ns < deadline_ns ? (deadline_ns - now_ns) / UINT64_C(1000000) : 0;
+  vt_admin_reply reply = {0};
+  char diagnostic[160];
+  /* Only the NEW credential is offered to the new endpoint. */
+  bool match = loaded && remaining_ms &&
+               vt_admin_exec_profile(&probe, "status", remaining_ms, &reply,
+                                     diagnostic, sizeof(diagnostic)) &&
+               vt_admin_reply_ok(&reply);
+  OPENSSL_cleanse(&probe, sizeof(probe));
+  *lock_fd = lock_and_reload(store, NULL, 0);
+  /* Reject index drift and trust-file replacement, even under unchanged paths.
+   * A stable snapshot also keeps the caller's array pointers valid. */
+  *changed =
+      *lock_fd < 0 || store->count != count ||
+      memcmp(snapshot, store->entries, count * sizeof(*snapshot)) ||
+      !saved_identity_pin(store, &saved, profile->tls_name, current_pin) ||
+      CRYPTO_memcmp(saved_pin, current_pin, sizeof(saved_pin));
+  return !*changed && match;
+}
+
 bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
                    const char *friendly_name, uint64_t timeout_ms,
                    vt_known_host *host_out, vt_admin_reply *status_reply,
@@ -536,21 +653,9 @@ bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
     set_err(err, err_cap, "invalid pairing arguments");
     return false;
   }
-  vt_invite preview;
-  bool decoded = strncmp(token_or_path, "VTA1-", 5) == 0
-                     ? vt_operators_decode_pair(token_or_path, &preview)
-                     : vt_operators_read_pair(token_or_path, &preview);
-  if (!decoded) {
-    set_err(err, err_cap, "invalid VTA1 pairing token or file");
-    return false;
-  }
-  char addr[VT_INVITE_ADDRESS_SIZE];
-  char tls[VT_INVITE_NAME_SIZE];
-  uint16_t port = preview.port;
-  (void)copy_str(addr, sizeof(addr), preview.address);
-  (void)copy_str(tls, sizeof(tls), preview.tls_name);
-  OPENSSL_cleanse(&preview, sizeof(preview));
-
+  uint64_t deadline_ns =
+      vt_ipc_now() + (timeout_ms ? timeout_ms : VT_ADMIN_DEFAULT_TIMEOUT_MS) *
+                         UINT64_C(1000000);
   char profiles_dir[600];
   int dn = snprintf(profiles_dir, sizeof(profiles_dir), "%s/profiles",
                     store->store_dir);
@@ -560,8 +665,6 @@ bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
     return false;
   }
 
-  const char *label =
-      friendly_name && *friendly_name ? friendly_name : (tls[0] ? tls : addr);
   char slug[VT_HOST_SLUG_MAX];
   char profile_file[128];
   char profile_path[700];
@@ -595,20 +698,25 @@ bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
     (void)copy_str(role, sizeof(role), "operator");
   }
 
-  int lock_fd = lock_and_reload(store, err, err_cap);
-  if (lock_fd < 0) {
+  /* Use the profile from the authenticated connection. A .vtp file may
+   * change between reads. */
+  vt_admin_profile paired = {0};
+  bool loaded = vt_admin_profile_load(profile_path, &paired);
+  OPENSSL_cleanse(paired.key, sizeof(paired.key));
+  if (!loaded) {
+    set_err(err, err_cap, "could not read newly paired profile");
     if (recovery_out && recovery_cap)
       copy_str(recovery_out, recovery_cap, profile_path);
     return false;
   }
-  vt_known_host *named = friendly_name && *friendly_name
-                             ? vt_hosts_find(store, friendly_name)
-                             : NULL;
-  if (named && (!dev_id[0] || strcmp(named->device_id, dev_id))) {
-    unlock_store(lock_fd);
+  const char *label =
+      friendly_name && *friendly_name
+          ? friendly_name
+          : (paired.tls_name[0] ? paired.tls_name : paired.address);
+  int lock_fd = lock_and_reload(store, err, err_cap);
+  if (lock_fd < 0) {
     if (recovery_out && recovery_cap)
       copy_str(recovery_out, recovery_cap, profile_path);
-    set_err(err, err_cap, "host name already belongs to another device");
     return false;
   }
   char old_path[700] = {0};
@@ -622,6 +730,31 @@ bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
     }
   }
 
+  vt_known_host *named = vt_hosts_find(store, label);
+  const char *conflict = NULL;
+  bool identity_changed = false;
+  if (target &&
+      !saved_identity_matches(store, target, &paired, profile_path, deadline_ns,
+                              &lock_fd, &identity_changed)) {
+    conflict = "device ID already belongs to a different saved TLS identity or "
+               "ambiguous CA trust; forget the saved host before explicit key "
+               "rotation";
+  } else if (!target && named && !named->has_profile && !named->device_id[0] &&
+             saved_identity_matches(store, named, &paired, profile_path,
+                                    deadline_ns, &lock_fd, &identity_changed)) {
+    target = named;
+  } else if (named && named != target && friendly_name && *friendly_name) {
+    conflict = "host name already belongs to another device";
+  }
+  if (identity_changed)
+    conflict = "saved host identity changed during verification; retry pairing";
+  if (conflict) {
+    unlock_store(lock_fd);
+    set_err(err, err_cap, conflict);
+    if (recovery_out && recovery_cap)
+      copy_str(recovery_out, recovery_cap, profile_path);
+    return false;
+  }
   if (!target) {
     if (store->count >= VT_LAUNCHER_MAX_HOSTS) {
       unlock_store(lock_fd);
@@ -653,9 +786,9 @@ bool vt_hosts_pair(vt_host_store *store, const char *token_or_path,
   if (dev_id[0]) {
     (void)copy_str(target->device_id, sizeof(target->device_id), dev_id);
   }
-  (void)copy_str(target->address, sizeof(target->address), addr);
-  (void)copy_str(target->tls_name, sizeof(target->tls_name), tls);
-  target->port = port;
+  (void)copy_str(target->address, sizeof(target->address), paired.address);
+  (void)copy_str(target->tls_name, sizeof(target->tls_name), paired.tls_name);
+  target->port = paired.port;
   target->has_profile = true;
   (void)copy_str(target->role, sizeof(target->role), role);
   (void)copy_str(target->profile_file, sizeof(target->profile_file),
