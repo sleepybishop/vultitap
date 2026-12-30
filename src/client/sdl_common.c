@@ -176,6 +176,48 @@ uint16_t vt_sdl_pad_poll_held(SDL_Gamepad *pad, const vt_client_prefs *prefs) {
   return held;
 }
 
+static int16_t filter_stick_axis(int16_t raw) {
+  const int32_t deadzone = 4096;
+  int32_t v = raw;
+  if (v > -deadzone && v < deadzone) {
+    return 0;
+  }
+  if (v == -32768 || v == 32767) {
+    return raw;
+  }
+  return (int16_t)((v / 256) * 256);
+}
+
+static uint16_t filter_trigger_axis(int16_t raw) {
+  if (raw <= 2048) {
+    return 0;
+  }
+  if (raw >= 32512) {
+    return 32767;
+  }
+  return (uint16_t)((raw / 256) * 256);
+}
+
+vt_pad_axes vt_sdl_pad_poll_axes(SDL_Gamepad *pad) {
+  vt_pad_axes axes = {0};
+  if (!pad) {
+    return axes;
+  }
+  axes.left_x =
+      filter_stick_axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX));
+  axes.left_y =
+      filter_stick_axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY));
+  axes.right_x =
+      filter_stick_axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX));
+  axes.right_y =
+      filter_stick_axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY));
+  axes.left_trigger = filter_trigger_axis(
+      SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
+  axes.right_trigger = filter_trigger_axis(
+      SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
+  return axes;
+}
+
 bool vt_sdl_apply_texture_scale(SDL_Texture *texture, SDL_Renderer *renderer,
                                 bool pixel_art) {
   SDL_ScaleMode mode = SDL_SCALEMODE_NEAREST;

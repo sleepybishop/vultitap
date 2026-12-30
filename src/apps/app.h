@@ -86,12 +86,24 @@ typedef struct {
 } vt_manifest;
 
 typedef struct {
+  int16_t left_x;
+  int16_t left_y;
+  int16_t right_x;
+  int16_t right_y;
+  uint16_t left_trigger;
+  uint16_t right_trigger;
+} vt_pad_axes;
+
+typedef struct {
   uint32_t seat;
   uint32_t endpoint;
   vt_device_type device;
   uint64_t sequence; /* nonzero; router validates ordering and authorization */
   union {
-    uint16_t pad_buttons;
+    struct {
+      uint16_t pad_buttons;
+      vt_pad_axes pad_axes;
+    };
     struct {
       uint8_t code;
       bool pressed;

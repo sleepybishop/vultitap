@@ -448,7 +448,65 @@ static void test_opus_pts_and_duration(void) {
 }
 #endif
 
+static void test_pad_analog_state(void) {
+  vt_client_runtime *rt = vt_client_create(NULL);
+  assert(rt);
+  rt->state.generation = 1;
+  snprintf(rt->state.app_id, sizeof(rt->state.app_id), "test");
+  rt->state.manifest.endpoint_count = 1;
+  rt->state.manifest.endpoints[0] = (vt_endpoint){
+      .seat = 1,
+      .endpoint = 1,
+      .device = VT_DEVICE_GAMEPAD,
+  };
+  rt->seat = 1;
+  rt->grant = (vt_grant){.seat = 1, .lease = 1};
+  rt->focused = true;
+
+  vt_pad_axes axes = {
+      .left_x = -24576,
+      .left_y = 12288,
+      .right_x = 32767,
+      .right_y = -4096,
+      .left_trigger = 8192,
+      .right_trigger = 32767,
+  };
+  vt_client_set_pad_state(rt, 0x0003, &axes);
+  assert(rt->priv->pad_held == 0x0003);
+  assert(memcmp(&rt->priv->pad_axes, &axes, sizeof(axes)) == 0);
+
+  /* clearing via set_pad_held resets analog axes to neutral */
+  vt_client_set_pad_held(rt, 0);
+  assert(rt->priv->pad_held == 0);
+  vt_pad_axes zero = {0};
+  assert(memcmp(&rt->priv->pad_axes, &zero, sizeof(zero)) == 0);
+
+  /* analog-only motion with unchanged buttons coalesces on the tail entry */
+  queue_input_raw(
+      rt, (vt_input){.device = VT_DEVICE_GAMEPAD,
+                     .state = {.pad_buttons = 0x0003, .pad_axes = axes}});
+  assert(rt->priv->input_count == 1);
+  assert(rt->priv->inputs[0].state.pad_buttons == 0x0003);
+  assert(memcmp(&rt->priv->inputs[0].state.pad_axes, &axes, sizeof(axes)) == 0);
+  axes.left_x = 16384;
+  queue_input_raw(
+      rt, (vt_input){.device = VT_DEVICE_GAMEPAD,
+                     .state = {.pad_buttons = 0x0003, .pad_axes = axes}});
+  assert(rt->priv->input_count == 1);
+  assert(rt->priv->inputs[0].state.pad_axes.left_x == 16384);
+
+  /* button transition preserves distinct entry in the reliable queue */
+  queue_input_raw(rt,
+                  (vt_input){.device = VT_DEVICE_GAMEPAD,
+                             .state = {.pad_buttons = 0, .pad_axes = zero}});
+  assert(rt->priv->input_count == 2);
+  assert(rt->priv->inputs[1].state.pad_buttons == 0);
+  assert(memcmp(&rt->priv->inputs[1].state.pad_axes, &zero, sizeof(zero)) == 0);
+  vt_client_destroy(rt);
+}
+
 int main(void) {
+  test_pad_analog_state();
   test_audio_playback_contract();
   test_offer_codec_transition();
   test_checkpoint_index_rewind();

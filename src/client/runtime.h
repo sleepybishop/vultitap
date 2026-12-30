@@ -210,6 +210,8 @@ void vt_client_release_seat(vt_client_runtime *rt);
 void vt_client_suspend_seat(vt_client_runtime *rt);
 
 void vt_client_set_pad_held(vt_client_runtime *rt, uint16_t held_mask);
+void vt_client_set_pad_state(vt_client_runtime *rt, uint16_t held_mask,
+                             const vt_pad_axes *axes);
 void vt_client_queue_key(vt_client_runtime *rt, uint8_t scancode, bool down);
 void vt_client_queue_pointer(vt_client_runtime *rt, int32_t dx, int32_t dy,
                              uint16_t buttons);

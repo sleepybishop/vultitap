@@ -35,6 +35,7 @@ bool vt_sdl_audio_push(vt_sdl_audio *audio, const vt_audio *block,
                        bool muted, FILE *trace, uint64_t generation);
 
 uint16_t vt_sdl_pad_poll_held(SDL_Gamepad *pad, const vt_client_prefs *prefs);
+vt_pad_axes vt_sdl_pad_poll_axes(SDL_Gamepad *pad);
 
 bool vt_sdl_apply_texture_scale(SDL_Texture *texture, SDL_Renderer *renderer,
                                 bool pixel_art);

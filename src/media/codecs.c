@@ -28,12 +28,16 @@ bool vt_predictive_dimensions_supported(vt_video_codec mode, uint32_t width,
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 enum {
   VT_V4L2_MAX_BUFS = 8,
+  VT_V4L2_DEC_OUT_BUFS = 4,
+  VT_V4L2_DEC_MAX_BUFS = 24,
   VT_V4L2_MAX_PLANES = 2,
   VT_V4L2_POLL_MS = 250,
+  VT_V4L2_INIT_POLL_MS = 400,
   VT_V4L2_HEADER_CAP = 512,
 };
 
@@ -73,8 +77,7 @@ typedef enum {
   VT_HW_PREF_SOFTWARE,
 } vt_hw_pref;
 
-static vt_hw_pref video_encoder_pref(void) {
-  const char *env = getenv("VULTITAP_VIDEO_ENCODER");
+static vt_hw_pref parse_hw_pref(const char *env) {
   if (!env || !*env || strcmp(env, "auto") == 0) {
     return VT_HW_PREF_AUTO;
   }
@@ -82,10 +85,18 @@ static vt_hw_pref video_encoder_pref(void) {
     return VT_HW_PREF_V4L2;
   }
   if (strcmp(env, "software") == 0 || strcmp(env, "sw") == 0 ||
-      strcmp(env, "libx264") == 0) {
+      strcmp(env, "ffmpeg") == 0 || strcmp(env, "libx264") == 0) {
     return VT_HW_PREF_SOFTWARE;
   }
   return VT_HW_PREF_AUTO;
+}
+
+static vt_hw_pref video_encoder_pref(void) {
+  return parse_hw_pref(getenv("VULTITAP_VIDEO_ENCODER"));
+}
+
+static vt_hw_pref video_decoder_pref(void) {
+  return parse_hw_pref(getenv("VULTITAP_VIDEO_DECODER"));
 }
 
 static int v4l2_xioctl(int fd, unsigned long req, void *arg) {
@@ -393,6 +404,8 @@ static vt_v4l2_enc *v4l2_encoder_open(unsigned width, unsigned height,
   out_fmt.fmt.pix_mp.colorspace = pixels >= 1280u * 720u
                                       ? V4L2_COLORSPACE_REC709
                                       : V4L2_COLORSPACE_SMPTE170M;
+  out_fmt.fmt.pix_mp.ycbcr_enc =
+      pixels >= 1280u * 720u ? V4L2_YCBCR_ENC_709 : V4L2_YCBCR_ENC_601;
   out_fmt.fmt.pix_mp.quantization = V4L2_QUANTIZATION_LIM_RANGE;
   out_fmt.fmt.pix_mp.num_planes = out_pixfmt == V4L2_PIX_FMT_NV12M ? 2 : 1;
   if (v4l2_xioctl(fd, VIDIOC_S_FMT, &out_fmt) != 0 ||
@@ -721,13 +734,20 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
       }
     }
   } else {
-    int sws_flags = (size_t)frame->width * frame->height <= 640u * 360u
-                        ? (SWS_POINT | SWS_ACCURATE_RND)
-                        : (SWS_BILINEAR | SWS_ACCURATE_RND);
+    int sws_flags = SWS_BILINEAR | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND;
+    struct SwsContext *prev = *scale;
     *scale = sws_getCachedContext(*scale, (int)frame->width, (int)frame->height,
                                   AV_PIX_FMT_RGB565, (int)frame->width,
                                   (int)frame->height, AV_PIX_FMT_NV12,
                                   sws_flags, NULL, NULL, NULL);
+    if (*scale && *scale != prev) {
+      int cs = (size_t)frame->width * frame->height >= 1280u * 720u
+                   ? SWS_CS_ITU709
+                   : SWS_CS_ITU601;
+      const int *coeffs = sws_getCoefficients(cs);
+      (void)sws_setColorspaceDetails(*scale, coeffs, 1, coeffs, 0, 0, 1 << 16,
+                                     1 << 16);
+    }
     const uint8_t *source[4] = {(const uint8_t *)frame->pixels};
     int src_stride[4] = {(int)frame->pitch_bytes};
     uint8_t *target[4] = {dst_y, dst_uv, NULL, NULL};
@@ -834,6 +854,646 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
   }
   return 0;
 }
+
+typedef struct {
+  int fd;
+  uint32_t width;
+  uint32_t height;
+  uint32_t coded_width;
+  uint32_t coded_height;
+  uint32_t crop_left;
+  uint32_t crop_top;
+  uint32_t vis_width;
+  uint32_t vis_height;
+  uint32_t cap_pixfmt;
+  uint32_t cap_num_planes;
+  uint32_t y_stride;
+  uint32_t uv_stride;
+  size_t uv_offset;
+  uint32_t colorspace;
+  uint32_t quantization;
+  uint32_t out_count;
+  uint32_t cap_count;
+  vt_v4l2_buf out_bufs[VT_V4L2_DEC_OUT_BUFS];
+  vt_v4l2_buf cap_bufs[VT_V4L2_DEC_MAX_BUFS];
+  bool out_streaming;
+  bool cap_streaming;
+  bool got_first_frame;
+  unsigned buffered_frames;
+  int64_t frame_num;
+} vt_v4l2_dec;
+
+static uint32_t v4l2_mode_to_fourcc(vt_video_codec mode) {
+  if (mode == VT_VIDEO_H264) {
+    return V4L2_PIX_FMT_H264;
+  }
+#ifdef V4L2_PIX_FMT_HEVC
+  if (mode == VT_VIDEO_HEVC) {
+    return V4L2_PIX_FMT_HEVC;
+  }
+#endif
+  return 0;
+}
+
+static int v4l2_open_decoder_device(uint32_t coded_fourcc, uint32_t width,
+                                    uint32_t height, uint32_t *cap_pixfmt,
+                                    char *path_out, size_t path_cap,
+                                    char *driver_out, size_t driver_cap) {
+  if (!coded_fourcc) {
+    return -1;
+  }
+  for (int dev = 0; dev < 64; dev++) {
+    char path[32];
+    snprintf(path, sizeof(path), "/dev/video%d", dev);
+    int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+      continue;
+    }
+    struct v4l2_capability cap;
+    memset(&cap, 0, sizeof(cap));
+    if (v4l2_xioctl(fd, VIDIOC_QUERYCAP, &cap) == 0) {
+      uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS)
+                          ? cap.device_caps
+                          : cap.capabilities;
+      if ((caps & V4L2_CAP_VIDEO_M2M_MPLANE) && (caps & V4L2_CAP_STREAMING) &&
+          v4l2_has_format(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+                          coded_fourcc)) {
+        uint32_t fmt = 0;
+        if (v4l2_has_format(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+                            V4L2_PIX_FMT_NV12)) {
+          fmt = V4L2_PIX_FMT_NV12;
+        } else if (v4l2_has_format(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+                                   V4L2_PIX_FMT_NV12M)) {
+          fmt = V4L2_PIX_FMT_NV12M;
+        }
+        if (fmt && (!width || !height ||
+                    v4l2_size_supported(fd, coded_fourcc, width, height))) {
+          if (cap_pixfmt) {
+            *cap_pixfmt = fmt;
+          }
+          if (path_out && path_cap) {
+            snprintf(path_out, path_cap, "%s", path);
+          }
+          if (driver_out && driver_cap) {
+            snprintf(driver_out, driver_cap, "%.31s", (const char *)cap.driver);
+          }
+          return fd;
+        }
+      }
+    }
+    close(fd);
+  }
+  return -1;
+}
+
+static bool v4l2_decoder_available(vt_video_codec mode) {
+  if (video_decoder_pref() == VT_HW_PREF_SOFTWARE) {
+    return false;
+  }
+  uint32_t fourcc = v4l2_mode_to_fourcc(mode);
+  if (!fourcc) {
+    return false;
+  }
+  int fd = v4l2_open_decoder_device(fourcc, 0, 0, NULL, NULL, 0, NULL, 0);
+  if (fd >= 0) {
+    close(fd);
+    return true;
+  }
+  return false;
+}
+
+static void v4l2_decoder_teardown_capture(vt_v4l2_dec *dec) {
+  if (dec->fd >= 0 && dec->cap_streaming) {
+    enum v4l2_buf_type t = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    (void)v4l2_xioctl(dec->fd, VIDIOC_STREAMOFF, &t);
+    dec->cap_streaming = false;
+  }
+  v4l2_unmap_bufs(dec->cap_bufs, dec->cap_count);
+  dec->cap_count = 0;
+  if (dec->fd >= 0) {
+    struct v4l2_requestbuffers req;
+    memset(&req, 0, sizeof(req));
+    req.count = 0;
+    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    req.memory = V4L2_MEMORY_MMAP;
+    (void)v4l2_xioctl(dec->fd, VIDIOC_REQBUFS, &req);
+  }
+}
+
+static void v4l2_decoder_close(vt_v4l2_dec **slot) {
+  if (!slot || !*slot) {
+    return;
+  }
+  vt_v4l2_dec *dec = *slot;
+  v4l2_decoder_teardown_capture(dec);
+  if (dec->fd >= 0 && dec->out_streaming) {
+    enum v4l2_buf_type t = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    (void)v4l2_xioctl(dec->fd, VIDIOC_STREAMOFF, &t);
+  }
+  v4l2_unmap_bufs(dec->out_bufs, dec->out_count);
+  if (dec->fd >= 0) {
+    close(dec->fd);
+  }
+  free(dec);
+  *slot = NULL;
+}
+
+static vt_v4l2_dec *v4l2_decoder_open(vt_video_codec mode, unsigned width,
+                                      unsigned height) {
+  uint32_t fourcc = v4l2_mode_to_fourcc(mode);
+  if (!fourcc) {
+    return NULL;
+  }
+  uint32_t cap_pixfmt = 0;
+  char path[32] = {0};
+  char driver[32] = {0};
+  int fd = v4l2_open_decoder_device(fourcc, width, height, &cap_pixfmt, path,
+                                    sizeof(path), driver, sizeof(driver));
+  if (fd < 0) {
+    return NULL;
+  }
+  vt_v4l2_dec *dec = calloc(1, sizeof(*dec));
+  if (!dec) {
+    close(fd);
+    return NULL;
+  }
+  dec->fd = fd;
+  dec->width = width;
+  dec->height = height;
+  dec->cap_pixfmt = cap_pixfmt;
+
+  struct v4l2_event_subscription sub;
+  memset(&sub, 0, sizeof(sub));
+  sub.type = V4L2_EVENT_SOURCE_CHANGE;
+  if (v4l2_xioctl(fd, VIDIOC_SUBSCRIBE_EVENT, &sub) != 0) {
+    goto fail;
+  }
+
+  size_t pixels = (size_t)width * height;
+  uint32_t out_size = (uint32_t)(pixels > 512u * 1024u ? pixels : 512u * 1024u);
+  if (out_size > 4u * 1024u * 1024u) {
+    out_size = 4u * 1024u * 1024u;
+  }
+  struct v4l2_format out_fmt;
+  memset(&out_fmt, 0, sizeof(out_fmt));
+  out_fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+  out_fmt.fmt.pix_mp.width = width;
+  out_fmt.fmt.pix_mp.height = height;
+  out_fmt.fmt.pix_mp.pixelformat = fourcc;
+  out_fmt.fmt.pix_mp.field = V4L2_FIELD_NONE;
+  out_fmt.fmt.pix_mp.num_planes = 1;
+  out_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = out_size;
+  if (v4l2_xioctl(fd, VIDIOC_S_FMT, &out_fmt) != 0 ||
+      out_fmt.fmt.pix_mp.pixelformat != fourcc) {
+    goto fail;
+  }
+
+  struct v4l2_requestbuffers req;
+  memset(&req, 0, sizeof(req));
+  req.count = VT_V4L2_DEC_OUT_BUFS;
+  req.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+  req.memory = V4L2_MEMORY_MMAP;
+  if (v4l2_xioctl(fd, VIDIOC_REQBUFS, &req) != 0 || req.count == 0) {
+    goto fail;
+  }
+  dec->out_count =
+      req.count > VT_V4L2_DEC_OUT_BUFS ? VT_V4L2_DEC_OUT_BUFS : req.count;
+
+  for (uint32_t i = 0; i < dec->out_count; i++) {
+    struct v4l2_plane plane;
+    struct v4l2_buffer buf;
+    memset(&plane, 0, sizeof(plane));
+    memset(&buf, 0, sizeof(buf));
+    buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    buf.memory = V4L2_MEMORY_MMAP;
+    buf.index = i;
+    buf.m.planes = &plane;
+    buf.length = 1;
+    if (v4l2_xioctl(fd, VIDIOC_QUERYBUF, &buf) != 0) {
+      goto fail;
+    }
+    void *mem = mmap(NULL, plane.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                     (off_t)plane.m.mem_offset);
+    if (mem == MAP_FAILED) {
+      goto fail;
+    }
+    dec->out_bufs[i].ptr[0] = mem;
+    dec->out_bufs[i].len[0] = plane.length;
+  }
+
+  enum v4l2_buf_type out_type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+  if (v4l2_xioctl(fd, VIDIOC_STREAMON, &out_type) != 0) {
+    goto fail;
+  }
+  dec->out_streaming = true;
+
+  fprintf(stderr, "%s hardware decoder: %s (%s) %ux%u\n",
+          mode == VT_VIDEO_HEVC ? "HEVC" : "H.264", path, driver, width,
+          height);
+  return dec;
+
+fail:
+  v4l2_decoder_close(&dec);
+  return NULL;
+}
+
+static bool v4l2_decoder_setup_capture(vt_v4l2_dec *dec) {
+  v4l2_decoder_teardown_capture(dec);
+
+  struct v4l2_format cap_fmt;
+  memset(&cap_fmt, 0, sizeof(cap_fmt));
+  cap_fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+  if (v4l2_xioctl(dec->fd, VIDIOC_G_FMT, &cap_fmt) != 0) {
+    return false;
+  }
+  if (cap_fmt.fmt.pix_mp.pixelformat != V4L2_PIX_FMT_NV12 &&
+      cap_fmt.fmt.pix_mp.pixelformat != V4L2_PIX_FMT_NV12M) {
+    cap_fmt.fmt.pix_mp.pixelformat = dec->cap_pixfmt;
+    cap_fmt.fmt.pix_mp.num_planes =
+        dec->cap_pixfmt == V4L2_PIX_FMT_NV12M ? 2 : 1;
+    if (v4l2_xioctl(dec->fd, VIDIOC_S_FMT, &cap_fmt) != 0 ||
+        (cap_fmt.fmt.pix_mp.pixelformat != V4L2_PIX_FMT_NV12 &&
+         cap_fmt.fmt.pix_mp.pixelformat != V4L2_PIX_FMT_NV12M)) {
+      return false;
+    }
+  }
+  dec->cap_pixfmt = cap_fmt.fmt.pix_mp.pixelformat;
+  uint32_t planes = dec->cap_pixfmt == V4L2_PIX_FMT_NV12M ? 2 : 1;
+  if (cap_fmt.fmt.pix_mp.num_planes != planes || !cap_fmt.fmt.pix_mp.width ||
+      !cap_fmt.fmt.pix_mp.height) {
+    return false;
+  }
+  dec->cap_num_planes = planes;
+  dec->coded_width = cap_fmt.fmt.pix_mp.width;
+  dec->coded_height = cap_fmt.fmt.pix_mp.height;
+  dec->colorspace = cap_fmt.fmt.pix_mp.colorspace;
+  dec->quantization = cap_fmt.fmt.pix_mp.quantization;
+  dec->y_stride = cap_fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+  if (dec->y_stride < dec->coded_width) {
+    dec->y_stride = dec->coded_width;
+  }
+  if (planes == 1) {
+    dec->uv_stride = dec->y_stride;
+    dec->uv_offset = (size_t)dec->y_stride * dec->coded_height;
+  } else {
+    dec->uv_stride = cap_fmt.fmt.pix_mp.plane_fmt[1].bytesperline;
+    if (dec->uv_stride < dec->coded_width) {
+      dec->uv_stride = dec->coded_width;
+    }
+    dec->uv_offset = 0;
+  }
+
+  /* query visible compose crop rectangle */
+  struct v4l2_selection sel;
+  memset(&sel, 0, sizeof(sel));
+  sel.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  sel.target = V4L2_SEL_TGT_COMPOSE;
+  if (v4l2_xioctl(dec->fd, VIDIOC_G_SELECTION, &sel) == 0 && sel.r.left >= 0 &&
+      sel.r.top >= 0 && sel.r.width > 0 && sel.r.height > 0 &&
+      (uint32_t)sel.r.left + sel.r.width <= dec->coded_width &&
+      (uint32_t)sel.r.top + sel.r.height <= dec->coded_height) {
+    dec->crop_left = (uint32_t)sel.r.left;
+    dec->crop_top = (uint32_t)sel.r.top;
+    dec->vis_width = sel.r.width;
+    dec->vis_height = sel.r.height;
+  } else {
+    dec->crop_left = 0;
+    dec->crop_top = 0;
+    dec->vis_width = dec->coded_width;
+    dec->vis_height = dec->coded_height;
+  }
+
+  int32_t min_cap = 4;
+  (void)v4l2_get_ctrl(dec->fd, V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, &min_cap);
+  uint32_t want_cap = min_cap > 0 ? (uint32_t)min_cap + 2u : 6u;
+  if (want_cap < 6u) {
+    want_cap = 6u;
+  }
+  if (want_cap > VT_V4L2_DEC_MAX_BUFS) {
+    want_cap = VT_V4L2_DEC_MAX_BUFS;
+  }
+
+  struct v4l2_requestbuffers req;
+  memset(&req, 0, sizeof(req));
+  req.count = want_cap;
+  req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+  req.memory = V4L2_MEMORY_MMAP;
+  if (v4l2_xioctl(dec->fd, VIDIOC_REQBUFS, &req) != 0 || req.count == 0) {
+    return false;
+  }
+  dec->cap_count =
+      req.count > VT_V4L2_DEC_MAX_BUFS ? VT_V4L2_DEC_MAX_BUFS : req.count;
+
+  for (uint32_t i = 0; i < dec->cap_count; i++) {
+    struct v4l2_plane cap_planes[VT_V4L2_MAX_PLANES];
+    struct v4l2_buffer buf;
+    memset(cap_planes, 0, sizeof(cap_planes));
+    memset(&buf, 0, sizeof(buf));
+    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    buf.memory = V4L2_MEMORY_MMAP;
+    buf.index = i;
+    buf.m.planes = cap_planes;
+    buf.length = dec->cap_num_planes;
+    if (v4l2_xioctl(dec->fd, VIDIOC_QUERYBUF, &buf) != 0) {
+      v4l2_decoder_teardown_capture(dec);
+      return false;
+    }
+    for (uint32_t pl = 0; pl < dec->cap_num_planes; pl++) {
+      void *mem = mmap(NULL, cap_planes[pl].length, PROT_READ | PROT_WRITE,
+                       MAP_SHARED, dec->fd, (off_t)cap_planes[pl].m.mem_offset);
+      if (mem == MAP_FAILED) {
+        v4l2_decoder_teardown_capture(dec);
+        return false;
+      }
+      dec->cap_bufs[i].ptr[pl] = mem;
+      dec->cap_bufs[i].len[pl] = cap_planes[pl].length;
+    }
+
+    memset(cap_planes, 0, sizeof(cap_planes));
+    memset(&buf, 0, sizeof(buf));
+    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    buf.memory = V4L2_MEMORY_MMAP;
+    buf.index = i;
+    buf.m.planes = cap_planes;
+    buf.length = dec->cap_num_planes;
+    if (v4l2_xioctl(dec->fd, VIDIOC_QBUF, &buf) != 0) {
+      v4l2_decoder_teardown_capture(dec);
+      return false;
+    }
+    dec->cap_bufs[i].queued = true;
+  }
+
+  enum v4l2_buf_type cap_type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+  if (v4l2_xioctl(dec->fd, VIDIOC_STREAMON, &cap_type) != 0) {
+    v4l2_decoder_teardown_capture(dec);
+    return false;
+  }
+  dec->cap_streaming = true;
+  return true;
+}
+
+static bool v4l2_decoder_drain_events(vt_v4l2_dec *dec) {
+  for (;;) {
+    struct v4l2_event ev;
+    memset(&ev, 0, sizeof(ev));
+    if (v4l2_xioctl(dec->fd, VIDIOC_DQEVENT, &ev) != 0) {
+      return true;
+    }
+    if (ev.type == V4L2_EVENT_SOURCE_CHANGE &&
+        (ev.u.src_change.changes & V4L2_EVENT_SRC_CH_RESOLUTION)) {
+      if (!v4l2_decoder_setup_capture(dec)) {
+        return false;
+      }
+    }
+  }
+}
+
+static void v4l2_dec_reclaim_output(vt_v4l2_dec *dec) {
+  for (;;) {
+    struct v4l2_plane plane;
+    struct v4l2_buffer buf;
+    memset(&plane, 0, sizeof(plane));
+    memset(&buf, 0, sizeof(buf));
+    buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    buf.memory = V4L2_MEMORY_MMAP;
+    buf.m.planes = &plane;
+    buf.length = 1;
+    if (v4l2_xioctl(dec->fd, VIDIOC_DQBUF, &buf) != 0) {
+      return;
+    }
+    if (buf.index < dec->out_count) {
+      dec->out_bufs[buf.index].queued = false;
+    }
+  }
+}
+
+static int64_t v4l2_now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void nv12_to_i420(uint8_t *dst_y, uint8_t *dst_u, uint8_t *dst_v,
+                         const uint8_t *src_y, uint32_t y_stride,
+                         const uint8_t *src_uv, uint32_t uv_stride,
+                         uint32_t width, uint32_t height) {
+  for (uint32_t y = 0; y < height; y++) {
+    memcpy(dst_y + (size_t)y * width, src_y + (size_t)y * y_stride, width);
+  }
+  uint32_t cw = width / 2u;
+  uint32_t ch = height / 2u;
+  for (uint32_t y = 0; y < ch; y++) {
+    const uint8_t *suv = src_uv + (size_t)y * uv_stride;
+    uint8_t *du = dst_u + (size_t)y * cw;
+    uint8_t *dv = dst_v + (size_t)y * cw;
+    for (uint32_t x = 0; x < cw; x++) {
+      du[x] = suv[2u * x];
+      dv[x] = suv[2u * x + 1u];
+    }
+  }
+}
+
+static int v4l2_colorspace_to_sws(uint32_t cs, uint32_t width,
+                                  uint32_t height) {
+  if (cs == V4L2_COLORSPACE_REC709) {
+    return SWS_CS_ITU709;
+  }
+  if (cs == V4L2_COLORSPACE_SMPTE170M || cs == V4L2_COLORSPACE_470_SYSTEM_BG) {
+    return SWS_CS_ITU601;
+  }
+  return (size_t)width * height >= 1280u * 720u ? SWS_CS_ITU709 : SWS_CS_ITU601;
+}
+
+static vt_decode_result
+v4l2_decoder_decode(vt_v4l2_dec *dec, struct SwsContext **scale, int *sws_cs,
+                    int *sws_range, uint32_t width, uint32_t height,
+                    const uint8_t *bytes, size_t size, uint8_t *out_yuv,
+                    uint16_t *out_rgb565) {
+  v4l2_dec_reclaim_output(dec);
+  uint32_t out_idx = dec->out_count;
+  for (uint32_t i = 0; i < dec->out_count; i++) {
+    if (!dec->out_bufs[i].queued) {
+      out_idx = i;
+      break;
+    }
+  }
+  if (out_idx == dec->out_count) {
+    struct pollfd pfd = {
+        .fd = dec->fd,
+        .events = POLLOUT | POLLPRI,
+    };
+    int prc;
+    do {
+      prc = poll(&pfd, 1, 50);
+    } while (prc < 0 && errno == EINTR);
+    if (prc > 0 && (pfd.revents & POLLPRI) && !v4l2_decoder_drain_events(dec)) {
+      return VT_DECODE_ERROR;
+    }
+    v4l2_dec_reclaim_output(dec);
+    for (uint32_t i = 0; i < dec->out_count; i++) {
+      if (!dec->out_bufs[i].queued) {
+        out_idx = i;
+        break;
+      }
+    }
+    if (out_idx == dec->out_count) {
+      return VT_DECODE_ERROR;
+    }
+  }
+  if (size > dec->out_bufs[out_idx].len[0]) {
+    return VT_DECODE_ERROR;
+  }
+
+  memcpy(dec->out_bufs[out_idx].ptr[0], bytes, size);
+  struct v4l2_plane out_plane;
+  struct v4l2_buffer out_buf;
+  memset(&out_plane, 0, sizeof(out_plane));
+  memset(&out_buf, 0, sizeof(out_buf));
+  out_plane.bytesused = (uint32_t)size;
+  out_buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+  out_buf.memory = V4L2_MEMORY_MMAP;
+  out_buf.index = out_idx;
+  out_buf.m.planes = &out_plane;
+  out_buf.length = 1;
+  int64_t ts = dec->frame_num++ * INT64_C(16667);
+  out_buf.timestamp.tv_sec = (time_t)(ts / 1000000);
+  out_buf.timestamp.tv_usec = (suseconds_t)(ts % 1000000);
+  if (v4l2_xioctl(dec->fd, VIDIOC_QBUF, &out_buf) != 0) {
+    return VT_DECODE_ERROR;
+  }
+  dec->out_bufs[out_idx].queued = true;
+
+  int64_t deadline =
+      v4l2_now_ms() +
+      (dec->cap_streaming ? VT_V4L2_POLL_MS : VT_V4L2_INIT_POLL_MS);
+  for (;;) {
+    int64_t rem = deadline - v4l2_now_ms();
+    if (rem <= 0) {
+      break;
+    }
+    struct pollfd pfd = {
+        .fd = dec->fd,
+        .events = (short)(POLLPRI | (dec->cap_streaming ? POLLIN : 0)),
+    };
+    int prc;
+    do {
+      prc = poll(&pfd, 1, (int)rem);
+    } while (prc < 0 && errno == EINTR);
+    if (prc <= 0) {
+      break;
+    }
+    if (pfd.revents & POLLPRI) {
+      if (!v4l2_decoder_drain_events(dec)) {
+        v4l2_dec_reclaim_output(dec);
+        return VT_DECODE_ERROR;
+      }
+      if (!(pfd.revents & POLLIN)) {
+        continue;
+      }
+    }
+    if (!dec->cap_streaming || !(pfd.revents & POLLIN)) {
+      continue;
+    }
+
+    struct v4l2_plane cap_planes[VT_V4L2_MAX_PLANES];
+    struct v4l2_buffer cap_buf;
+    memset(cap_planes, 0, sizeof(cap_planes));
+    memset(&cap_buf, 0, sizeof(cap_buf));
+    cap_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    cap_buf.memory = V4L2_MEMORY_MMAP;
+    cap_buf.m.planes = cap_planes;
+    cap_buf.length = dec->cap_num_planes;
+    if (v4l2_xioctl(dec->fd, VIDIOC_DQBUF, &cap_buf) != 0 ||
+        cap_buf.index >= dec->cap_count) {
+      v4l2_dec_reclaim_output(dec);
+      return VT_DECODE_ERROR;
+    }
+    uint32_t cap_idx = cap_buf.index;
+    bool empty_last =
+        (cap_buf.flags & V4L2_BUF_FLAG_LAST) && cap_planes[0].bytesused == 0;
+    bool ok = false;
+    bool size_ok = dec->vis_width >= width && dec->vis_height >= height &&
+                   dec->vis_width <= ((width + 15u) & ~15u) &&
+                   dec->vis_height <= ((height + 15u) & ~15u);
+    if (!empty_last && !(cap_buf.flags & V4L2_BUF_FLAG_ERROR) &&
+        cap_planes[0].bytesused > 0 && size_ok) {
+      size_t y_off = cap_planes[0].data_offset +
+                     (size_t)dec->crop_top * dec->y_stride + dec->crop_left;
+      size_t y_end = y_off + (size_t)(height - 1u) * dec->y_stride + width;
+      size_t uv_plane_idx = dec->cap_num_planes == 2 ? 1u : 0u;
+      size_t uv_off = cap_planes[uv_plane_idx].data_offset + dec->uv_offset +
+                      (size_t)(dec->crop_top / 2u) * dec->uv_stride +
+                      (dec->crop_left & ~1u);
+      size_t uv_end =
+          uv_off + (size_t)(height / 2u - 1u) * dec->uv_stride + width;
+      if (y_end <= dec->cap_bufs[cap_idx].len[0] &&
+          uv_end <= dec->cap_bufs[cap_idx].len[uv_plane_idx]) {
+        const uint8_t *src_y =
+            (const uint8_t *)dec->cap_bufs[cap_idx].ptr[0] + y_off;
+        const uint8_t *src_uv =
+            (const uint8_t *)dec->cap_bufs[cap_idx].ptr[uv_plane_idx] + uv_off;
+        if (out_yuv) {
+          size_t y_size = (size_t)width * height;
+          size_t uv_size = (size_t)(width / 2u) * (height / 2u);
+          nv12_to_i420(out_yuv, out_yuv + y_size, out_yuv + y_size + uv_size,
+                       src_y, dec->y_stride, src_uv, dec->uv_stride, width,
+                       height);
+          ok = true;
+        } else if (out_rgb565) {
+          struct SwsContext *prev = *scale;
+          *scale = sws_getCachedContext(
+              *scale, (int)width, (int)height, AV_PIX_FMT_NV12, (int)width,
+              (int)height, AV_PIX_FMT_RGB565, SWS_BILINEAR | SWS_ACCURATE_RND,
+              NULL, NULL, NULL);
+          int want_cs = v4l2_colorspace_to_sws(dec->colorspace, width, height);
+          int want_range =
+              dec->quantization == V4L2_QUANTIZATION_FULL_RANGE ? 1 : 0;
+          if (*scale && (*scale != prev || *sws_cs != want_cs ||
+                         *sws_range != want_range)) {
+            const int *coeffs = sws_getCoefficients(want_cs);
+            (void)sws_setColorspaceDetails(*scale, coeffs, want_range, coeffs,
+                                           1, 0, 1 << 16, 1 << 16);
+            *sws_cs = want_cs;
+            *sws_range = want_range;
+          }
+          const uint8_t *src[4] = {src_y, src_uv, NULL, NULL};
+          int src_stride[4] = {(int)dec->y_stride, (int)dec->uv_stride, 0, 0};
+          uint8_t *dst[4] = {(uint8_t *)out_rgb565, NULL, NULL, NULL};
+          int dst_stride[4] = {(int)(width * 2u), 0, 0, 0};
+          ok = *scale && sws_scale(*scale, src, src_stride, 0, (int)height, dst,
+                                   dst_stride) == (int)height;
+        }
+      }
+    }
+
+    memset(cap_planes, 0, sizeof(cap_planes));
+    memset(&cap_buf, 0, sizeof(cap_buf));
+    cap_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    cap_buf.memory = V4L2_MEMORY_MMAP;
+    cap_buf.index = cap_idx;
+    cap_buf.m.planes = cap_planes;
+    cap_buf.length = dec->cap_num_planes;
+    (void)v4l2_xioctl(dec->fd, VIDIOC_QBUF, &cap_buf);
+    v4l2_dec_reclaim_output(dec);
+
+    if (empty_last) {
+      continue;
+    }
+    if (ok) {
+      dec->got_first_frame = true;
+      dec->buffered_frames = 0;
+      return VT_DECODE_OK;
+    }
+    return VT_DECODE_ERROR;
+  }
+
+  v4l2_dec_reclaim_output(dec);
+  if (dec->cap_streaming && dec->buffered_frames < 4u) {
+    dec->buffered_frames++;
+    return VT_DECODE_BUFFERED;
+  }
+  return VT_DECODE_ERROR;
+}
 #endif
 
 struct vt_predictive {
@@ -841,12 +1501,26 @@ struct vt_predictive {
   AVFrame *frame;
   AVPacket *packet;
   struct SwsContext *scale;
+  int sws_cs;
+  int sws_range;
   int64_t pts;
   vt_video_codec mode;
 #if defined(__linux__)
   vt_v4l2_enc *v4l2;
+  vt_v4l2_dec *v4l2_dec;
 #endif
 };
+
+static int av_colorspace_to_sws(enum AVColorSpace spc, uint32_t width,
+                                uint32_t height) {
+  if (spc == AVCOL_SPC_BT709) {
+    return SWS_CS_ITU709;
+  }
+  if (spc == AVCOL_SPC_BT470BG || spc == AVCOL_SPC_SMPTE170M) {
+    return SWS_CS_ITU601;
+  }
+  return (size_t)width * height >= 1280u * 720u ? SWS_CS_ITU709 : SWS_CS_ITU601;
+}
 
 static const AVCodec *video_decoder(vt_video_codec mode) {
   if (mode == VT_VIDEO_HEVC) {
@@ -868,7 +1542,7 @@ static const AVCodec *video_encoder(vt_video_codec mode) {
 }
 
 bool vt_predictive_available(vt_video_codec mode) {
-  if (!video_decoder(mode)) {
+  if (!vt_predictive_can_decode(mode)) {
     return false;
   }
   if (video_encoder(mode)) {
@@ -883,7 +1557,14 @@ bool vt_predictive_available(vt_video_codec mode) {
 }
 
 bool vt_predictive_can_decode(vt_video_codec mode) {
-  return video_decoder(mode) != NULL;
+  if (video_decoder(mode) != NULL) {
+    return true;
+  }
+#if defined(__linux__)
+  return v4l2_decoder_available(mode);
+#else
+  return false;
+#endif
 }
 
 bool vt_opus_available(void) { return true; }
@@ -896,6 +1577,7 @@ void vt_predictive_close(vt_predictive **slot) {
   if (codec) {
 #if defined(__linux__)
     v4l2_encoder_close(&codec->v4l2);
+    v4l2_decoder_close(&codec->v4l2_dec);
 #endif
     sws_freeContext(codec->scale);
     av_packet_free(&codec->packet);
@@ -919,6 +1601,8 @@ static vt_predictive *open_video_codec(const AVCodec *implementation,
     return NULL;
   }
   codec->mode = mode;
+  codec->sws_cs = -1;
+  codec->sws_range = -1;
   codec->context = avcodec_alloc_context3(implementation);
   codec->frame = av_frame_alloc();
   codec->packet = av_packet_alloc();
@@ -939,6 +1623,13 @@ static vt_predictive *open_video_codec(const AVCodec *implementation,
     ctx->width = (int)width;
     ctx->height = (int)height;
     ctx->pix_fmt = AV_PIX_FMT_YUV420P;
+    ctx->colorspace =
+        pixels >= 1280u * 720u ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M;
+    ctx->color_primaries =
+        pixels >= 1280u * 720u ? AVCOL_PRI_BT709 : AVCOL_PRI_SMPTE170M;
+    ctx->color_trc =
+        pixels >= 1280u * 720u ? AVCOL_TRC_BT709 : AVCOL_TRC_SMPTE170M;
+    ctx->color_range = AVCOL_RANGE_MPEG;
     ctx->time_base = (AVRational){1, (int)fps};
     ctx->framerate = (AVRational){(int)fps, 1};
     ctx->bit_rate = bitrate_kbps * INT64_C(1000);
@@ -1095,10 +1786,20 @@ size_t vt_predictive_encode(vt_predictive **slot, vt_video_codec mode,
              frame->planes[2] + (size_t)y * frame->plane_pitch[2], cw);
     }
   } else {
+    int sws_flags = SWS_BILINEAR | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND;
+    struct SwsContext *prev = codec->scale;
     codec->scale = sws_getCachedContext(
         codec->scale, (int)frame->width, (int)frame->height, AV_PIX_FMT_RGB565,
         (int)frame->width, (int)frame->height, codec->context->pix_fmt,
-        SWS_BILINEAR, NULL, NULL, NULL);
+        sws_flags, NULL, NULL, NULL);
+    if (codec->scale && codec->scale != prev) {
+      int cs = (size_t)frame->width * frame->height >= 1280u * 720u
+                   ? SWS_CS_ITU709
+                   : SWS_CS_ITU601;
+      const int *coeffs = sws_getCoefficients(cs);
+      (void)sws_setColorspaceDetails(codec->scale, coeffs, 1, coeffs, 0, 0,
+                                     1 << 16, 1 << 16);
+    }
     const uint8_t *source[4] = {(const uint8_t *)frame->pixels};
     int stride[4] = {(int)frame->pitch_bytes};
     if (!codec->scale ||
@@ -1124,24 +1825,65 @@ size_t vt_predictive_encode(vt_predictive **slot, vt_video_codec mode,
   return size;
 }
 
-static vt_decode_result decode_video_frame(vt_predictive **slot,
-                                           vt_video_codec mode, uint32_t width,
-                                           uint32_t height,
-                                           const uint8_t *bytes, size_t size,
-                                           AVFrame **frame_out) {
+static vt_predictive *open_video_decoder(vt_video_codec mode, unsigned width,
+                                         unsigned height) {
+#if defined(__linux__)
+  vt_hw_pref pref = video_decoder_pref();
+  if (pref != VT_HW_PREF_SOFTWARE &&
+      (pref == VT_HW_PREF_V4L2 || (width >= 96u && height >= 64u))) {
+    vt_v4l2_dec *v4l2_dec = v4l2_decoder_open(mode, width, height);
+    if (v4l2_dec) {
+      vt_predictive *codec = calloc(1, sizeof(*codec));
+      if (!codec) {
+        v4l2_decoder_close(&v4l2_dec);
+        return NULL;
+      }
+      codec->mode = mode;
+      codec->sws_cs = -1;
+      codec->sws_range = -1;
+      codec->v4l2_dec = v4l2_dec;
+      return codec;
+    }
+    if (pref == VT_HW_PREF_V4L2) {
+      return NULL;
+    }
+  }
+#endif
+  return open_video_codec(video_decoder(mode), mode, width, height, 0, 0);
+}
+
+static vt_decode_result
+prepare_video_decoder(vt_predictive **slot, vt_video_codec mode, uint32_t width,
+                      uint32_t height, const uint8_t *bytes, size_t size) {
   if (!slot || (mode != VT_VIDEO_H264 && mode != VT_VIDEO_HEVC) || !bytes ||
       !size || size > INT_MAX ||
       !vt_predictive_dimensions_supported(mode, width, height)) {
     return VT_DECODE_ERROR;
   }
-  if (*slot && (*slot)->mode != mode) {
-    vt_predictive_close(slot);
+  if (*slot) {
+    bool mismatch = (*slot)->mode != mode;
+#if defined(__linux__)
+    if ((*slot)->v4l2_dec && ((*slot)->v4l2_dec->width != width ||
+                              (*slot)->v4l2_dec->height != height)) {
+      mismatch = true;
+    }
+#endif
+    if (mismatch) {
+      vt_predictive_close(slot);
+    }
   }
   if (!*slot) {
-    *slot = open_video_codec(video_decoder(mode), mode, width, height, 0, 0);
+    *slot = open_video_decoder(mode, width, height);
   }
-  vt_predictive *codec = *slot;
-  if (!codec || av_new_packet(codec->packet, (int)size) < 0) {
+  return *slot ? VT_DECODE_OK : VT_DECODE_ERROR;
+}
+
+static vt_decode_result decode_video_frame(vt_predictive *codec, uint32_t width,
+                                           uint32_t height,
+                                           const uint8_t *bytes, size_t size,
+                                           AVFrame **frame_out) {
+  if (!codec || !codec->context ||
+      av_new_packet(codec->packet, (int)size) < 0) {
     return VT_DECODE_ERROR;
   }
   memcpy(codec->packet->data, bytes, size);
@@ -1179,20 +1921,42 @@ vt_decode_result vt_predictive_decode_ex(vt_predictive **slot,
                                          vt_video_codec mode, uint32_t width,
                                          uint32_t height, const uint8_t *bytes,
                                          size_t size, uint16_t *pixels) {
-  if (!pixels) {
+  if (!pixels || prepare_video_decoder(slot, mode, width, height, bytes,
+                                       size) != VT_DECODE_OK) {
     return VT_DECODE_ERROR;
   }
+  vt_predictive *codec = *slot;
+#if defined(__linux__)
+  if (codec->v4l2_dec) {
+    return v4l2_decoder_decode(codec->v4l2_dec, &codec->scale, &codec->sws_cs,
+                               &codec->sws_range, width, height, bytes, size,
+                               NULL, pixels);
+  }
+#endif
   AVFrame *picture = NULL;
   vt_decode_result res =
-      decode_video_frame(slot, mode, width, height, bytes, size, &picture);
+      decode_video_frame(codec, width, height, bytes, size, &picture);
   if (res != VT_DECODE_OK) {
     return res;
   }
-  vt_predictive *codec = *slot;
+  struct SwsContext *prev = codec->scale;
   codec->scale = sws_getCachedContext(
       codec->scale, picture->width, picture->height, picture->format,
       picture->width, picture->height, AV_PIX_FMT_RGB565,
       SWS_BILINEAR | SWS_ACCURATE_RND, NULL, NULL, NULL);
+  int want_cs = av_colorspace_to_sws(picture->colorspace, width, height);
+  int want_range = (picture->color_range == AVCOL_RANGE_JPEG ||
+                    picture->format == AV_PIX_FMT_YUVJ420P)
+                       ? 1
+                       : 0;
+  if (codec->scale && (codec->scale != prev || codec->sws_cs != want_cs ||
+                       codec->sws_range != want_range)) {
+    const int *coeffs = sws_getCoefficients(want_cs);
+    (void)sws_setColorspaceDetails(codec->scale, coeffs, want_range, coeffs, 1,
+                                   0, 1 << 16, 1 << 16);
+    codec->sws_cs = want_cs;
+    codec->sws_range = want_range;
+  }
   uint8_t *target[4] = {(uint8_t *)pixels};
   int stride[4] = {(int)(width * 2)};
   bool decoded = codec->scale &&
@@ -1220,16 +1984,25 @@ vt_decode_result vt_predictive_decode_yuv_ex(vt_predictive **slot,
   }
   size_t y_size = (size_t)width * height;
   size_t uv_size = (size_t)(width / 2) * (height / 2);
-  if (yuv_cap < y_size + 2 * uv_size) {
+  if (yuv_cap < y_size + 2 * uv_size ||
+      prepare_video_decoder(slot, mode, width, height, bytes, size) !=
+          VT_DECODE_OK) {
     return VT_DECODE_ERROR;
   }
+  vt_predictive *codec = *slot;
+#if defined(__linux__)
+  if (codec->v4l2_dec) {
+    return v4l2_decoder_decode(codec->v4l2_dec, &codec->scale, &codec->sws_cs,
+                               &codec->sws_range, width, height, bytes, size,
+                               yuv, NULL);
+  }
+#endif
   AVFrame *picture = NULL;
   vt_decode_result res =
-      decode_video_frame(slot, mode, width, height, bytes, size, &picture);
+      decode_video_frame(codec, width, height, bytes, size, &picture);
   if (res != VT_DECODE_OK) {
     return res;
   }
-  vt_predictive *codec = *slot;
   uint8_t *dst_y = yuv;
   uint8_t *dst_u = dst_y + y_size;
   uint8_t *dst_v = dst_u + uv_size;

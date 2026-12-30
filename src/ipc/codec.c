@@ -15,6 +15,19 @@ size_t vt_ipc_encode_input(uint8_t bytes[VT_IPC_INPUT_MAX],
   switch (input->device) {
   case VT_DEVICE_GAMEPAD:
     vt_put16(bytes + 20, input->state.pad_buttons);
+    if (input->state.pad_axes.left_x || input->state.pad_axes.left_y ||
+        input->state.pad_axes.right_x || input->state.pad_axes.right_y ||
+        input->state.pad_axes.left_trigger ||
+        input->state.pad_axes.right_trigger) {
+      memset(bytes + 22, 0, VT_IPC_INPUT_MAX - 22);
+      vt_put16(bytes + 22, (uint16_t)input->state.pad_axes.left_x);
+      vt_put16(bytes + 24, (uint16_t)input->state.pad_axes.left_y);
+      vt_put16(bytes + 26, (uint16_t)input->state.pad_axes.right_x);
+      vt_put16(bytes + 28, (uint16_t)input->state.pad_axes.right_y);
+      vt_put16(bytes + 30, input->state.pad_axes.left_trigger);
+      vt_put16(bytes + 32, input->state.pad_axes.right_trigger);
+      return VT_IPC_INPUT_MAX;
+    }
     break;
   case VT_DEVICE_KEYBOARD:
     bytes[20] = input->state.key.code;
@@ -59,6 +72,19 @@ bool vt_ipc_decode_input(const uint8_t *bytes, size_t len, vt_input *input) {
   switch (device) {
   case VT_DEVICE_GAMEPAD:
     input->state.pad_buttons = vt_get16(bytes + 20);
+    if (len == VT_IPC_INPUT_MAX) {
+      for (size_t i = 34; i < VT_IPC_INPUT_MAX; i++) {
+        if (bytes[i] != 0) {
+          return false;
+        }
+      }
+      input->state.pad_axes.left_x = vt_get_s16(bytes + 22);
+      input->state.pad_axes.left_y = vt_get_s16(bytes + 24);
+      input->state.pad_axes.right_x = vt_get_s16(bytes + 26);
+      input->state.pad_axes.right_y = vt_get_s16(bytes + 28);
+      input->state.pad_axes.left_trigger = vt_get16(bytes + 30);
+      input->state.pad_axes.right_trigger = vt_get16(bytes + 32);
+    }
     return true;
   case VT_DEVICE_KEYBOARD:
     input->state.key.code = bytes[20];

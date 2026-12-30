@@ -176,6 +176,53 @@ static void check_framing(void) {
   /* reserved pointer flags must fail decode */
   raw_input[38] = 2;
   CHECK(!vt_ipc_decode_input(raw_input, VT_IPC_INPUT_MAX, &ptr_out));
+
+  /* gamepad without analog axes stays 32 bytes; analog axes use 40 bytes */
+  vt_input pad_digital = {
+      .seat = 1,
+      .endpoint = 1,
+      .device = VT_DEVICE_GAMEPAD,
+      .sequence = 80,
+      .state.pad_buttons = 0x05a5,
+  };
+  vt_input pad_out = {0};
+  CHECK(vt_ipc_encode_input(raw_input, &pad_digital) == VT_IPC_INPUT_SIZE);
+  CHECK(vt_ipc_decode_input(raw_input, VT_IPC_INPUT_SIZE, &pad_out));
+  CHECK(pad_out.device == VT_DEVICE_GAMEPAD && pad_out.sequence == 80 &&
+        pad_out.state.pad_buttons == 0x05a5 &&
+        pad_out.state.pad_axes.left_x == 0 &&
+        pad_out.state.pad_axes.left_y == 0 &&
+        pad_out.state.pad_axes.right_x == 0 &&
+        pad_out.state.pad_axes.right_y == 0 &&
+        pad_out.state.pad_axes.left_trigger == 0 &&
+        pad_out.state.pad_axes.right_trigger == 0);
+
+  vt_input pad_analog = {
+      .seat = 1,
+      .endpoint = 1,
+      .device = VT_DEVICE_GAMEPAD,
+      .sequence = 81,
+      .state.pad_buttons = 0x0013,
+      .state.pad_axes = {.left_x = -32768,
+                         .left_y = 16384,
+                         .right_x = 32767,
+                         .right_y = -8192,
+                         .left_trigger = 12345,
+                         .right_trigger = 32767},
+  };
+  CHECK(vt_ipc_encode_input(raw_input, &pad_analog) == VT_IPC_INPUT_MAX);
+  CHECK(vt_ipc_decode_input(raw_input, VT_IPC_INPUT_MAX, &pad_out));
+  CHECK(pad_out.device == VT_DEVICE_GAMEPAD && pad_out.sequence == 81 &&
+        pad_out.state.pad_buttons == 0x0013 &&
+        pad_out.state.pad_axes.left_x == -32768 &&
+        pad_out.state.pad_axes.left_y == 16384 &&
+        pad_out.state.pad_axes.right_x == 32767 &&
+        pad_out.state.pad_axes.right_y == -8192 &&
+        pad_out.state.pad_axes.left_trigger == 12345 &&
+        pad_out.state.pad_axes.right_trigger == 32767);
+  /* reserved trailing gamepad bytes must fail decode */
+  raw_input[39] = 1;
+  CHECK(!vt_ipc_decode_input(raw_input, VT_IPC_INPUT_MAX, &pad_out));
 }
 
 static void compare_manifest(const vt_manifest *native,

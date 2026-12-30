@@ -303,9 +303,30 @@ static bool create_texture(client *viewer, uint32_t width, uint32_t height,
   SDL_PixelFormat sdl_fmt = format == VT_PIXFMT_YUV420P
                                 ? SDL_PIXELFORMAT_IYUV
                                 : SDL_PIXELFORMAT_RGB565;
-  viewer->texture =
-      SDL_CreateTexture(viewer->renderer, sdl_fmt, SDL_TEXTUREACCESS_STREAMING,
-                        (int)width, (int)height);
+  if (format == VT_PIXFMT_YUV420P) {
+    SDL_PropertiesID props = SDL_CreateProperties();
+    if (!props) {
+      return false;
+    }
+    SDL_Colorspace cs = (uint64_t)width * height >= 1280u * 720u
+                            ? SDL_COLORSPACE_BT709_LIMITED
+                            : SDL_COLORSPACE_BT601_LIMITED;
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
+                          sdl_fmt);
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER,
+                          SDL_TEXTUREACCESS_STREAMING);
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER,
+                          (Sint64)width);
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER,
+                          (Sint64)height);
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, cs);
+    viewer->texture = SDL_CreateTextureWithProperties(viewer->renderer, props);
+    SDL_DestroyProperties(props);
+  } else {
+    viewer->texture =
+        SDL_CreateTexture(viewer->renderer, sdl_fmt,
+                          SDL_TEXTUREACCESS_STREAMING, (int)width, (int)height);
+  }
   if (!viewer->texture || !apply_texture_scale(viewer)) {
     return false;
   }
@@ -617,6 +638,15 @@ static uint16_t poll_pad_held(const client *viewer) {
     return 0;
   }
   return vt_sdl_pad_poll_held(viewer->pad, &viewer->prefs);
+}
+
+static void sync_pad_state(const client *viewer) {
+  if (gameplay_paused(viewer)) {
+    vt_client_set_pad_state(viewer->rt, 0, NULL);
+    return;
+  }
+  vt_pad_axes axes = vt_sdl_pad_poll_axes(viewer->pad);
+  vt_client_set_pad_state(viewer->rt, poll_pad_held(viewer), &axes);
 }
 
 static int32_t pointer_delta(float delta) {
@@ -1157,6 +1187,7 @@ static bool local_events(client *viewer, bool *quit) {
       if (viewer->pad && SDL_GetGamepadID(viewer->pad) == event.gdevice.which) {
         SDL_CloseGamepad(viewer->pad);
         viewer->pad = NULL;
+        sync_pad_state(viewer);
         push_toast(viewer, VT_TOAST_WARN, "Controller disconnected");
         viewer->dirty = true;
       }
@@ -1221,12 +1252,17 @@ static bool local_events(client *viewer, bool *quit) {
           }
           break;
         }
-        vt_client_set_pad_held(rt, poll_pad_held(viewer));
+        sync_pad_state(viewer);
       }
       break;
     case SDL_EVENT_GAMEPAD_BUTTON_UP:
       if (viewer->pad && SDL_GetGamepadID(viewer->pad) == event.gbutton.which) {
-        vt_client_set_pad_held(rt, poll_pad_held(viewer));
+        sync_pad_state(viewer);
+      }
+      break;
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+      if (viewer->pad && SDL_GetGamepadID(viewer->pad) == event.gaxis.which) {
+        sync_pad_state(viewer);
       }
       break;
     case SDL_EVENT_TEXT_INPUT:
@@ -1354,7 +1390,7 @@ static bool local_events(client *viewer, bool *quit) {
         break;
       }
       if (!event.key.repeat) {
-        vt_client_set_pad_held(rt, poll_pad_held(viewer));
+        sync_pad_state(viewer);
       }
       if (!event.key.repeat && (unsigned)sc <= UINT8_MAX) {
         vt_client_queue_key(rt, (uint8_t)sc, event.key.down);
@@ -2029,7 +2065,7 @@ static bool run(client *viewer, uint64_t frame_limit) {
     }
 
     if (!rt->observe) {
-      vt_client_set_pad_held(rt, poll_pad_held(viewer));
+      sync_pad_state(viewer);
     }
     int wait_ms = vt_client_has_pending_predictive(rt) ? 1 : 4;
     if (viewer->av_sync && vt_av_sync_get_stats(viewer->av_sync).queue_depth) {

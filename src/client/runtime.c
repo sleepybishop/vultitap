@@ -186,6 +186,8 @@ struct vt_client_priv {
   uint8_t keys[VT_NET_KEY_BYTES];
   uint16_t pad_held;
   uint16_t pad_mask;
+  vt_pad_axes pad_axes;
+  vt_pad_axes pad_sent_axes;
   uint16_t pointer_buttons;
 
   pending_audio audio_reorder[VT_CLIENT_PROTECTED_AUDIO_QUEUE];
@@ -1213,6 +1215,15 @@ static void queue_input_raw(vt_client_runtime *rt, vt_input input) {
       return;
     }
   }
+  if (input.device == VT_DEVICE_GAMEPAD && p->input_count) {
+    size_t last = (p->input_head + p->input_count - 1) % VT_CLIENT_INPUT_QUEUE;
+    vt_input *tail = &p->inputs[last];
+    if (tail->device == VT_DEVICE_GAMEPAD &&
+        tail->state.pad_buttons == input.state.pad_buttons) {
+      tail->state.pad_axes = input.state.pad_axes;
+      return;
+    }
+  }
   if (p->input_count == VT_CLIENT_INPUT_QUEUE) {
     /* recover to neutral rather than losing a key-up or button-up event */
     p->input_count = 0;
@@ -1237,17 +1248,32 @@ static void queue_input(vt_client_runtime *rt, vt_input input) {
   queue_input_raw(rt, input);
 }
 
-void vt_client_set_pad_held(vt_client_runtime *rt, uint16_t held_mask) {
+static bool pad_axes_equal(const vt_pad_axes *a, const vt_pad_axes *b) {
+  return a->left_x == b->left_x && a->left_y == b->left_y &&
+         a->right_x == b->right_x && a->right_y == b->right_y &&
+         a->left_trigger == b->left_trigger &&
+         a->right_trigger == b->right_trigger;
+}
+
+void vt_client_set_pad_state(vt_client_runtime *rt, uint16_t held_mask,
+                             const vt_pad_axes *axes) {
   if (!rt || !rt->priv) {
     return;
   }
   vt_client_priv *p = rt->priv;
-  if (p->pad_held == held_mask) {
+  vt_pad_axes next = axes ? *axes : (vt_pad_axes){0};
+  if (p->pad_held == held_mask && pad_axes_equal(&p->pad_axes, &next)) {
     return;
   }
   p->pad_held = held_mask;
-  queue_input(rt, (vt_input){.device = VT_DEVICE_GAMEPAD,
-                             .state.pad_buttons = held_mask});
+  p->pad_axes = next;
+  queue_input(
+      rt, (vt_input){.device = VT_DEVICE_GAMEPAD,
+                     .state = {.pad_buttons = held_mask, .pad_axes = next}});
+}
+
+void vt_client_set_pad_held(vt_client_runtime *rt, uint16_t held_mask) {
+  vt_client_set_pad_state(rt, held_mask, NULL);
 }
 
 void vt_client_queue_key(vt_client_runtime *rt, uint8_t scancode, bool down) {
@@ -1453,6 +1479,7 @@ void vt_client_neutralize_input(vt_client_runtime *rt) {
   p->pointer_buttons = 0;
   memset(p->keys, 0, sizeof(p->keys));
   p->pad_held = 0;
+  p->pad_axes = (vt_pad_axes){0};
   p->pad_at = 0;
   p->desktop_at = 0;
   p->touch_pressed = false;
@@ -1712,7 +1739,9 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
   if (!vt_client_can_present(rt)) {
     /* immediately neutralize held inputs while seat release is in flight */
     vt_client_neutralize_input(rt);
-    if (endpoint && p->pad_mask) {
+    vt_pad_axes zero_axes = {0};
+    if (endpoint &&
+        (p->pad_mask || !pad_axes_equal(&p->pad_sent_axes, &zero_axes))) {
       int rc = send_neutral_input(rt, (vt_input){
                                           .device = VT_DEVICE_GAMEPAD,
                                           .seat = endpoint->seat,
@@ -1725,6 +1754,7 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
       }
       if (rc > 0) {
         p->pad_mask = 0;
+        p->pad_sent_axes = zero_axes;
       }
     }
     const vt_endpoint *touch = vt_client_input_endpoint(rt, VT_DEVICE_TOUCH);
@@ -1788,6 +1818,7 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
     }
     if (ev->device == VT_DEVICE_GAMEPAD) {
       p->pad_mask = ev->state.pad_buttons;
+      p->pad_sent_axes = ev->state.pad_axes;
       p->pad_at = now + VT_NET_INPUT_INTERVAL_NS;
       p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
     } else if (ev->device == VT_DEVICE_TOUCH) {
@@ -1801,7 +1832,9 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
     p->input_count--;
   }
   uint16_t mask = endpoint && !rt->paused ? p->pad_held : 0;
-  bool changed = endpoint && (!p->pad_at || mask != p->pad_mask);
+  vt_pad_axes axes = endpoint && !rt->paused ? p->pad_axes : (vt_pad_axes){0};
+  bool changed = endpoint && (!p->pad_at || mask != p->pad_mask ||
+                              !pad_axes_equal(&axes, &p->pad_sent_axes));
   if (!p->input_count && changed) {
     uint64_t sequence = ++p->sequence;
     vt_input input = {
@@ -1809,7 +1842,7 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
         .seat = endpoint->seat,
         .endpoint = endpoint->endpoint,
         .sequence = sequence,
-        .state.pad_buttons = mask,
+        .state = {.pad_buttons = mask, .pad_axes = axes},
     };
     qlinq_send_result_t result =
         vt_net_send_input(rt->events_stream, &rt->grant, &input);
@@ -1823,6 +1856,7 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
       p->samples[slot].queued_ns = now;
       p->samples[slot].changed = true;
       p->pad_mask = mask;
+      p->pad_sent_axes = axes;
       p->pad_at = now + VT_NET_INPUT_INTERVAL_NS;
       p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
     }
@@ -1869,7 +1903,7 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
           .seat = endpoint->seat,
           .endpoint = endpoint->endpoint,
           .sequence = sequence,
-          .state.pad_buttons = mask,
+          .state = {.pad_buttons = mask, .pad_axes = axes},
       };
       qlinq_send_result_t result =
           vt_net_send_input(rt->events_stream, &rt->grant, &input);
