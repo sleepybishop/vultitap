@@ -128,7 +128,10 @@ bool vt_sdl_audio_push(vt_sdl_audio *audio, const vt_audio *block,
   if (!concealed && sample_rate) {
     audio->sample_rate = sample_rate;
     audio->pushed_end_ns =
-        samples_to_ns(block->first_sample + block->frame_count, sample_rate);
+        !opus && block->pts_ns
+            ? block->pts_ns + samples_to_ns(block->frame_count, sample_rate)
+            : samples_to_ns(block->first_sample + block->frame_count,
+                            sample_rate);
     audio->have_clock = true;
   }
   if (!concealed && buffered && !audio->started &&

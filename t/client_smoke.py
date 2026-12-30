@@ -16,28 +16,44 @@ def main(host_binary, client_binary, mode=None):
         env = dict(loopback_env(), SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy")
         env["VULTITAP_CODECS"] = {None: "0", "--codecs": "1"}[mode]
         codecs = mode is not None
-        invite = path / "watch.vti"
         trace = path / "client.jsonl"
         host_trace = path / "host.jsonl"
-        catalog = write_pattern_catalog(path, host_binary)
+        catalog = write_pattern_catalog(path, host_binary, "video-only")
+        with catalog.open("a") as config:
+            config.write("config.audio = 0\n")
         args = ["--state-dir", str(path), "--catalog", str(catalog),
                 "--port", pick_port(), "--select", "quad-pad"]
-        with running_host(host_binary, path, args, dict(env, VULTITAP_TRACE_FILE=str(host_trace))) as admin:
-            assert admin("status")["app"] == "quad-pad"
-            issue_invite(admin, invite)
+
+        def watch(admin, app, delay=0):
+            invite = path / f"{app}-{delay}.vti"
+            issue_invite(admin, invite, app=app)
             result = subprocess.run(
-                [client_binary, "--invite-file", invite, "--frames", "12"],
+                [client_binary, "--invite-file", invite, "--frames", "12",
+                 "--playout-ms", str(delay)],
                 env=dict(env, VULTITAP_TRACE_FILE=str(trace)),
                 capture_output=True, text=True, timeout=15,
             )
             if result.returncode:
                 raise RuntimeError(result.stdout + result.stderr)
-            if codecs:
+            video = [row for line in trace.read_text().splitlines()
+                     if (row := json.loads(line))["event"] == "video_rx"]
+            assert len(video) == 12 and "Presented 12 frames" in result.stdout, result.stdout
+            if app == "video-only":
+                assert "received 0 PCM blocks" in result.stdout
+                assert all(a["sequence"] < b["sequence"] for a, b in zip(video, video[1:]))
+            elif codecs:
                 assert "Opus blocks" in result.stdout
-                video = [row for line in trace.read_text().splitlines()
-                         if (row := json.loads(line))["event"] == "video_rx"]
-                assert len(video) == 12 and all(row["codec"] == "h264" for row in video)
+            if codecs:
+                assert all(row["codec"] == "h264" for row in video)
             print(result.stdout, end="")
+            return video
+
+        with running_host(host_binary, path, args, dict(env, VULTITAP_TRACE_FILE=str(host_trace))) as admin:
+            assert admin("status")["app"] == "quad-pad"
+            video = watch(admin, "quad-pad")
+            watch(admin, "quad-pad", 40)
+            admin("select", "video-only")
+            watch(admin, "video-only", 250)
         if codecs:
             # The decoder can replace a decoded keyframe with a newer frame
             # before SDL presents it. Verify the start of the encoded chain.

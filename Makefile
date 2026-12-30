@@ -108,7 +108,7 @@ HELPER_SDK_SOURCES = src/ipc/helper.c src/apps/checkpoint.c $(IPC_SOURCES)
 SESSION_TEST = $(BUILD_DIR)/session-switch
 APP_RUNNER_TEST = $(BUILD_DIR)/app-runner-test
 IPC_TEST = $(BUILD_DIR)/ipc-test
-SESSION_SOURCES = src/apps/checkpoint.c src/host/session.c src/host/app_runner.c src/host/catalog.c src/host/catalog_store.c src/host/artifact_check.c src/host/artifact.c $(VTAP_HOST_SOURCES) src/fabric/router.c src/ipc/adapter.c $(IPC_SOURCES)
+SESSION_SOURCES = src/apps/checkpoint.c src/host/session.c src/host/app_runner.c src/media/picture.c src/host/catalog.c src/host/catalog_store.c src/host/artifact_check.c src/host/artifact.c $(VTAP_HOST_SOURCES) src/fabric/router.c src/ipc/adapter.c $(IPC_SOURCES)
 
 DISCOVERY_TEST = $(BUILD_DIR)/discovery-test
 QLINQ_LOOPBACK = $(BUILD_DIR)/qlinq-loopback
@@ -120,7 +120,7 @@ HD_INTERACTIVE_BENCH = $(BUILD_DIR)/hd-interactive-bench
 UHD_PASSTHROUGH_TEST = $(BUILD_DIR)/uhd-passthrough-test
 CLIENT_UI_SOURCES = src/client/prefs.c src/client/ui_state.c
 CLIENT_RUNTIME_SOURCES = src/client/runtime.c src/client/streams.c src/client/ui_state.c src/client/return_store.c src/client/launch_args.c src/client/intent_cli.c
-CLIENT_SOURCES = src/client/main.c src/client/av_sync.c src/client/prefs.c src/client/sdl_common.c
+CLIENT_SOURCES = src/client/main.c src/client/av_sync.c src/media/picture.c src/client/prefs.c src/client/sdl_common.c
 QLINQ_HOST = $(BUILD_DIR)/vultitap-host
 QLINQ_CLIENT = $(BUILD_DIR)/vultitap-client
 ADMIN_CLI = $(BUILD_DIR)/vultitap-admin
@@ -207,10 +207,10 @@ indent:
 $(TEST_APP_HELPER): $(call to_objs,t/test_app_main.c $(TEST_APP_SOURCE) $(COMPACT_SOURCE) $(HELPER_SDK_SOURCES)) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(COMPACT_LIBS) $(LDLIBS)
 
-$(APP_RUNNER_TEST): $(call to_objs,t/app_runner_test.c src/host/app_runner.c src/ipc/record.c $(PLATFORM_SOURCES)) | $(BUILD_DIR)
+$(APP_RUNNER_TEST): $(call to_objs,t/app_runner_test.c src/host/app_runner.c src/media/picture.c src/ipc/record.c $(PLATFORM_SOURCES)) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-$(AV_SYNC_TEST): $(call to_objs,t/av_sync_test.c src/client/av_sync.c) | $(BUILD_DIR)
+$(AV_SYNC_TEST): $(call to_objs,t/av_sync_test.c src/client/av_sync.c src/media/picture.c) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 $(SESSION_TEST): $(call to_objs,t/session_switch.c $(TEST_APP_SOURCE) $(COMPACT_SOURCE) $(SESSION_SOURCES)) | $(BUILD_DIR)

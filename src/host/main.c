@@ -211,6 +211,78 @@ static bool start_checkpoint(void *context, const char *path, bool load) {
   return result == VT_CHECKPOINT_OK;
 }
 
+static bool service_host(vt_host_runtime *host, uint64_t wake_ns) {
+  if (host->network && vt_net_host_publish(host->network) < 0) {
+    snprintf(host->fatal_error, sizeof(host->fatal_error),
+             "QLINQ publish failed");
+    return false;
+  }
+
+  /* poll ignores disabled (-1) descriptors. The inline app and display
+   * consume their own data on the next iteration. */
+  enum { APP_WAKE, TRANSFER_WAKE, APP_WAIT, FIXED_FDS };
+  struct pollfd fds[16] = {
+      [APP_WAKE] = {host->app_wake.read_fd, POLLIN, 0},
+      [TRANSFER_WAKE] = {vt_net_host_transfer_wake_fd(host->network), POLLIN,
+                         0},
+      [APP_WAIT] = {vt_session_wait_fd(host->session), POLLIN, 0},
+  };
+  int disp_fds[2];
+  size_t ndisp = vt_display_poll_fds(host->display, disp_fds);
+  for (size_t i = 0; i < ndisp; i++) {
+    fds[FIXED_FDS + i] = (struct pollfd){disp_fds[i], POLLIN, 0};
+  }
+  size_t ctl_start = FIXED_FDS + ndisp;
+  size_t ctl_count =
+      vt_control_server_fill_poll(host->control_server, fds + ctl_start,
+                                  sizeof(fds) / sizeof(*fds) - ctl_start);
+  size_t nfds = ctl_start + ctl_count;
+
+  if (host->network) {
+    uint64_t retry = vt_net_host_retry_at(host->network);
+    int timeout = vt_ipc_poll_ms(retry < wake_ns ? retry : wake_ns);
+    if (vt_session_audio_pending(host->session)) {
+      timeout = 0;
+    } else if (vt_net_host_video_pending(host->network) &&
+               (timeout < 0 || timeout > 2)) {
+      timeout = 2;
+    }
+    qlinq_status_t status =
+        qlinq_service_fds(host->context, timeout, fds, nfds);
+    if (stop_requested) {
+      return true;
+    }
+    if (status < QLINQ_STATUS_OK) {
+      snprintf(host->fatal_error, sizeof(host->fatal_error),
+               "QLINQ service failed");
+      return false;
+    }
+    qlinq_event_t event;
+    while (qlinq_next_event(host->context, &event)) {
+      vt_net_host_event(host->network, &event);
+      qlinq_event_release(&event);
+    }
+  } else if (poll(fds, nfds, vt_ipc_poll_ms(wake_ns)) < 0) {
+    if (errno == EINTR) {
+      return true;
+    }
+    perror("poll");
+    return false;
+  }
+  if (stop_requested) {
+    return true;
+  }
+  if (fds[APP_WAKE].revents & POLLIN) {
+    vt_wake_drain(fds[APP_WAKE].fd);
+  }
+  if (fds[TRANSFER_WAKE].revents & POLLIN) {
+    vt_wake_drain(fds[TRANSFER_WAKE].fd);
+  }
+  vt_control_server_service(host->control_server, &host->control_env,
+                            fds + ctl_start, ctl_count);
+  return true;
+}
+
 static int run(vt_host_runtime *host) {
   vt_session *session = host->session;
   while (!stop_requested) {
@@ -221,9 +293,7 @@ static int run(vt_host_runtime *host) {
         apply_app_observer(host, id);
       } else {
         host->pending_observer_set = false;
-        if (host->display) {
-          vt_display_stop_observer(host->display, host->network);
-        }
+        vt_display_stop_observer(host->display, host->network);
       }
       report_select(session, id, selected);
     }
@@ -252,14 +322,10 @@ static int run(vt_host_runtime *host) {
     uint64_t input_wake = host->network
                               ? vt_net_host_expire_inputs(host->network, now_ns)
                               : UINT64_MAX;
-    uint64_t disp_wake =
-        host->display ? vt_display_poll(host->display, host->network, now_ns)
-                      : UINT64_MAX;
+    uint64_t disp_wake = vt_display_poll(host->display, host->network, now_ns);
     uint64_t wake_ns;
     if (vt_session_step(session, now_ns, &wake_ns) != 0) {
-      if (host->display) {
-        vt_display_stop_observer(host->display, host->network);
-      }
+      vt_display_stop_observer(host->display, host->network);
       fputs("idle: app step failed\n", stderr);
     }
     if (input_wake < wake_ns) {
@@ -268,89 +334,8 @@ static int run(vt_host_runtime *host) {
     if (disp_wake < wake_ns) {
       wake_ns = disp_wake;
     }
-    if (host->network) {
-      if (vt_net_host_publish(host->network) < 0) {
-        snprintf(host->fatal_error, sizeof(host->fatal_error),
-                 "QLINQ publish failed");
-        return EXIT_FAILURE;
-      }
-      uint64_t retry = vt_net_host_retry_at(host->network);
-      int timeout = vt_ipc_poll_ms(retry < wake_ns ? retry : wake_ns);
-      if (vt_session_audio_pending(session)) {
-        timeout = 0;
-      } else if (vt_net_host_video_pending(host->network) &&
-                 (timeout < 0 || timeout > 2)) {
-        timeout = 2;
-      }
-      struct pollfd fds[16];
-      size_t nfds = 0;
-      int app_idx = -1, xfer_idx = -1;
-      int xfer_fd = vt_net_host_transfer_wake_fd(host->network);
-      if (host->app_wake.read_fd >= 0) {
-        app_idx = (int)nfds;
-        fds[nfds++] =
-            (struct pollfd){.fd = host->app_wake.read_fd, .events = POLLIN};
-      }
-      if (xfer_fd >= 0) {
-        xfer_idx = (int)nfds;
-        fds[nfds++] = (struct pollfd){.fd = xfer_fd, .events = POLLIN};
-      }
-      int disp_fds[2];
-      size_t ndisp =
-          host->display ? vt_display_poll_fds(host->display, disp_fds) : 0;
-      for (size_t i = 0; i < ndisp && nfds < 16; i++) {
-        fds[nfds++] = (struct pollfd){.fd = disp_fds[i], .events = POLLIN};
-      }
-      size_t ctl_start = nfds;
-      size_t ctl_count =
-          host->control_server
-              ? vt_control_server_fill_poll(host->control_server,
-                                            fds + ctl_start, 16 - ctl_start)
-              : 0;
-      nfds += ctl_count;
-      qlinq_status_t service_status =
-          qlinq_service_fds(host->context, timeout, fds, nfds);
-      if (stop_requested) {
-        return EXIT_SUCCESS;
-      }
-      if (service_status < QLINQ_STATUS_OK) {
-        snprintf(host->fatal_error, sizeof(host->fatal_error),
-                 "QLINQ service failed");
-        return EXIT_FAILURE;
-      }
-      qlinq_event_t event;
-      while (qlinq_next_event(host->context, &event)) {
-        vt_net_host_event(host->network, &event);
-        qlinq_event_release(&event);
-      }
-      if (stop_requested) {
-        return EXIT_SUCCESS;
-      }
-      if (app_idx >= 0 && (fds[app_idx].revents & POLLIN)) {
-        vt_wake_drain(host->app_wake.read_fd);
-      }
-      if (xfer_idx >= 0 && (fds[xfer_idx].revents & POLLIN)) {
-        vt_wake_drain(xfer_fd);
-      }
-      if (host->control_server && ctl_count) {
-        vt_control_server_service(host->control_server, &host->control_env,
-                                  fds + ctl_start, ctl_count);
-      }
-    } else {
-      struct pollfd fds[16];
-      size_t nfds =
-          host->control_server
-              ? vt_control_server_fill_poll(host->control_server, fds, 16)
-              : 0;
-      int polled = poll(fds, nfds, vt_ipc_poll_ms(wake_ns));
-      if (polled < 0 && errno != EINTR) {
-        perror("poll");
-        return EXIT_FAILURE;
-      }
-      if (polled > 0 && !stop_requested) {
-        vt_control_server_service(host->control_server, &host->control_env, fds,
-                                  nfds);
-      }
+    if (!service_host(host, wake_ns)) {
+      return EXIT_FAILURE;
     }
   }
   return EXIT_SUCCESS;

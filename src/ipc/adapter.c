@@ -463,6 +463,12 @@ static int receive_media(uds_app *app, bool allow_eof, unsigned limit) {
   return 0;
 }
 
+static bool media_backlogged(const uds_app *app) {
+  const vt_ipc_rx *rx = &app->media_rx;
+  return rx->received >= VT_IPC_HEADER &&
+         rx->received == VT_IPC_HEADER + rx->header.length;
+}
+
 static int wait_control(uds_app *app, vt_ipc_kind kind, uint64_t deadline,
                         bool drain_media, bool allow_media_eof) {
   struct pollfd events[] = {{app->control, POLLIN, 0}, {app->media, POLLIN, 0}};
@@ -481,7 +487,8 @@ static int wait_control(uds_app *app, vt_ipc_kind kind, uint64_t deadline,
     if (timeout == 0) {
       break;
     }
-    int ready = poll(events, drain_media ? 2 : 1, timeout);
+    bool poll_media = drain_media && !media_backlogged(app);
+    int ready = poll(events, poll_media ? 2 : 1, timeout);
     if (ready == 0 || (ready < 0 && errno != EINTR)) {
       break;
     }
@@ -931,9 +938,7 @@ static int uds_step(vt_app *opaque, uint64_t now_ns, uint64_t *next_wake_ns) {
     }
     *next_wake_ns = vt_get64(app->control_rx.payload + 4);
   } else if (app->input_tx.length || vt_ipc_pending(&app->media_tx) ||
-             (app->media_rx.received >= VT_IPC_HEADER &&
-              app->media_rx.received ==
-                  VT_IPC_HEADER + app->media_rx.header.length)) {
+             media_backlogged(app)) {
     *next_wake_ns = now_ns + 2000000;
   } else {
     *next_wake_ns = now_ns + 250000000;
@@ -943,7 +948,9 @@ static int uds_step(vt_app *opaque, uint64_t now_ns, uint64_t *next_wake_ns) {
 
 static int uds_wait_fd(vt_app *opaque) {
   uds_app *app = (uds_app *)opaque;
-  if (!app || app->failed || app->manual_clock) {
+  /* A complete record blocked on the consumer needs the timed retry.
+   * Polling for more bytes would wake immediately on every iteration. */
+  if (!app || app->failed || app->manual_clock || media_backlogged(app)) {
     return -1;
   }
   return app->media;

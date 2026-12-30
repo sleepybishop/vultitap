@@ -199,11 +199,10 @@ int main(void) {
   char path[] = "/tmp/vt-sender-XXXXXX";
   int fd = mkstemp(path);
   assert(fd >= 0 && !ftruncate(fd, VT_XFER_WINDOW) && !close(fd));
-  char *args[] = {"fixture", path};
   for (int mode = SLOW; mode <= SEND_ERROR; ++mode) {
     memset(&peer, 0, sizeof peer);
     peer.scenario = mode;
-    int rc = vt_admin_push_app(NULL, 2, args);
+    int rc = vt_admin_push_app(NULL, "fixture", path, NULL, NULL);
     if (mode == SLOW || mode == HAVE) {
       assert(rc == EXIT_SUCCESS && peer.completed && peer.before == 7);
       if (mode == SLOW)

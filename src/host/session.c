@@ -4,8 +4,8 @@
 #include "apps/checkpoint.h"
 #include "host/app_runner.h"
 #include "ipc/adapter.h"
-#include "ipc/codec.h"
-#include "ipc/wire.h"
+#include "ipc/record.h"
+#include "media/picture.h"
 #include "platform/platform.h"
 
 #include <errno.h>
@@ -78,14 +78,8 @@ struct vt_session {
 
   bool video_pending;
   bool audio_pending;
-  vt_video video;
+  vt_picture video;
   vt_audio audio;
-  uint16_t *pixels;
-  size_t pixels_cap;
-  uint8_t *yuv;
-  size_t yuv_cap;
-  uint8_t *encoded;
-  size_t encoded_cap;
   int16_t samples[VT_AUDIO_FRAMES * 2];
 };
 
@@ -125,69 +119,11 @@ static void queue_video(void *context, uint64_t generation,
   vt_session *session = context;
   const vt_manifest *manifest = &session->router.manifest;
   if (!session->entry || generation != session->router.generation || !frame ||
-      !manifest->width || !manifest->height || !frame->width ||
-      !frame->height || !valid_dimensions(frame->width, frame->height) ||
-      frame->echo_count > VT_MAX_ENDPOINTS) {
+      !manifest->width || !manifest->height ||
+      !vt_picture_copy(&session->video, frame)) {
     return;
   }
-  if (frame->format == VT_PIXFMT_H264 || frame->format == VT_PIXFMT_HEVC) {
-    if (!frame->encoded || !frame->encoded_size ||
-        frame->encoded_size > VT_VIDEO_ENCODED_MAX) {
-      return;
-    }
-    if (frame->encoded_size > session->encoded_cap) {
-      uint8_t *grown = realloc(session->encoded, frame->encoded_size);
-      if (!grown) {
-        return;
-      }
-      session->encoded = grown;
-      session->encoded_cap = frame->encoded_size;
-    }
-    memcpy(session->encoded, frame->encoded, frame->encoded_size);
-    session->video = *frame;
-    session->video.pixels = NULL;
-    session->video.encoded = session->encoded;
-    session->video.captured_ns = vt_ipc_now();
-    session->video_pending = true;
-    return;
-  }
-  if (frame->format == VT_PIXFMT_YUV420P) {
-    size_t need = 0;
-    if (!vt_video_yuv420p_valid(frame, &need)) {
-      return;
-    }
-    if (need > session->yuv_cap) {
-      uint8_t *grown = realloc(session->yuv, need);
-      if (!grown) {
-        return;
-      }
-      session->yuv = grown;
-      session->yuv_cap = need;
-    }
-    vt_video_yuv420p_pack(frame, session->yuv);
-    session->video = *frame;
-    vt_video_bind_yuv420p(&session->video, session->yuv);
-    session->video.captured_ns = vt_ipc_now();
-    session->video_pending = true;
-    return;
-  }
-  if (!frame->pixels ||
-      frame->pitch_bytes != frame->width * sizeof(*frame->pixels)) {
-    return;
-  }
-  size_t need = (size_t)frame->width * frame->height;
-  if (need > session->pixels_cap) {
-    uint16_t *grown = realloc(session->pixels, need * sizeof(*grown));
-    if (!grown) {
-      return;
-    }
-    session->pixels = grown;
-    session->pixels_cap = need;
-  }
-  memcpy(session->pixels, frame->pixels, frame->pitch_bytes * frame->height);
-  session->video = *frame;
-  session->video.pixels = session->pixels;
-  session->video.captured_ns = vt_ipc_now();
+  session->video.frame.captured_ns = vt_ipc_now();
   session->video_pending = true;
 }
 
@@ -384,9 +320,7 @@ void vt_session_destroy(vt_session *session) {
   }
   retire_app(session, session->router.generation);
   release_ref(&session->catalog_owner, &session->catalog_release);
-  free(session->pixels);
-  free(session->yuv);
-  free(session->encoded);
+  free(session->video.bytes);
   free(session);
 }
 
@@ -887,6 +821,12 @@ uint64_t vt_session_checkpoint_floor(const vt_session *session) {
   return session->checkpoint_floor_ns;
 }
 
+int vt_session_wait_fd(const vt_session *session) {
+  return session->app && session->entry->ops->wait_fd
+             ? session->entry->ops->wait_fd(session->app)
+             : -1;
+}
+
 int vt_session_step(vt_session *session, uint64_t now_ns,
                     uint64_t *next_wake_ns) {
   *next_wake_ns = UINT64_MAX;
@@ -1185,7 +1125,7 @@ const vt_video *vt_session_take_video(vt_session *session,
   }
   session->video_pending = false;
   *generation = session->router.generation;
-  return &session->video;
+  return &session->video.frame;
 }
 
 const vt_audio *vt_session_take_audio(vt_session *session,

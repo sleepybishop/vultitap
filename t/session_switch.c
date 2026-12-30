@@ -126,13 +126,20 @@ static int record_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
 }
 
 static vt_outputs headless_outputs;
+static vt_wake headless_wake;
 
 static int headless_open(const vt_config *config, const vt_outputs *outputs,
                          vt_app **app) {
   (void)config;
+  CHECK(vt_wake_open(&headless_wake));
   headless_outputs = *outputs;
   *app = (vt_app *)&headless_outputs;
   return 0;
+}
+
+static int headless_wait_fd(vt_app *app) {
+  CHECK(app == (vt_app *)&headless_outputs);
+  return headless_wake.read_fd;
 }
 
 static int headless_describe(vt_app *app, vt_manifest *manifest) {
@@ -156,6 +163,7 @@ static int headless_reset(vt_app *app, uint32_t seat) {
 static int headless_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
   (void)app;
   (void)now_ns;
+  vt_wake_drain(headless_wake.read_fd);
   /* stray video/audio from a media-less app must be ignored by the host */
   uint16_t pixel = 0x1234;
   int16_t pcm[2] = {100, -100};
@@ -173,6 +181,7 @@ static int headless_step(vt_app *app, uint64_t now_ns, uint64_t *next_wake_ns) {
 static bool emit_close_notice;
 static void headless_close(vt_app *app) {
   (void)app;
+  vt_wake_close(&headless_wake);
   if (emit_close_notice && headless_outputs.notice)
     headless_outputs.notice(headless_outputs.context,
                             headless_outputs.generation, VT_NOTICE_ERROR,
@@ -187,6 +196,7 @@ static const vt_app_ops_v1 headless_ops = {
     .reset_seat = headless_reset,
     .step = headless_step,
     .close = headless_close,
+    .wait_fd = headless_wait_fd,
 };
 
 static int bad_describe(vt_app *app, vt_manifest *manifest) {
@@ -435,11 +445,17 @@ int main(void) {
 
   CHECK(vt_session_select(session, "keyboard-pointer") == VT_SELECT_OK);
   check_view(session, "keyboard-pointer", 9);
+  CHECK(vt_session_wait_fd(session) == -1);
 
   /* apps without video or audio are valid; stray media output is ignored */
   CHECK(vt_session_select(session, "headless") == VT_SELECT_OK);
   check_view(session, "headless", 10);
+  struct pollfd media = {.fd = vt_session_wait_fd(session), .events = POLLIN};
+  CHECK(media.fd == headless_wake.read_fd);
+  vt_wake_signal(headless_wake.write_fd);
+  CHECK(poll(&media, 1, 0) == 1 && (media.revents & POLLIN));
   CHECK(vt_session_step(session, 0, &next) == 0 && next == UINT64_MAX);
+  CHECK(poll(&media, 1, 0) == 0);
   CHECK(!vt_session_take_video(session, &generation));
   CHECK(!vt_session_take_audio(session, &generation));
 
@@ -448,6 +464,7 @@ int main(void) {
   bad_describe_closed = false;
   CHECK(vt_session_select(session, "failed-describe") == VT_SELECT_FAILED);
   CHECK(bad_describe_closed);
+  CHECK(vt_session_wait_fd(session) == -1);
   describe_failure_mode = 4;
   bad_describe_closed = false;
   CHECK(vt_session_select(session, "failed-describe") == VT_SELECT_FAILED);
@@ -503,6 +520,7 @@ int main(void) {
   session = vt_session_create(catalog, sizeof(catalog) / sizeof(*catalog));
   vt_session_use_app_thread(session, wake.write_fd);
   CHECK(vt_session_select(session, "headless") == VT_SELECT_OK);
+  CHECK(vt_session_wait_fd(session) == -1);
   CHECK(vt_session_select_begin(session, "dual-pad") == VT_SELECT_PENDING);
   fd = (struct pollfd){.fd = wake.read_fd, .events = POLLIN};
   while (!vt_session_select_take(session, &id, &result)) {
@@ -664,6 +682,11 @@ int main(void) {
                                 &shm_vid));
   CHECK(out_slot == 2 && shm_vid.format == VT_PIXFMT_YUV420P &&
         shm_vid.index == 9 && shm_vid.echoes[0].sequence == 77);
+  srx.header.length--;
+  CHECK(!vt_ipc_decode_video_shm(&srx, &yuv_m, VT_IPC_SHM_SLOTS, &out_slot,
+                                 &shm_vid));
+  srx.header.length++;
+  CHECK(!vt_ipc_decode_video_shm(&srx, &yuv_m, 2, &out_slot, &shm_vid));
 
   uint8_t yuv_wire[1024];
   vt_ipc_tx ytx = {.bytes = yuv_wire, .capacity = sizeof(yuv_wire)};
@@ -682,6 +705,14 @@ int main(void) {
   CHECK(yuv_out.format == VT_PIXFMT_YUV420P && yuv_out.planes[0][0] == 0x77 &&
         yuv_out.planes[1][0] == 0x55 && yuv_out.planes[2][0] == 0xaa &&
         yuv_out.echoes[0].sequence == 77);
+  CHECK(!vt_ipc_decode_video_yuv(&yrx, &yuv_m, yuv_dec, sizeof(yuv_dec) - 1,
+                                 &yuv_out));
+  vt_manifest wrong_endpoint = yuv_m;
+  wrong_endpoint.endpoints[0].endpoint++;
+  CHECK(!vt_ipc_decode_video_yuv(&yrx, &wrong_endpoint, yuv_dec,
+                                 sizeof(yuv_dec), &yuv_out));
+  CHECK(!vt_ipc_decode_video_shm(&srx, &wrong_endpoint, VT_IPC_SHM_SLOTS,
+                                 &out_slot, &shm_vid));
 
   /* verify HEVC manifest cap bit and VT_IPC_VIDEO_HEVC multi-slice round-trip
    */

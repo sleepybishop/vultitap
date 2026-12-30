@@ -175,6 +175,8 @@ static int pattern_open(vt_app *app, const vt_config *config,
   pattern_state *p = &app->u.pattern;
   uint32_t width = config->width;
   uint32_t height = config->height;
+  uint32_t audio = 1;
+  (void)parse_u32_opt(config->config_text, "audio", &audio);
   if (width == 0 && height == 0) {
     width = 256;
     height = 224;
@@ -220,10 +222,10 @@ static int pattern_open(vt_app *app, const vt_config *config,
       .width = width,
       .height = height,
       .ticks_per_second = TICKS_PER_SECOND,
-      .audio_rate = AUDIO_RATE,
+      .audio_rate = audio ? AUDIO_RATE : 0,
       .endpoint_count = 2,
       .camera = true,
-      .microphone = true,
+      .microphone = audio != 0,
       .endpoints = {{1, 1, VT_DEVICE_GAMEPAD}, {2, 2, VT_DEVICE_GAMEPAD}},
   };
   if (layout == PATTERN_KEYBOARD_POINTER) {
@@ -749,7 +751,7 @@ static int pattern_step(pattern_state *p, uint64_t now_ns,
       measure_fps(p, now_ns);
       emit_video(p, p->next_wake_ns, flash);
     }
-    if (p->outputs.audio) {
+    if (p->manifest.audio_rate && p->outputs.audio) {
       emit_audio(p, p->next_wake_ns, flash);
     }
     p->tick++;

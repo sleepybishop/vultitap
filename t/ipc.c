@@ -100,6 +100,18 @@ static void check_framing(void) {
         vt_ipc_decode_video(&media_rx, &manifest, out, 640 * 360, &decoded) &&
         out[0] == 0x1111);
   free(out);
+  /* With no bytes sent the helper must still be able to reclaim a SHM slot. */
+  while (write(fd[0], pixels, 4096) > 0) {
+  }
+  while (write(fd[0], pixels, 1) > 0) {
+  }
+  CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+  CHECK(vt_ipc_encode_video_shm(vt_ipc_latest(&queue, 0), 1, 0, &frame));
+  CHECK(vt_ipc_flush(fd[0], &queue) == 0);
+  CHECK(!queue.active.length && queue.latest[0].length);
+  vt_ipc_drop(&queue, 0);
+  CHECK(!vt_ipc_pending(&queue) && queue.dropped[0] == 2);
+  CHECK(!vt_ipc_enqueue_stream_ordered(&queue, SIZE_MAX));
   free(pixels);
   vt_ipc_rx_free(&media_rx);
   vt_ipc_queue_free(&queue);
@@ -496,7 +508,7 @@ static const vt_app_ops_v1 burst_ops = {.version = VT_APP_VERSION,
                                         .step = burst_step,
                                         .close = burst_close};
 
-static void check_burst_replay(void) {
+static void check_burst_replay(bool manual) {
   char directory[] = "/tmp/vultitap-burst.XXXXXX";
   CHECK(mkdtemp(directory));
   char executable[1024], path[1024];
@@ -508,13 +520,26 @@ static void check_burst_replay(void) {
   vt_catalog_entry entry = {
       "burst",
       &vt_uds_ops,
-      {.helper_path = path, .manual_clock = true, .streams = streams}};
+      {.helper_path = path, .manual_clock = manual, .streams = streams}};
   vt_session *session = vt_session_create(&entry, 1);
   CHECK(session && vt_session_select(session, "burst") == VT_SELECT_OK);
   uint64_t next;
-  /* leave the source full for several ticks; control must still complete */
-  for (unsigned i = 0; i < 3; i++) {
-    CHECK(vt_session_step(session, i * 1000000, &next) == 0);
+  if (manual) {
+    /* Leave the source full for several ticks. Control must still complete. */
+    for (unsigned i = 0; i < 3; i++) {
+      CHECK(vt_session_step(session, i * 1000000, &next) == 0);
+    }
+  } else {
+    /* A full FIFO must disable readable wakes until the consumer catches up. */
+    uint64_t deadline = vt_ipc_deadline();
+    while (vt_session_wait_fd(session) >= 0) {
+      CHECK(vt_ipc_poll_ms(deadline) > 0);
+      CHECK(vt_session_step(session, vt_ipc_now(), &next) == 0);
+      poll(NULL, 0, 1);
+    }
+    uint64_t now = vt_ipc_now();
+    CHECK(vt_session_step(session, now, &next) == 0 && next > now &&
+          next < deadline && vt_session_wait_fd(session) < 0);
   }
   size_t received = 0;
   uint64_t generation = vt_session_status(session).generation;
@@ -528,10 +553,11 @@ static void check_burst_replay(void) {
       received++;
       free(batch[j].bytes);
     }
-    CHECK(vt_session_step(session, (i + 3) * 1000000, &next) == 0);
+    uint64_t tick = manual ? (i + 3) * 1000000 : vt_ipc_now();
+    CHECK(vt_session_step(session, tick, &next) == 0);
     poll(NULL, 0, 1);
   }
-  CHECK(received == 256);
+  CHECK(received == 256 && (manual || vt_session_wait_fd(session) >= 0));
   vt_session_destroy(session);
   vt_stream_source_destroy(streams);
   CHECK(unlink(path) == 0 && rmdir(directory) == 0);
@@ -934,6 +960,8 @@ static void check_ordered_fairness(void) {
 }
 
 static void check_helper_utils(void) {
+  char tiny[2];
+  CHECK(!vt_executable_path(tiny, sizeof(tiny)));
   const char *cfg = "# comment\n"
                     "  # pause\n"
                     "small = 42\n"
@@ -1241,7 +1269,8 @@ int main(int argc, char **argv) {
   check_codec();
   check_ordered_queue();
   check_ordered_fairness();
-  check_burst_replay();
+  check_burst_replay(true);
+  check_burst_replay(false);
   const char *layouts[] = {"layout=dual-pad\n", "layout=keyboard-pointer\n"};
   for (size_t index = 0; index < 2; index++) {
     check_replay((vt_config){.width = 256,

@@ -53,10 +53,13 @@ static vt_net_host host_new(vt_outputs_net *outputs) {
                        .opus = (qlinq_stream_t *)3,
                        .listener = (qlinq_endpoint_t *)1,
                        .predictive = (qlinq_stream_t *)2,
+                       .video_generation = 5,
+                       .video_budget_ns = 5000000,
+                       .predictive_sequence = 9,
                        .passthrough_pending = true,
                        .passthrough_pending_gen = 5,
                        .passthrough_pending_seq = 9,
-                       .passthrough_pending_expires = now_ns + 5000000};
+                       .passthrough_pending_captured_ns = now_ns};
 }
 int main(void) {
   vt_outputs_net *outputs = vt_outputs_net_open(NULL);
@@ -66,7 +69,8 @@ int main(void) {
   assert(outputs && vt_outputs_net_reset(outputs, &base));
   vt_net_host host = host_new(outputs);
   const vt_track_send_stats *stats = vt_outputs_net_send_view(outputs).tracks;
-  assert(flush_passthrough_pending(&host, 5) && sends == 1);
+  flush_passthrough_pending(&host, 5);
+  assert(sends == 1);
   uint64_t retry = host.passthrough_retry_at;
   assert(retry == now_ns + 1000000);
   assert(vt_net_host_retry_at(&host) == retry);
@@ -78,35 +82,66 @@ int main(void) {
   for (unsigned i = 0; i < 10; i++) {
     now_ns += 10000;
     assert(publish_video(&host, 5));
-    assert(flush_passthrough_pending(&host, 5));
+    flush_passthrough_pending(&host, 5);
     assert(sends == 1 && host.passthrough_retry_at == retry);
   }
   now_ns = retry;
-  assert(flush_passthrough_pending(&host, 5) && sends == 2);
+  flush_passthrough_pending(&host, 5);
+  assert(sends == 2);
   result = QLINQ_SEND_PARTIAL;
   now_ns = host.passthrough_retry_at;
-  assert(flush_passthrough_pending(&host, 5) && sends == 3);
+  flush_passthrough_pending(&host, 5);
+  assert(sends == 3);
   assert(!host.passthrough_pending && !host.passthrough_retry_at);
   assert(stats->blocked == 2 && stats->partial == 1 && !stats->sent);
   assert(!stats->expired && !stats->failed && !stats->replaced);
   host = host_new(outputs);
   host.passthrough_retry_at = now_ns + 1000000;
-  assert(flush_passthrough_pending(&host, 6));
+  flush_passthrough_pending(&host, 6);
   assert(!host.passthrough_pending && !host.passthrough_retry_at);
   host = host_new(outputs);
   host.passthrough_retry_at = now_ns + 1000000;
   subscribed = false;
-  assert(flush_passthrough_pending(&host, 5));
+  flush_passthrough_pending(&host, 5);
   assert(!host.passthrough_pending && !host.passthrough_retry_at);
   subscribed = true;
   host = host_new(outputs);
   host.passthrough_retry_at = now_ns + 1000000;
-  host.passthrough_pending_expires = now_ns;
-  assert(flush_passthrough_pending(&host, 5) && sends == 3);
+  host.passthrough_pending_captured_ns = now_ns - host.video_budget_ns;
+  flush_passthrough_pending(&host, 5);
+  assert(sends == 3);
   assert(!host.passthrough_pending && !host.passthrough_retry_at);
   assert(host.app_keyframe_pending && host.video_deadline_skips == 1);
   /* expiry never reached the transport, so it adds no blocked attempt */
   assert(stats->expired == 1 && stats->blocked == 2);
+
+  /* A checkpoint can complete before the host sees the first restored frame,
+   * or after the host already queued it. Respect the capture floor. */
+  host = host_new(outputs);
+  host.passthrough_retry_at = now_ns + 1000000;
+  vt_net_host_checkpoint_loaded(&host, now_ns);
+  assert(host.passthrough_pending && host.passthrough_retry_at);
+  vt_net_host_checkpoint_loaded(&host, ++now_ns);
+  assert(!host.passthrough_pending && !host.passthrough_retry_at);
+  assert(host.app_keyframe_pending &&
+         vt_net_host_retry_at(&host) == UINT64_MAX);
+  now_ns += 1000000;
+  flush_passthrough_pending(&host, 5);
+  assert(sends == 3);
+  /* Skip dependent frames, then accept a new key at the same picture index. */
+  sends = 0;
+  result = QLINQ_SEND_SENT;
+  uint8_t byte = 1;
+  vt_video frame = {.format = VT_PIXFMT_H264,
+                    .width = manifest.width,
+                    .height = manifest.height,
+                    .captured_ns = now_ns,
+                    .encoded = &byte,
+                    .encoded_size = 1};
+  assert(queue_video(&host, &frame, 5) && !sends);
+  frame.keyframe = true;
+  assert(queue_video(&host, &frame, 5) && sends == 1 && sequence == 10);
+  free(host.passthrough_buf);
   vt_outputs_net_close(outputs);
   puts("passthrough pacing: ok");
 }

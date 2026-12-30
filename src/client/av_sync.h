@@ -1,7 +1,7 @@
 #ifndef VULTITAP_CLIENT_AV_SYNC_H
 #define VULTITAP_CLIENT_AV_SYNC_H
 
-#include "apps/app.h"
+#include "client/runtime.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -26,20 +26,22 @@ typedef struct vt_av_sync vt_av_sync;
 vt_av_sync *vt_av_sync_create(uint32_t playout_delay_ms);
 void vt_av_sync_destroy(vt_av_sync *sync);
 void vt_av_sync_reset(vt_av_sync *sync);
-void vt_av_sync_set_delay(vt_av_sync *sync, uint32_t playout_delay_ms);
 uint32_t vt_av_sync_delay_ms(const vt_av_sync *sync);
 
-/* enqueue a decoded video frame (RGB565 or YUV420P); flushes on generation
- * change */
+/* Copy a decoded picture and its optional timing. A generation change flushes
+ * the queue. When a delay exceeds the available slots, retain the next frame
+ * due and thin out closely spaced frames behind it. */
 bool vt_av_sync_push(vt_av_sync *sync, uint64_t generation,
-                     const vt_video *frame, uint64_t now_ns);
+                     const vt_video *frame,
+                     const vt_client_video_timing *timing, uint64_t now_ns);
 
 /* return the newest due frame for the current media clock; borrowed until next
  * push, pop, reset, or destroy. when audio_clock_valid is true, audio_clock_ns
  * is the media timeline position currently exiting the audio device */
 const vt_video *vt_av_sync_pop_due(vt_av_sync *sync, uint64_t now_ns,
                                    bool audio_clock_valid,
-                                   uint64_t audio_clock_ns);
+                                   uint64_t audio_clock_ns,
+                                   vt_client_video_timing *timing);
 
 /* monotonic deadline for the next queued frame, or 0 if empty */
 uint64_t vt_av_sync_next_wake_ns(const vt_av_sync *sync, uint64_t now_ns,

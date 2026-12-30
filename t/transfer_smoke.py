@@ -148,9 +148,13 @@ def main(host, admin, client, test_app):
 
             fifo = root / "fifo"
             os.mkfifo(fifo)
-            for item in (fifo, root, root / "absent"):
-                reply = remote("push-app", "survey", item, ok=False)
-                assert not reply["ok"] and str(root) not in str(reply)
+            link = root / "link"
+            link.symlink_to(source)
+            for item in (fifo, root, root / "absent", link):
+                for opts in ([], ["--approve"]):
+                    reply = remote("push-app", *opts, "survey", item, ok=False)
+                    assert not reply["ok"] and str(root) not in str(reply)
+            assert approval.read_text() == allowed
 
             def busy_then_cancel(upload):
                 # A second service must fail before cleaning the live upload.

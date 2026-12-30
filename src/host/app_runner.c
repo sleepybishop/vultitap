@@ -1,8 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "host/app_runner.h"
-#include "ipc/codec.h"
-#include "ipc/wire.h"
+#include "ipc/record.h"
+#include "media/picture.h"
 #include "platform/platform.h"
 
 #include <errno.h>
@@ -21,20 +21,6 @@ enum {
   NOTICE_SLOTS = 8,
   ENCODED_VIDEO_SLOTS = 16
 };
-
-typedef struct {
-  vt_video frame;
-  uint16_t *pixels;
-  size_t pixels_cap;
-  uint8_t *yuv;
-  size_t yuv_cap;
-} picture;
-
-typedef struct {
-  vt_video frame;
-  uint8_t *bytes;
-  size_t cap;
-} encoded_picture;
 
 typedef struct {
   vt_audio block;
@@ -85,11 +71,11 @@ struct vt_app_runner {
   int fd;
   uint64_t generation;
   bool opened, initialized, stopping, failed;
-  picture video[2];
+  vt_picture video[2];
   unsigned write_picture;
   bool video_ready;
-  encoded_picture encoded_video[ENCODED_VIDEO_SLOTS];
-  encoded_picture encoded_borrowed;
+  vt_picture encoded_video[ENCODED_VIDEO_SLOTS];
+  vt_picture encoded_borrowed;
   size_t encoded_head, encoded_count;
   bool encoded_drop_until_key;
   sound audio[AUDIO_SLOTS], borrowed_audio;
@@ -126,114 +112,46 @@ static void output_video(void *context, uint64_t generation,
                          const vt_video *frame) {
   vt_app_runner *runner = context;
   if (generation != runner->generation || !frame || !runner->manifest.width ||
-      !runner->manifest.height || !frame->width || !frame->height ||
-      frame->width > VT_VIDEO_MAX_WIDTH ||
-      frame->height > VT_VIDEO_MAX_HEIGHT ||
-      frame->width > VT_VIDEO_MAX_PIXELS / frame->height ||
-      frame->echo_count > VT_MAX_ENDPOINTS) {
+      !runner->manifest.height) {
     return;
   }
   uint64_t captured = vt_ipc_now();
-  if (frame->format == VT_PIXFMT_H264 || frame->format == VT_PIXFMT_HEVC) {
-    if (!frame->encoded || !frame->encoded_size ||
-        frame->encoded_size > VT_VIDEO_ENCODED_MAX) {
-      return;
-    }
-    pthread_mutex_lock(&runner->lock);
-    if (runner->encoded_drop_until_key) {
-      if (!frame->keyframe) {
-        runner->stats.video_replaced++;
-        pthread_mutex_unlock(&runner->lock);
-        return;
-      }
-      runner->encoded_drop_until_key = false;
-    }
-    if (runner->encoded_count == ENCODED_VIDEO_SLOTS) {
-      if (!frame->keyframe) {
-        runner->encoded_drop_until_key = true;
-        runner->stats.video_replaced++;
-        pthread_mutex_unlock(&runner->lock);
-        return;
-      }
-      runner->stats.video_replaced += runner->encoded_count;
-      runner->encoded_head = 0;
-      runner->encoded_count = 0;
-    }
-    size_t idx =
-        (runner->encoded_head + runner->encoded_count) % ENCODED_VIDEO_SLOTS;
-    encoded_picture *slot = &runner->encoded_video[idx];
-    if (frame->encoded_size > slot->cap) {
-      uint8_t *grown = realloc(slot->bytes, frame->encoded_size);
-      if (!grown) {
-        runner->encoded_drop_until_key = true;
-        pthread_mutex_unlock(&runner->lock);
-        return;
-      }
-      slot->bytes = grown;
-      slot->cap = frame->encoded_size;
-    }
-    memcpy(slot->bytes, frame->encoded, frame->encoded_size);
-    slot->frame = *frame;
-    slot->frame.pixels = NULL;
-    slot->frame.encoded = slot->bytes;
-    slot->frame.captured_ns = captured;
-    runner->encoded_count++;
+  bool encoded =
+      frame->format == VT_PIXFMT_H264 || frame->format == VT_PIXFMT_HEVC;
+  pthread_mutex_lock(&runner->lock);
+  bool full = runner->encoded_count == ENCODED_VIDEO_SLOTS;
+  if (encoded && !frame->keyframe && (runner->encoded_drop_until_key || full)) {
+    runner->encoded_drop_until_key = true;
+    runner->stats.video_replaced++;
     pthread_mutex_unlock(&runner->lock);
-    notify(runner);
     return;
   }
-  if (frame->format == VT_PIXFMT_YUV420P) {
-    size_t need = 0;
-    if (!vt_video_yuv420p_valid(frame, &need)) {
-      return;
+  size_t tail =
+      (runner->encoded_head + runner->encoded_count) % ENCODED_VIDEO_SLOTS;
+  vt_picture *slot = encoded ? &runner->encoded_video[tail]
+                             : &runner->video[runner->write_picture];
+  if (!vt_picture_copy(slot, frame)) {
+    if (encoded) {
+      runner->encoded_drop_until_key = true;
     }
-    pthread_mutex_lock(&runner->lock);
-    picture *slot = &runner->video[runner->write_picture];
-    if (need > slot->yuv_cap) {
-      uint8_t *grown = realloc(slot->yuv, need);
-      if (!grown) {
-        pthread_mutex_unlock(&runner->lock);
-        return;
-      }
-      slot->yuv = grown;
-      slot->yuv_cap = need;
+    pthread_mutex_unlock(&runner->lock);
+    return;
+  }
+  slot->frame.captured_ns = captured;
+  if (encoded) {
+    /* A keyframe at the head of a full ring supersedes the old chain. */
+    if (full) {
+      runner->stats.video_replaced += runner->encoded_count;
+      runner->encoded_count = 0;
     }
+    runner->encoded_drop_until_key = false;
+    runner->encoded_count++;
+  } else {
     if (runner->video_ready) {
       runner->stats.video_replaced++;
     }
-    vt_video_yuv420p_pack(frame, slot->yuv);
-    slot->frame = *frame;
-    vt_video_bind_yuv420p(&slot->frame, slot->yuv);
-    slot->frame.captured_ns = captured;
     runner->video_ready = true;
-    pthread_mutex_unlock(&runner->lock);
-    notify(runner);
-    return;
   }
-  if (!frame->pixels ||
-      frame->pitch_bytes != frame->width * sizeof(*frame->pixels)) {
-    return;
-  }
-  size_t need = (size_t)frame->width * frame->height;
-  pthread_mutex_lock(&runner->lock);
-  picture *slot = &runner->video[runner->write_picture];
-  if (need > slot->pixels_cap) {
-    uint16_t *grown = realloc(slot->pixels, need * sizeof(*grown));
-    if (!grown) {
-      pthread_mutex_unlock(&runner->lock);
-      return;
-    }
-    slot->pixels = grown;
-    slot->pixels_cap = need;
-  }
-  if (runner->video_ready) {
-    runner->stats.video_replaced++;
-  }
-  memcpy(slot->pixels, frame->pixels, frame->pitch_bytes * frame->height);
-  slot->frame = *frame;
-  slot->frame.pixels = slot->pixels;
-  slot->frame.captured_ns = captured;
-  runner->video_ready = true;
   pthread_mutex_unlock(&runner->lock);
   notify(runner);
 }
@@ -621,10 +539,8 @@ void vt_app_runner_close_notices(vt_app_runner *runner,
   vt_wake_close(&runner->thread_wake);
   vt_cond_destroy(runner->wake);
   pthread_mutex_destroy(&runner->lock);
-  free(runner->video[0].pixels);
-  free(runner->video[1].pixels);
-  free(runner->video[0].yuv);
-  free(runner->video[1].yuv);
+  free(runner->video[0].bytes);
+  free(runner->video[1].bytes);
   for (size_t i = 0; i < ENCODED_VIDEO_SLOTS; i++) {
     free(runner->encoded_video[i].bytes);
   }
@@ -841,7 +757,7 @@ const vt_video *vt_app_runner_take_video(vt_app_runner *runner) {
   const vt_video *frame = NULL;
   pthread_mutex_lock(&runner->lock);
   if (runner->encoded_count) {
-    encoded_picture tmp = runner->encoded_borrowed;
+    vt_picture tmp = runner->encoded_borrowed;
     runner->encoded_borrowed = runner->encoded_video[runner->encoded_head];
     runner->encoded_video[runner->encoded_head] = tmp;
     runner->encoded_head = (runner->encoded_head + 1) % ENCODED_VIDEO_SLOTS;

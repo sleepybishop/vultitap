@@ -439,8 +439,14 @@ static void ordered_contracts(void) {
   assert(vt_outputs_net_catalog(n)->tracks[1].binding >
          before.tracks[0].binding);
 
-  /* a newer declaration can win while the network thread is opening a
-   * publisher; a failed intermediate set must not withdraw its survivor */
+  /* A failed intermediate declaration must preserve a surviving publisher,
+   * including a subscriber waiting to retry a record already accepted. */
+  vt_outputs_net_subscriber(n, &streams[2], 4, true);
+  peer_results[4] = QLINQ_SEND_WOULD_BLOCK;
+  assert(vt_stream_source_post(s, 1, 0, 1, 0, false, "x", 1));
+  update(n, s);
+  uint64_t retry_at = vt_outputs_net_retry_at(n);
+  assert(retry_at > now && retry_at != UINT64_MAX);
   before = *vt_outputs_net_catalog(n);
   replacement = excess[0];
   replace_during_publish = s;
@@ -449,11 +455,15 @@ static void ordered_contracts(void) {
   assert(!replace_during_publish);
   assert(vt_outputs_net_catalog(n)->revision == before.revision);
   assert(vt_outputs_net_catalog(n)->count == before.count);
-  assert(vt_stream_source_post(s, 1, 0, 1, 0, false, "x", 1));
+  peer_results[4] = QLINQ_SEND_SENT;
+  now = retry_at;
+  assert(vt_stream_source_post(s, 1, 0, 2, 0, false, "y", 1));
   update(n, s);
   assert(vt_outputs_net_catalog(n)->revision > before.revision);
   assert(vt_outputs_net_catalog(n)->tracks[1].binding ==
          before.tracks[1].binding);
+  assert(peer_counts[4] == 2 && peer_seqs[4][0] == 1 && peer_seqs[4][1] == 2);
+  assert(!peer_flags[4][0] && !peer_flags[4][1]);
 
   vt_outputs_net_close(n);
   vt_stream_source_destroy(s);

@@ -92,6 +92,8 @@ vt_checkpoint_result vt_session_checkpoint(vt_session *, const char *path,
                                            bool load);
 bool vt_session_checkpoint_take(vt_session *, vt_checkpoint_result *);
 uint64_t vt_session_checkpoint_floor(const vt_session *);
+/* Borrow the inline app's readable fd for poll. Only step may consume it. */
+int vt_session_wait_fd(const vt_session *);
 int vt_session_step(vt_session *, uint64_t now_ns, uint64_t *next_wake_ns);
 
 bool vt_session_claim(vt_session *, uint64_t owner, uint32_t seat, vt_grant *);

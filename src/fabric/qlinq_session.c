@@ -4,6 +4,7 @@
 #include "ipc/codec.h"
 #include "media/codecs.h"
 #include "media/compact.h"
+#include "media/picture.h"
 #include "platform/base.h"
 
 #include <inttypes.h>
@@ -77,21 +78,12 @@ typedef struct {
   bool raw, compact, predictive;
   vt_video_codec codec_mode;
   unsigned fps, bitrate_kbps;
-  vt_video video;
-  uint16_t *pixels;
-  size_t pixels_cap;
-  uint8_t *yuv;
-  size_t yuv_cap;
+  vt_picture picture;
 } video_job;
 
 static void free_video_job(void *opaque) {
   video_job *job = opaque;
-  free(job->pixels);
-  job->pixels = NULL;
-  job->pixels_cap = 0;
-  free(job->yuv);
-  job->yuv = NULL;
-  job->yuv_cap = 0;
+  free(job->picture.bytes);
 }
 
 typedef struct {
@@ -147,7 +139,7 @@ struct vt_net_host {
   uint64_t passthrough_pending_seq;
   uint64_t passthrough_pending_gen;
   uint64_t passthrough_pending_index;
-  uint64_t passthrough_pending_expires;
+  uint64_t passthrough_pending_captured_ns;
   uint64_t passthrough_retry_at;
   bool app_keyframe_pending;
   bool app_bitrate_pending;
@@ -158,8 +150,10 @@ struct vt_net_host {
   bool codecs_explicit_off;
   vt_opus *opus_encoder;
   atomic_bool force_key;
-  uint64_t predictive_generation, predictive_sequence,
-      predictive_output_replaced, last_predictive_key;
+  /* A previous app's encoder can finish while the host sends passthrough. */
+  _Atomic uint64_t predictive_sequence;
+  uint64_t predictive_generation, predictive_output_replaced,
+      last_predictive_key;
   uint64_t opus_generation, opus_sequence;
   uint64_t capture_floor, predictive_capture_floor;
   unsigned predictive_fps, video_fps, base_video_fps, h264_bitrate_kbps,
@@ -391,6 +385,7 @@ static vt_net_host *open_host(qlinq_context_t *context,
   }
   bool codecs = host->codec_mode != VT_VIDEO_RAW;
   atomic_init(&host->force_key, false);
+  atomic_init(&host->predictive_sequence, 0);
   host->session = session;
   host->invites = invites;
   host->roster_pending = true;
@@ -3147,7 +3142,7 @@ static bool encode_predictive(vt_net_host *host, const video_job *job,
     host->predictive_capture_floor = job->capture_floor;
     host->last_predictive_key = 0;
   }
-  const vt_video *video = &job->video;
+  const vt_video *video = &job->picture.frame;
   size_t metadata = VT_IPC_HEADER + 28 + 12 * video->echo_count;
   bool key = false;
   bool force = (!host->last_predictive_key ||
@@ -3194,8 +3189,8 @@ static bool encode_video(void *opaque, const void *input, void *output) {
   const video_job *job = input;
   encoded_video *frame = output;
   frame->generation = job->generation;
-  frame->frame = job->video.index;
-  frame->captured_ns = job->video.captured_ns;
+  frame->frame = job->picture.frame.index;
+  frame->captured_ns = job->picture.frame.captured_ns;
   frame->queued_ns = job->queued_ns;
   frame->encode_start_ns = vt_ipc_now();
   frame->keyframe = false;
@@ -3214,7 +3209,7 @@ static bool encode_video(void *opaque, const void *input, void *output) {
     return true;
   }
   vt_ipc_tx tx = {.bytes = frame->raw, .capacity = sizeof(frame->raw)};
-  if (!vt_ipc_encode_video(&tx, job->generation, 0, &job->video)) {
+  if (!vt_ipc_encode_video(&tx, job->generation, 0, &job->picture.frame)) {
     return false;
   }
   /* media payload is shared with local helpers; QLINQ envelope always uses
@@ -3267,10 +3262,23 @@ void vt_net_host_set_adapt(vt_net_host *host, bool enabled) {
   }
 }
 
+static void clear_passthrough_pending(vt_net_host *host) {
+  host->passthrough_pending = false;
+  host->passthrough_retry_at = 0;
+}
+
 void vt_net_host_checkpoint_loaded(vt_net_host *host, uint64_t floor_ns) {
   host->capture_floor =
       floor_ns > host->capture_floor ? floor_ns : host->capture_floor + 1;
   host->video_due = 0;
+  if (host->passthrough_pending &&
+      host->passthrough_pending_captured_ns < host->capture_floor) {
+    clear_passthrough_pending(host);
+    /* The restored timeline may reuse the discarded picture's index. */
+    host->passthrough_drop_until_key = true;
+    host->passthrough_drop_has_index = false;
+    host->app_keyframe_pending = true;
+  }
   vt_opus_close(&host->opus_encoder);
 }
 
@@ -3280,27 +3288,26 @@ bool vt_net_host_video_pending(vt_net_host *host) {
          vt_frame_worker_busy(host->encoder);
 }
 
-static bool flush_passthrough_pending(vt_net_host *host, uint64_t generation) {
+static void flush_passthrough_pending(vt_net_host *host, uint64_t generation) {
   if (!host->passthrough_pending) {
-    return true;
+    return;
   }
   if (host->passthrough_pending_gen != generation) {
-    host->passthrough_pending = false;
-    host->passthrough_retry_at = 0;
-    return true;
+    clear_passthrough_pending(host);
+    return;
   }
   uint64_t now = vt_ipc_now();
   qlinq_stream_t *pub =
       ensure_passthrough_video(host, host->passthrough_pending_hevc);
   if (!pub || !has_subscribers(pub)) {
-    host->passthrough_pending = false;
-    host->passthrough_retry_at = 0;
-    return true;
+    clear_passthrough_pending(host);
+    return;
   }
   /* the encoder runs first on every host wake and has its own retry timer */
-  if (now < host->passthrough_retry_at &&
-      now + 1000 <= host->passthrough_pending_expires) {
-    return true;
+  uint64_t expires_ns =
+      host->passthrough_pending_captured_ns + host->video_budget_ns;
+  if (now < host->passthrough_retry_at && now + 1000 <= expires_ns) {
+    return;
   }
   qlinq_record_t record = {
       .sequence = host->passthrough_pending_seq,
@@ -3314,27 +3321,21 @@ static bool flush_passthrough_pending(vt_net_host *host, uint64_t generation) {
   vt_track_send_stats *stats = vt_outputs_net_media_stats(
       host->outputs, host->passthrough_pending_hevc ? &vt_net_hevc_stream
                                                     : &vt_net_h264_stream);
-  qlinq_send_result_t res =
-      send_video(pub, record, host->passthrough_pending_expires, stats);
+  qlinq_send_result_t res = send_video(pub, record, expires_ns, stats);
   if (res == QLINQ_SEND_SENT || res == QLINQ_SEND_BUFFERED ||
       res == QLINQ_SEND_PARTIAL) {
     note_media_tx(host, host->passthrough_pending_size,
                   !host->passthrough_pending_slice_more, now);
-    host->passthrough_pending = false;
-    host->passthrough_retry_at = 0;
-    return true;
+    clear_passthrough_pending(host);
+    return;
   }
   now = vt_ipc_now();
-  if (res == QLINQ_SEND_WOULD_BLOCK &&
-      now + 1000 <= host->passthrough_pending_expires) {
+  if (res == QLINQ_SEND_WOULD_BLOCK && now + 1000 <= expires_ns) {
     uint64_t retry = now + UINT64_C(1000000);
-    host->passthrough_retry_at = retry < host->passthrough_pending_expires
-                                     ? retry
-                                     : host->passthrough_pending_expires;
-    return true;
+    host->passthrough_retry_at = retry < expires_ns ? retry : expires_ns;
+    return;
   }
-  host->passthrough_pending = false;
-  host->passthrough_retry_at = 0;
+  clear_passthrough_pending(host);
   if (stats && res == QLINQ_SEND_WOULD_BLOCK) {
     stats->expired++;
   }
@@ -3345,7 +3346,6 @@ static bool flush_passthrough_pending(vt_net_host *host, uint64_t generation) {
     host->passthrough_drop_index = host->passthrough_pending_index;
     host->app_keyframe_pending = true;
   }
-  return true;
 }
 
 static bool send_passthrough_video(vt_net_host *host, const vt_video *video,
@@ -3364,8 +3364,7 @@ static bool send_passthrough_video(vt_net_host *host, const vt_video *video,
     host->video_generation = generation;
     host->passthrough_drop_until_key = false;
     host->passthrough_drop_has_index = false;
-    host->passthrough_pending = false;
-    host->passthrough_retry_at = 0;
+    clear_passthrough_pending(host);
   }
   if (host->passthrough_drop_until_key) {
     if (!video->keyframe || (host->passthrough_drop_has_index &&
@@ -3402,9 +3401,6 @@ static bool send_passthrough_video(vt_net_host *host, const vt_video *video,
   bytes[metadata] =
       (uint8_t)((video->keyframe ? 1u : 0u) | (video->slice_more ? 2u : 0u));
   memcpy(bytes + metadata + 1, video->encoded, video->encoded_size);
-  uint64_t now = vt_ipc_now();
-  uint64_t expires_ns =
-      (video->captured_ns ? video->captured_ns : now) + host->video_budget_ns;
   host->passthrough_pending = true;
   host->passthrough_pending_hevc = hevc;
   host->passthrough_pending_key = video->keyframe;
@@ -3413,8 +3409,10 @@ static bool send_passthrough_video(vt_net_host *host, const vt_video *video,
   host->passthrough_pending_seq = ++host->predictive_sequence;
   host->passthrough_pending_gen = generation;
   host->passthrough_pending_index = video->index;
-  host->passthrough_pending_expires = expires_ns;
-  return flush_passthrough_pending(host, generation);
+  host->passthrough_pending_captured_ns =
+      video->captured_ns ? video->captured_ns : vt_ipc_now();
+  flush_passthrough_pending(host, generation);
+  return true;
 }
 
 static bool queue_video(vt_net_host *host, const vt_video *video,
@@ -3432,17 +3430,6 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
     return send_passthrough_video(host, video, generation);
   }
   bool is_yuv = video->format == VT_PIXFMT_YUV420P;
-  if (is_yuv) {
-    if ((video->width & 1u) != 0 || (video->height & 1u) != 0 ||
-        !video->planes[0] || !video->planes[1] || !video->planes[2] ||
-        video->plane_pitch[0] < video->width ||
-        video->plane_pitch[1] < video->width / 2 ||
-        video->plane_pitch[2] < video->width / 2) {
-      return false;
-    }
-  } else if (video->pitch_bytes != 2 * video->width || !video->pixels) {
-    return false;
-  }
   const vt_manifest *manifest = vt_session_status(host->session).manifest;
   vt_video_codec mode = active_video_codec(host, manifest);
   if (mode == VT_VIDEO_RAW && !host->codecs_explicit_off &&
@@ -3481,28 +3468,9 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
   }
   size_t need = (size_t)video->width * video->height;
   video_job *job = vt_frame_worker_input(host->encoder);
-  if (is_yuv) {
-    size_t cw = video->width / 2;
-    size_t ch = video->height / 2;
-    size_t uv_size = cw * ch;
-    size_t yuv_need = need + 2 * uv_size;
-    if (yuv_need > job->yuv_cap) {
-      uint8_t *grown = realloc(job->yuv, yuv_need);
-      if (!grown) {
-        vt_frame_worker_cancel(host->encoder);
-        return false;
-      }
-      job->yuv = grown;
-      job->yuv_cap = yuv_need;
-    }
-  } else if (need > job->pixels_cap) {
-    uint16_t *grown = realloc(job->pixels, need * sizeof(*grown));
-    if (!grown) {
-      vt_frame_worker_cancel(host->encoder);
-      return false;
-    }
-    job->pixels = grown;
-    job->pixels_cap = need;
+  if (!vt_picture_copy(&job->picture, video)) {
+    vt_frame_worker_cancel(host->encoder);
+    return false;
   }
   job->generation = generation;
   job->queued_ns = vt_ipc_now();
@@ -3528,36 +3496,6 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
     }
   }
   job->bitrate_kbps = bitrate_kbps;
-  job->video = *video;
-  if (is_yuv) {
-    size_t cw = video->width / 2;
-    size_t ch = video->height / 2;
-    size_t uv_size = cw * ch;
-    uint8_t *dst_y = job->yuv;
-    uint8_t *dst_u = dst_y + need;
-    uint8_t *dst_v = dst_u + uv_size;
-    for (uint32_t row = 0; row < video->height; row++) {
-      memcpy(dst_y + (size_t)row * video->width,
-             video->planes[0] + (size_t)row * video->plane_pitch[0],
-             video->width);
-    }
-    for (uint32_t row = 0; row < ch; row++) {
-      memcpy(dst_u + (size_t)row * cw,
-             video->planes[1] + (size_t)row * video->plane_pitch[1], cw);
-      memcpy(dst_v + (size_t)row * cw,
-             video->planes[2] + (size_t)row * video->plane_pitch[2], cw);
-    }
-    job->video.pixels = NULL;
-    job->video.planes[0] = dst_y;
-    job->video.planes[1] = dst_u;
-    job->video.planes[2] = dst_v;
-    job->video.plane_pitch[0] = video->width;
-    job->video.plane_pitch[1] = cw;
-    job->video.plane_pitch[2] = cw;
-  } else {
-    memcpy(job->pixels, video->pixels, video->pitch_bytes * video->height);
-    job->video.pixels = job->pixels;
-  }
   vt_frame_worker_submit(host->encoder);
   return true;
 }
@@ -3927,10 +3865,10 @@ int vt_net_host_publish(vt_net_host *host) {
       (void)vt_session_reconfigure(host->session, cfg);
     }
   }
-  if (!publish_video(host, view.generation) ||
-      !flush_passthrough_pending(host, view.generation)) {
+  if (!publish_video(host, view.generation)) {
     return -1;
   }
+  flush_passthrough_pending(host, view.generation);
   unsigned video_budget =
       view.manifest && view.manifest->encoded_video ? 16u : 1u;
   for (unsigned i = 0; i < video_budget && !host->passthrough_pending; i++) {

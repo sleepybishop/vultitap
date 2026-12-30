@@ -175,11 +175,11 @@ uint64_t vt_transfer_retry_at(const vt_transfer *t) {
       return 0;
     next = t->retry_at;
   }
-  if (t->active) {
+  /* Once cancelled, an expired deadline would busy-poll the worker. */
+  if (t->active && !t->cancel && t->operation != VT_XFER_CANCEL) {
     if (t->deadline < next)
       next = t->deadline;
-    if (!t->pending && !t->cancel && t->operation != VT_XFER_CANCEL &&
-        t->heartbeat_at < next)
+    if (!t->pending && t->heartbeat_at < next)
       next = t->heartbeat_at;
   }
   for (size_t i = 0; i < t->refusal_count; ++i)

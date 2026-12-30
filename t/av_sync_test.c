@@ -42,13 +42,14 @@ static void test_video_only_schedule(void) {
                  .pitch_bytes = 32,
                  .index = 3,
                  .pts_ns = UINT64_C(66666666)};
-  if (!vt_av_sync_push(sync, 1, &f1, t0) ||
-      !vt_av_sync_push(sync, 1, &f2, t0 + UINT64_C(10000000)) ||
-      !vt_av_sync_push(sync, 1, &f3, t0 + UINT64_C(20000000))) {
+  if (!vt_av_sync_push(sync, 1, &f1, NULL, t0) ||
+      !vt_av_sync_push(sync, 1, &f2, NULL, t0 + UINT64_C(10000000)) ||
+      !vt_av_sync_push(sync, 1, &f3, NULL, t0 + UINT64_C(20000000))) {
     die("push");
   }
   /* before playout delay elapses, nothing is due */
-  if (vt_av_sync_pop_due(sync, t0 + UINT64_C(50000000), false, 0) != NULL) {
+  if (vt_av_sync_pop_due(sync, t0 + UINT64_C(50000000), false, 0, NULL) !=
+      NULL) {
     die("early frame popped");
   }
   uint64_t wake =
@@ -58,18 +59,52 @@ static void test_video_only_schedule(void) {
   }
   /* at t0 + 100ms, frame 1 is due */
   const vt_video *out =
-      vt_av_sync_pop_due(sync, t0 + UINT64_C(100000000), false, 0);
+      vt_av_sync_pop_due(sync, t0 + UINT64_C(100000000), false, 0, NULL);
   if (!out || out->index != 1 || out->pixels[0] != 0x1111) {
     die("frame 1 pop");
   }
   /* jump ahead to t0 + 170ms: frame 2 is skipped, frame 3 is presented */
-  out = vt_av_sync_pop_due(sync, t0 + UINT64_C(170000000), false, 0);
+  out = vt_av_sync_pop_due(sync, t0 + UINT64_C(170000000), false, 0, NULL);
   if (!out || out->index != 3 || out->pixels[0] != 0x3333) {
     die("frame 3 skip-late pop");
   }
   vt_av_sync_stats st = vt_av_sync_get_stats(sync);
   if (st.presented != 2 || st.dropped_late != 1 || st.queue_depth != 0) {
     die("stats mismatch");
+  }
+  vt_av_sync_destroy(sync);
+}
+
+static void test_long_delay(void) {
+  vt_av_sync *sync = vt_av_sync_create(2000);
+  uint16_t pixel;
+  vt_video frame = {
+      .pixels = &pixel, .width = 1, .height = 1, .pitch_bytes = 2};
+  /* At 50 Hz, the requested delay spans 100 frames in an eight-slot queue. */
+  for (unsigned i = 0; i <= 300; i++) {
+    pixel = i;
+    frame.index = i;
+    frame.pts_ns = i * UINT64_C(20000000);
+    vt_client_video_timing timing = {.frame = i, .sequence = 3 * i + 1};
+    if (!vt_av_sync_push(sync, 1, &frame, &timing, frame.pts_ns)) {
+      die("long delay push");
+    }
+    const vt_video *out =
+        vt_av_sync_pop_due(sync, frame.pts_ns, false, 0, &timing);
+    if (i == 100 && (!out || out->index != 0)) {
+      die("first delayed frame starved");
+    }
+    if (out &&
+        (out->index + 100 != i || out->pixels[0] != out->index ||
+         timing.frame != out->index || timing.sequence != out->index * 3 + 1)) {
+      die("wrong delayed frame, deadline or trace metadata");
+    }
+  }
+  vt_av_sync_stats stats = vt_av_sync_get_stats(sync);
+  if (stats.presented < VT_AV_SYNC_SLOTS || !stats.dropped_overflow ||
+      stats.pushed !=
+          stats.presented + stats.dropped_overflow + stats.queue_depth) {
+    die("long delay stalled or lost frames");
   }
   vt_av_sync_destroy(sync);
 }
@@ -94,29 +129,29 @@ static void test_audio_clock_and_yuv_and_gen_flush(void) {
       .planes = {y_plane, u_plane, v_plane},
       .plane_pitch = {32, 16, 16},
   };
-  if (!vt_av_sync_push(sync, 2, &yuv, UINT64_C(2000000000))) {
+  if (!vt_av_sync_push(sync, 2, &yuv, NULL, UINT64_C(2000000000))) {
     die("push yuv");
   }
   /* audio clock at 450ms: hold frame */
-  if (vt_av_sync_pop_due(sync, UINT64_C(2050000000), true,
-                         UINT64_C(450000000)) != NULL) {
+  if (vt_av_sync_pop_due(sync, UINT64_C(2050000000), true, UINT64_C(450000000),
+                         NULL) != NULL) {
     die("audio clock early pop");
   }
   /* audio clock at 510ms: present frame and verify planes copied */
-  const vt_video *out =
-      vt_av_sync_pop_due(sync, UINT64_C(2110000000), true, UINT64_C(510000000));
+  const vt_video *out = vt_av_sync_pop_due(sync, UINT64_C(2110000000), true,
+                                           UINT64_C(510000000), NULL);
   if (!out || out->format != VT_PIXFMT_YUV420P || out->index != 10 ||
       out->planes[0][0] != 0xaa || out->planes[1][0] != 0x55 ||
       out->planes[2][0] != 0x77) {
     die("yuv plane copy");
   }
   /* generation change flushes stale queued frame */
-  if (!vt_av_sync_push(sync, 2, &yuv, UINT64_C(2200000000))) {
+  if (!vt_av_sync_push(sync, 2, &yuv, NULL, UINT64_C(2200000000))) {
     die("push stale");
   }
   yuv.index = 1;
   yuv.pts_ns = UINT64_C(10000000);
-  if (!vt_av_sync_push(sync, 3, &yuv, UINT64_C(2250000000))) {
+  if (!vt_av_sync_push(sync, 3, &yuv, NULL, UINT64_C(2250000000))) {
     die("push new gen");
   }
   vt_av_sync_stats st = vt_av_sync_get_stats(sync);
@@ -126,8 +161,46 @@ static void test_audio_clock_and_yuv_and_gen_flush(void) {
   vt_av_sync_destroy(sync);
 }
 
+static void test_full_queue(void) {
+  vt_av_sync *sync = vt_av_sync_create(0);
+  uint16_t padded[] = {1, 2, 0, 3, 4, 0};
+  vt_video frame = {
+      .pixels = padded, .width = 2, .height = 2, .pitch_bytes = 6};
+  for (size_t i = 0; i < VT_AV_SYNC_SLOTS; i++) {
+    frame.pts_ns = i;
+    if (!vt_av_sync_push(sync, 1, &frame, NULL, 0)) {
+      die("fill queue");
+    }
+  }
+  frame.pixels = NULL;
+  if (vt_av_sync_push(sync, 1, &frame, NULL, 0) ||
+      vt_av_sync_get_stats(sync).dropped_overflow != 0) {
+    die("invalid frame displaced a valid frame");
+  }
+  const vt_video *out = vt_av_sync_pop_due(sync, 0, false, 0, NULL);
+  if (!out || out->pts_ns != 0 || out->pitch_bytes != 4 ||
+      out->pixels[2] != 3) {
+    die("oldest frame lost or padding copied");
+  }
+  frame.pixels = padded;
+  for (size_t i = VT_AV_SYNC_SLOTS; i <= VT_AV_SYNC_SLOTS + 1; i++) {
+    frame.pts_ns = i;
+    if (!vt_av_sync_push(sync, 1, &frame, NULL, 0)) {
+      die("wrap queue");
+    }
+  }
+  out = vt_av_sync_pop_due(sync, 2, false, 0, NULL);
+  if (!out || out->pts_ns != 2 ||
+      vt_av_sync_get_stats(sync).dropped_overflow != 1) {
+    die("overflow must replace only the oldest frame");
+  }
+  vt_av_sync_destroy(sync);
+}
+
 int main(void) {
   test_video_only_schedule();
+  test_long_delay();
   test_audio_clock_and_yuv_and_gen_flush();
+  test_full_queue();
   return 0;
 }

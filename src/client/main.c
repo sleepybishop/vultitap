@@ -82,7 +82,7 @@ typedef struct {
   uint64_t data_sequence;
   char data_text[256];
   uint64_t discovery_count, discovery_limit;
-  uint64_t observe_count, observe_limit;
+  uint64_t frame_count, observe_limit;
   vt_discovery_status selection_status;
   uint64_t selected_generation;
   vt_stream_offer selected;
@@ -218,7 +218,7 @@ static bool sample_frame(client *viewer, const vt_video *frame) {
 static bool observe_frame(client *viewer, const vt_video *frame,
                           uint64_t sequence) {
   vt_client_runtime *rt = viewer->rt;
-  if (viewer->observe_limit && viewer->observe_count >= viewer->observe_limit) {
+  if (viewer->observe_limit && viewer->frame_count >= viewer->observe_limit) {
     return true;
   }
   if (rt->have_video && sequence > rt->video_record_sequence + 1) {
@@ -253,7 +253,7 @@ static bool observe_frame(client *viewer, const vt_video *frame,
            dstats.active_group_flows);
   }
   puts("}");
-  viewer->observe_count++;
+  viewer->frame_count++;
   return true;
 }
 
@@ -272,14 +272,11 @@ static void clear_texture(client *viewer) {
     viewer->texture_w = viewer->texture_h = 0;
     viewer->texture_format = VT_PIXFMT_RGB565;
   }
-  if (viewer->av_sync) {
-    vt_av_sync_reset(viewer->av_sync);
-  }
   viewer->new_frame = false;
 }
 
-static bool create_texture_format(client *viewer, uint32_t width,
-                                  uint32_t height, vt_video_format format) {
+static bool create_texture(client *viewer, uint32_t width, uint32_t height,
+                           vt_video_format format) {
   clear_texture(viewer);
   if (!apply_logical_presentation(viewer, (int)width, (int)height)) {
     return false;
@@ -299,10 +296,6 @@ static bool create_texture_format(client *viewer, uint32_t width,
   return true;
 }
 
-static bool create_texture(client *viewer, uint32_t width, uint32_t height) {
-  return create_texture_format(viewer, width, height, VT_PIXFMT_RGB565);
-}
-
 static bool update_texture(client *viewer, const vt_video *frame) {
   if (!frame || !frame->width || !frame->height) {
     return true;
@@ -310,8 +303,7 @@ static bool update_texture(client *viewer, const vt_video *frame) {
   if (!viewer->texture || frame->width != viewer->texture_w ||
       frame->height != viewer->texture_h ||
       frame->format != viewer->texture_format) {
-    if (!create_texture_format(viewer, frame->width, frame->height,
-                               frame->format)) {
+    if (!create_texture(viewer, frame->width, frame->height, frame->format)) {
       return false;
     }
   }
@@ -336,6 +328,7 @@ static void on_rt_connected(void *opaque, bool reconnected) {
 
 static void on_rt_reconnecting(void *opaque) {
   client *viewer = opaque;
+  vt_av_sync_reset(viewer->av_sync);
   if (viewer->discover) {
     clear_texture(viewer);
     viewer->next_sample = 0;
@@ -370,6 +363,7 @@ static bool on_rt_disconnected(void *opaque, const char *friendly,
 static bool on_rt_playback_refresh(void *opaque, bool wants_app,
                                    bool reconnecting) {
   client *viewer = opaque;
+  vt_av_sync_reset(viewer->av_sync);
   viewer->new_frame = false;
   viewer->dirty = true;
   if (viewer->rt->observe) {
@@ -389,7 +383,10 @@ static bool on_rt_playback_refresh(void *opaque, bool wants_app,
     }
     return true;
   }
-  return create_texture(viewer, manifest->width, manifest->height);
+  /* Allocate the texture when the first frame supplies its pixel format. */
+  clear_texture(viewer);
+  return apply_logical_presentation(viewer, (int)manifest->width,
+                                    (int)manifest->height);
 }
 
 static void on_rt_state(void *opaque, const vt_net_state *state,
@@ -508,10 +505,6 @@ static bool on_rt_stream_video(void *opaque, const vt_stream_offer *offer,
   const vt_net_state *state = &viewer->rt->state;
   if (!viewer->rt->observe) {
     viewer->discovery_count++;
-    if (!viewer->texture &&
-        !create_texture(viewer, frame->width, frame->height)) {
-      return false;
-    }
     return update_texture(viewer, frame);
   }
   if (viewer->sample_interval) {
@@ -554,7 +547,7 @@ static bool on_rt_video_frame(void *opaque, const vt_video *frame,
   }
   if (viewer->av_sync) {
     return vt_av_sync_push(viewer->av_sync, viewer->rt->state.generation, frame,
-                           vt_ipc_now());
+                           timing, vt_ipc_now());
   }
   return update_texture(viewer, frame);
 }
@@ -665,6 +658,7 @@ static void toggle_overlay(client *viewer) {
 
 static void disconnect_session(client *viewer) {
   vt_client_disconnect(viewer->rt);
+  vt_av_sync_reset(viewer->av_sync);
   clear_texture(viewer);
   vt_sdl_audio_reset(&viewer->audio);
   if (viewer->window) {
@@ -673,6 +667,7 @@ static void disconnect_session(client *viewer) {
   }
   viewer->audio.clears = 0;
   viewer->played_generation = 0;
+  viewer->frame_count = 0;
   viewer->pointer_buttons = 0;
   viewer->overlay = OVERLAY_NONE;
   viewer->editing_nick = false;
@@ -1874,6 +1869,7 @@ static bool present(client *viewer) {
 
   if (viewer->new_frame) {
     if (!viewer->discover) {
+      viewer->frame_count++;
       trace_presentation(viewer, &rt->presentation);
     }
     if (viewer->local_observer && !viewer->ready_signaled) {
@@ -2034,8 +2030,16 @@ static bool run(client *viewer, uint64_t frame_limit) {
       uint64_t audio_clk = 0;
       bool have_audio =
           !rt->mute && vt_sdl_audio_clock_ns(&viewer->audio, &audio_clk);
-      const vt_video *due = vt_av_sync_pop_due(viewer->av_sync, vt_ipc_now(),
-                                               have_audio, audio_clk);
+      uint64_t now_ns = vt_ipc_now();
+      /* Opus carries a sample offset, which may start at zero while video
+       * uses host monotonic time. Fall back to local playout in that case. */
+      if (have_audio && vt_client_uses_opus(rt) &&
+          vt_av_sync_next_wake_ns(viewer->av_sync, now_ns, true, audio_clk) >
+              now_ns + VT_AV_SYNC_MAX_PLAYOUT_MS * UINT64_C(1000000)) {
+        have_audio = false;
+      }
+      const vt_video *due = vt_av_sync_pop_due(
+          viewer->av_sync, now_ns, have_audio, audio_clk, &rt->presentation);
       if (due && !update_texture(viewer, due)) {
         return false;
       }
@@ -2068,20 +2072,21 @@ static bool run(client *viewer, uint64_t frame_limit) {
       }
       return true;
     }
-    uint64_t observed_frames = rt->observe ? viewer->observe_count : rt->frames;
-    if (!viewer->discover && frame_limit && observed_frames >= frame_limit &&
-        (rt->observe || rt->mute || rt->blocks)) {
+    if (!viewer->discover && frame_limit &&
+        viewer->frame_count >= frame_limit &&
+        (rt->observe || rt->mute || !rt->state.manifest.audio_rate ||
+         rt->blocks)) {
       if (!rt->observe) {
         printf("Presented %" PRIu64 " frames and received %" PRIu64
                " %s blocks.\n",
-               rt->frames, rt->blocks,
+               viewer->frame_count, rt->blocks,
                vt_client_uses_opus(rt) ? "Opus" : "PCM");
       }
       return true;
     }
     if (frame_limit) {
       uint64_t progress =
-          viewer->discover ? viewer->discovery_count : observed_frames;
+          viewer->discover ? viewer->discovery_count : viewer->frame_count;
       if (progress != last_progress && progress < frame_limit) {
         last_progress = progress;
         uint64_t next_deadline = vt_ipc_now() + stall_ns;

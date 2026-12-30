@@ -544,6 +544,7 @@ static bool replace_publishers(vt_outputs_net *n,
     return false;
   }
   /* preserve publisher handles across label changes and slot reordering */
+  size_t previous[VT_CATALOG_TRACKS];
   qlinq_stream_t *keep[VT_CATALOG_TRACKS] = {0};
   ordered_track *keep_ordered[VT_CATALOG_TRACKS] = {0};
   vt_track_send_stats keep_stats[VT_CATALOG_TRACKS] = {0};
@@ -555,6 +556,7 @@ static bool replace_publishers(vt_outputs_net *n,
                           (o->queue_mode != VT_STREAM_QUEUE_ORDERED ||
                            o->binding == old->binding);
       if (same_track(o, old) && o->delivery == old->delivery && same_ordered) {
+        previous[i] = j;
         keep[i] = n->publishers[j];
         keep_ordered[i] = n->ordered[j];
         if (o->binding == old->binding) {
@@ -567,10 +569,8 @@ static bool replace_publishers(vt_outputs_net *n,
     }
   }
   close_publishers(n);
-  memcpy(n->publishers, keep, sizeof(keep));
-  memcpy(n->ordered, keep_ordered, sizeof(keep_ordered));
   for (size_t i = n->base_count; i < next->count; i++) {
-    if (n->publishers[i]) {
+    if (keep[i]) {
       continue;
     }
     const vt_stream_offer *o = &next->tracks[i];
@@ -584,9 +584,23 @@ static bool replace_publishers(vt_outputs_net *n,
     }
     n->publishers[i] = qlinq_publish(n->endpoint, &cfg);
     if (!n->publishers[i]) {
+      /* Only newly opened publishers are in n. A newer declaration may
+       * still need the old subscriptions and their unsent records. */
       close_publishers(n);
+      for (size_t k = n->base_count; k < next->count; k++) {
+        if (keep[k]) {
+          n->publishers[previous[k]] = keep[k];
+          n->ordered[previous[k]] = keep_ordered[k];
+        }
+      }
       free(next);
       return false;
+    }
+  }
+  for (size_t i = n->base_count; i < next->count; i++) {
+    if (keep[i]) {
+      n->publishers[i] = keep[i];
+      n->ordered[i] = keep_ordered[i];
     }
   }
   memcpy(n->stats + n->base_count, keep_stats + n->base_count,

@@ -111,12 +111,6 @@ void vt_ipc_drop(vt_ipc_queue *queue, unsigned slot) {
     free(queue->latest[slot].bytes);
     memset(&queue->latest[slot], 0, sizeof(queue->latest[slot]));
   }
-  if (!queue->active_ordered && queue->active_slot == slot &&
-      queue->active.length && queue->active.sent == 0) {
-    queue->dropped[slot]++;
-    free(queue->active.bytes);
-    memset(&queue->active, 0, sizeof(queue->active));
-  }
 }
 
 void vt_ipc_drop_streams(vt_ipc_queue *queue) {
@@ -140,6 +134,7 @@ void vt_ipc_drop_streams(vt_ipc_queue *queue) {
     free(queue->active.bytes);
     memset(&queue->active, 0, sizeof(queue->active));
     queue->active_stream_ordered = false;
+    queue->active_ordered = false;
   }
 }
 
@@ -168,9 +163,9 @@ vt_ipc_tx *vt_ipc_enqueue_stream_ordered(vt_ipc_queue *queue,
   if (queue->stream_ordered_count >= VT_IPC_STREAM_ORDERED_SLOTS) {
     return NULL;
   }
-  if (queue->stream_ordered_count &&
-      queue->stream_ordered_bytes + record_bytes >
-          VT_IPC_STREAM_ORDERED_MAX_BYTES) {
+  if (record_bytes > VT_IPC_STREAM_ORDERED_MAX_BYTES ||
+      queue->stream_ordered_bytes >
+          VT_IPC_STREAM_ORDERED_MAX_BYTES - record_bytes) {
     return NULL;
   }
   if (!queue->stream_ordered) {
@@ -216,84 +211,83 @@ bool vt_ipc_pending(const vt_ipc_queue *queue) {
   return false;
 }
 
+static unsigned next_latest(const vt_ipc_queue *queue) {
+  /* Stream samples must not overtake their catalog declaration. */
+  for (unsigned i = 0; i < VT_IPC_MEDIA_SLOTS; i++) {
+    unsigned slot = (queue->next + i) % VT_IPC_MEDIA_SLOTS;
+    if (queue->latest[slot].length && (slot < 2 || !queue->ordered_count)) {
+      return slot;
+    }
+  }
+  return VT_IPC_MEDIA_SLOTS;
+}
+
+static void start_ordered(vt_ipc_queue *queue) {
+  vt_ipc_tx *head;
+  if (queue->ordered_count &&
+      (!queue->stream_ordered_count ||
+       queue->ordered[queue->ordered_head].order <
+           queue->stream_ordered[queue->stream_ordered_head].order)) {
+    head = &queue->ordered[queue->ordered_head];
+    queue->ordered_head = (queue->ordered_head + 1) % VT_IPC_ORDERED_SLOTS;
+    queue->ordered_count--;
+  } else {
+    head = &queue->stream_ordered[queue->stream_ordered_head];
+    queue->stream_ordered_head =
+        (queue->stream_ordered_head + 1) % VT_IPC_STREAM_ORDERED_SLOTS;
+    queue->stream_ordered_count--;
+    queue->stream_ordered_bytes -= head->length;
+    queue->active_stream_ordered = true;
+  }
+  free(queue->active.bytes);
+  queue->active = *head;
+  *head = (vt_ipc_tx){0};
+  queue->active_ordered = true;
+}
+
 int vt_ipc_flush(int fd, vt_ipc_queue *queue) {
-  while (vt_ipc_pending(queue)) {
+  for (;;) {
     if (!queue->active.length) {
-      bool control_first =
-          queue->ordered_count &&
-          (!queue->stream_ordered_count ||
-           queue->ordered[queue->ordered_head].order <
-               queue->stream_ordered[queue->stream_ordered_head].order);
-      bool media_turn = false;
-      if (queue->ordered_run >= 8) {
-        for (unsigned slot = 0; slot < VT_IPC_MEDIA_SLOTS; slot++) {
-          media_turn |=
-              queue->latest[slot].length && (!queue->ordered_count || slot < 2);
+      bool ordered = queue->ordered_count || queue->stream_ordered_count;
+      unsigned slot = !ordered || queue->ordered_run >= 8 ? next_latest(queue)
+                                                          : VT_IPC_MEDIA_SLOTS;
+      if (slot < VT_IPC_MEDIA_SLOTS) {
+        /* Keep unsent records replaceable, including their SHM slots. */
+        vt_ipc_tx *latest = &queue->latest[slot];
+        int result = vt_ipc_write(fd, latest);
+        if (result != 1 && !latest->sent) {
+          return result;
         }
-      }
-      if (control_first && !media_turn) {
-        size_t idx = queue->ordered_head;
-        free(queue->active.bytes);
-        queue->active = queue->ordered[idx];
-        memset(&queue->ordered[idx], 0, sizeof(queue->ordered[idx]));
-        queue->ordered_head = (idx + 1) % VT_IPC_ORDERED_SLOTS;
-        queue->ordered_count--;
-        queue->active_ordered = true;
-        queue->active_stream_ordered = false;
-      } else if (queue->stream_ordered_count && !media_turn) {
-        size_t idx = queue->stream_ordered_head;
-        size_t len = queue->stream_ordered[idx].length;
-        free(queue->active.bytes);
-        queue->active = queue->stream_ordered[idx];
-        memset(&queue->stream_ordered[idx], 0,
-               sizeof(queue->stream_ordered[idx]));
-        queue->stream_ordered_head = (idx + 1) % VT_IPC_STREAM_ORDERED_SLOTS;
-        queue->stream_ordered_count--;
-        if (queue->stream_ordered_bytes >= len) {
-          queue->stream_ordered_bytes -= len;
-        } else {
-          queue->stream_ordered_bytes = 0;
-        }
-        queue->active_ordered = true;
-        queue->active_stream_ordered = true;
-      } else {
-        unsigned found = VT_IPC_MEDIA_SLOTS;
-        for (unsigned offset = 0; offset < VT_IPC_MEDIA_SLOTS; offset++) {
-          unsigned slot = (queue->next + offset) % VT_IPC_MEDIA_SLOTS;
-          if (queue->latest[slot].length &&
-              (!queue->ordered_count || slot < 2)) {
-            found = slot;
-            break;
-          }
-        }
-        if (found == VT_IPC_MEDIA_SLOTS) {
-          break;
+        queue->next = (slot + 1) % VT_IPC_MEDIA_SLOTS;
+        queue->ordered_run = 0;
+        if (result == 1) {
+          continue;
         }
         vt_ipc_tx unused = queue->active;
-        queue->active = queue->latest[found];
-        queue->latest[found] = unused;
-        queue->active_slot = found;
-        queue->active_ordered = false;
-        queue->active_stream_ordered = false;
-        queue->next = (found + 1) % VT_IPC_MEDIA_SLOTS;
+        queue->active = *latest;
+        *latest = unused;
+        queue->active_slot = slot;
+        return result;
       }
+      if (!ordered) {
+        return 1;
+      }
+      start_ordered(queue);
     }
-    bool was_ordered = queue->active_ordered;
     int result = vt_ipc_write(fd, &queue->active);
     if (result != 1) {
       return result;
     }
-    queue->ordered_run =
-        was_ordered ? (queue->ordered_run < 8 ? queue->ordered_run + 1 : 8) : 0;
-    if (was_ordered) {
-      /* release ordered buffers so large records do not stay pinned in slots */
+    if (queue->active_ordered) {
+      if (queue->ordered_run < 8) {
+        queue->ordered_run++;
+      }
       free(queue->active.bytes);
-      memset(&queue->active, 0, sizeof(queue->active));
+      queue->active = (vt_ipc_tx){0};
+      queue->active_ordered = false;
+      queue->active_stream_ordered = false;
     }
-    queue->active_ordered = false;
-    queue->active_stream_ordered = false;
   }
-  return 1;
 }
 
 void vt_ipc_queue_free(vt_ipc_queue *queue) {

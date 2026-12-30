@@ -48,7 +48,6 @@ typedef struct {
   size_t shm_slot_bytes;
   uint32_t shm_slots;
   int shm_latest_slot;
-  bool shm_latest_pending;
 } helper_ctx;
 
 bool vt_app_config_get(const char *config_text, const char *key, char *out,
@@ -310,40 +309,36 @@ static int register_helper(helper_ctx *h) {
 }
 
 static size_t video_shm_bytes(const vt_video *video) {
-  if (!video || !video->width || !video->height ||
-      video->width > VT_VIDEO_MAX_WIDTH ||
-      video->height > VT_VIDEO_MAX_HEIGHT ||
-      video->width > VT_VIDEO_MAX_PIXELS / video->height) {
+  if (!video) {
     return 0;
   }
-  if (video->format == VT_PIXFMT_RGB565) {
-    return 2 * (size_t)video->width * video->height;
+  if (video->format == VT_PIXFMT_YUV420P) {
+    size_t bytes;
+    return vt_video_yuv420p_valid(video, &bytes) ? bytes : 0;
   }
-  if (video->format == VT_PIXFMT_YUV420P && (video->width & 1u) == 0 &&
-      (video->height & 1u) == 0) {
-    size_t y_size = (size_t)video->width * video->height;
-    return y_size + 2 * (size_t)(video->width / 2) * (video->height / 2);
+  if (video->format != VT_PIXFMT_RGB565 || !video->pixels || !video->width ||
+      !video->height || video->width > VT_VIDEO_MAX_WIDTH ||
+      video->height > VT_VIDEO_MAX_HEIGHT ||
+      video->width > VT_VIDEO_MAX_PIXELS / video->height ||
+      video->pitch_bytes != 2 * video->width) {
+    return 0;
   }
-  return 0;
+  return (size_t)video->pitch_bytes * video->height;
 }
 
 static bool write_shm_video(helper_ctx *h, uint64_t generation,
-                            const vt_video *video) {
-  size_t need = video_shm_bytes(video);
-  if (!need || !h->manifest.width || !h->manifest.height ||
-      need > h->shm_slot_bytes || video->echo_count > VT_MAX_ENDPOINTS) {
+                            const vt_video *video, size_t bytes) {
+  if (!h->manifest.width || !h->manifest.height ||
+      video->echo_count > VT_MAX_ENDPOINTS) {
     return false;
   }
   if (vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) < 0) {
     return false;
   }
-  if (!h->output.latest[0].length) {
-    h->shm_latest_pending = false;
-  }
   shm_header *hdr = (shm_header *)h->shm_base;
   uint32_t slot = h->shm_slots;
-  if (h->shm_latest_pending && h->output.latest[0].length &&
-      h->shm_latest_slot >= 0 && (uint32_t)h->shm_latest_slot < h->shm_slots) {
+  if (h->output.latest[0].length && h->shm_latest_slot >= 0 &&
+      (uint32_t)h->shm_latest_slot < h->shm_slots) {
     slot = (uint32_t)h->shm_latest_slot;
   } else {
     for (uint32_t s = 0; s < h->shm_slots; s++) {
@@ -360,39 +355,9 @@ static bool write_shm_video(helper_ctx *h, uint64_t generation,
   uint8_t *dst =
       h->shm_base + VT_IPC_SHM_HEADER_BYTES + (size_t)slot * h->shm_slot_bytes;
   if (video->format == VT_PIXFMT_RGB565) {
-    if (!video->pixels || video->pitch_bytes != 2 * (size_t)video->width) {
-      return false;
-    }
-    memcpy(dst, video->pixels, 2 * (size_t)video->width * video->height);
-  } else if (video->format == VT_PIXFMT_YUV420P) {
-    if ((video->width & 1u) != 0 || (video->height & 1u) != 0 ||
-        !video->planes[0] || !video->planes[1] || !video->planes[2] ||
-        video->plane_pitch[0] < video->width ||
-        video->plane_pitch[1] < video->width / 2 ||
-        video->plane_pitch[2] < video->width / 2) {
-      return false;
-    }
-    size_t y_size = (size_t)video->width * video->height;
-    size_t cw = video->width / 2;
-    size_t ch = video->height / 2;
-    size_t uv_size = cw * ch;
-    for (uint32_t row = 0; row < video->height; row++) {
-      memcpy(dst + (size_t)row * video->width,
-             video->planes[0] + (size_t)row * video->plane_pitch[0],
-             video->width);
-    }
-    uint8_t *u_dst = dst + y_size;
-    for (uint32_t row = 0; row < ch; row++) {
-      memcpy(u_dst + (size_t)row * cw,
-             video->planes[1] + (size_t)row * video->plane_pitch[1], cw);
-    }
-    uint8_t *v_dst = u_dst + uv_size;
-    for (uint32_t row = 0; row < ch; row++) {
-      memcpy(v_dst + (size_t)row * cw,
-             video->planes[2] + (size_t)row * video->plane_pitch[2], cw);
-    }
+    memcpy(dst, video->pixels, bytes);
   } else {
-    return false;
+    vt_video_yuv420p_pack(video, dst);
   }
   atomic_store_explicit(&hdr->slot_busy[slot], 1u, memory_order_release);
   if (!vt_ipc_encode_video_shm(&h->output.latest[0], generation, slot, video)) {
@@ -400,14 +365,7 @@ static bool write_shm_video(helper_ctx *h, uint64_t generation,
     return false;
   }
   h->shm_latest_slot = (int)slot;
-  h->shm_latest_pending = true;
-  if (vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) < 0) {
-    return false;
-  }
-  if (!h->output.latest[0].length) {
-    h->shm_latest_pending = false;
-  }
-  return true;
+  return vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) >= 0;
 }
 
 static void on_video(void *context, uint64_t generation,
@@ -445,21 +403,19 @@ static void on_video(void *context, uint64_t generation,
   if (h->shm_base) {
     size_t need = video_shm_bytes(video);
     if (need && need <= h->shm_slot_bytes) {
-      if (!write_shm_video(h, generation, video)) {
+      if (!write_shm_video(h, generation, video, need)) {
         h->failed = true;
       }
       return;
     }
     /* release any unsent SHM slot before replacing latest[0] with socket video
      */
-    if (h->shm_latest_pending && h->output.latest[0].length &&
-        h->shm_latest_slot >= 0 &&
+    if (h->output.latest[0].length && h->shm_latest_slot >= 0 &&
         (uint32_t)h->shm_latest_slot < h->shm_slots) {
       shm_header *hdr = (shm_header *)h->shm_base;
       atomic_store_explicit(&hdr->slot_busy[h->shm_latest_slot], 0u,
                             memory_order_release);
     }
-    h->shm_latest_pending = false;
     h->shm_latest_slot = -1;
   }
   if (!vt_ipc_encode_video(vt_ipc_latest(&h->output, 0), generation, 0,

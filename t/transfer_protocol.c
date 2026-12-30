@@ -226,6 +226,9 @@ static void verification_heartbeat(bool existing) {
       assert(last_op == VT_XFER_HEARTBEAT && last_id == id && !last_credit);
     }
     now += UINT64_C(1000000000);
+    vt_transfer_poll(t, 1);
+    /* Cancellation completes on the worker wake, not another idle timeout. */
+    assert(vt_transfer_retry_at(t) == UINT64_MAX);
     pump(t, 0, true);
     assert(atomic_load(&b.cancels) == 1);
   }
