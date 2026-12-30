@@ -111,6 +111,14 @@ TEST_APP_HELPER = $(BUILD_DIR)/vultitap-test-app
 RECORD_SOURCES = src/ipc/record.c src/ipc/codec.c src/fabric/discovery.c
 IPC_SOURCES = $(RECORD_SOURCES) src/ipc/wire.c src/fabric/stream_source.c $(PLATFORM_SOURCES)
 HELPER_SDK_SOURCES = src/ipc/helper.c src/apps/checkpoint.c $(IPC_SOURCES)
+VTAP_TEST = $(BUILD_DIR)/vtap-test
+OUTPUT_PACING_TEST = $(BUILD_DIR)/output-pacing-test
+PASSTHROUGH_PACING_TEST = $(BUILD_DIR)/passthrough-pacing-test
+TRANSFER_TEST = $(BUILD_DIR)/transfer-protocol-test
+SENDER_TEST = $(BUILD_DIR)/transfer-sender-test
+ARTIFACT_TEST = $(BUILD_DIR)/artifact-store-test
+MULTICAST_TEST = $(BUILD_DIR)/multicast-test
+CLI_EMIT_TEST = $(BUILD_DIR)/intent-cli-emit-test
 SESSION_TEST = $(BUILD_DIR)/session-switch
 APP_RUNNER_TEST = $(BUILD_DIR)/app-runner-test
 IPC_TEST = $(BUILD_DIR)/ipc-test
@@ -262,7 +270,6 @@ SDK_PUBLIC_HEADERS = \
 	platform/platform.h
 
 VTAP_PACK = $(BUILD_DIR)/vultitap-pack
-VTAP_TEST = $(BUILD_DIR)/vtap-test
 
 .PHONY: sdk sdk-stage
 sdk: $(APP_SDK_LIB) $(CLIENT_SDK_LIB)
@@ -313,7 +320,6 @@ OUTPUT_PACING_WIRE = $(BUILD_DIR)/output-pacing-wire.o
 $(OUTPUT_PACING_WIRE): src/ipc/record.c src/ipc/record.h src/apps/app.h Makefile $(CONFIG_STAMP) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) -Dvt_ipc_now=vt_wire_ipc_now -Isrc $(QLINQ_INC) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
 
-OUTPUT_PACING_TEST = $(BUILD_DIR)/output-pacing-test
 $(OUTPUT_PACING_TEST): $(call to_objs,t/output_pacing.c src/fabric/outputs.c src/fabric/stream_source.c src/fabric/discovery.c $(PLATFORM_SOURCES)) $(OUTPUT_PACING_WIRE) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -321,7 +327,6 @@ $(OUTPUT_PACING_TEST): $(call to_objs,t/output_pacing.c src/fabric/outputs.c src
 check-output-pacing: $(OUTPUT_PACING_TEST)
 	$(OUTPUT_PACING_TEST)
 
-PASSTHROUGH_PACING_TEST = $(BUILD_DIR)/passthrough-pacing-test
 $(PASSTHROUGH_PACING_TEST): $(call to_objs,t/passthrough_pacing_test.c $(filter-out src/fabric/qlinq_session.c,$(QLINQ_HOST_SOURCES)) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 .PHONY: check-passthrough-pacing
@@ -399,15 +404,12 @@ check-client: $(QLINQ_CLIENT) $(CLIENT_SDK_LIB) $(QLINQ_HOST) $(TEST_APP_HELPER)
 check-client-codecs: $(QLINQ_CLIENT) $(CLIENT_SDK_LIB) $(QLINQ_HOST) $(TEST_APP_HELPER) $(ADMIN_CLI)
 	VULTITAP_TEST_CODECS=1 $(PROVE_RUN) t/13_client.t
 
-TRANSFER_TEST = $(BUILD_DIR)/transfer-protocol-test
 $(TRANSFER_TEST): $(call to_objs,t/transfer_protocol.c $(TRANSFER_SOURCES) $(PLATFORM_SOURCES)) $(OUTPUT_PACING_WIRE) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-SENDER_TEST = $(BUILD_DIR)/transfer-sender-test
 $(SENDER_TEST): $(call to_objs,t/transfer_sender.c src/admin/push_app.c $(TRANSFER_SOURCES) $(PLATFORM_SOURCES)) $(OUTPUT_PACING_WIRE) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(CRYPTO_LDLIBS) $(LDLIBS)
 
-ARTIFACT_TEST = $(BUILD_DIR)/artifact-store-test
 ifeq ($(VTAP),1)
 $(ARTIFACT_TEST): private override CPPFLAGS += -DVT_TEST_VTAP
 $(ARTIFACT_TEST): src/vtap/writer.c src/platform/file.c $(VTAP_STAMP)
@@ -442,7 +444,6 @@ check-join-requests: $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) 
 check-provision: $(TRANSFER_TEST) $(SENDER_TEST) $(ARTIFACT_TEST) $(LAUNCHER_CLI) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST_APP_HELPER)
 	$(PROVE_RUN) t/03_transfer.t t/07_shutdown.t t/08_transfer_smoke.t t/09_run_here.t t/10_launcher.t t/11_join_requests.t t/12_provision.t
 
-MULTICAST_TEST = $(BUILD_DIR)/multicast-test
 
 .PHONY: check-multicast check-multicast-client
 check-multicast: $(MULTICAST_TEST) $(QLINQ_HOST) $(TEST_APP_HELPER) $(ADMIN_CLI)
@@ -476,7 +477,6 @@ check-vtap-smoke: $(VTAP_PACK) $(QLINQ_HOST) $(ADMIN_CLI) $(QLINQ_CLIENT) $(TEST
 check-build-config:
 	sh t/build_config.sh
 
-CLI_EMIT_TEST = $(BUILD_DIR)/intent-cli-emit-test
 $(CLI_EMIT_TEST): $(call to_objs,t/intent_cli_emit.c src/client/intent_cli.c $(CMSGPACK_SOURCE) $(PLATFORM_BASE)) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
