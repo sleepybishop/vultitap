@@ -3180,7 +3180,8 @@ static int run_waiting_screen(void) {
   }
   SDL_Window *window = NULL;
   SDL_Renderer *renderer = NULL;
-  if (!SDL_CreateWindowAndRenderer("Vultitap", 640, 360, SDL_WINDOW_FULLSCREEN,
+  if (!SDL_CreateWindowAndRenderer("Vultitap", 640, 360,
+                                   SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE,
                                    &window, &renderer)) {
     fprintf(stderr, "Waiting screen window failed: %s\n", SDL_GetError());
     SDL_Quit();
