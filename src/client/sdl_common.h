@@ -56,6 +56,8 @@ bool vt_sdl_mixer_push(vt_sdl_mixer *mixer, uint64_t binding,
 
 uint16_t vt_sdl_pad_poll_held(SDL_Gamepad *pad, const vt_client_prefs *prefs);
 vt_pad_axes vt_sdl_pad_poll_axes(SDL_Gamepad *pad);
+uint16_t vt_sdl_pen_flags(SDL_PenInputFlags pen_state);
+void vt_sdl_pen_apply_axis(vt_pen_state *pen, SDL_PenAxis axis, float value);
 
 bool vt_sdl_apply_texture_scale(SDL_Texture *texture, SDL_Renderer *renderer,
                                 bool pixel_art);

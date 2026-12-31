@@ -310,6 +310,77 @@ vt_pad_axes vt_sdl_pad_poll_axes(SDL_Gamepad *pad) {
   return axes;
 }
 
+static uint16_t pen_unit_axis(float value) {
+  if (!(value == value)) {
+    return 0;
+  }
+  return (uint16_t)SDL_lroundf(SDL_clamp(value, 0.0f, 1.0f) * 65535.0f);
+}
+
+static int16_t pen_angle_axis(float value, float limit) {
+  if (!(value == value)) {
+    return 0;
+  }
+  return (int16_t)SDL_lroundf(SDL_clamp(value, -limit, limit) * 100.0f);
+}
+
+uint16_t vt_sdl_pen_flags(SDL_PenInputFlags pen_state) {
+  uint16_t flags = VT_PEN_IN_PROXIMITY;
+  if (pen_state & SDL_PEN_INPUT_DOWN) {
+    flags |= VT_PEN_DOWN;
+  }
+  if (pen_state & SDL_PEN_INPUT_BUTTON_1) {
+    flags |= VT_PEN_BUTTON_1;
+  }
+  if (pen_state & SDL_PEN_INPUT_BUTTON_2) {
+    flags |= VT_PEN_BUTTON_2;
+  }
+  if (pen_state & SDL_PEN_INPUT_BUTTON_3) {
+    flags |= VT_PEN_BUTTON_3;
+  }
+  if (pen_state & SDL_PEN_INPUT_BUTTON_4) {
+    flags |= VT_PEN_BUTTON_4;
+  }
+  if (pen_state & SDL_PEN_INPUT_BUTTON_5) {
+    flags |= VT_PEN_BUTTON_5;
+  }
+  if (pen_state & SDL_PEN_INPUT_ERASER_TIP) {
+    flags |= VT_PEN_ERASER;
+  }
+  return flags;
+}
+
+void vt_sdl_pen_apply_axis(vt_pen_state *pen, SDL_PenAxis axis, float value) {
+  if (!pen) {
+    return;
+  }
+  switch (axis) {
+  case SDL_PEN_AXIS_PRESSURE:
+    pen->pressure = pen_unit_axis(value);
+    break;
+  case SDL_PEN_AXIS_XTILT:
+    pen->tilt_x = pen_angle_axis(value, 90.0f);
+    break;
+  case SDL_PEN_AXIS_YTILT:
+    pen->tilt_y = pen_angle_axis(value, 90.0f);
+    break;
+  case SDL_PEN_AXIS_DISTANCE:
+    pen->distance = pen_unit_axis(value);
+    break;
+  case SDL_PEN_AXIS_ROTATION:
+    pen->rotation = pen_angle_axis(value, 180.0f);
+    break;
+  case SDL_PEN_AXIS_SLIDER:
+    pen->slider = pen_unit_axis(value);
+    break;
+  case SDL_PEN_AXIS_TANGENTIAL_PRESSURE:
+    pen->tangential_pressure = pen_unit_axis(value);
+    break;
+  default:
+    break;
+  }
+}
+
 bool vt_sdl_apply_texture_scale(SDL_Texture *texture, SDL_Renderer *renderer,
                                 bool pixel_art) {
   SDL_ScaleMode mode = SDL_SCALEMODE_NEAREST;

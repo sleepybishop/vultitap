@@ -225,6 +225,7 @@ void vt_client_queue_pointer_wheel(vt_client_runtime *rt, int16_t wheel_x,
                                    int16_t wheel_y, uint16_t buttons);
 void vt_client_set_touch(vt_client_runtime *rt, int16_t x, int16_t y,
                          bool pressed);
+void vt_client_set_pen_state(vt_client_runtime *rt, const vt_pen_state *pen);
 bool vt_client_send_microphone(vt_client_runtime *rt, const int16_t *mono,
                                size_t frame_count, uint32_t sample_rate);
 /* encode and send a local camera frame (YUV420P or RGB565) over media/camera */

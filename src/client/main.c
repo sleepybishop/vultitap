@@ -116,6 +116,8 @@ typedef struct {
   uint64_t selected_generation;
   vt_stream_offer selected;
   uint16_t pointer_buttons;
+  SDL_PenID pen_id;
+  vt_pen_state pen;
 } client;
 
 static volatile sig_atomic_t stop_requested;
@@ -127,6 +129,11 @@ static void stop_client(int signal_number) {
 
 static bool input_paused(const client *viewer) {
   return viewer->in_launch || viewer->overlay != OVERLAY_NONE;
+}
+
+static void reset_local_pen(client *viewer) {
+  viewer->pen_id = 0;
+  viewer->pen = (vt_pen_state){0};
 }
 
 static void push_toast(client *viewer, vt_toast_level level, const char *text) {
@@ -678,6 +685,7 @@ static void on_rt_state(void *opaque, const vt_net_state *state,
                         bool app_changed) {
   client *viewer = opaque;
   if (app_changed) {
+    reset_local_pen(viewer);
     vt_media_capture_clear_mic(viewer->capture);
     sync_mic_capture(viewer);
   }
@@ -933,6 +941,35 @@ static uint16_t pointer_abs_coord(float pos, uint32_t extent) {
   return (uint16_t)SDL_lroundf(norm * 65535.0f);
 }
 
+static void set_pen_coords(client *viewer, float wx, float wy) {
+  if (viewer->texture_w && viewer->texture_h) {
+    float rx = wx;
+    float ry = wy;
+    if (SDL_RenderCoordinatesFromWindow(viewer->renderer, wx, wy, &rx, &ry)) {
+      viewer->pen.x = pointer_abs_coord(rx, viewer->texture_w);
+      viewer->pen.y = pointer_abs_coord(ry, viewer->texture_h);
+    }
+    return;
+  }
+  int ww = 0;
+  int wh = 0;
+  if (viewer->window && SDL_GetWindowSize(viewer->window, &ww, &wh) && ww > 0 &&
+      wh > 0) {
+    viewer->pen.x = pointer_abs_coord(wx, (uint32_t)ww);
+    viewer->pen.y = pointer_abs_coord(wy, (uint32_t)wh);
+  }
+}
+
+static bool accept_pen_id(client *viewer, SDL_PenID which) {
+  if (!which) {
+    return false;
+  }
+  if (!viewer->pen_id) {
+    viewer->pen_id = which;
+  }
+  return viewer->pen_id == which;
+}
+
 static void toggle_overlay(client *viewer) {
   if (viewer->in_launch) {
     if (viewer->launch_settings) {
@@ -951,6 +988,7 @@ static void toggle_overlay(client *viewer) {
   }
   if (viewer->overlay == OVERLAY_NONE) {
     viewer->pointer_buttons = 0;
+    reset_local_pen(viewer);
     vt_client_neutralize_input(viewer->rt);
     viewer->overlay = OVERLAY_MAIN;
     viewer->overlay_cursor = 0;
@@ -991,6 +1029,7 @@ static void disconnect_session(client *viewer) {
   viewer->played_generation = 0;
   viewer->frame_count = 0;
   viewer->pointer_buttons = 0;
+  reset_local_pen(viewer);
   viewer->overlay = OVERLAY_NONE;
   viewer->editing_nick = false;
   viewer->rebind_slot = -1;
@@ -1508,6 +1547,7 @@ static bool local_events(client *viewer, bool *quit) {
       vt_client_set_focused(rt, false);
       if (!viewer->in_launch && !is_multi_media_session(viewer)) {
         viewer->pointer_buttons = 0;
+        reset_local_pen(viewer);
         vt_client_suspend_seat(rt);
       }
       break;
@@ -1782,6 +1822,10 @@ static bool local_events(client *viewer, bool *quit) {
       break;
     }
     case SDL_EVENT_MOUSE_MOTION:
+      if (event.motion.which == SDL_PEN_MOUSEID &&
+          vt_client_input_endpoint(rt, VT_DEVICE_PEN)) {
+        break;
+      }
       if (!input_paused(viewer) &&
           SDL_ConvertEventToRenderCoordinates(viewer->renderer, &event)) {
         if (SDL_GetWindowRelativeMouseMode(viewer->window)) {
@@ -1800,6 +1844,10 @@ static bool local_events(client *viewer, bool *quit) {
       break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
+      if (event.button.which == SDL_PEN_MOUSEID &&
+          vt_client_input_endpoint(rt, VT_DEVICE_PEN)) {
+        break;
+      }
       if (!input_paused(viewer) && event.button.button >= 1 &&
           event.button.button <= 16) {
         bool rel = SDL_GetWindowRelativeMouseMode(viewer->window);
@@ -1833,6 +1881,83 @@ static bool local_events(client *viewer, bool *quit) {
         if (wx || wy) {
           vt_client_queue_pointer_wheel(rt, wx, wy, viewer->pointer_buttons);
         }
+      }
+      break;
+    case SDL_EVENT_PEN_PROXIMITY_IN:
+      if (!input_paused(viewer) &&
+          vt_client_input_endpoint(rt, VT_DEVICE_PEN) &&
+          accept_pen_id(viewer, event.pproximity.which)) {
+        viewer->pen = (vt_pen_state){.flags = VT_PEN_IN_PROXIMITY};
+        vt_client_set_pen_state(rt, &viewer->pen);
+      }
+      break;
+    case SDL_EVENT_PEN_PROXIMITY_OUT:
+      if (!viewer->pen_id || viewer->pen_id == event.pproximity.which) {
+        reset_local_pen(viewer);
+        if (vt_client_input_endpoint(rt, VT_DEVICE_PEN)) {
+          vt_client_set_pen_state(rt, NULL);
+        }
+      }
+      break;
+    case SDL_EVENT_PEN_DOWN:
+    case SDL_EVENT_PEN_UP:
+      if (!input_paused(viewer) &&
+          vt_client_input_endpoint(rt, VT_DEVICE_PEN) &&
+          accept_pen_id(viewer, event.ptouch.which)) {
+        set_pen_coords(viewer, event.ptouch.x, event.ptouch.y);
+        uint16_t flags = vt_sdl_pen_flags(event.ptouch.pen_state);
+        if (event.ptouch.down) {
+          flags |= VT_PEN_DOWN;
+        } else {
+          flags &= (uint16_t)~VT_PEN_DOWN;
+          viewer->pen.pressure = 0;
+        }
+        if (event.ptouch.eraser) {
+          flags |= VT_PEN_ERASER;
+        } else {
+          flags &= (uint16_t)~VT_PEN_ERASER;
+        }
+        viewer->pen.flags = flags;
+        vt_client_set_pen_state(rt, &viewer->pen);
+      }
+      break;
+    case SDL_EVENT_PEN_MOTION:
+      if (!input_paused(viewer) &&
+          vt_client_input_endpoint(rt, VT_DEVICE_PEN) &&
+          accept_pen_id(viewer, event.pmotion.which)) {
+        set_pen_coords(viewer, event.pmotion.x, event.pmotion.y);
+        viewer->pen.flags = vt_sdl_pen_flags(event.pmotion.pen_state);
+        vt_client_set_pen_state(rt, &viewer->pen);
+      }
+      break;
+    case SDL_EVENT_PEN_BUTTON_DOWN:
+    case SDL_EVENT_PEN_BUTTON_UP:
+      if (!input_paused(viewer) &&
+          vt_client_input_endpoint(rt, VT_DEVICE_PEN) &&
+          accept_pen_id(viewer, event.pbutton.which)) {
+        set_pen_coords(viewer, event.pbutton.x, event.pbutton.y);
+        uint16_t flags = vt_sdl_pen_flags(event.pbutton.pen_state);
+        if (event.pbutton.button >= 1 && event.pbutton.button <= 5) {
+          uint16_t bit = (uint16_t)(1u << event.pbutton.button);
+          if (event.pbutton.down) {
+            flags |= bit;
+          } else {
+            flags &= (uint16_t)~bit;
+          }
+        }
+        viewer->pen.flags = flags;
+        vt_client_set_pen_state(rt, &viewer->pen);
+      }
+      break;
+    case SDL_EVENT_PEN_AXIS:
+      if (!input_paused(viewer) &&
+          vt_client_input_endpoint(rt, VT_DEVICE_PEN) &&
+          accept_pen_id(viewer, event.paxis.which)) {
+        set_pen_coords(viewer, event.paxis.x, event.paxis.y);
+        viewer->pen.flags = vt_sdl_pen_flags(event.paxis.pen_state);
+        vt_sdl_pen_apply_axis(&viewer->pen, event.paxis.axis,
+                              event.paxis.value);
+        vt_client_set_pen_state(rt, &viewer->pen);
       }
       break;
     default:

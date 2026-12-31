@@ -52,6 +52,7 @@ typedef enum {
   VT_DEVICE_KEYBOARD,
   VT_DEVICE_POINTER,
   VT_DEVICE_TOUCH,
+  VT_DEVICE_PEN,
 } vt_device_type;
 
 typedef struct {
@@ -97,6 +98,33 @@ typedef struct {
   uint16_t right_trigger;
 } vt_pad_axes;
 
+enum {
+  VT_PEN_DOWN = 1u << 0,
+  VT_PEN_BUTTON_1 = 1u << 1,
+  VT_PEN_BUTTON_2 = 1u << 2,
+  VT_PEN_BUTTON_3 = 1u << 3,
+  VT_PEN_BUTTON_4 = 1u << 4,
+  VT_PEN_BUTTON_5 = 1u << 5,
+  VT_PEN_ERASER = 1u << 6,
+  VT_PEN_IN_PROXIMITY = 1u << 7,
+  VT_PEN_FLAGS_MASK = 0xffu,
+  VT_PEN_TILT_MAX = 9000,      /* centidegrees (-90.00..+90.00 deg) */
+  VT_PEN_ROTATION_MAX = 18000, /* centidegrees (-180.00..+180.00 deg) */
+};
+
+typedef struct {
+  uint16_t x;                   /* normalized 0..65535 across content width */
+  uint16_t y;                   /* normalized 0..65535 across content height */
+  uint16_t pressure;            /* normalized 0..65535 */
+  int16_t tilt_x;               /* centidegrees -9000..9000 (left-to-right) */
+  int16_t tilt_y;               /* centidegrees -9000..9000 (top-to-down) */
+  uint16_t flags;               /* VT_PEN_* bitmask */
+  uint16_t distance;            /* normalized hover distance 0..65535 */
+  int16_t rotation;             /* centidegrees -18000..18000 */
+  uint16_t slider;              /* normalized finger wheel or slider 0..65535 */
+  uint16_t tangential_pressure; /* normalized barrel squeeze 0..65535 */
+} vt_pen_state;
+
 typedef struct {
   uint32_t seat;
   uint32_t endpoint;
@@ -126,6 +154,7 @@ typedef struct {
       int16_t y;
       bool pressed;
     } touch;
+    vt_pen_state pen;
   } state;
 } vt_input;
 

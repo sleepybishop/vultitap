@@ -103,7 +103,7 @@ static bool valid_manifest(const vt_manifest *manifest) {
     const vt_endpoint *endpoint = &manifest->endpoints[index];
     if (endpoint->seat == 0 || endpoint->endpoint == 0 ||
         endpoint->device < VT_DEVICE_GAMEPAD ||
-        endpoint->device > VT_DEVICE_TOUCH) {
+        endpoint->device > VT_DEVICE_PEN) {
       return false;
     }
     for (size_t prior = 0; prior < index; prior++) {

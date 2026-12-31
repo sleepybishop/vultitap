@@ -1502,8 +1502,9 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
       !vt_ipc_decode_input(bytes + 24, event->record.size - 24, &input)) {
     return;
   }
-  bool state_input =
-      input.device == VT_DEVICE_GAMEPAD || input.device == VT_DEVICE_TOUCH;
+  bool state_input = input.device == VT_DEVICE_GAMEPAD ||
+                     input.device == VT_DEVICE_TOUCH ||
+                     input.device == VT_DEVICE_PEN;
   if ((!state_input && event->stream != host->events) ||
       (state_input && event->stream != host->pad &&
        event->stream != host->events) ||
@@ -1515,6 +1516,10 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
       vt_session_input(host->session, event->peer_id, &grant, &input);
   if (applied && state_input) {
     lease->refreshed_at = now_ns;
+    if (!seat_has_pad(view, grant.seat) && lease->neutralized &&
+        lease->desktop_state) {
+      lease->desktop_resume_after = input.sequence;
+    }
     lease->neutralized = false;
   }
 }

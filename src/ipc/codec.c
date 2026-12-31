@@ -53,6 +53,22 @@ size_t vt_ipc_encode_input(uint8_t bytes[VT_IPC_INPUT_MAX],
     vt_put16(bytes + 22, (uint16_t)input->state.touch.y);
     bytes[24] = input->state.touch.pressed ? 1 : 0;
     break;
+  case VT_DEVICE_PEN:
+    vt_put16(bytes + 20, input->state.pen.x);
+    vt_put16(bytes + 22, input->state.pen.y);
+    vt_put16(bytes + 24, input->state.pen.pressure);
+    vt_put16(bytes + 26, (uint16_t)input->state.pen.tilt_x);
+    vt_put16(bytes + 28, (uint16_t)input->state.pen.tilt_y);
+    vt_put16(bytes + 30, input->state.pen.flags);
+    if (input->state.pen.distance || input->state.pen.rotation ||
+        input->state.pen.slider || input->state.pen.tangential_pressure) {
+      vt_put16(bytes + 32, input->state.pen.distance);
+      vt_put16(bytes + 34, (uint16_t)input->state.pen.rotation);
+      vt_put16(bytes + 36, input->state.pen.slider);
+      vt_put16(bytes + 38, input->state.pen.tangential_pressure);
+      return VT_IPC_INPUT_MAX;
+    }
+    break;
   }
   return VT_IPC_INPUT_SIZE;
 }
@@ -110,6 +126,33 @@ bool vt_ipc_decode_input(const uint8_t *bytes, size_t len, vt_input *input) {
     input->state.touch.y = vt_get_s16(bytes + 22);
     input->state.touch.pressed = bytes[24] != 0;
     return bytes[24] <= 1;
+  case VT_DEVICE_PEN: {
+    int16_t tilt_x = vt_get_s16(bytes + 26);
+    int16_t tilt_y = vt_get_s16(bytes + 28);
+    uint16_t flags = vt_get16(bytes + 30);
+    if (tilt_x < -VT_PEN_TILT_MAX || tilt_x > VT_PEN_TILT_MAX ||
+        tilt_y < -VT_PEN_TILT_MAX || tilt_y > VT_PEN_TILT_MAX ||
+        (flags & ~VT_PEN_FLAGS_MASK) != 0) {
+      return false;
+    }
+    input->state.pen.x = vt_get16(bytes + 20);
+    input->state.pen.y = vt_get16(bytes + 22);
+    input->state.pen.pressure = vt_get16(bytes + 24);
+    input->state.pen.tilt_x = tilt_x;
+    input->state.pen.tilt_y = tilt_y;
+    input->state.pen.flags = flags;
+    if (len == VT_IPC_INPUT_MAX) {
+      int16_t rotation = vt_get_s16(bytes + 34);
+      if (rotation < -VT_PEN_ROTATION_MAX || rotation > VT_PEN_ROTATION_MAX) {
+        return false;
+      }
+      input->state.pen.distance = vt_get16(bytes + 32);
+      input->state.pen.rotation = rotation;
+      input->state.pen.slider = vt_get16(bytes + 36);
+      input->state.pen.tangential_pressure = vt_get16(bytes + 38);
+    }
+    return true;
+  }
   }
   return false;
 }
@@ -176,7 +219,7 @@ bool vt_decode_session_manifest(const uint8_t *bytes, size_t length,
     vt_endpoint ep = {vt_get32(endpoint), vt_get32(endpoint + 4),
                       vt_get32(endpoint + 8)};
     if (!ep.seat || !ep.endpoint || ep.device < VT_DEVICE_GAMEPAD ||
-        ep.device > VT_DEVICE_TOUCH) {
+        ep.device > VT_DEVICE_PEN) {
       return false;
     }
     for (size_t prior = 0; prior < index; prior++) {

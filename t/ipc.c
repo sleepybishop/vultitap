@@ -224,6 +224,76 @@ static void check_framing(void) {
   raw_input[39] = 1;
   CHECK(!vt_ipc_decode_input(raw_input, VT_IPC_INPUT_MAX, &pad_out));
 
+  /* pen without extended axes stays 32 bytes; extended axes use 40 bytes */
+  vt_input pen_base = {
+      .seat = 1,
+      .endpoint = 3,
+      .device = VT_DEVICE_PEN,
+      .sequence = 82,
+      .state.pen = {.x = 32768,
+                    .y = 49152,
+                    .pressure = 40000,
+                    .tilt_x = -3525,
+                    .tilt_y = 6050,
+                    .flags =
+                        VT_PEN_IN_PROXIMITY | VT_PEN_DOWN | VT_PEN_BUTTON_1},
+  };
+  vt_input pen_out = {0};
+  CHECK(vt_ipc_encode_input(raw_input, &pen_base) == VT_IPC_INPUT_SIZE);
+  CHECK(vt_ipc_decode_input(raw_input, VT_IPC_INPUT_SIZE, &pen_out));
+  CHECK(pen_out.device == VT_DEVICE_PEN && pen_out.sequence == 82 &&
+        pen_out.state.pen.x == 32768 && pen_out.state.pen.y == 49152 &&
+        pen_out.state.pen.pressure == 40000 &&
+        pen_out.state.pen.tilt_x == -3525 && pen_out.state.pen.tilt_y == 6050 &&
+        pen_out.state.pen.flags ==
+            (VT_PEN_IN_PROXIMITY | VT_PEN_DOWN | VT_PEN_BUTTON_1) &&
+        pen_out.state.pen.distance == 0 && pen_out.state.pen.rotation == 0 &&
+        pen_out.state.pen.slider == 0 &&
+        pen_out.state.pen.tangential_pressure == 0);
+
+  vt_input pen_ext = pen_base;
+  pen_ext.sequence = 83;
+  pen_ext.state.pen.flags |= VT_PEN_ERASER;
+  pen_ext.state.pen.distance = 12000;
+  pen_ext.state.pen.rotation = -13500;
+  pen_ext.state.pen.slider = 50000;
+  pen_ext.state.pen.tangential_pressure = 25000;
+  CHECK(vt_ipc_encode_input(raw_input, &pen_ext) == VT_IPC_INPUT_MAX);
+  CHECK(vt_ipc_decode_input(raw_input, VT_IPC_INPUT_MAX, &pen_out));
+  CHECK(pen_out.device == VT_DEVICE_PEN && pen_out.sequence == 83 &&
+        pen_out.state.pen.flags == (VT_PEN_IN_PROXIMITY | VT_PEN_DOWN |
+                                    VT_PEN_BUTTON_1 | VT_PEN_ERASER) &&
+        pen_out.state.pen.distance == 12000 &&
+        pen_out.state.pen.rotation == -13500 &&
+        pen_out.state.pen.slider == 50000 &&
+        pen_out.state.pen.tangential_pressure == 25000);
+  /* reserved pen flags and out-of-range tilt/rotation must fail decode */
+  uint8_t bad_pen[VT_IPC_INPUT_MAX];
+  memcpy(bad_pen, raw_input, sizeof(bad_pen));
+  vt_put16(bad_pen + 30, 0x0100);
+  CHECK(!vt_ipc_decode_input(bad_pen, VT_IPC_INPUT_MAX, &pen_out));
+  memcpy(bad_pen, raw_input, sizeof(bad_pen));
+  vt_put16(bad_pen + 26, (uint16_t)(int16_t)9001);
+  CHECK(!vt_ipc_decode_input(bad_pen, VT_IPC_INPUT_MAX, &pen_out));
+  memcpy(bad_pen, raw_input, sizeof(bad_pen));
+  vt_put16(bad_pen + 34, (uint16_t)(int16_t)-18001);
+  CHECK(!vt_ipc_decode_input(bad_pen, VT_IPC_INPUT_MAX, &pen_out));
+
+  /* session manifest with VT_DEVICE_PEN endpoint round-trips */
+  vt_manifest pen_manifest = {
+      .width = 640,
+      .height = 360,
+      .ticks_per_second = 60,
+      .endpoint_count = 2,
+      .endpoints = {{1, 1, VT_DEVICE_KEYBOARD}, {1, 2, VT_DEVICE_PEN}},
+  };
+  uint8_t pen_mwire[VT_SESSION_MANIFEST_MAX];
+  size_t pen_mlen = vt_encode_session_manifest(pen_mwire, &pen_manifest);
+  vt_manifest pen_mdec = {0};
+  CHECK(vt_decode_session_manifest(pen_mwire, pen_mlen, &pen_mdec));
+  CHECK(pen_mdec.endpoint_count == 2 &&
+        pen_mdec.endpoints[1].device == VT_DEVICE_PEN);
+
   /* multi_media manifest flag and VT_IPC_CAMERA_H264 round-trip */
   vt_manifest mm_in = {
       .width = 640,

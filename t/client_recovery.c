@@ -506,6 +506,86 @@ static void test_pad_analog_state(void) {
   vt_client_destroy(rt);
 }
 
+static void test_pen_input_state(void) {
+  vt_client_runtime *rt = vt_client_create(NULL);
+  assert(rt && rt->priv);
+  rt->state.generation = 1;
+  snprintf(rt->state.app_id, sizeof(rt->state.app_id), "test");
+  rt->state.manifest.endpoint_count = 1;
+  rt->state.manifest.endpoints[0] = (vt_endpoint){
+      .seat = 1,
+      .endpoint = 1,
+      .device = VT_DEVICE_PEN,
+  };
+  rt->seat = 1;
+  rt->grant = (vt_grant){.seat = 1, .lease = 1};
+  rt->focused = true;
+
+  /* clamping of tilt/rotation and masking of reserved flag bits */
+  vt_pen_state raw = {
+      .x = 12345,
+      .y = 54321,
+      .pressure = 30000,
+      .tilt_x = -12000,
+      .tilt_y = 12000,
+      .flags = VT_PEN_IN_PROXIMITY | VT_PEN_DOWN | 0xff00u,
+      .distance = 1000,
+      .rotation = 25000,
+      .slider = 4096,
+      .tangential_pressure = 8192,
+  };
+  vt_client_set_pen_state(rt, &raw);
+  assert(rt->priv->pen_state.tilt_x == -VT_PEN_TILT_MAX);
+  assert(rt->priv->pen_state.tilt_y == VT_PEN_TILT_MAX);
+  assert(rt->priv->pen_state.rotation == VT_PEN_ROTATION_MAX);
+  assert(rt->priv->pen_state.flags == (VT_PEN_IN_PROXIMITY | VT_PEN_DOWN));
+
+  /* NULL resets pen state to neutral */
+  vt_client_set_pen_state(rt, NULL);
+  vt_pen_state zero = {0};
+  assert(memcmp(&rt->priv->pen_state, &zero, sizeof(zero)) == 0);
+
+  /* continuous motion/pressure/tilt with same flags coalesces on tail */
+  vt_pen_state s1 = {
+      .x = 10000,
+      .y = 20000,
+      .pressure = 20000,
+      .tilt_x = -1500,
+      .tilt_y = 2500,
+      .flags = VT_PEN_IN_PROXIMITY | VT_PEN_DOWN,
+  };
+  queue_input_raw(rt, (vt_input){.device = VT_DEVICE_PEN, .state.pen = s1});
+  assert(rt->priv->input_count == 1);
+  s1.x = 12000;
+  s1.pressure = 45000;
+  s1.tilt_x = 3000;
+  queue_input_raw(rt, (vt_input){.device = VT_DEVICE_PEN, .state.pen = s1});
+  assert(rt->priv->input_count == 1);
+  assert(rt->priv->inputs[0].state.pen.x == 12000 &&
+         rt->priv->inputs[0].state.pen.pressure == 45000 &&
+         rt->priv->inputs[0].state.pen.tilt_x == 3000);
+
+  /* flag transition (tip up) preserves distinct reliable queue entry */
+  vt_pen_state up = s1;
+  up.pressure = 0;
+  up.flags = VT_PEN_IN_PROXIMITY;
+  queue_input_raw(rt, (vt_input){.device = VT_DEVICE_PEN, .state.pen = up});
+  assert(rt->priv->input_count == 2);
+  assert(rt->priv->inputs[0].state.pen.flags ==
+         (VT_PEN_IN_PROXIMITY | VT_PEN_DOWN));
+  assert(rt->priv->inputs[1].state.pen.flags == VT_PEN_IN_PROXIMITY);
+
+  /* neutralizing a pen-only seat queues a neutral release and clears state */
+  rt->priv->pen_state = s1;
+  vt_client_neutralize_input(rt);
+  assert(memcmp(&rt->priv->pen_state, &zero, sizeof(zero)) == 0);
+  assert(rt->priv->input_count == 3);
+  assert(rt->priv->inputs[2].device == VT_DEVICE_PEN &&
+         memcmp(&rt->priv->inputs[2].state.pen, &zero, sizeof(zero)) == 0);
+
+  vt_client_destroy(rt);
+}
+
 #ifdef VT_WITH_CODECS
 typedef struct {
   unsigned blocks;
@@ -639,6 +719,7 @@ static void test_audio_receiver_reorder_and_plc(void) {
 
 int main(void) {
   test_pad_analog_state();
+  test_pen_input_state();
   test_audio_playback_contract();
   test_offer_codec_transition();
   test_checkpoint_index_rewind();

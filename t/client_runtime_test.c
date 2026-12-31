@@ -3645,12 +3645,240 @@ static void test_multi_media_session(const char *cert, const char *key,
   run_multi_media_three_way_case(cert, key, self_exe);
 }
 
+typedef struct {
+  vt_outputs outputs;
+  vt_pen_state last_pen;
+  uint64_t pen_events;
+  uint64_t key_events;
+  uint64_t resets;
+  uint64_t frame_index;
+  uint64_t next_ns;
+  uint16_t pixels[32 * 32];
+  uint64_t last_seq[2];
+} pen_probe_app;
+
+static int pen_probe_open(const vt_config *c, const vt_outputs *o,
+                          vt_app **out) {
+  (void)c;
+  pen_probe_app *a = calloc(1, sizeof(*a));
+  if (!a) {
+    return -1;
+  }
+  a->outputs = *o;
+  *out = (vt_app *)a;
+  return 0;
+}
+
+static int pen_probe_describe(vt_app *opaque, vt_manifest *m) {
+  (void)opaque;
+  *m = (vt_manifest){
+      .width = 32,
+      .height = 32,
+      .ticks_per_second = 60,
+      .endpoint_count = 2,
+      .endpoints = {{1, 1, VT_DEVICE_KEYBOARD}, {1, 2, VT_DEVICE_PEN}},
+  };
+  return 0;
+}
+
+static bool pen_probe_input(vt_app *opaque, const vt_input *in) {
+  pen_probe_app *a = (pen_probe_app *)opaque;
+  if (!a || !in || in->seat != 1) {
+    return false;
+  }
+  if (in->device == VT_DEVICE_PEN && in->endpoint == 2) {
+    a->last_pen = in->state.pen;
+    a->pen_events++;
+    a->last_seq[1] = in->sequence;
+    return true;
+  }
+  if (in->device == VT_DEVICE_KEYBOARD && in->endpoint == 1) {
+    a->key_events++;
+    a->last_seq[0] = in->sequence;
+    return true;
+  }
+  return false;
+}
+
+static int pen_probe_reset_seat(vt_app *opaque, uint32_t seat) {
+  pen_probe_app *a = (pen_probe_app *)opaque;
+  if (a && seat == 1) {
+    a->last_pen = (vt_pen_state){0};
+    a->resets++;
+  }
+  return 0;
+}
+
+static int pen_probe_step(vt_app *opaque, uint64_t now_ns,
+                          uint64_t *next_wake_ns) {
+  pen_probe_app *a = (pen_probe_app *)opaque;
+  if (!a->next_ns) {
+    a->next_ns = now_ns;
+  }
+  if (now_ns >= a->next_ns) {
+    a->pixels[0] = a->last_pen.flags;
+    a->pixels[1] = a->last_pen.pressure;
+    a->pixels[2] = (uint16_t)a->last_pen.tilt_x;
+    a->pixels[3] = (uint16_t)a->last_pen.tilt_y;
+    a->pixels[4] = a->last_pen.x;
+    a->pixels[5] = a->last_pen.y;
+    a->pixels[6] = a->last_pen.distance;
+    a->pixels[7] = (uint16_t)a->last_pen.rotation;
+    a->pixels[8] = a->last_pen.slider;
+    a->pixels[9] = a->last_pen.tangential_pressure;
+    vt_video frame = {
+        .pixels = a->pixels,
+        .width = 32,
+        .height = 32,
+        .pitch_bytes = 32 * 2,
+        .index = ++a->frame_index,
+        .pts_ns = now_ns,
+        .echo_count = 2,
+        .echoes = {{1, a->last_seq[0]}, {2, a->last_seq[1]}},
+    };
+    a->outputs.video(a->outputs.context, a->outputs.generation, &frame);
+    a->next_ns = now_ns + UINT64_C(16666666);
+  }
+  *next_wake_ns = a->next_ns;
+  return 0;
+}
+
+static void pen_probe_close(vt_app *opaque) { free(opaque); }
+
+static const vt_app_ops_v1 pen_probe_ops = {
+    .version = VT_APP_VERSION,
+    .open = pen_probe_open,
+    .describe = pen_probe_describe,
+    .input = pen_probe_input,
+    .reset_seat = pen_probe_reset_seat,
+    .step = pen_probe_step,
+    .close = pen_probe_close,
+};
+
+typedef struct {
+  test_client client;
+  uint16_t px[10];
+  bool have_frame;
+} pen_video_probe;
+
+static bool on_pen_video_frame(void *opaque, const vt_video *frame,
+                               const vt_client_video_timing *timing) {
+  (void)timing;
+  pen_video_probe *p = opaque;
+  if (frame && frame->pixels && frame->width >= 10) {
+    memcpy(p->px, frame->pixels, sizeof(p->px));
+    p->have_frame = true;
+  }
+  return true;
+}
+
+static void test_pen_input_over_qlinq(const char *cert, const char *key) {
+  static const vt_catalog_entry catalog[] = {{
+      .id = "pen-probe",
+      .ops = &pen_probe_ops,
+      .config = {.width = 32, .height = 32},
+  }};
+  vt_session *session = vt_session_create(catalog, 1);
+  assert(session && vt_session_select(session, "pen-probe") == VT_SELECT_OK);
+  uint16_t port = pick_udp_port();
+  vt_invites invites;
+  assert(vt_invites_init(&invites, "127.0.0.1", port, "127.0.0.1", cert));
+  qlinq_context_t *hctx = qlinq_context_create(NULL);
+  qlinq_endpoint_config_t hcfg = {.bind_addresses = {"127.0.0.1"},
+                                  .bind_address_count = 1,
+                                  .port = port,
+                                  .security = {.certificate_file = cert,
+                                               .private_key_file = key,
+                                               .allow_insecure_peer = true}};
+  vt_net_host *host = vt_net_host_open_invites(hctx, &hcfg, session, &invites);
+  assert(host);
+
+  char tok[VT_INVITE_TEXT_SIZE], err[160];
+  vt_invite inv;
+  assert(vt_invites_create(&invites, "pen-probe", true, 1, "Artist",
+                           UINT64_C(60000000000), vt_ipc_now(), tok, NULL));
+  assert(vt_invite_decode(tok, &inv));
+
+  pen_video_probe probe = {0};
+  vt_client_config ccfg = {
+      .follow = true,
+      .mute = true,
+      .seat = 1,
+      .callbacks = {.opaque = &probe, .on_video_frame = on_pen_video_frame},
+  };
+  probe.client.rt = vt_client_create(&ccfg);
+  assert(probe.client.rt);
+  assert(vt_client_connect_invite(probe.client.rt, &inv, err, sizeof(err)));
+  vt_client_set_focused(probe.client.rt, true);
+  test_client *clients[1] = {&probe.client};
+
+  uint64_t end = vt_ipc_now() + UINT64_C(5000000000);
+  while (!(probe.client.rt->have_state && probe.client.rt->grant.seat == 1 &&
+           probe.have_frame)) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 1);
+  }
+
+  /* base 32-byte pen input: position, pressure, tilt, flags */
+  vt_pen_state stroke = {
+      .x = 24000,
+      .y = 48000,
+      .pressure = 52000,
+      .tilt_x = -2550,
+      .tilt_y = 4125,
+      .flags = VT_PEN_IN_PROXIMITY | VT_PEN_DOWN | VT_PEN_BUTTON_2,
+  };
+  vt_client_set_pen_state(probe.client.rt, &stroke);
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  while (!(probe.px[0] == stroke.flags && probe.px[1] == stroke.pressure &&
+           (int16_t)probe.px[2] == stroke.tilt_x &&
+           (int16_t)probe.px[3] == stroke.tilt_y && probe.px[4] == stroke.x &&
+           probe.px[5] == stroke.y)) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 1);
+  }
+
+  /* extended 40-byte pen input: distance, rotation, slider, tangential */
+  vt_pen_state ext = stroke;
+  ext.flags = VT_PEN_IN_PROXIMITY | VT_PEN_DOWN | VT_PEN_ERASER;
+  ext.distance = 8192;
+  ext.rotation = -9050;
+  ext.slider = 32768;
+  ext.tangential_pressure = 16384;
+  vt_client_set_pen_state(probe.client.rt, &ext);
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  while (!(probe.px[0] == ext.flags && probe.px[6] == ext.distance &&
+           (int16_t)probe.px[7] == ext.rotation && probe.px[8] == ext.slider &&
+           probe.px[9] == ext.tangential_pressure)) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 1);
+  }
+
+  /* neutralizing inputs immediately clears pen state on host */
+  vt_client_neutralize_input(probe.client.rt);
+  vt_client_set_paused(probe.client.rt, true);
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  while (!(probe.px[0] == 0 && probe.px[1] == 0 && probe.px[2] == 0 &&
+           probe.px[3] == 0 && probe.px[6] == 0 && probe.px[7] == 0)) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 1);
+  }
+
+  vt_client_destroy(probe.client.rt);
+  vt_net_host_close(host);
+  qlinq_context_destroy(hctx);
+  vt_invites_clear(&invites);
+  vt_session_destroy(session);
+  puts("Pen/tilt/pressure input over QLINQ passed.");
+}
+
 static void test_data_contracts(const char *cert, const char *key,
                                 const char *self_exe) {
   test_multi_media_session(cert, key, self_exe);
   test_per_binding_keyframe_request(cert, key);
   test_app_messages_over_qlinq(cert, key);
   test_symmetric_inputs_over_qlinq(cert, key);
+  test_pen_input_over_qlinq(cert, key);
   test_audio_contract_observation(cert, key);
   test_shared_audio_discovery(cert, key);
   run_data_contracts_case(cert, key, false, self_exe);
