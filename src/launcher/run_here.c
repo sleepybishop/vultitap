@@ -625,6 +625,14 @@ bool vt_run_here_exec(const vt_run_here_spec *spec,
   if (vt_admin_exec_local(result->control_socket, "status", 1500, &reply,
                           tmp_err, sizeof(tmp_err)) &&
       vt_admin_reply_ok(&reply)) {
+    uint64_t running_port = 0;
+    if (opts->port && (!vt_admin_reply_get_u64(&reply, "port", &running_port) ||
+                       running_port != opts->port)) {
+      set_err(err, err_cap,
+              "requested --port conflicts with the running host. Restart the "
+              "host with the requested port");
+      return false;
+    }
     result->reused_host = true;
   } else {
     char host_bin[PATH_MAX];

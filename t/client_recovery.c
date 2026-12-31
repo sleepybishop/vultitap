@@ -1,5 +1,7 @@
 /* exercise media ordering with the real runtime queue and decoder */
+#define vt_net_send_camera test_send_camera
 #include "../src/client/runtime.c"
+#undef vt_net_send_camera
 #ifdef VT_WITH_CODECS
 #include <opus.h>
 #endif
@@ -449,6 +451,49 @@ static void test_opus_pts_and_duration(void) {
 }
 #endif
 
+static void test_focus_input_neutralization(void) {
+  vt_client_runtime *rt = vt_client_create(NULL);
+  assert(rt);
+  rt->grant = (vt_grant){.seat = 1, .lease = 1};
+  rt->seat = 1;
+  rt->focused = true;
+  rt->state.manifest.endpoint_count = 4;
+  const unsigned devices[] = {VT_DEVICE_KEYBOARD, VT_DEVICE_POINTER,
+                              VT_DEVICE_GAMEPAD, VT_DEVICE_TOUCH};
+  for (unsigned i = 0; i < 4; i++) {
+    rt->state.manifest.endpoints[i] = (vt_endpoint){1, i + 1, devices[i]};
+  }
+  rt->priv->keys[0] = 1u << 4;
+  rt->priv->pointer_buttons = 1;
+  vt_client_set_focused(rt, false);
+  vt_client_suspend_seat(rt);
+  vt_client_set_focused(rt, true);
+  assert(rt->release); /* focus gain cannot cancel an unsent seat release */
+
+  rt->release = false;
+  rt->media_active = true;
+  rt->priv->input_count = 0;
+  queue_input_raw(
+      rt, (vt_input){.device = VT_DEVICE_GAMEPAD, .state.pad_buttons = 1});
+  queue_input_raw(
+      rt, (vt_input){.device = VT_DEVICE_TOUCH, .state.touch.pressed = true});
+  rt->priv->keys[0] = 1u << 4;
+  rt->priv->pointer_buttons = 1;
+  vt_client_set_focused(rt, false);
+  assert(rt->priv->input_count == 2);
+  for (size_t i = 0; i < 2; i++) {
+    vt_input *ev =
+        &rt->priv->inputs[(rt->priv->input_head + i) % VT_CLIENT_INPUT_QUEUE];
+    assert(ev->device == VT_DEVICE_KEYBOARD || ev->device == VT_DEVICE_POINTER);
+    assert(ev->device != VT_DEVICE_KEYBOARD || !ev->state.key.pressed);
+    assert(ev->device != VT_DEVICE_POINTER || !ev->state.pointer.buttons);
+  }
+  /* Repeated neutralization during backpressure must retain releases. */
+  vt_client_neutralize_input(rt);
+  assert(rt->priv->input_count == 2);
+  vt_client_destroy(rt);
+}
+
 static void test_pad_analog_state(void) {
   vt_client_runtime *rt = vt_client_create(NULL);
   assert(rt);
@@ -760,7 +805,76 @@ static void test_audio_receiver_reorder_and_plc(void) {
 }
 #endif
 
+static qlinq_send_result_t camera_status;
+static unsigned camera_sends;
+
+qlinq_send_result_t test_send_camera(qlinq_stream_t *stream,
+                                     const vt_grant *grant, uint64_t sequence,
+                                     uint32_t width, uint32_t height,
+                                     uint8_t codec, bool keyframe,
+                                     uint64_t pts_ns, const uint8_t *bytes,
+                                     size_t size) {
+  assert(stream && grant->lease && sequence && width && height);
+  assert(codec == VT_VIDEO_H264 && pts_ns && bytes && size);
+  if (!camera_sends) {
+    assert(keyframe);
+  }
+  camera_sends++;
+  return camera_status;
+}
+
+static void test_camera_reference_loss(void) {
+  vt_client_runtime *rt = vt_client_create(NULL);
+  assert(rt);
+  rt->ready = true;
+  rt->grant = (vt_grant){.generation = 1, .seat = 1, .lease = 2};
+  rt->cam_stream = (qlinq_stream_t *)rt;
+  uint8_t data = 0;
+  cam_encode_result res = {.grant = rt->grant,
+                           .width = 16,
+                           .height = 16,
+                           .pts_ns = 1,
+                           .bytes = &data,
+                           .size = 1};
+  /* The initial keyframe was replaced before the consumer polled. */
+  camera_status = QLINQ_SEND_SENT;
+  res.encode_index = 2;
+  send_camera_result(rt, &res);
+  assert(!camera_sends);
+  res.encode_index++;
+  res.keyframe = true;
+  send_camera_result(rt, &res);
+  assert(camera_sends == 1 && rt->priv->cam_last_sent == 3);
+  res.encode_index++;
+  res.keyframe = false;
+  send_camera_result(rt, &res);
+  assert(camera_sends == 2);
+  /* A missing encoded delta breaks the prediction chain too. */
+  res.encode_index += 2;
+  send_camera_result(rt, &res);
+  assert(camera_sends == 2 && !rt->priv->cam_last_sent);
+  res.encode_index++;
+  res.keyframe = true;
+  camera_status = QLINQ_SEND_WOULD_BLOCK;
+  send_camera_result(rt, &res);
+  res.encode_index++;
+  res.keyframe = false;
+  camera_status = QLINQ_SEND_SENT;
+  send_camera_result(rt, &res);
+  assert(camera_sends == 3 && !rt->priv->cam_last_sent);
+  res.encode_index++;
+  res.keyframe = true;
+  send_camera_result(rt, &res);
+  assert(camera_sends == 4 && rt->priv->cam_last_sent == res.encode_index);
+  clear_grant(rt);
+  assert(!rt->priv->cam_last_sent);
+  rt->cam_stream = NULL;
+  vt_client_destroy(rt);
+}
+
 int main(void) {
+  test_camera_reference_loss();
+  test_focus_input_neutralization();
   test_pad_analog_state();
   test_pen_input_state();
   test_audio_playback_contract();

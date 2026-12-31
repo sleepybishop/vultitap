@@ -44,6 +44,7 @@ uint64_t vt_outputs_net_retry_at(const vt_outputs_net *);
 void vt_outputs_net_close(vt_outputs_net *);
 void vt_outputs_net_clear(vt_outputs_net *);
 bool vt_outputs_net_reset(vt_outputs_net *, const vt_stream_catalog *base);
+bool vt_outputs_net_add_media(vt_outputs_net *, const vt_stream_offer *);
 bool vt_outputs_net_update(vt_outputs_net *, vt_stream_source *,
                            uint64_t generation);
 void vt_outputs_net_subscriber(vt_outputs_net *, const qlinq_stream_t *stream,

@@ -4,9 +4,11 @@
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -136,6 +138,27 @@ def main(launcher_bin, host_bin, admin_bin, helper_bin):
         assert r1_again["generation"] == r1["generation"], (r1, r1_again)
         assert r1_again["device_id"] == r1["device_id"]
 
+        # Reject oversized CLI fields before mutating the active app/catalog.
+        catalog_before = (dev1 / "catalog.ini").read_bytes()
+        for field, value in (("--app", "a" * 64),
+                             ("--profile", "p" * 64),
+                             ("--config", "label=" + "x" * 243),
+                             ("--config", "config.label=" + "x" * 243)):
+            failed = run_json(base_cmd + ["--state-dir", str(dev1), field, value],
+                              expect_ok=False)
+            assert "too long" in failed["error"], failed
+            current = run_json([admin_bin, "--socket", str(dev1 / "control.sock"), "status"])
+            assert current["app"] == "test-card" and current["generation"] == r1["generation"], current
+        assert (dev1 / "catalog.ini").read_bytes() == catalog_before
+
+        # Local-only hosts cannot silently accept an explicit listening port.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.bind(("127.0.0.1", 0))
+            port = udp.getsockname()[1]
+        conflict = run_json(base_cmd + ["--state-dir", str(dev1), "--port", str(port)],
+                            expect_ok=False)
+        assert "restart" in conflict["error"].lower(), conflict
+
         # 3. Displacing a different live app requires explicit confirmation.
         declined = run_json(
             [
@@ -216,6 +239,33 @@ def main(launcher_bin, host_bin, admin_bin, helper_bin):
             expect_ok=False,
         )
         assert bad_obs.get("error"), bad_obs
+
+        # Boundary values fit without truncation.
+        profile = run_json(base_cmd + ["--state-dir", str(dev1), "--profile", "p" * 63])
+        assert profile["ok"], profile
+        for prefix in ("", "config."):
+            fit = run_json(base_cmd + ["--state-dir", str(dev2), "--config",
+                                      prefix + "label=" + "x" * 242])
+            assert fit["ok"], fit
+            assert "config.label=" + "x" * 242 in (dev2 / "catalog.ini").read_text()
+        fit_app = run_json(base_cmd + ["--state-dir", str(dev2), "--app", "a" * 63,
+                                      "--replace"])
+        assert fit_app["app"] == "a" * 63, fit_app
+
+        # Restart with a listener, then reuse it with matching and absent ports.
+        shutdown_host(admin_bin, dev2)
+        deadline = time.monotonic() + 5
+        while (dev2 / "control.sock").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        listening = run_json(base_cmd + ["--state-dir", str(dev2), "--port", str(port),
+                                        "--replace"])
+        assert not listening["reused_host"], listening
+        for args in (["--port", str(port)], []):
+            reused = run_json(base_cmd + ["--state-dir", str(dev2)] + args)
+            assert reused["reused_host"] and reused["reused_app"], reused
+        conflict = run_json(base_cmd + ["--state-dir", str(dev2), "--port",
+                                       str(port % 65535 + 1)], expect_ok=False)
+        assert "restart" in conflict["error"].lower(), conflict
 
         print(
             "Run-here smoke passed: two clean devices with distinct identities "

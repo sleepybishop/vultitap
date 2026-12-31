@@ -710,6 +710,7 @@ static bool update_texture(client *viewer, const vt_video *frame) {
 static void on_rt_connected(void *opaque, bool reconnected) {
   (void)reconnected;
   client *viewer = opaque;
+  viewer->remember_saved = false;
   puts(viewer->rt->observe ? "{\"v\":1,\"event\":\"connected\"}"
                            : "QLINQ connected");
   viewer->dirty = true;
@@ -3013,8 +3014,8 @@ static bool run(client *viewer, uint64_t frame_limit) {
       bool have_audio =
           !rt->mute && vt_sdl_audio_clock_ns(&viewer->audio, &audio_clk);
       uint64_t now_ns = vt_ipc_now();
-      /* Opus carries a sample offset, which may start at zero while video
-       * uses host monotonic time. Fall back to local playout in that case. */
+      /* Without timestamps Opus can fall back to a zero-based sample clock
+       * while video uses host monotonic time. Use local playout then. */
       if (have_audio && vt_client_uses_opus(rt) &&
           vt_av_sync_next_wake_ns(viewer->av_sync, now_ns, true, audio_clk) >
               now_ns + VT_AV_SYNC_MAX_PLAYOUT_MS * UINT64_C(1000000)) {

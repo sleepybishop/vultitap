@@ -67,7 +67,7 @@ typedef struct {
   vt_grant grant;
   uint64_t owner, refreshed_at, control_refreshed_at, refresh_sequence;
   uint64_t desktop_resume_after, desktop_floor;
-  bool neutralized, desktop_state, control_active;
+  bool neutralized, desktop_state, control_active, desktop_recovery;
   uint8_t held_keys[VT_NET_KEY_BYTES];
 } input_lease;
 
@@ -1368,6 +1368,7 @@ uint64_t vt_net_host_expire_inputs(vt_net_host *host, uint64_t now_ns) {
           lease->control_active = false;
           memset(lease->held_keys, 0, sizeof(lease->held_keys));
           lease->neutralized = true;
+          lease->desktop_recovery = lease->desktop_state;
           lease->desktop_resume_after = 0;
         } else if (!vt_session_neutralize(host->session, lease->owner,
                                           &lease->grant)) {
@@ -1383,6 +1384,7 @@ uint64_t vt_net_host_expire_inputs(vt_net_host *host, uint64_t now_ns) {
           lease->control_active = false;
           memset(lease->held_keys, 0, sizeof(lease->held_keys));
           lease->neutralized = true;
+          lease->desktop_recovery = lease->desktop_state;
           lease->desktop_resume_after = 0;
         }
       }
@@ -1496,7 +1498,9 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
         lease->refresh_sequence = sequence;
         lease->refreshed_at = now_ns;
         lease->control_refreshed_at = now_ns;
-        if (lease->neutralized && lease->desktop_state) {
+        /* Other devices may already have resumed without restoring desktop. */
+        if ((lease->neutralized || lease->desktop_recovery) &&
+            !lease->desktop_resume_after && lease->desktop_state) {
           lease->desktop_resume_after = sequence;
         }
         lease->neutralized = false;
@@ -1518,6 +1522,7 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
           lease->control_refreshed_at = now_ns;
           lease->control_active = true;
           lease->desktop_resume_after = 0;
+          lease->desktop_recovery = false;
           lease->desktop_floor = sequence;
         } else if (view.manifest->multi_media) {
           (void)vt_session_neutralize_inputs(host->session, lease->owner,
@@ -1548,13 +1553,16 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
   bool desktop_pen_blocked =
       input.device == VT_DEVICE_PEN && event->stream == host->events &&
       lease->desktop_state &&
-      (lease->neutralized || (lease->desktop_resume_after &&
-                              input.sequence <= lease->desktop_resume_after));
+      (lease->neutralized ||
+       (lease->desktop_recovery && !lease->desktop_resume_after) ||
+       (lease->desktop_resume_after &&
+        input.sequence <= lease->desktop_resume_after));
   if ((!state_input && event->stream != host->events) ||
       (state_input && event->stream != host->pad &&
        event->stream != host->events) ||
       desktop_pen_blocked ||
-      (!state_input && (lease->neutralized || lease->desktop_resume_after ||
+      (!state_input && (lease->neutralized || lease->desktop_recovery ||
+                        lease->desktop_resume_after ||
                         input.sequence <= lease->desktop_floor))) {
     return;
   }
@@ -3099,13 +3107,11 @@ static bool send_decision(participant *peer, uint64_t generation) {
   return send_to_peer(peer, &peer->state, generation, bytes, sizeof(bytes));
 }
 
-static void add_media_offer(vt_stream_catalog *catalog,
-                            const vt_manifest *manifest,
-                            const qlinq_stream_config_t *config,
-                            const char *codec) {
+static void fill_media_offer(vt_stream_offer *offer,
+                             const vt_manifest *manifest,
+                             const qlinq_stream_config_t *config,
+                             const char *codec) {
   bool video = config->content_type == QLINQ_CONTENT_VIDEO;
-  vt_stream_offer *offer = &catalog->tracks[catalog->count++];
-  offer->binding = catalog->count;
   offer->type = config->content_type;
   offer->delivery = config->delivery;
   vt_str_copy(offer->name, sizeof(offer->name), config->name);
@@ -3126,6 +3132,15 @@ static void add_media_offer(vt_stream_catalog *catalog,
         !strcmp(codec, "opus") ? VT_OPUS_RATE : manifest->audio_rate;
     offer->channels = 2u;
   }
+}
+
+static void add_media_offer(vt_stream_catalog *catalog,
+                            const vt_manifest *manifest,
+                            const qlinq_stream_config_t *config,
+                            const char *codec) {
+  vt_stream_offer *offer = &catalog->tracks[catalog->count++];
+  fill_media_offer(offer, manifest, config, codec);
+  offer->binding = catalog->count;
 }
 
 static qlinq_stream_t *ensure_passthrough_video(vt_net_host *host, bool hevc) {
@@ -3810,15 +3825,19 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
   const vt_manifest *manifest = view.manifest;
   vt_video_codec mode = active_video_codec(host, manifest);
   if (mode == VT_VIDEO_RAW && !host->codecs_explicit_off &&
-      (is_yuv || video->width > VT_VIDEO_PIXELS / video->height) &&
+      (is_yuv || host->yuv_h264_gen == generation ||
+       video->width > VT_VIDEO_PIXELS / video->height) &&
       vt_predictive_available(VT_VIDEO_H264) &&
       vt_predictive_dimensions_supported(VT_VIDEO_H264, video->width,
                                          video->height)) {
     mode = VT_VIDEO_H264;
     if (ensure_predictive_h264(host) && is_yuv && host->outputs &&
         !vt_outputs_net_media_offer(host->outputs, &vt_net_h264_stream)) {
-      host->yuv_h264_gen = generation;
-      (void)reset_catalog(host, view);
+      vt_stream_offer addition = {0};
+      fill_media_offer(&addition, manifest, &vt_net_h264_stream, "h264");
+      if (vt_outputs_net_add_media(host->outputs, &addition)) {
+        host->yuv_h264_gen = generation;
+      }
     }
   }
   bool fits_raw = video->width <= VT_VIDEO_PIXELS / video->height;

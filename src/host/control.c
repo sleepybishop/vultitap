@@ -370,6 +370,7 @@ static void handle_status(vt_control_env *env, bool owner, char *reply,
   vt_mp_add_str(r.root, "device_id",
                 env->profile ? env->profile->device_id : "");
   add_host_target(r.root);
+  vt_mp_add_u64(r.root, "port", env->invites ? env->invites->profile.port : 0);
   vt_mp_add_bool(r.root, "idle", !view.app_id);
   vt_mp_add_bool(r.root, "switching", view.switching);
   vt_mp_add_str(r.root, "app", view.app_id ? view.app_id : "");

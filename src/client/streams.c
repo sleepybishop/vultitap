@@ -31,7 +31,7 @@ struct vt_client_streams {
   bool compatible, invalid, reported;
   bool multi_audio_prepared;
   size_t budget;
-  uint64_t max_binding;
+  uint64_t max_binding, max_media_binding;
   uint64_t next_track_epoch;
   vt_discovery_status status;
   qlinq_stream_t *watch;
@@ -154,7 +154,7 @@ void vt_streams_reset(vt_client_streams *s, vt_client_runtime *rt) {
   s->size = 0;
   s->compatible = s->invalid = s->reported = false;
   s->budget = 0;
-  s->max_binding = 0;
+  s->max_binding = s->max_media_binding = 0;
 }
 
 void vt_streams_destroy(vt_client_streams *s) {
@@ -754,14 +754,25 @@ static bool snapshot(vt_client_streams *s, vt_client_runtime *rt,
   bool keep_multi_audio[VT_CATALOG_TRACKS] = {0};
   bool retained[VT_CATALOG_TRACKS] = {0};
   int next_video = -1, next_audio = -1;
-  /* binding IDs increase within a generation to catch reuse after withdrawal */
+  /* Main media uses reserved low IDs and can gain an H.264 offer after native
+   * tracks have appeared. Detect reuse after withdrawal in each range. */
   uint64_t previous = next->generation == old->generation ? s->max_binding : 0;
   uint64_t highest = previous;
+  uint64_t media_previous =
+      next->generation == old->generation ? s->max_media_binding : 0;
+  uint64_t media_highest = media_previous;
   for (size_t i = 0; i < next->count; i++) {
     if (next->tracks[i].binding > highest) {
       highest = next->tracks[i].binding;
     }
-    if (next->tracks[i].binding <= previous) {
+    uint64_t limit = previous;
+    if (next->tracks[i].binding <= VT_CATALOG_TRACKS) {
+      limit = media_previous;
+      if (next->tracks[i].binding > media_highest) {
+        media_highest = next->tracks[i].binding;
+      }
+    }
+    if (next->tracks[i].binding <= limit) {
       bool found = false;
       for (size_t j = 0; j < old->count; j++) {
         if (next->tracks[i].binding == old->tracks[j].binding) {
@@ -790,6 +801,10 @@ static bool snapshot(vt_client_streams *s, vt_client_runtime *rt,
     }
   }
   for (size_t i = 0; i < next->input_count; i++) {
+    if (next->inputs[i].binding <= VT_CATALOG_TRACKS &&
+        next->inputs[i].binding > media_highest) {
+      media_highest = next->inputs[i].binding;
+    }
     if (next->inputs[i].binding > highest) {
       highest = next->inputs[i].binding;
     }
@@ -812,6 +827,10 @@ static bool snapshot(vt_client_streams *s, vt_client_runtime *rt,
     }
   }
   for (size_t i = 0; i < next->command_count; i++) {
+    if (next->commands[i].binding <= VT_CATALOG_TRACKS &&
+        next->commands[i].binding > media_highest) {
+      media_highest = next->commands[i].binding;
+    }
     if (next->commands[i].binding > highest) {
       highest = next->commands[i].binding;
     }
@@ -835,6 +854,7 @@ static bool snapshot(vt_client_streams *s, vt_client_runtime *rt,
     }
   }
   s->max_binding = highest;
+  s->max_media_binding = media_highest;
   for (size_t j = 0; j < old->count; j++) {
     if (!retained[j]) {
       release_track(s, j, rt);

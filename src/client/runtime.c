@@ -119,6 +119,7 @@ typedef struct {
   uint32_t width;
   uint32_t height;
   uint32_t occupied;
+  uint64_t encode_index;
   uint64_t pts_ns;
   bool keyframe;
   uint8_t *bytes;
@@ -228,10 +229,11 @@ struct vt_client_priv {
   vt_video_decoder stream_decoders[VT_CATALOG_TRACKS];
   vt_predictive *cam_encoder;
   vt_frame_worker *cam_worker;
+  uint64_t cam_encode_index; /* worker thread only while running */
+  uint64_t cam_last_sent;
   uint64_t cam_seq;
   uint64_t cam_last_key_ns;
   uint32_t cam_last_occupied;
-  bool cam_submitted;
   vt_frame_worker *decoder;
   bool worker_track_is_stream;
   uint64_t worker_track_binding;
@@ -457,6 +459,7 @@ static void clear_grant(vt_client_runtime *rt) {
   p->pen_at = 0;
   p->pen_state = (vt_pen_state){0};
   p->pen_sent = (vt_pen_state){0};
+  p->cam_last_sent = 0;
   vt_opus_close(&p->mic_encoder);
 }
 
@@ -821,7 +824,7 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   p->cam_seq = 0;
   p->cam_last_key_ns = 0;
   p->cam_last_occupied = 0;
-  p->cam_submitted = false;
+  p->cam_encode_index = 0;
   vt_audio_receiver_reset(&p->audio_rx);
   clear_grant(rt);
   rt->state = (vt_net_state){0};
@@ -1128,12 +1131,9 @@ void vt_client_set_focused(vt_client_runtime *rt, bool focused) {
   if (rt->focused && !focused && rt->media_active) {
     vt_client_neutralize_input(rt);
   }
+  /* Let a pending release finish even if focus returns before the next step.
+   * The reclaimed seat then starts with neutral input. */
   rt->focused = focused;
-  if (focused && rt->priv && rt->grant.lease && rt->release &&
-      !rt->priv->pending.id &&
-      (rt->seat == rt->grant.seat || rt->want_any_seat)) {
-    rt->release = false;
-  }
 }
 
 void vt_client_set_media_active(vt_client_runtime *rt, bool active) {
@@ -1542,6 +1542,9 @@ static bool encode_camera_job(void *opaque, const void *input, void *output) {
   const cam_encode_job *job = input;
   cam_encode_result *res = output;
   vt_client_priv *p = rt->priv;
+  /* Only jobs that reach the encoder can affect prediction. Count them here
+   * so replacing a pending input does not look like a lost reference. */
+  res->encode_index = ++p->cam_encode_index;
   res->size = 0;
   res->keyframe = false;
   if (!job->pixels || !job->width || !job->height || !job->fps ||
@@ -1590,20 +1593,16 @@ static bool encode_camera_job(void *opaque, const void *input, void *output) {
   return true;
 }
 
-static void flush_camera_worker(vt_client_runtime *rt) {
-  if (!rt || !rt->priv || !rt->priv->cam_worker) {
-    return;
-  }
+static void send_camera_result(vt_client_runtime *rt,
+                               const cam_encode_result *res) {
   vt_client_priv *p = rt->priv;
-  bool ok = false;
-  const cam_encode_result *res = vt_frame_worker_take(p->cam_worker, &ok);
-  if (!res || !ok || !res->size) {
-    return;
-  }
-  if (!rt->ready || rt->release || !rt->cam_stream || !rt->grant.lease ||
-      res->grant.generation != rt->grant.generation ||
+  if (!res->size || !rt->ready || rt->release || !rt->cam_stream ||
+      !rt->grant.lease || res->grant.generation != rt->grant.generation ||
       res->grant.seat != rt->grant.seat ||
-      res->grant.lease != rt->grant.lease) {
+      res->grant.lease != rt->grant.lease ||
+      (!res->keyframe &&
+       (!p->cam_last_sent || res->encode_index != p->cam_last_sent + 1))) {
+    p->cam_last_sent = 0;
     return;
   }
   uint64_t seq = ++p->cam_seq;
@@ -1611,10 +1610,27 @@ static void flush_camera_worker(vt_client_runtime *rt) {
       rt->cam_stream, &rt->grant, seq, res->width, res->height, VT_VIDEO_H264,
       res->keyframe, res->pts_ns, res->bytes, res->size);
   if (sent == QLINQ_SEND_SENT || sent == QLINQ_SEND_BUFFERED) {
-    p->cam_last_occupied = res->occupied;
+    p->cam_last_sent = res->encode_index;
     if (res->keyframe) {
+      p->cam_last_occupied = res->occupied;
       p->cam_last_key_ns = vt_ipc_now();
     }
+  } else {
+    p->cam_last_sent = 0;
+  }
+}
+
+static void flush_camera_worker(vt_client_runtime *rt) {
+  if (!rt || !rt->priv || !rt->priv->cam_worker) {
+    return;
+  }
+  bool ok = false;
+  const cam_encode_result *res =
+      vt_frame_worker_take(rt->priv->cam_worker, &ok);
+  if (res && ok) {
+    send_camera_result(rt, res);
+  } else if (res) {
+    rt->priv->cam_last_sent = 0;
   }
 }
 
@@ -1696,7 +1712,7 @@ bool vt_client_send_camera_frame(vt_client_runtime *rt, const vt_video *frame,
     }
   }
   uint64_t now_ns = vt_ipc_now();
-  bool need_key = force_key || !p->cam_submitted ||
+  bool need_key = force_key || !p->cam_last_sent ||
                   p->cam_last_occupied != rt->state.occupied_endpoints ||
                   now_ns - p->cam_last_key_ns >= UINT64_C(3000000000);
   job->grant = rt->grant;
@@ -1708,11 +1724,6 @@ bool vt_client_send_camera_frame(vt_client_runtime *rt, const vt_video *frame,
   job->force_key = need_key || (pending_input && job->force_key);
   job->pts_ns = frame->pts_ns ? frame->pts_ns : now_ns;
   job->format = frame->format;
-  p->cam_submitted = true;
-  if (need_key) {
-    p->cam_last_occupied = rt->state.occupied_endpoints;
-    p->cam_last_key_ns = now_ns;
-  }
   vt_frame_worker_submit(p->cam_worker);
   return true;
 }
@@ -1799,6 +1810,16 @@ void vt_client_neutralize_input(vt_client_runtime *rt) {
     return;
   }
   vt_client_priv *p = rt->priv;
+  /* Queued state presses are obsolete after suspension. Keep desktop
+   * transitions so their reliable releases remain ordered. */
+  size_t kept = 0;
+  for (size_t i = 0; i < p->input_count; i++) {
+    vt_input input = p->inputs[(p->input_head + i) % VT_CLIENT_INPUT_QUEUE];
+    if (input.device != VT_DEVICE_GAMEPAD && input.device != VT_DEVICE_TOUCH) {
+      p->inputs[(p->input_head + kept++) % VT_CLIENT_INPUT_QUEUE] = input;
+    }
+  }
+  p->input_count = kept;
   bool active_seat = rt->grant.lease && !rt->release;
   bool has_queued_devices =
       active_seat && (vt_client_input_endpoint(rt, VT_DEVICE_KEYBOARD) ||
@@ -3440,7 +3461,6 @@ static bool receive(vt_client_runtime *rt, const qlinq_event_t *event) {
       }
       clear_deferred_ctrl(rt);
       clear_predictive_queue(rt);
-      p->cam_submitted = false;
       p->assembled_seq = 0;
       p->assembly.size = 0;
       p->assembly.dropping = p->assembly.need_key = p->assembly.completed =

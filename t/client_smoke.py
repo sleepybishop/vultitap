@@ -35,14 +35,23 @@ def main(host_binary, client_binary, mode=None):
             )
             if result.returncode:
                 raise RuntimeError(result.stdout + result.stderr)
-            video = [row for line in trace.read_text().splitlines()
-                     if (row := json.loads(line))["event"] == "video_rx"]
+            records = [json.loads(line) for line in trace.read_text().splitlines()]
+            video = [row for row in records if row["event"] == "video_rx"]
             assert len(video) == 12 and "Presented 12 frames" in result.stdout, result.stdout
             if app == "video-only":
                 assert "received 0 PCM blocks" in result.stdout
                 assert all(a["sequence"] < b["sequence"] for a, b in zip(video, video[1:]))
-            elif codecs:
-                assert "Opus blocks" in result.stdout
+            else:
+                if codecs:
+                    assert "Opus blocks" in result.stdout
+                # The helper timestamps audio with host time, independently
+                # of its zero-based sample counter. Both codecs must keep it.
+                audio = [row for row in records
+                         if row["event"] == "audio_rx" and row["pts_ns"]]
+                assert audio, result.stdout
+                for row in audio:
+                    duration = row["samples"] * 1_000_000_000 // row["sample_rate"]
+                    assert row["pushed_end_ns"] == row["pts_ns"] + duration, row
             if codecs:
                 assert all(row["codec"] == "h264" for row in video)
             print(result.stdout, end="")

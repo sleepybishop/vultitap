@@ -429,8 +429,23 @@ static void on_video(void *context, uint64_t generation,
 static void on_audio(void *context, uint64_t generation,
                      const vt_audio *audio) {
   helper_ctx *h = context;
-  if (!vt_ipc_encode_audio(vt_ipc_latest(&h->output, 1), generation, 0,
-                           audio)) {
+  /* Keep contiguous blocks ordered. Drain promptly, and drop the incoming
+   * block only when the bounded FIFO remains full under real backpressure. */
+  if (vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) < 0) {
+    h->failed = true;
+    return;
+  }
+  /* Reserve control/catalog capacity even while audio is backpressured. */
+  if (h->output.ordered_count >= VT_IPC_ORDERED_SLOTS - 2) {
+    h->output.dropped[1]++;
+    return;
+  }
+  vt_ipc_tx *tx = vt_ipc_enqueue_ordered(&h->output);
+  if (!tx) {
+    return;
+  }
+  if (!vt_ipc_encode_audio(tx, generation, 0, audio) ||
+      vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) < 0) {
     h->failed = true;
   }
 }

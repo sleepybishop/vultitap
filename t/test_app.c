@@ -231,6 +231,11 @@ static int pattern_open(vt_app *app, const vt_config *config,
   if (layout == PATTERN_KEYBOARD_POINTER) {
     p->manifest.endpoints[0] = (vt_endpoint){1, 1, VT_DEVICE_KEYBOARD};
     p->manifest.endpoints[1] = (vt_endpoint){1, 2, VT_DEVICE_POINTER};
+    if (config->config_text && strstr(config->config_text, "mixed=1")) {
+      p->manifest.endpoint_count = 4;
+      p->manifest.endpoints[2] = (vt_endpoint){1, 3, VT_DEVICE_GAMEPAD};
+      p->manifest.endpoints[3] = (vt_endpoint){1, 4, VT_DEVICE_TOUCH};
+    }
   } else if (layout == PATTERN_QUAD_PAD) {
     p->manifest.endpoint_count = VT_MAX_ENDPOINTS;
     for (uint32_t i = 0; i < VT_MAX_ENDPOINTS; i++) {
@@ -316,6 +321,7 @@ static bool pattern_input(pattern_state *p, const vt_input *input) {
     p->pointer.visible = true;
     break;
   case VT_DEVICE_TOUCH:
+    break;
   case VT_DEVICE_PEN:
     return false;
   }

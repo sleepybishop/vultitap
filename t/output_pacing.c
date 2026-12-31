@@ -469,7 +469,51 @@ static void ordered_contracts(void) {
   vt_stream_source_destroy(s);
 }
 
+static void late_media_offer(void) {
+  vt_outputs_net *n = vt_outputs_net_open(NULL);
+  vt_stream_source *source = vt_stream_source_create();
+  vt_stream_catalog base = {.generation = 1, .revision = 1, .count = 1};
+  base.tracks[0] = offers[1];
+  base.tracks[0].binding = 1;
+  assert(vt_outputs_net_reset(n, &base));
+  assert(vt_stream_source_declare(source, 1, offers, 1));
+  update(n, source);
+  vt_stream_catalog before = *vt_outputs_net_catalog(n);
+  assert(before.tracks[1].binding > VT_CATALOG_TRACKS);
+  vt_stream_offer added = offers[1];
+  strcpy(added.name, "video/h264");
+  strcpy(added.codec, "h264");
+  assert(vt_outputs_net_add_media(n, &added));
+  const vt_stream_catalog *after = vt_outputs_net_catalog(n);
+  assert(after->revision > before.revision && after->count == 3);
+  assert(after->tracks[0].binding == before.tracks[0].binding);
+  assert(after->tracks[1].binding == 2);
+  assert(after->tracks[2].binding == before.tracks[1].binding);
+  uint64_t revision = after->revision;
+  update(n, source);
+  assert(after->revision ==
+         revision); /* media revision is not source revision */
+  assert(vt_stream_source_declare(source, 1, NULL, 0));
+  update(n, source);
+  assert(after->revision > revision && after->count == 2);
+  assert(after->tracks[1].binding == 2);
+  vt_stream_offer invalid = added;
+  invalid.name[0] = 0;
+  revision = after->revision;
+  size_t size;
+  const uint8_t *encoded = vt_outputs_net_bytes(n, &size);
+  uint8_t *saved = malloc(size);
+  assert(saved);
+  memcpy(saved, encoded, size);
+  assert(!vt_outputs_net_add_media(n, &invalid));
+  assert(after->revision == revision && !memcmp(saved, encoded, size));
+  free(saved);
+  vt_outputs_net_close(n);
+  vt_stream_source_destroy(source);
+}
+
 int main(void) {
+  late_media_offer();
   pacing();
   deadlines();
   anchors();

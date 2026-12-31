@@ -4160,6 +4160,7 @@ typedef struct {
   vt_outputs out;
   uint64_t next_ns;
   uint64_t frames;
+  const bool *start_video;
   uint8_t y[640 * 360];
   uint8_t u[320 * 180];
   uint8_t v[320 * 180];
@@ -4167,12 +4168,12 @@ typedef struct {
 
 static int yuv_small_open(const vt_config *cfg, const vt_outputs *out,
                           vt_app **out_app) {
-  (void)cfg;
   yuv_small_app *a = calloc(1, sizeof(*a));
   if (!a) {
     return -1;
   }
   a->out = *out;
+  a->start_video = cfg->options;
   memset(a->y, 200, sizeof(a->y));
   memset(a->u, 80, sizeof(a->u));
   memset(a->v, 220, sizeof(a->v));
@@ -4186,6 +4187,7 @@ static int yuv_small_describe(vt_app *app, vt_manifest *out) {
   out->width = 640;
   out->height = 360;
   out->ticks_per_second = 30;
+  out->audio_rate = 48000;
   return 0;
 }
 
@@ -4214,9 +4216,15 @@ static int yuv_small_step(vt_app *app, uint64_t now_ns, uint64_t *next_ns) {
         .planes = {a->y, a->u, a->v},
         .plane_pitch = {640, 320, 320},
     };
-    if (a->out.video) {
+    if (*a->start_video && a->out.video) {
       a->out.video(a->out.context, a->out.generation, &f);
     }
+    int16_t samples[1600 * 2] = {0};
+    vt_audio block = {.samples = samples,
+                      .frame_count = 1600,
+                      .first_sample = (a->frames - 1) * 1600,
+                      .pts_ns = now_ns};
+    a->out.audio(a->out.context, a->out.generation, &block);
     a->next_ns = now_ns + UINT64_C(33333333);
   }
   if (next_ns) {
@@ -4266,14 +4274,29 @@ static void test_small_yuv420p_default_delivery(const char *cert,
   }
   assert(unsetenv("VULTITAP_CODECS") == 0);
 
+  bool start_video = false;
+  vt_stream_source *source = vt_stream_source_create();
+  assert(source);
   vt_catalog_entry catalog[1] = {{
       .id = "yuv-small",
       .ops = &yuv_small_ops,
-      .config = {.width = 640, .height = 360},
+      .config = {.width = 640,
+                 .height = 360,
+                 .options = &start_video,
+                 .streams = source},
   }};
   vt_session *session = vt_session_create(catalog, 1);
   assert(session);
   assert(vt_session_select(session, "yuv-small") == VT_SELECT_OK);
+  /* Native bindings begin above the reserved main-media binding range. */
+  vt_stream_offer sensor = {.type = QLINQ_CONTENT_DATA,
+                            .delivery = QLINQ_DELIVERY_FIXEDRATE,
+                            .name = "data/test",
+                            .stream = "data/test",
+                            .label = "Test sensor",
+                            .purpose = "telemetry",
+                            .schema = "samples-v1"};
+  assert(vt_stream_source_declare(source, 1, &sensor, 1));
   uint16_t port = pick_udp_port();
   vt_invites invites;
   assert(vt_invites_init(&invites, "127.0.0.1", port, "127.0.0.1", cert));
@@ -4300,8 +4323,9 @@ static void test_small_yuv420p_default_delivery(const char *cert,
   yuv_small_probe probe = {0};
   vt_client_config ccfg = {
       .follow = true,
-      .mute = true,
-      .callbacks = {.opaque = &probe, .on_video_frame = on_yuv_small_frame},
+      .callbacks = {.opaque = &probe,
+                    .on_video_frame = on_yuv_small_frame,
+                    .on_audio_block = cb_audio},
   };
   probe.client.rt = vt_client_create(&ccfg);
   assert(probe.client.rt);
@@ -4309,18 +4333,31 @@ static void test_small_yuv420p_default_delivery(const char *cert,
   test_client *clients[1] = {&probe.client};
 
   uint64_t end = vt_ipc_now() + UINT64_C(5000000000);
+  while (probe.client.audio_blocks < 2) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 1);
+  }
+  assert(vt_stream_source_declare(source, 1, NULL, 0));
+  start_video = true;
   while (probe.frames < 2) {
     assert(vt_ipc_now() < end);
     pump_all(hctx, host, session, clients, 1);
   }
   assert(probe.width == 640 && probe.height == 360);
+  /* The late H.264 offer must not rebind or interrupt existing PCM audio. */
+  uint64_t target = probe.client.audio_blocks + 3;
+  while (probe.client.audio_blocks < target) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 1);
+  }
 
   vt_client_destroy(probe.client.rt);
   vt_net_host_close(host);
   qlinq_context_destroy(hctx);
   vt_invites_clear(&invites);
   vt_session_destroy(session);
-  puts("Small YUV420P default-settings delivery passed.");
+  vt_stream_source_destroy(source);
+  puts("Small YUV420P default delivery with continuous audio passed.");
 }
 
 typedef struct {

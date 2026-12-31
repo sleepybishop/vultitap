@@ -886,7 +886,78 @@ static void check_burst_replay(bool manual) {
   CHECK(unlink(path) == 0 && rmdir(directory) == 0);
 }
 
+typedef struct {
+  vt_outputs outputs;
+  bool emitted;
+} audio_pair_app;
+static int audio_pair_open(const vt_config *cfg, const vt_outputs *outputs,
+                           vt_app **out) {
+  (void)cfg;
+  audio_pair_app *app = calloc(1, sizeof(*app));
+  CHECK(app);
+  app->outputs = *outputs;
+  *out = (vt_app *)app;
+  return 0;
+}
+static int audio_pair_describe(vt_app *app, vt_manifest *manifest) {
+  (void)app;
+  *manifest = (vt_manifest){.audio_rate = 48000};
+  return 0;
+}
+static int audio_pair_step(vt_app *opaque, uint64_t now, uint64_t *next) {
+  audio_pair_app *app = (audio_pair_app *)opaque;
+  *next = now + 20000000;
+  if (!app->emitted) {
+    int16_t samples[960] = {0};
+    for (unsigned i = 0; i < 2; i++) {
+      vt_audio audio = {
+          .samples = samples, .frame_count = 480, .first_sample = i * 480};
+      app->outputs.audio(app->outputs.context, app->outputs.generation, &audio);
+    }
+    app->emitted = true;
+  }
+  return 0;
+}
+static void audio_pair_received(void *context, uint64_t generation,
+                                const vt_audio *audio) {
+  unsigned *count = context;
+  CHECK(generation == 1 && *count < 2);
+  CHECK(audio->frame_count == 480 && audio->first_sample == *count * 480);
+  (*count)++;
+}
+static void check_audio_pair(void) {
+  char directory[] = "/tmp/vultitap-audio-pair.XXXXXX";
+  CHECK(mkdtemp(directory));
+  char executable[1024], path[1024];
+  CHECK(vt_executable_path(executable, sizeof(executable)));
+  snprintf(path, sizeof(path), "%s/audio-pair-helper", directory);
+  CHECK(symlink(executable, path) == 0);
+  unsigned count = 0;
+  vt_outputs outputs = {
+      .context = &count, .generation = 1, .audio = audio_pair_received};
+  vt_config config = {.helper_path = path, .manual_clock = true};
+  vt_app *app = NULL;
+  CHECK(vt_uds_ops.open(&config, &outputs, &app) == 0);
+  vt_manifest manifest;
+  CHECK(vt_uds_ops.describe(app, &manifest) == 0);
+  for (unsigned i = 0; i < 100 && count < 2; i++) {
+    uint64_t next;
+    CHECK(vt_uds_ops.step(app, vt_ipc_now(), &next) == 0);
+    poll(NULL, 0, 1);
+  }
+  CHECK(count == 2);
+  vt_uds_ops.close(app);
+  CHECK(unlink(path) == 0 && rmdir(directory) == 0);
+}
+
 static void fake_peer(const char *name) {
+  if (strstr(name, "audio-pair-helper")) {
+    vt_app_ops_v1 ops = burst_ops;
+    ops.open = audio_pair_open;
+    ops.describe = audio_pair_describe;
+    ops.step = audio_pair_step;
+    exit(vt_helper_run(&ops, 2));
+  }
   if (strstr(name, "wake-helper")) {
     vt_app_ops_v1 ops = burst_ops;
     ops.open = wake_open;
@@ -1746,6 +1817,7 @@ int main(int argc, char **argv) {
     fake_peer(argv[0]);
     return 0;
   }
+  check_audio_pair();
   check_helper_utils();
   check_framing();
   check_optional_media_manifests();

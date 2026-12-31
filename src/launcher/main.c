@@ -196,6 +196,12 @@ static int cmd_run(int argc, char *argv[]) {
       !vt_run_here_load_shortcut(shortcut_path, &spec, err, sizeof(err))) {
     return report_err(json_out, err, false);
   }
+  if (cli_app && strlen(cli_app) >= sizeof(spec.app_id)) {
+    return report_err(json_out, "app ID too long", false);
+  }
+  if (cli_profile && strlen(cli_profile) >= sizeof(spec.profile)) {
+    return report_err(json_out, "profile too long", false);
+  }
   if (cli_app) {
     snprintf(spec.app_id, sizeof(spec.app_id), "%s", cli_app);
   }
@@ -218,6 +224,10 @@ static int cmd_run(int argc, char *argv[]) {
     const char *kv = cli_configs[i];
     if (!strchr(kv, '=')) {
       return report_err(json_out, "--config requires key=value", false);
+    }
+    size_t prefix_len = strncmp(kv, "config.", 7) ? 7 : 0;
+    if (strlen(kv) >= sizeof(spec.configs[0]) - prefix_len) {
+      return report_err(json_out, "config entry too long", false);
     }
     if (!strncmp(kv, "config.", 7)) {
       snprintf(spec.configs[spec.config_count++], sizeof(spec.configs[0]), "%s",

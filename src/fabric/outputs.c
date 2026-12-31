@@ -54,6 +54,7 @@ struct vt_outputs_net {
   uint64_t blocked_until[VT_CATALOG_TRACKS];
   uint64_t tx_bytes, tx_frames, last_video_sequence;
   size_t base_count;
+  uint64_t source_revision;
   bool suspended;
   bool reported[VT_CATALOG_TRACKS];
   qlinq_repair_policy_t video_repair_policy;
@@ -463,9 +464,69 @@ bool vt_outputs_net_reset(vt_outputs_net *n, const vt_stream_catalog *base) {
   n->last_video_sequence = 0;
   memset(n->stats, 0, sizeof(n->stats));
   n->base_count = base->count;
+  n->source_revision = 1;
   n->suspended = false;
   n->catalog = *base;
   n->size = size;
+  return true;
+}
+
+/* Preserve publisher handles and native queues while adding a reserved media
+ * ID. */
+bool vt_outputs_net_add_media(vt_outputs_net *n, const vt_stream_offer *offer) {
+  if (!n || !offer || n->catalog.count >= VT_CATALOG_TRACKS ||
+      n->catalog.revision == UINT64_MAX) {
+    return false;
+  }
+  uint64_t binding = 1;
+  for (size_t i = 0; i < n->base_count; i++) {
+    if (!strcmp(n->catalog.tracks[i].name, offer->name)) {
+      return true;
+    }
+    if (n->catalog.tracks[i].binding >= binding) {
+      binding = n->catalog.tracks[i].binding + 1;
+    }
+  }
+  if (binding > VT_CATALOG_TRACKS) {
+    return false;
+  }
+  vt_stream_catalog *next = malloc(sizeof(*next));
+  uint8_t *encoded = malloc(sizeof(n->encoded));
+  if (!next || !encoded) {
+    free(next);
+    free(encoded);
+    return false;
+  }
+  *next = n->catalog;
+  size_t at = n->base_count, count = next->count - at;
+  memmove(next->tracks + at + 1, next->tracks + at,
+          count * sizeof(*next->tracks));
+  next->tracks[at] = *offer;
+  next->tracks[at].binding = binding;
+  next->count++;
+  next->revision++;
+  size_t size = vt_catalog_encode(next, encoded, sizeof(n->encoded));
+  if (!size) {
+    free(next);
+    free(encoded);
+    return false;
+  }
+#define SHIFT_MEDIA_FIELD(field)                                               \
+  memmove(n->field + at + 1, n->field + at, count * sizeof(*n->field));        \
+  memset(n->field + at, 0, sizeof(*n->field))
+  SHIFT_MEDIA_FIELD(publishers);
+  SHIFT_MEDIA_FIELD(stats);
+  SHIFT_MEDIA_FIELD(ordered);
+  SHIFT_MEDIA_FIELD(pending);
+  SHIFT_MEDIA_FIELD(blocked_until);
+  SHIFT_MEDIA_FIELD(reported);
+#undef SHIFT_MEDIA_FIELD
+  n->base_count++;
+  n->catalog = *next;
+  memcpy(n->encoded, encoded, size);
+  n->size = size;
+  free(next);
+  free(encoded);
   return true;
 }
 
@@ -572,7 +633,7 @@ static bool replace_publishers(vt_outputs_net *n,
     return false;
   }
   *next = n->catalog;
-  next->revision = extra->revision;
+  next->revision = n->catalog.revision + 1;
   next->count = n->base_count + extra->count;
   memcpy(next->tracks + n->base_count, extra->tracks,
          extra->count * sizeof(*extra->tracks));
@@ -685,13 +746,14 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
   }
   bool changed = false;
   size_t count = 0;
-  if (!vt_stream_source_take(s, generation, n->catalog.revision, &changed,
-                             extra, samples, &count)) {
+  if (!vt_stream_source_take(s, generation, n->source_revision, &changed, extra,
+                             samples, &count)) {
     free(extra);
     return true;
   }
   bool ok = true;
   if (changed) {
+    n->source_revision = extra->revision;
     memset(n->reported, 0, sizeof(n->reported));
     n->suspended = !replace_publishers(n, extra);
     if (n->suspended) {
@@ -706,7 +768,8 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
         n->catalog.count = n->base_count;
         n->catalog.input_count = 0;
         n->catalog.command_count = 0;
-        n->catalog.revision = extra->revision;
+        n->source_revision = extra->revision + 1;
+        n->catalog.revision++;
       }
       n->size = vt_catalog_encode(&n->catalog, n->encoded, sizeof(n->encoded));
       ok = n->size != 0;
@@ -720,7 +783,7 @@ bool vt_outputs_net_update(vt_outputs_net *n, vt_stream_source *s,
         n->catalog.tracks[index].queue_mode == VT_STREAM_QUEUE_ORDERED) {
       vt_stream_sample_buf batch[VT_OUTPUTS_ORDERED_BATCH];
       size_t got = vt_stream_source_take_ordered_checked(
-          s, generation, n->catalog.revision, n->catalog.tracks[index].binding,
+          s, generation, n->source_revision, n->catalog.tracks[index].binding,
           i, batch, VT_OUTPUTS_ORDERED_BATCH);
       ordered_track *ot = n->ordered[index];
       if (got) {

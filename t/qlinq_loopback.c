@@ -143,7 +143,8 @@ static bool receive(client *viewer, qlinq_event_t *event) {
       qlinq_event_t *retain;
       if (event->content_type == QLINQ_CONTENT_VIDEO) {
         CHECK(sample.size == 256 * 224 * 2 && sample.has_frame_index);
-        CHECK(sample.echo_count == 2 && sample.echoes[0].endpoint == 1);
+        CHECK(sample.echo_count == viewer->state.manifest.endpoint_count &&
+              sample.echoes[0].endpoint == 1);
         viewer->echo = sample.echoes[0].sequence;
         viewer->pointer_echo = sample.echoes[1].sequence;
         viewer->pixel = vt_get16(sample.data);
@@ -386,7 +387,7 @@ static void wait_media_clients(loopback *test, size_t count, uint64_t echo,
     }
     if (ready) {
       for (size_t i = 0; i < count; i++) {
-        CHECK(test->clients[i].pixel == pixel);
+        CHECK(pixel == UINT16_MAX || test->clients[i].pixel == pixel);
       }
       return;
     }
@@ -578,11 +579,12 @@ static void check_player_outage(loopback *test) {
 }
 
 static void check_desktop_recovery(loopback *test, client *player,
-                                   vt_grant grant) {
+                                   vt_grant grant, bool state_first,
+                                   unsigned device, uint64_t base) {
   uint8_t keys[VT_NET_KEY_BYTES] = {1u << 4};
-  CHECK(vt_net_send_desktop_state(player->events, &grant, 14, keys, 1) ==
+  CHECK(vt_net_send_desktop_state(player->events, &grant, base + 14, keys, 1) ==
         QLINQ_SEND_SENT);
-  CHECK(vt_net_send_refresh(player->pad, &grant, 15) == QLINQ_SEND_SENT);
+  CHECK(vt_net_send_refresh(player->pad, &grant, base + 15) == QLINQ_SEND_SENT);
   uint64_t deadline = vt_ipc_now() + UINT64_C(40000000);
   while (vt_ipc_now() < deadline) {
     pump(test);
@@ -593,29 +595,43 @@ static void check_desktop_recovery(loopback *test, client *player,
     pump(test);
   }
   test->drop_player = false;
-  wait_media_clients(test, 1, 0, player->pixel);
+  wait_media_clients(test, 1, 0, UINT16_MAX);
   CHECK(player->pointer_echo == 0 && player->state.leases[0] == grant.lease);
 
-  CHECK(vt_net_send_refresh(player->pad, &grant, 21) == QLINQ_SEND_SENT);
+  vt_input state = {.seat = 1,
+                    .endpoint = device == VT_DEVICE_GAMEPAD ? 3 : 4,
+                    .device = device,
+                    .sequence = base + 18};
+  if (state_first) {
+    CHECK(vt_net_send_input(player->pad, &grant, &state) == QLINQ_SEND_SENT);
+    deadline = vt_ipc_now() + UINT64_C(20000000);
+    while (vt_ipc_now() < deadline) {
+      pump(test);
+    }
+  }
+  CHECK(vt_net_send_refresh(player->pad, &grant, base + 21) == QLINQ_SEND_SENT);
   deadline = vt_ipc_now() + UINT64_C(20000000);
   while (vt_ipc_now() < deadline) {
     pump(test);
   }
+  if (!state_first) {
+    CHECK(vt_net_send_input(player->pad, &grant, &state) == QLINQ_SEND_SENT);
+  }
   vt_input stale = {.seat = 1,
                     .endpoint = 1,
                     .device = VT_DEVICE_KEYBOARD,
-                    .sequence = 19,
+                    .sequence = base + 19,
                     .state.key = {5, true}};
   CHECK(vt_net_send_input(player->events, &grant, &stale) == QLINQ_SEND_SENT);
-  CHECK(vt_net_send_desktop_state(player->events, &grant, 20, keys, 1) ==
+  CHECK(vt_net_send_desktop_state(player->events, &grant, base + 20, keys, 1) ==
         QLINQ_SEND_SENT);
-  wait_media_clients(test, 1, 0, player->pixel);
+  wait_media_clients(test, 1, 0, UINT16_MAX);
   CHECK(player->pointer_echo == 0);
 
-  CHECK(vt_net_send_desktop_state(player->events, &grant, 22, keys, 1) ==
+  CHECK(vt_net_send_desktop_state(player->events, &grant, base + 22, keys, 1) ==
         QLINQ_SEND_SENT);
   deadline = vt_ipc_now() + UINT64_C(1000000000);
-  while (player->echo != 22 || player->pointer_echo != 22) {
+  while (player->echo != base + 22 || player->pointer_echo != base + 22) {
     CHECK(vt_ipc_now() < deadline);
     CHECK(vt_session_step(test->session, test->next_tick, &test->next_tick) ==
           0);
@@ -849,7 +865,7 @@ int main(int argc, char **argv) {
        &vt_test_app_ops,
        {.width = 256,
         .height = 224,
-        .config_text = "layout=keyboard-pointer\n"}},
+        .config_text = "layout=keyboard-pointer\nmixed=1\n"}},
   };
   loopback test = {
       .context = qlinq_context_create(NULL),
@@ -1037,7 +1053,14 @@ int main(int argc, char **argv) {
     pump(&test);
   }
 
-  check_desktop_recovery(&test, player, granted.grant);
+  check_desktop_recovery(&test, player, granted.grant, true, VT_DEVICE_GAMEPAD,
+                         0);
+  check_desktop_recovery(&test, player, granted.grant, false, VT_DEVICE_GAMEPAD,
+                         32);
+  check_desktop_recovery(&test, player, granted.grant, true, VT_DEVICE_TOUCH,
+                         64);
+  check_desktop_recovery(&test, player, granted.grant, false, VT_DEVICE_TOUCH,
+                         96);
 
   CHECK(vt_session_select(test.session, "dual-pad") == VT_SELECT_OK);
   open_client(&test, spectator, 2, &config);

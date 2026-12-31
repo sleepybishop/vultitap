@@ -132,7 +132,7 @@ bool vt_sdl_audio_push(vt_sdl_audio *audio, const vt_audio *block,
   if (!concealed && sample_rate) {
     audio->sample_rate = sample_rate;
     audio->pushed_end_ns =
-        !opus && block->pts_ns
+        block->pts_ns
             ? block->pts_ns + samples_to_ns(block->frame_count, sample_rate)
             : samples_to_ns(block->first_sample + block->frame_count,
                             sample_rate);
@@ -150,12 +150,13 @@ bool vt_sdl_audio_push(vt_sdl_audio *audio, const vt_audio *block,
     fprintf(trace,
             "{\"event\":\"audio_rx\",\"generation\":%" PRIu64
             ",\"at_ns\":%" PRIu64 ",\"codec\":\"%s\",\"sample_rate\":%u"
-            ",\"first_sample\":%" PRIu64
+            ",\"first_sample\":%" PRIu64 ",\"pts_ns\":%" PRIu64
+            ",\"pushed_end_ns\":%" PRIu64
             ",\"samples\":%zu,\"missing_samples\":%" PRIu64
             ",\"queued_bytes_before\":%d,\"queue_clears\":%" PRIu64 "}\n",
             generation, vt_ipc_now(), opus ? "opus" : "pcm", sample_rate,
-            block->first_sample, block->frame_count, missing_samples, queued,
-            audio->clears);
+            block->first_sample, block->pts_ns, audio->pushed_end_ns,
+            block->frame_count, missing_samples, queued, audio->clears);
   }
   return true;
 }
