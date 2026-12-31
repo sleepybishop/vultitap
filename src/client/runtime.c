@@ -495,7 +495,8 @@ void vt_client_on_video_offer_changed(vt_client_runtime *rt,
   if (replaced) {
     p->video_binding = offer->binding;
     p->video_generation = rt->state.generation;
-    rt->video_record_sequence = rt->video_index = 0;
+    rt->video_record_sequence = rt->video_delivery_sequence = rt->video_index =
+        0;
     rt->have_video = false;
     p->have_main_video = false;
     p->main_video_index = p->main_video_seq = 0;
@@ -650,6 +651,7 @@ static bool decode_predictive(vt_client_runtime *rt, const video_record *record,
       record->assembled_seq ? record->assembled_seq : record->sequence;
   vt_video_decode_meta in_timing = {
       .sequence = record->sequence,
+      .delivery_sequence = step_seq,
       .arrival_ns = record->arrival_ns,
       .payload_bytes = record->wire_bytes,
       .keyframe = record->keyframe,
@@ -661,6 +663,7 @@ static bool decode_predictive(vt_client_runtime *rt, const video_record *record,
       &in_timing, &decoded->planes, &decoded->frame, &out_timing);
   if (st == VT_VIDEO_DECODE_OK) {
     decoded->timing.sequence = out_timing.sequence;
+    decoded->timing.delivery_sequence = out_timing.delivery_sequence;
     decoded->timing.arrival_ns = out_timing.arrival_ns;
     decoded->timing.payload_bytes = out_timing.payload_bytes;
     decoded->timing.keyframe = out_timing.keyframe;
@@ -686,6 +689,8 @@ static bool decode_video(void *opaque, const void *input, void *output) {
   decoded->waiting_for_keyframe = false;
   decoded->timing = (vt_client_video_timing){
       .sequence = record->sequence,
+      .delivery_sequence =
+          record->assembled_seq ? record->assembled_seq : record->sequence,
       .arrival_ns = record->arrival_ns,
       .decode_start_ns = vt_ipc_now(),
       .payload_bytes = record->wire_bytes,
@@ -2980,6 +2985,9 @@ static bool present_decoded_video(vt_client_runtime *rt) {
     p->main_video_seq = decoded->delivery_seq;
     rt->video_index = frame->index;
     rt->video_record_sequence = decoded->timing.sequence;
+    rt->video_delivery_sequence = decoded->timing.delivery_sequence
+                                      ? decoded->timing.delivery_sequence
+                                      : decoded->timing.sequence;
     rt->have_video = true;
     rt->frames++;
     match_input_echoes(rt, frame, now);
@@ -3092,6 +3100,7 @@ static bool deliver_raw_encoded_video(vt_client_runtime *rt,
   p->main_video_seq = sequence;
   rt->video_index = frame.index;
   rt->video_record_sequence = sequence;
+  rt->video_delivery_sequence = sequence;
   rt->have_video = true;
   rt->frames++;
   match_input_echoes(rt, &frame, now);
@@ -3133,7 +3142,9 @@ static bool receive_av_video(vt_client_runtime *rt,
   uint64_t sequence = sample.sequence;
   bool is_key = codec_mode != VT_VIDEO_RAW && sample.keyframe;
   uint64_t last_key = keyframe_last_key(p, offer->binding);
-  if (sequence <= p->last_received_sequence &&
+  bool key_cont = codec_mode != VT_VIDEO_RAW && p->assembly.size &&
+                  p->assembly.key && sequence == p->assembly.sequence + 1;
+  if (sequence <= p->last_received_sequence && !key_cont &&
       (!is_key || sequence <= last_key ||
        (p->have_main_video &&
         (p->main_video_seq ? sequence <= p->main_video_seq

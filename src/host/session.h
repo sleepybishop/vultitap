@@ -154,6 +154,7 @@ void vt_session_disconnect(vt_session *, uint64_t owner);
 /* take latest queued item; views are borrowed until the next session mutation
  */
 const vt_video *vt_session_take_video(vt_session *, uint64_t *generation);
+bool vt_session_take_encoded_overflow(vt_session *);
 const vt_audio *vt_session_take_audio(vt_session *, uint64_t *generation);
 
 bool vt_catalog_executable_available(const char *path);

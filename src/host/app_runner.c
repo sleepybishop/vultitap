@@ -97,7 +97,7 @@ struct vt_app_runner {
   vt_picture encoded_borrowed;
   size_t encoded_cap, encoded_head, encoded_count, encoded_bytes;
   size_t encoded_cur_slices;
-  bool encoded_drop_until_key, encoded_input_more;
+  bool encoded_drop_until_key, encoded_overflow, encoded_input_more;
   uint64_t encoded_input_index, encoded_input_pts;
   sound audio[AUDIO_SLOTS], borrowed_audio;
   size_t audio_head, audio_count;
@@ -150,6 +150,26 @@ static void wake_app(vt_app_runner *runner) {
   }
 }
 
+static void trim_runner_encoded(vt_app_runner *runner) {
+  if (runner->encoded_count || !runner->encoded_video) {
+    return;
+  }
+  runner->encoded_head = 0;
+  /* release idle slot buffers beyond slot 0 so peak bursts do not linger */
+  for (size_t i = 1; i < runner->encoded_cap; i++) {
+    free(runner->encoded_video[i].bytes);
+    runner->encoded_video[i] = (vt_picture){0};
+  }
+  if (runner->encoded_cap > ENCODED_VIDEO_INIT_SLOTS) {
+    vt_picture *shrunk = realloc(runner->encoded_video,
+                                 ENCODED_VIDEO_INIT_SLOTS * sizeof(*shrunk));
+    if (shrunk) {
+      runner->encoded_video = shrunk;
+      runner->encoded_cap = ENCODED_VIDEO_INIT_SLOTS;
+    }
+  }
+}
+
 static void reset_runner_encoded(vt_app_runner *runner, bool drop_until_key) {
   runner->encoded_head = 0;
   runner->encoded_count = 0;
@@ -157,6 +177,8 @@ static void reset_runner_encoded(vt_app_runner *runner, bool drop_until_key) {
   runner->encoded_cur_slices = 0;
   runner->encoded_input_more = false;
   runner->encoded_drop_until_key = drop_until_key;
+  runner->encoded_overflow = false;
+  trim_runner_encoded(runner);
 }
 
 static void rollback_runner_encoded(vt_app_runner *runner) {
@@ -246,30 +268,55 @@ static void output_video(void *context, uint64_t generation,
         runner->encoded_bytes = 0;
         runner->encoded_cur_slices = 0;
       } else {
+        bool first_overflow = !runner->encoded_drop_until_key;
         rollback_runner_encoded(runner);
+        trim_runner_encoded(runner);
         runner->encoded_drop_until_key = true;
+        if (first_overflow) {
+          runner->encoded_overflow = true;
+        }
         runner->stats.video_replaced++;
         pthread_mutex_unlock(&runner->lock);
+        if (first_overflow) {
+          notify(runner);
+        }
         return;
       }
     }
     if (!grow_runner_encoded(runner)) {
+      bool first_overflow = !runner->encoded_drop_until_key;
       rollback_runner_encoded(runner);
+      trim_runner_encoded(runner);
       runner->encoded_drop_until_key = true;
+      if (first_overflow) {
+        runner->encoded_overflow = true;
+      }
       runner->stats.video_replaced++;
       pthread_mutex_unlock(&runner->lock);
+      if (first_overflow) {
+        notify(runner);
+      }
       return;
     }
     size_t tail =
         (runner->encoded_head + runner->encoded_count) % runner->encoded_cap;
     if (!vt_picture_copy(&runner->encoded_video[tail], frame)) {
+      bool first_overflow = !runner->encoded_drop_until_key;
       rollback_runner_encoded(runner);
+      trim_runner_encoded(runner);
       runner->encoded_drop_until_key = true;
+      if (first_overflow) {
+        runner->encoded_overflow = true;
+      }
       pthread_mutex_unlock(&runner->lock);
+      if (first_overflow) {
+        notify(runner);
+      }
       return;
     }
     runner->encoded_video[tail].frame.captured_ns = captured;
     runner->encoded_drop_until_key = false;
+    runner->encoded_overflow = false;
     runner->encoded_count++;
     runner->encoded_bytes += frame->encoded_size;
     runner->encoded_cur_slices =
@@ -1436,6 +1483,7 @@ const vt_video *vt_app_runner_take_video(vt_app_runner *runner) {
     if (runner->encoded_cur_slices > runner->encoded_count) {
       runner->encoded_cur_slices = runner->encoded_count;
     }
+    trim_runner_encoded(runner);
     frame = &runner->encoded_borrowed.frame;
   } else if (runner->video_ready) {
     frame = &runner->video[runner->write_picture].frame;
@@ -1444,6 +1492,17 @@ const vt_video *vt_app_runner_take_video(vt_app_runner *runner) {
   }
   pthread_mutex_unlock(&runner->lock);
   return frame;
+}
+
+bool vt_app_runner_take_encoded_overflow(vt_app_runner *runner) {
+  if (!runner) {
+    return false;
+  }
+  pthread_mutex_lock(&runner->lock);
+  bool overflow = runner->encoded_overflow;
+  runner->encoded_overflow = false;
+  pthread_mutex_unlock(&runner->lock);
+  return overflow;
 }
 
 const vt_audio *vt_app_runner_take_audio(vt_app_runner *runner) {

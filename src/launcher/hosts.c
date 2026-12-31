@@ -815,14 +815,20 @@ bool vt_hosts_return_path(const vt_host_store *store, const vt_known_host *host,
                                   host->return_file, out, cap);
 }
 
-bool vt_hosts_prepare_return_path(vt_host_store *store, const char *label,
-                                  char slug_out[VT_HOST_SLUG_MAX],
-                                  char path_out[640], char *err,
-                                  size_t err_cap) {
+bool vt_hosts_prepare_return_path(
+    vt_host_store *store, const char *label, char slug_out[VT_HOST_SLUG_MAX],
+    char path_out[640], uint8_t placeholder_out[VT_RETURN_PLACEHOLDER_SIZE],
+    bool *placeholder_created, char *err, size_t err_cap) {
+  if (placeholder_created) {
+    *placeholder_created = false;
+  }
   if (!store || !label || !*label || !slug_out || !path_out) {
     set_err(err, err_cap, "invalid return path arguments");
     return false;
   }
+  /* label may alias store->entries before lock_and_reload refreshes it */
+  char label_copy[VT_HOST_NAME_MAX];
+  (void)copy_str(label_copy, sizeof(label_copy), label);
   char returns_dir[600];
   int dn = snprintf(returns_dir, sizeof(returns_dir), "%s/returns",
                     store->store_dir);
@@ -835,7 +841,7 @@ bool vt_hosts_prepare_return_path(vt_host_store *store, const char *label,
   if (lock_fd < 0) {
     return false;
   }
-  vt_known_host *existing = vt_hosts_find(store, label);
+  vt_known_host *existing = vt_hosts_find(store, label_copy);
   if (existing) {
     (void)copy_str(slug_out, VT_HOST_SLUG_MAX, existing->slug);
     int pn = snprintf(path_out, 640, "%s/%s.vtr", returns_dir, slug_out);
@@ -852,8 +858,9 @@ bool vt_hosts_prepare_return_path(vt_host_store *store, const char *label,
     return false;
   }
   char base[VT_HOST_SLUG_MAX];
-  make_slug(label, base);
+  make_slug(label_copy, base);
   bool reserved = false;
+  uint8_t token[VT_RETURN_PLACEHOLDER_SIZE] = {0};
   for (unsigned idx = 1; idx < 100; idx++) {
     char candidate[VT_HOST_SLUG_MAX];
     if (idx == 1) {
@@ -873,10 +880,8 @@ bool vt_hosts_prepare_return_path(vt_host_store *store, const char *label,
       set_err(err, err_cap, "return record path too long");
       return false;
     }
-    /* reserve the filename atomically so concurrent launches cannot collide */
-    int rfd = open(path_out, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-    if (rfd >= 0) {
-      close(rfd);
+    /* reserve the filename with an owned placeholder token */
+    if (vt_return_record_create_placeholder(path_out, token)) {
       (void)copy_str(slug_out, VT_HOST_SLUG_MAX, candidate);
       reserved = true;
       break;
@@ -889,6 +894,12 @@ bool vt_hosts_prepare_return_path(vt_host_store *store, const char *label,
   if (!reserved) {
     set_err(err, err_cap, "could not choose unique host slug");
     return false;
+  }
+  if (placeholder_out) {
+    memcpy(placeholder_out, token, sizeof(token));
+  }
+  if (placeholder_created) {
+    *placeholder_created = true;
   }
   return true;
 }

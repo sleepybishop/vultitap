@@ -116,6 +116,92 @@ int main(void) {
   assert(observe_frame(&viewer, &f_rewind, 2));
   assert(viewer.frame_count == 1 && viewer.next_sample == UINT64_C(2000000000));
 
+  /* owned placeholder tokens never erase pre-existing empty files or a
+   * subsequent launch's reservation */
+  char empty_path[128], ph_path[128];
+  snprintf(empty_path, sizeof(empty_path), "%s/user-empty.vtr", dir);
+  snprintf(ph_path, sizeof(ph_path), "%s/reserved.vtr", dir);
+  int efd = open(empty_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+  assert(efd >= 0 && close(efd) == 0);
+  uint8_t tok_a[VT_RETURN_PLACEHOLDER_SIZE] = {0};
+  uint8_t tok_b[VT_RETURN_PLACEHOLDER_SIZE] = {0};
+  assert(!vt_return_record_read_placeholder(empty_path, tok_a));
+  assert(vt_return_record_create_placeholder(ph_path, tok_a));
+  assert(!vt_return_record_create_placeholder(ph_path, tok_b) &&
+         errno == EEXIST);
+  assert(vt_return_record_read_placeholder(ph_path, tok_b) &&
+         memcmp(tok_a, tok_b, sizeof(tok_a)) == 0);
+  vt_return_record_release_placeholder(empty_path, tok_a);
+  assert(access(empty_path, F_OK) == 0);
+  /* release tok_a, re-reserve with tok_b, verify stale tok_a cannot delete */
+  vt_return_record_release_placeholder(ph_path, tok_a);
+  assert(access(ph_path, F_OK) < 0 && errno == ENOENT);
+  assert(vt_return_record_create_placeholder(ph_path, tok_b));
+  vt_return_record_release_placeholder(ph_path, tok_a);
+  assert(access(ph_path, F_OK) == 0);
+  vt_return_record_release_placeholder(ph_path, tok_b);
+  assert(access(ph_path, F_OK) < 0 && errno == ENOENT);
+  assert(unlink(empty_path) == 0);
+
+  /* --observe must not emit false gap events on healthy multi-slice video */
+  char obs_path[128];
+  snprintf(obs_path, sizeof(obs_path), "%s/observe.log", dir);
+  int saved_out = dup(STDOUT_FILENO);
+  assert(saved_out >= 0);
+  FILE *cap = freopen(obs_path, "w", stdout);
+  assert(cap != NULL);
+  rt.observe = true;
+  rt.have_video = true;
+  rt.video_index = 1;
+  rt.video_record_sequence = 2;   /* 2-slice frame 1 ended at wire seq 2 */
+  rt.video_delivery_sequence = 1; /* assembled picture 1 */
+  viewer.sample_interval = 0;
+  viewer.next_sample = 0;
+  viewer.has_sample_pts = false;
+  vt_client_video_timing t_ok = {
+      .frame = 2, .sequence = 4, .delivery_sequence = 2};
+  assert(on_rt_video_frame(&viewer, &f_rewind, &t_ok));
+  rt.video_index = 2;
+  rt.video_record_sequence = 4;
+  rt.video_delivery_sequence = 2;
+  vt_client_video_timing t_gap = {
+      .frame = 4, .sequence = 8, .delivery_sequence = 4};
+  assert(on_rt_video_frame(&viewer, &f_rewind, &t_gap));
+  fflush(stdout);
+  assert(dup2(saved_out, STDOUT_FILENO) >= 0);
+  close(saved_out);
+  FILE *rf = fopen(obs_path, "r");
+  assert(rf != NULL);
+  char logbuf[2048] = {0};
+  size_t rlen = fread(logbuf, 1, sizeof(logbuf) - 1, rf);
+  fclose(rf);
+  assert(rlen > 0);
+  assert(strstr(logbuf, "\"after\":1") == NULL);
+  assert(strstr(logbuf, "\"event\":\"gap\"") != NULL &&
+         strstr(logbuf, "\"after\":2") != NULL);
+  assert(unlink(obs_path) == 0);
+
+  /* --playout-ms with windowed --intent routes frames through av_sync */
+  rt.observe = false;
+  rt.state.generation = 1;
+  viewer.discover = true;
+  viewer.discovery_count = 0;
+  viewer.discovery_limit = 0;
+  viewer.av_sync = vt_av_sync_create(60);
+  assert(viewer.av_sync != NULL);
+  vt_stream_offer voffer = {.name = "video/main",
+                            .stream = "video/main",
+                            .codec = "rgb565",
+                            .type = QLINQ_CONTENT_VIDEO,
+                            .width = 2,
+                            .height = 2,
+                            .binding = 7};
+  assert(on_rt_stream_video(&viewer, &voffer, &f1, 1));
+  assert(vt_av_sync_get_stats(viewer.av_sync).queue_depth == 1);
+  assert(viewer.discovery_count == 0);
+  vt_av_sync_destroy(viewer.av_sync);
+  viewer.av_sync = NULL;
+
   assert(vt_return_record_remove(path));
   assert(rmdir(dir) == 0);
   return 0;

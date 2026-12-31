@@ -4635,6 +4635,9 @@ int vt_net_host_publish(vt_net_host *host) {
       }
     }
   }
+  if (vt_session_take_encoded_overflow(host->session)) {
+    host->app_keyframe_pending = true;
+  }
   flush_app_reconfigure(host, view);
   if (!publish_video(host, view.generation)) {
     return -1;

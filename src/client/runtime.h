@@ -36,6 +36,7 @@ typedef enum {
 typedef struct {
   uint64_t frame;
   uint64_t sequence;
+  uint64_t delivery_sequence;
   uint64_t arrival_ns;
   uint64_t decode_start_ns;
   uint64_t decode_end_ns;
@@ -155,7 +156,7 @@ typedef struct {
   bool focused, media_active, paused, release;
 
   uint64_t reconnect_since_ns;
-  uint64_t video_index, video_record_sequence;
+  uint64_t video_index, video_record_sequence, video_delivery_sequence;
   uint64_t frames, blocks;
   uint64_t video_received, video_missing;
   uint64_t audio_missing_samples, audio_gaps;

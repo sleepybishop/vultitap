@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/crypto.h>
+#include <openssl/rand.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,7 @@
 #include <unistd.h>
 
 static const uint8_t return_magic[4] = {'V', 'T', 'R', '1'};
+static const uint8_t placeholder_magic[4] = {'V', 'T', 'R', '0'};
 
 enum {
   RETURN_FIXED_BYTES = 4 + 2 + 8 + 1 + 1 + 1 + 1 + 1 + 1 + 2,
@@ -353,16 +355,105 @@ bool vt_return_record_remove_if_match(const char *path,
   return ok;
 }
 
-void vt_return_record_release_placeholder(const char *path) {
-  if (!path || !*path) {
+static bool read_exact_placeholder(const char *path,
+                                   uint8_t out[VT_RETURN_PLACEHOLDER_SIZE]) {
+  int fd = vt_file_open_regular_ro(path);
+  if (fd < 0) {
+    return false;
+  }
+  struct stat st;
+  uint8_t buf[VT_RETURN_PLACEHOLDER_SIZE + 1];
+  size_t len = 0;
+  bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+            st.st_size == VT_RETURN_PLACEHOLDER_SIZE &&
+            vt_file_read_fd_bounded(fd, buf, sizeof(buf), &len) &&
+            len == VT_RETURN_PLACEHOLDER_SIZE &&
+            memcmp(buf, placeholder_magic, sizeof(placeholder_magic)) == 0;
+  close(fd);
+  if (ok && out) {
+    memcpy(out, buf, VT_RETURN_PLACEHOLDER_SIZE);
+  }
+  return ok;
+}
+
+bool vt_return_record_create_placeholder(
+    const char *path, uint8_t token_out[VT_RETURN_PLACEHOLDER_SIZE]) {
+  if (!path || !*path || !token_out) {
+    errno = EINVAL;
+    return false;
+  }
+  uint8_t token[VT_RETURN_PLACEHOLDER_SIZE];
+  memcpy(token, placeholder_magic, sizeof(placeholder_magic));
+  if (RAND_bytes(token + sizeof(placeholder_magic),
+                 (int)(sizeof(token) - sizeof(placeholder_magic))) != 1) {
+    errno = EIO;
+    return false;
+  }
+  int lock = lock_returns(path);
+  if (lock < 0) {
+    return false;
+  }
+  int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    int err = errno;
+    close(lock);
+    errno = err;
+    return false;
+  }
+  size_t sent = 0;
+  bool ok = true;
+  while (sent < sizeof(token)) {
+    ssize_t w = write(fd, token + sent, sizeof(token) - sent);
+    if (w < 0 && errno == EINTR) {
+      continue;
+    }
+    if (w <= 0) {
+      ok = false;
+      break;
+    }
+    sent += (size_t)w;
+  }
+  int err = ok ? 0 : (errno ? errno : EIO);
+  if (close(fd) != 0 && ok) {
+    ok = false;
+    err = errno;
+  }
+  if (!ok) {
+    (void)unlink(path);
+  } else {
+    memcpy(token_out, token, sizeof(token));
+  }
+  close(lock);
+  errno = err;
+  return ok;
+}
+
+bool vt_return_record_read_placeholder(
+    const char *path, uint8_t token_out[VT_RETURN_PLACEHOLDER_SIZE]) {
+  if (!path || !*path || !token_out) {
+    return false;
+  }
+  int lock = lock_returns(path);
+  if (lock < 0) {
+    return false;
+  }
+  bool ok = read_exact_placeholder(path, token_out);
+  close(lock);
+  return ok;
+}
+
+void vt_return_record_release_placeholder(
+    const char *path, const uint8_t token[VT_RETURN_PLACEHOLDER_SIZE]) {
+  if (!path || !*path || !token) {
     return;
   }
   int lock = lock_returns(path);
   if (lock < 0) {
     return;
   }
-  struct stat st;
-  if (lstat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0) {
+  uint8_t cur[VT_RETURN_PLACEHOLDER_SIZE];
+  if (read_exact_placeholder(path, cur) &&
+      CRYPTO_memcmp(cur, token, sizeof(cur)) == 0) {
     (void)unlink(path);
   }
   close(lock);

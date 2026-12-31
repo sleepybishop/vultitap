@@ -124,6 +124,8 @@ typedef struct {
   uint16_t pointer_buttons;
   SDL_PenID pen_id;
   vt_pen_state pen;
+  bool has_remember_placeholder;
+  uint8_t remember_placeholder[VT_RETURN_PLACEHOLDER_SIZE];
 } client;
 
 static volatile sig_atomic_t stop_requested;
@@ -480,7 +482,9 @@ static bool observe_frame(client *viewer, const vt_video *frame,
   if (viewer->observe_limit && viewer->frame_count >= viewer->observe_limit) {
     return true;
   }
-  if (rt->have_video && sequence > rt->video_record_sequence + 1) {
+  uint64_t prev_seq = rt->video_delivery_sequence ? rt->video_delivery_sequence
+                                                  : rt->video_record_sequence;
+  if (rt->have_video && prev_seq && sequence > prev_seq + 1) {
     printf("{\"v\":1,\"event\":\"gap\",\"generation\":%" PRIu64
            ",\"after\":%" PRIu64 ",\"before\":%" PRIu64 "}\n",
            rt->state.generation, rt->video_index, frame->index);
@@ -931,6 +935,15 @@ static bool on_rt_stream_video(void *opaque, const vt_stream_offer *offer,
     if (!viewer->discover) {
       return update_remote_texture(viewer, offer, frame);
     }
+    if (viewer->av_sync) {
+      vt_client_video_timing timing = {
+          .frame = frame->index,
+          .sequence = sequence,
+          .arrival_ns = vt_ipc_now(),
+      };
+      return vt_av_sync_push(viewer->av_sync, state->generation, frame, &timing,
+                             timing.arrival_ns);
+    }
     viewer->discovery_count++;
     return update_texture(viewer, frame);
   }
@@ -984,7 +997,9 @@ static bool on_rt_video_frame(void *opaque, const vt_video *frame,
   client *viewer = opaque;
   if (viewer->rt->observe) {
     trace_presentation(viewer, timing);
-    return observe_frame(viewer, frame, timing->sequence);
+    uint64_t observe_seq = timing->delivery_sequence ? timing->delivery_sequence
+                                                     : timing->sequence;
+    return observe_frame(viewer, frame, observe_seq);
   }
   if (viewer->av_sync) {
     return vt_av_sync_push(viewer->av_sync, viewer->rt->state.generation, frame,
@@ -3049,8 +3064,13 @@ static bool run(client *viewer, uint64_t frame_limit) {
       }
       const vt_video *due = vt_av_sync_pop_due(
           viewer->av_sync, now_ns, have_audio, audio_clk, &rt->presentation);
-      if (due && !update_texture(viewer, due)) {
-        return false;
+      if (due) {
+        if (viewer->discover) {
+          viewer->discovery_count++;
+        }
+        if (!update_texture(viewer, due)) {
+          return false;
+        }
       }
     }
     if (!rt->observe) {
@@ -3616,18 +3636,26 @@ int main(int argc, char **argv) {
   viewer->data_dashboard = !observe && single_data;
   viewer->discovery_limit = discover ? frame_limit : 0;
   viewer->observe_limit = (!discover && observe) ? frame_limit : 0;
+  viewer->remember_path = local_observer ? NULL : launch.remember_path;
+  if (viewer->remember_path && *viewer->remember_path) {
+    viewer->has_remember_placeholder = vt_return_record_read_placeholder(
+        viewer->remember_path, viewer->remember_placeholder);
+  }
   viewer->rt = vt_client_create(&rt_cfg);
   if (launch.kind == VT_LAUNCH_INVITE && viewer->rt) {
     char err[160] = {0};
     if (!invite_compatible(viewer, &launch.invite, err, sizeof(err))) {
       fprintf(stderr, "%s\n", err);
+      if (viewer->has_remember_placeholder) {
+        vt_return_record_release_placeholder(viewer->remember_path,
+                                             viewer->remember_placeholder);
+      }
       vt_launch_target_cleanse(&launch);
       vt_client_destroy(viewer->rt);
       free(viewer);
       return EXIT_FAILURE;
     }
   }
-  viewer->remember_path = local_observer ? NULL : launch.remember_path;
   viewer->return_file = launch.return_file;
   if (using_return) {
     viewer->opened_return = launch.return_rec;
@@ -3758,8 +3786,10 @@ int main(int argc, char **argv) {
     ok = run(viewer, frame_limit);
     maybe_save_return(viewer, true);
   }
-  if (viewer->remember_path && !viewer->remember_saved) {
-    vt_return_record_release_placeholder(viewer->remember_path);
+  if (viewer->remember_path && !viewer->remember_saved &&
+      viewer->has_remember_placeholder) {
+    vt_return_record_release_placeholder(viewer->remember_path,
+                                         viewer->remember_placeholder);
   }
   bool return_rejected =
       using_return && viewer->rt && viewer->rt->return_rejected;

@@ -58,6 +58,7 @@ bool vt_app_runner_input_reset(vt_app_runner *, const char *name,
 bool vt_app_runner_take_notice(vt_app_runner *, vt_notice_level *level,
                                char *message, size_t capacity);
 const vt_video *vt_app_runner_take_video(vt_app_runner *);
+bool vt_app_runner_take_encoded_overflow(vt_app_runner *);
 const vt_audio *vt_app_runner_take_audio(vt_app_runner *);
 bool vt_app_runner_audio_pending(vt_app_runner *);
 vt_app_thread_stats vt_app_runner_get_stats(vt_app_runner *);

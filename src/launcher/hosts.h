@@ -78,11 +78,13 @@ bool vt_hosts_return_path(const vt_host_store *store, const vt_known_host *host,
                           char *out, size_t cap);
 
 /* prepare a safe private return file path for a host label (creating
- * <store_dir>/returns with 0700) */
-bool vt_hosts_prepare_return_path(vt_host_store *store, const char *label,
-                                  char slug_out[VT_HOST_SLUG_MAX],
-                                  char path_out[640], char *err,
-                                  size_t err_cap);
+ * <store_dir>/returns with 0700). if a fresh placeholder file is reserved,
+ * sets *placeholder_created and writes its ownership token to placeholder_out
+ */
+bool vt_hosts_prepare_return_path(
+    vt_host_store *store, const char *label, char slug_out[VT_HOST_SLUG_MAX],
+    char path_out[640], uint8_t placeholder_out[VT_RETURN_PLACEHOLDER_SIZE],
+    bool *placeholder_created, char *err, size_t err_cap);
 
 /* index the child's saved guest return and preserve its friendly name */
 bool vt_hosts_record_return(vt_host_store *store, const char *slug,

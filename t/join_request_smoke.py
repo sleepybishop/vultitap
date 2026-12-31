@@ -448,6 +448,54 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
         assert sw_proc.returncode != 0, (out, err)
         assert "expired" in err.lower(), (out, err)
 
+        # 7b. Removing an earlier contact while request-join --remember waits for
+        # approval must not shift the target host label onto a neighbor contact.
+        alias_env = dict(base_env, VULTITAP_LAUNCHER_DIR=str(tmp / "alias-guest-cfg"))
+        run_json([launcher_bin, "contact-add", contact_text, "--name", "AAA First", "--json"], env=alias_env)
+        run_json([launcher_bin, "contact-add", contact_text, "--name", "BBB Target", "--json"], env=alias_env)
+        run_json([launcher_bin, "contact-add", contact_text, "--name", "CCC Neighbor", "--json"], env=alias_env)
+        alias_proc = subprocess.Popen(
+            [
+                launcher_bin,
+                "request-join",
+                "bbb-target",
+                "--watch",
+                "--name",
+                "AliasGuest",
+                "--client",
+                client_bin,
+                "--remember",
+                "--",
+                "--observe",
+                "--frames",
+                "1",
+            ],
+            env=alias_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            a_req_id, _, _ = wait_for_pending_line(alias_proc)
+            wait_for_join_request(launcher_bin, "living-room", a_req_id, op1_env)
+            # Delete AAA First before approval so store.entries[] shifts in place
+            run_json([launcher_bin, "forget-contact", "aaa-first", "--json"], env=alias_env)
+            run_json([launcher_bin, "approve", "living-room", str(a_req_id), "watch", "--json"], env=op1_env)
+            a_out, a_err = alias_proc.communicate(timeout=20)
+            assert alias_proc.returncode == 0, (alias_proc.returncode, a_out, a_err)
+        finally:
+            if alias_proc.poll() is None:
+                alias_proc.terminate()
+                alias_proc.wait(timeout=5)
+        alias_hosts = {
+            h["slug"]: h
+            for h in run_json([launcher_bin, "hosts", "--offline", "--json"], env=alias_env)["hosts"]
+        }
+        assert alias_hosts["bbb-target"]["has_return"] is True, alias_hosts
+        assert alias_hosts["ccc-neighbor"]["has_return"] is False, alias_hosts
+        assert not (tmp / "alias-guest-cfg" / "returns" / "ccc-neighbor.vtr").exists()
+
         # 8. Disable join requests -> clears listener, off after reboot
         off = run_json(
             [launcher_bin, "join-requests", "living-room", "off", "--json"],

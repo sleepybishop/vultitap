@@ -11,6 +11,7 @@
 
 typedef struct {
   uint64_t first_sample;
+  uint64_t sequence;
   uint64_t pts_ns;
   uint64_t received_at;
   uint64_t playout_expires_ns;
@@ -27,6 +28,7 @@ typedef struct {
   size_t opus_frame_samples;
   bool have_sample;
   uint64_t next_sample;
+  uint64_t last_sequence;
   vt_audio_pending *reorder;
   size_t reorder_count;
 } vt_audio_receiver;

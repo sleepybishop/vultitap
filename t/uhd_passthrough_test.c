@@ -670,6 +670,73 @@ static void test_slice_modes(void) {
     }
   }
 
+  /* encoded queue overflow must latch a keyframe request once and trim on drain
+   */
+  for (int thread = 0; thread <= 1; thread++) {
+    /* 1) burst 64 slices -> grows ring past 16, then drain to trim */
+    mock_encoded_opts burst = {.width = 1280,
+                               .height = 720,
+                               .format = VT_PIXFMT_H264,
+                               .idr_slices = 64,
+                               .idr_slice_bytes = 16384};
+    vt_catalog_entry entry = {
+        .id = "uhd-burst",
+        .ops = &mock_ops,
+        .config = {.width = 1280, .height = 720, .options = &burst}};
+    vt_session *s = vt_session_create(&entry, 1);
+    assert(s);
+    vt_wake wake = {-1, -1};
+    if (thread) {
+      assert(vt_wake_open(&wake));
+      vt_session_use_app_thread(s, wake.write_fd);
+    }
+    assert(vt_session_select(s, "uhd-burst") == VT_SELECT_OK);
+    uint64_t next = 0, gen = 0;
+    assert(vt_session_step(s, vt_ipc_now(), &next) == 0);
+    if (thread) {
+      for (unsigned i = 0; i < 500 && !vt_session_app_stats(s).steps; i++)
+        usleep(200);
+    }
+    for (unsigned i = 0; i < 64; i++) {
+      assert(vt_session_take_video(s, &gen) != NULL);
+    }
+    assert(vt_session_take_video(s, &gen) == NULL);
+    assert(!vt_session_take_encoded_overflow(s));
+    vt_session_destroy(s);
+    if (thread)
+      vt_wake_close(&wake);
+
+    /* 2) oversized multi-slice frame overflows 16 MiB cap -> latches once */
+    mock_encoded_opts ovf = {.width = 1280,
+                             .height = 720,
+                             .format = VT_PIXFMT_H264,
+                             .idr_slices = 17,
+                             .idr_slice_bytes = 1000000};
+    vt_catalog_entry ovf_entry = {
+        .id = "uhd-ovf",
+        .ops = &mock_ops,
+        .config = {.width = 1280, .height = 720, .options = &ovf}};
+    s = vt_session_create(&ovf_entry, 1);
+    assert(s);
+    wake = (vt_wake){-1, -1};
+    if (thread) {
+      assert(vt_wake_open(&wake));
+      vt_session_use_app_thread(s, wake.write_fd);
+    }
+    assert(vt_session_select(s, "uhd-ovf") == VT_SELECT_OK);
+    assert(vt_session_step(s, vt_ipc_now(), &next) == 0);
+    if (thread) {
+      for (unsigned i = 0; i < 500 && !vt_session_app_stats(s).steps; i++)
+        usleep(200);
+    }
+    assert(vt_session_take_encoded_overflow(s));
+    assert(!vt_session_take_encoded_overflow(s));
+    assert(vt_session_take_video(s, &gen) == NULL);
+    vt_session_destroy(s);
+    if (thread)
+      vt_wake_close(&wake);
+  }
+
   /* late keyframe repair before a newer dropped delta must reject next delta */
   vt_video_assembly a = {0};
   const uint8_t pkt[4] = {0, 0, 1, 0x65};

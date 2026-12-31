@@ -325,6 +325,68 @@ static void test_sliceless_multi_slice_and_withdraw(void) {
   vt_client_destroy(rt);
 }
 
+static void test_repaired_multi_slice_keyframe(void) {
+  /* newer delta seq=3 arrives before a two-slice repaired keyframe (seq 1, 2):
+   * both default video and explicit stream video must accept slice 2 */
+  raw_au_probe au = {0};
+  vt_client_config cfg = {
+      .observe = true,
+      .raw_encoded_video = true,
+      .callbacks = {.opaque = &au, .on_encoded_video = on_raw_au_probe},
+  };
+  vt_client_runtime *rt = vt_client_create(&cfg);
+  assert(rt);
+  rt->state.generation = 1;
+  setup_video_offer(rt, 5, "h264");
+
+  uint8_t s1[128], s2[128], s3[128];
+  const uint8_t p1[8] = {0, 0, 0, 1, 0x65, 1, 2, 3};
+  const uint8_t p2[8] = {0, 0, 0, 1, 0x65, 4, 5, 6};
+  const uint8_t p3[8] = {0, 0, 0, 1, 0x41, 7, 8, 9};
+  vt_stream_sample_meta m1 = {.keyframe = true, .slice_more = true};
+  vt_stream_sample_meta m2 = {.keyframe = false, .slice_more = false};
+  vt_stream_sample_meta m3 = {.keyframe = false, .slice_more = false};
+  size_t h1 = vt_stream_sample_write_header(s1, sizeof(s1), 1, 5, 1, 1000, &m1);
+  size_t h2 = vt_stream_sample_write_header(s2, sizeof(s2), 1, 5, 2, 1000, &m2);
+  size_t h3 = vt_stream_sample_write_header(s3, sizeof(s3), 1, 5, 3, 2000, &m3);
+  assert(h1 > 0 && h2 > 0 && h3 > 0);
+  memcpy(s1 + h1, p1, sizeof(p1));
+  memcpy(s2 + h2, p2, sizeof(p2));
+  memcpy(s3 + h3, p3, sizeof(p3));
+
+  qlinq_event_t e3 = {.content_type = QLINQ_CONTENT_VIDEO,
+                      .record = {.sequence = 3,
+                                 .group_id = VT_NET_VIDEO_FRAMED | 2,
+                                 .priority = VT_NET_VIDEO_FIRST,
+                                 .data = s3,
+                                 .size = h3 + sizeof(p3)}};
+  qlinq_event_t e1 = {.content_type = QLINQ_CONTENT_VIDEO,
+                      .record = {.sequence = 1,
+                                 .group_id = VT_NET_VIDEO_FRAMED | 1,
+                                 .priority = VT_NET_VIDEO_FIRST,
+                                 .data = s1,
+                                 .size = h1 + sizeof(p1)}};
+  qlinq_event_t e2 = {.content_type = QLINQ_CONTENT_VIDEO,
+                      .record = {.sequence = 2,
+                                 .group_id = VT_NET_VIDEO_FRAMED | 1,
+                                 .priority = 0,
+                                 .data = s2,
+                                 .size = h2 + sizeof(p2)}};
+
+  /* default video path (runtime.c): waiting for key when delta seq=3 arrives */
+  rt->priv->assembly.need_key = true;
+  assert(receive_av_video(rt, &e3));
+  assert(au.len == 0 && rt->priv->last_received_sequence == 3);
+  assert(receive_av_video(rt, &e1));
+  assert(au.len == 0 && rt->priv->assembly.size == sizeof(p1) &&
+         rt->priv->assembly.key);
+  assert(receive_av_video(rt, &e2));
+  assert(au.key && au.len == sizeof(p1) + sizeof(p2));
+  assert(memcmp(au.bytes, p1, sizeof(p1)) == 0);
+  assert(memcmp(au.bytes + sizeof(p1), p2, sizeof(p2)) == 0);
+  vt_client_destroy(rt);
+}
+
 static void test_repaired_keyframe_before_first_picture(void) {
   /* delta seq=2 arriving before repaired keyframe seq=1 must not advance
    * assembly sequence and block the repaired keyframe */
@@ -803,6 +865,99 @@ static void test_audio_receiver_reorder_and_plc(void) {
 
   vt_audio_receiver_close(&rx);
 }
+
+static bool count_loop_blocks(void *ctx, const vt_audio *block, uint32_t rate,
+                              bool opus, bool protected_audio, bool plc,
+                              uint64_t missing, size_t wire_bytes) {
+  (void)block;
+  (void)rate;
+  (void)protected_audio;
+  (void)missing;
+  (void)wire_bytes;
+  assert(opus);
+  if (!plc) {
+    (*(unsigned *)ctx)++;
+  }
+  return true;
+}
+
+static void test_short_loop_opus(void) {
+  if (!vt_opus_available()) {
+    return;
+  }
+  vt_opus *enc = NULL;
+  int16_t src[VT_OPUS_SAMPLES * 2] = {0};
+  vt_audio in = {.samples = src, .frame_count = VT_OPUS_SAMPLES};
+  opus_pkt_buf captured = {0};
+  assert(vt_opus_encode(&enc, VT_OPUS_RATE, &in, capture_opus_pkt, &captured));
+  assert(captured.len > 0);
+  vt_opus_close(&enc);
+
+  vt_stream_offer offer = {.name = "audio/loop",
+                           .stream = "audio/loop",
+                           .schema = "audio-v1",
+                           .codec = "opus",
+                           .type = QLINQ_CONTENT_AUDIO,
+                           .delivery = QLINQ_DELIVERY_FIXEDRATE,
+                           .sample_rate = VT_OPUS_RATE,
+                           .channels = 2,
+                           .binding = 11};
+  int16_t pcm[VT_OPUS_MAX_FRAMES * 2];
+
+  for (int prot = 0; prot <= 1; prot++) {
+    vt_audio_receiver rx = {0};
+    unsigned delivered = 0;
+    uint64_t seq = 0;
+    uint64_t now = UINT64_C(1000000000);
+    /* 3 passes of 500 ms (50 x 10 ms) must deliver all 150 packets */
+    for (unsigned pass = 0; pass < 3; pass++) {
+      for (unsigned i = 0; i < 50; i++) {
+        uint8_t
+            wire[VT_SAMPLE_HEADER + VT_AUDIO_V1_HEADER + VT_OPUS_PACKET_MAX];
+        vt_stream_sample samp = {0};
+        size_t n = vt_audio_v1_encode_opus(wire, sizeof(wire), 1, offer.binding,
+                                           ++seq, (uint64_t)i * VT_OPUS_SAMPLES,
+                                           (uint64_t)i * UINT64_C(10000000),
+                                           captured.data, captured.len);
+        assert(n > 0);
+        assert(
+            vt_stream_sample_decode(&(qlinq_record_t){.data = wire, .size = n},
+                                    1, offer.binding, &samp));
+        now += UINT64_C(10000000);
+        assert(vt_audio_receiver_receive(
+            &rx, pcm, VT_OPUS_MAX_FRAMES, &offer, VT_OPUS_RATE, prot != 0,
+            &samp, 64, true, now, count_loop_blocks, &delivered));
+        if (prot) {
+          assert(vt_audio_receiver_pump(&rx, pcm, VT_OPUS_MAX_FRAMES,
+                                        now + UINT64_C(40000000),
+                                        count_loop_blocks, &delivered));
+        }
+      }
+    }
+    assert(delivered == 150);
+    /* true stale duplicate with older sequence is still dropped */
+    uint8_t
+        dup_wire[VT_SAMPLE_HEADER + VT_AUDIO_V1_HEADER + VT_OPUS_PACKET_MAX];
+    vt_stream_sample dup = {0};
+    size_t dn =
+        vt_audio_v1_encode_opus(dup_wire, sizeof(dup_wire), 1, offer.binding,
+                                seq - 1, 0, 0, captured.data, captured.len);
+    assert(dn > 0);
+    assert(
+        vt_stream_sample_decode(&(qlinq_record_t){.data = dup_wire, .size = dn},
+                                1, offer.binding, &dup));
+    assert(vt_audio_receiver_receive(&rx, pcm, VT_OPUS_MAX_FRAMES, &offer,
+                                     VT_OPUS_RATE, prot != 0, &dup, 64, true,
+                                     now, count_loop_blocks, &delivered));
+    if (prot) {
+      assert(vt_audio_receiver_pump(&rx, pcm, VT_OPUS_MAX_FRAMES,
+                                    now + UINT64_C(100000000),
+                                    count_loop_blocks, &delivered));
+    }
+    assert(delivered == 150);
+    vt_audio_receiver_close(&rx);
+  }
+}
 #endif
 
 static qlinq_send_result_t camera_status;
@@ -882,10 +1037,12 @@ int main(void) {
   test_checkpoint_index_rewind();
   test_sparse_echo_and_sliceless_au();
   test_sliceless_multi_slice_and_withdraw();
+  test_repaired_multi_slice_keyframe();
   test_repaired_keyframe_before_first_picture();
 #ifdef VT_WITH_CODECS
   test_opus_pts_and_duration();
   test_audio_receiver_reorder_and_plc();
+  test_short_loop_opus();
 #endif
   if (!vt_predictive_available(VT_VIDEO_H264)) {
     return 0;

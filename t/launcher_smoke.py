@@ -833,6 +833,27 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
         run_json([launcher_bin, "forget-return", "room-a-2", "--json"], env=env)
 
         # Malformed, tampered-TLS, revoked, and raced single-use VT1 invites.
+        # A pre-existing empty --remember file passed directly must not be deleted on failure.
+        user_empty = tmp / "user-empty.vtr"
+        user_empty.write_bytes(b"")
+        bad_file = tmp / "bad.vti"
+        bad_file.write_text("VT2-abcd")
+        failed_keep = run_cmd(
+            [
+                client_bin,
+                "--invite-file",
+                str(bad_file),
+                "--remember",
+                str(user_empty),
+                "--frames",
+                "2",
+            ],
+            env=env,
+            expect_ok=False,
+        )
+        assert "VT1 invite" in failed_keep.stderr, failed_keep.stderr
+        assert user_empty.exists(), "client deleted pre-existing empty --remember file"
+
         for bad_tok in ("VT2-abcd", "VT1-!", "VT1-" + "A" * 7000):
             bad_file = tmp / "bad.vti"
             bad_file.write_text(bad_tok)

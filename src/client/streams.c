@@ -904,7 +904,9 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
     if (!vt_predictive_dimensions_supported(mode, fw, fh) || !sample.size) {
       return true;
     }
-    if (sample.sequence <= sub->last_received_sequence &&
+    bool key_cont = sub->assembly.size && sub->assembly.key &&
+                    sample.sequence == sub->assembly.sequence + 1;
+    if (sample.sequence <= sub->last_received_sequence && !key_cont &&
         (!sample.keyframe || sample.sequence <= sub->last_keyframe_sequence ||
          sample.sequence <= sub->last_sequence)) {
       return true;

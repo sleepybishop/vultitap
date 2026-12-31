@@ -90,7 +90,7 @@ struct vt_session {
   vt_picture encoded_borrowed;
   size_t encoded_cap, encoded_head, encoded_count, encoded_bytes;
   size_t encoded_cur_slices;
-  bool encoded_drop_until_key, encoded_input_more;
+  bool encoded_drop_until_key, encoded_overflow, encoded_input_more;
   uint64_t encoded_input_index, encoded_input_pts;
   struct {
     vt_audio block;
@@ -129,13 +129,34 @@ static bool valid_manifest(const vt_manifest *manifest) {
   return true;
 }
 
+static void trim_encoded_queue(vt_session *session) {
+  if (session->encoded_count || !session->encoded) {
+    return;
+  }
+  session->encoded_head = 0;
+  for (size_t i = 1; i < session->encoded_cap; i++) {
+    free(session->encoded[i].bytes);
+    session->encoded[i] = (vt_picture){0};
+  }
+  if (session->encoded_cap > SESSION_ENCODED_INIT_SLOTS) {
+    vt_picture *shrunk =
+        realloc(session->encoded, SESSION_ENCODED_INIT_SLOTS * sizeof(*shrunk));
+    if (shrunk) {
+      session->encoded = shrunk;
+      session->encoded_cap = SESSION_ENCODED_INIT_SLOTS;
+    }
+  }
+}
+
 static void reset_encoded_queue(vt_session *session) {
   session->encoded_head = 0;
   session->encoded_count = 0;
   session->encoded_bytes = 0;
   session->encoded_cur_slices = 0;
   session->encoded_drop_until_key = false;
+  session->encoded_overflow = false;
   session->encoded_input_more = false;
+  trim_encoded_queue(session);
 }
 
 static void rollback_partial_encoded(vt_session *session) {
@@ -219,20 +240,32 @@ static void queue_video(void *context, uint64_t generation,
         session->encoded_bytes = 0;
         session->encoded_cur_slices = 0;
       } else {
+        if (!session->encoded_drop_until_key) {
+          session->encoded_overflow = true;
+        }
         rollback_partial_encoded(session);
+        trim_encoded_queue(session);
         session->encoded_drop_until_key = true;
         return;
       }
     }
     if (!grow_encoded_queue(session)) {
+      if (!session->encoded_drop_until_key) {
+        session->encoded_overflow = true;
+      }
       rollback_partial_encoded(session);
+      trim_encoded_queue(session);
       session->encoded_drop_until_key = true;
       return;
     }
     size_t tail =
         (session->encoded_head + session->encoded_count) % session->encoded_cap;
     if (!vt_picture_copy(&session->encoded[tail], frame)) {
+      if (!session->encoded_drop_until_key) {
+        session->encoded_overflow = true;
+      }
       rollback_partial_encoded(session);
+      trim_encoded_queue(session);
       session->encoded_drop_until_key = true;
       return;
     }
@@ -242,6 +275,7 @@ static void queue_video(void *context, uint64_t generation,
     session->encoded_cur_slices =
         frame->slice_more ? session->encoded_cur_slices + 1 : 0;
     session->encoded_drop_until_key = false;
+    session->encoded_overflow = false;
     return;
   }
   if (vt_picture_copy(&session->video, frame)) {
@@ -1490,6 +1524,7 @@ const vt_video *vt_session_take_video(vt_session *session,
     if (session->encoded_cur_slices > session->encoded_count) {
       session->encoded_cur_slices = session->encoded_count;
     }
+    trim_encoded_queue(session);
     *generation = session->router.generation;
     return &session->encoded_borrowed.frame;
   }
@@ -1499,6 +1534,18 @@ const vt_video *vt_session_take_video(vt_session *session,
   session->video_pending = false;
   *generation = session->router.generation;
   return &session->video.frame;
+}
+
+bool vt_session_take_encoded_overflow(vt_session *session) {
+  if (!session) {
+    return false;
+  }
+  if (session->runner) {
+    return vt_app_runner_take_encoded_overflow(session->runner);
+  }
+  bool overflow = session->encoded_overflow;
+  session->encoded_overflow = false;
+  return overflow;
 }
 
 const vt_audio *vt_session_take_audio(vt_session *session,

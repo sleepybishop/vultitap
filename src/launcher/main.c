@@ -297,8 +297,11 @@ static int dispatch_invite_and_remember(vt_host_store *store,
 
   char rem_slug[VT_HOST_SLUG_MAX] = {0};
   char rem_path[640] = {0};
+  uint8_t rem_placeholder[VT_RETURN_PLACEHOLDER_SIZE] = {0};
+  bool rem_placeholder_created = false;
   if (remember_label && *remember_label) {
     if (!vt_hosts_prepare_return_path(store, remember_label, rem_slug, rem_path,
+                                      rem_placeholder, &rem_placeholder_created,
                                       err, sizeof(err))) {
       fprintf(stderr, "%s\n", err);
       return EXIT_FAILURE;
@@ -311,8 +314,8 @@ static int dispatch_invite_and_remember(vt_host_store *store,
   bool ok = vt_dispatch_spawn(exec_path, canonical, extra_argc, extra_argv,
                               !detach, &exit_code, err, sizeof(err));
   if (!ok) {
-    if (rem_path[0]) {
-      vt_return_record_release_placeholder(rem_path);
+    if (rem_placeholder_created) {
+      vt_return_record_release_placeholder(rem_path, rem_placeholder);
     }
     fprintf(stderr, "%s\n", err);
     return EXIT_FAILURE;
@@ -322,7 +325,9 @@ static int dispatch_invite_and_remember(vt_host_store *store,
     bool saved = vt_hosts_record_return(store, rem_slug, remember_label, err,
                                         sizeof(err));
     if (!saved) {
-      vt_return_record_release_placeholder(rem_path);
+      if (rem_placeholder_created) {
+        vt_return_record_release_placeholder(rem_path, rem_placeholder);
+      }
       if (exit_code == 0) {
         fprintf(stderr, "Could not remember host: %s.\n", err);
       }
@@ -1304,26 +1309,29 @@ static int cmd_request_join(const char *config_dir, int argc, char *argv[]) {
     return EXIT_FAILURE;
   }
   vt_host_contact contact = {0};
-  const char *label = target;
+  char label_buf[VT_INVITE_NAME_SIZE] = {0};
   const vt_known_host *known = vt_hosts_find_const(&store, target);
   if (known && known->has_contact) {
     if (!vt_hosts_load_contact(&store, known, &contact, err, sizeof(err))) {
       fprintf(stderr, "%s\n", err);
       return EXIT_FAILURE;
     }
-    label = known->name[0] ? known->name : known->slug;
+    snprintf(label_buf, sizeof(label_buf), "%s",
+             known->name[0] ? known->name : known->slug);
   } else if (strncmp(target, "VTC1-", 5) == 0) {
     if (!vt_contact_decode(target, &contact)) {
       fputs("invalid VTC1 host contact\n", stderr);
       return EXIT_FAILURE;
     }
-    label = contact.tls_name[0] ? contact.tls_name : contact.address;
+    snprintf(label_buf, sizeof(label_buf), "%s",
+             contact.tls_name[0] ? contact.tls_name : contact.address);
   } else if (!vt_contact_read(target, &contact)) {
     fprintf(stderr, "no saved host contact or readable .vtc file for '%s'\n",
             target);
     return EXIT_FAILURE;
   } else {
-    label = contact.tls_name[0] ? contact.tls_name : contact.address;
+    snprintf(label_buf, sizeof(label_buf), "%s",
+             contact.tls_name[0] ? contact.tls_name : contact.address);
   }
 
   vt_join_client_result res = {0};
@@ -1342,7 +1350,7 @@ static int cmd_request_join(const char *config_dir, int argc, char *argv[]) {
     return EXIT_FAILURE;
   }
   int rc = dispatch_invite_and_remember(
-      &store, &invite, res.token, client_override, remember ? label : NULL,
+      &store, &invite, res.token, client_override, remember ? label_buf : NULL,
       detach, extra_argc, extra_argv);
   OPENSSL_cleanse(&invite, sizeof(invite));
   OPENSSL_cleanse(&res, sizeof(res));
