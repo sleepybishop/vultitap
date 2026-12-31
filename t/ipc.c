@@ -294,6 +294,28 @@ static void check_framing(void) {
   CHECK(pen_mdec.endpoint_count == 2 &&
         pen_mdec.endpoints[1].device == VT_DEVICE_PEN);
 
+  /* router rejects out-of-range pen tilt/rotation and reserved flags */
+  vt_router pen_router = {.generation = 1, .manifest = pen_manifest};
+  vt_grant pen_grant = {0};
+  CHECK(vt_router_claim(&pen_router, 10, 1, &pen_grant));
+  vt_input bad_router_pen = {
+      .seat = 1,
+      .endpoint = 2,
+      .device = VT_DEVICE_PEN,
+      .sequence = 1,
+      .state.pen = {.tilt_x = VT_PEN_TILT_MAX + 1,
+                    .flags = VT_PEN_IN_PROXIMITY},
+  };
+  CHECK(!vt_router_input(&pen_router, 10, &pen_grant, &bad_router_pen));
+  bad_router_pen.state.pen.tilt_x = 0;
+  bad_router_pen.state.pen.rotation = -VT_PEN_ROTATION_MAX - 1;
+  CHECK(!vt_router_input(&pen_router, 10, &pen_grant, &bad_router_pen));
+  bad_router_pen.state.pen.rotation = 0;
+  bad_router_pen.state.pen.flags = 0x0100;
+  CHECK(!vt_router_input(&pen_router, 10, &pen_grant, &bad_router_pen));
+  bad_router_pen.state.pen.flags = VT_PEN_IN_PROXIMITY | VT_PEN_DOWN;
+  CHECK(vt_router_input(&pen_router, 10, &pen_grant, &bad_router_pen));
+
   /* multi_media manifest flag and VT_IPC_CAMERA_H264 round-trip */
   vt_manifest mm_in = {
       .width = 640,

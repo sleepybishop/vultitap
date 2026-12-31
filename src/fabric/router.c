@@ -69,6 +69,16 @@ bool vt_router_input(vt_router *router, uint64_t owner, const vt_grant *grant,
   if (input->seat != grant->seat || !authorized_seat(router, owner, grant)) {
     return false;
   }
+  if (input->device == VT_DEVICE_PEN) {
+    const vt_pen_state *pen = &input->state.pen;
+    if (pen->tilt_x < -VT_PEN_TILT_MAX || pen->tilt_x > VT_PEN_TILT_MAX ||
+        pen->tilt_y < -VT_PEN_TILT_MAX || pen->tilt_y > VT_PEN_TILT_MAX ||
+        pen->rotation < -VT_PEN_ROTATION_MAX ||
+        pen->rotation > VT_PEN_ROTATION_MAX ||
+        (pen->flags & ~VT_PEN_FLAGS_MASK) != 0) {
+      return false;
+    }
+  }
   for (size_t index = 0; index < router->manifest.endpoint_count; index++) {
     const vt_endpoint *endpoint = &router->manifest.endpoints[index];
     if (endpoint->endpoint == input->endpoint &&

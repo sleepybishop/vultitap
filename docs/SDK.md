@@ -506,6 +506,13 @@ and wait for `on_seat_claimed`. Use the matching client calls.
 | Keyboard | `vt_client_queue_key` for press and release |
 | Pointer | `vt_client_queue_pointer` for relative motion, `vt_client_queue_pointer_abs` for normalized coordinates and `vt_client_queue_pointer_wheel` for scrolling |
 | Touch | `vt_client_set_touch` with position and contact state |
+| Pen | `vt_client_set_pen_state` with normalized position, pressure, tilt, flags and optional barrel axes |
+
+On the app side, `VT_DEVICE_PEN` delivers `input->state.pen` (`vt_pen_state`)
+with normalized `0..65535` `x`, `y` and `pressure`, centidegree `-9000..9000`
+`tilt_x` and `tilt_y`, a `VT_PEN_*` flag mask (`DOWN`, `BUTTON_1..5`, `ERASER`,
+`IN_PROXIMITY`) and optional `distance`, centidegree `-18000..18000`
+`rotation`, `slider` and `tangential_pressure`.
 
 Clear local input when control ends. Call `vt_client_release_seat` when
 the user gives up the controller. Keep window and input handling separate

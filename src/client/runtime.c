@@ -445,8 +445,14 @@ static void clear_grant(vt_client_runtime *rt) {
   p->pad_mask = 0;
   p->pad_sent_axes = (vt_pad_axes){0};
   p->touch_at = 0;
+  p->touch_pressed = false;
+  p->touch_x = 0;
+  p->touch_y = 0;
   p->touch_sent_pressed = false;
+  p->touch_sent_x = 0;
+  p->touch_sent_y = 0;
   p->pen_at = 0;
+  p->pen_state = (vt_pen_state){0};
   p->pen_sent = (vt_pen_state){0};
   vt_opus_close(&p->mic_encoder);
 }
@@ -2127,8 +2133,9 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
   if (!endpoint && rt->paused) {
     /* flush queued release events, then pause refreshes so host neutralizes */
     while (p->input_count) {
-      qlinq_send_result_t result = vt_net_send_input(
-          rt->events_stream, &rt->grant, &p->inputs[p->input_head]);
+      const vt_input *ev = &p->inputs[p->input_head];
+      qlinq_send_result_t result =
+          vt_net_send_input(rt->events_stream, &rt->grant, ev);
       if (result == QLINQ_SEND_WOULD_BLOCK ||
           result == QLINQ_SEND_NO_SUBSCRIBERS) {
         break;
@@ -2136,11 +2143,24 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
       if (result == QLINQ_SEND_FAILED || result == QLINQ_SEND_INVALID) {
         return false;
       }
+      if (ev->device == VT_DEVICE_TOUCH) {
+        p->touch_sent_x = ev->state.touch.x;
+        p->touch_sent_y = ev->state.touch.y;
+        p->touch_sent_pressed = ev->state.touch.pressed;
+      } else if (ev->device == VT_DEVICE_PEN) {
+        p->pen_sent = ev->state.pen;
+      }
       p->input_head = (p->input_head + 1) % VT_CLIENT_INPUT_QUEUE;
       p->input_count--;
     }
     return true;
   }
+  const vt_endpoint *touch = vt_client_input_endpoint(rt, VT_DEVICE_TOUCH);
+  const vt_endpoint *pen = vt_client_input_endpoint(rt, VT_DEVICE_PEN);
+  bool has_desktop =
+      !endpoint && (vt_client_input_endpoint(rt, VT_DEVICE_KEYBOARD) ||
+                    vt_client_input_endpoint(rt, VT_DEVICE_POINTER));
+  bool pen_sole_device = pen && !endpoint && !touch && !has_desktop;
   /* deliver reliable state transitions and events first, in exact order */
   while (p->input_count) {
     const vt_input *ev = &p->inputs[p->input_head];
@@ -2157,17 +2177,23 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
       p->pad_mask = ev->state.pad_buttons;
       p->pad_sent_axes = ev->state.pad_axes;
       p->pad_at = now + VT_NET_INPUT_INTERVAL_NS;
-      p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
+      if (!touch && !pen) {
+        p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
+      }
     } else if (ev->device == VT_DEVICE_TOUCH) {
       p->touch_sent_x = ev->state.touch.x;
       p->touch_sent_y = ev->state.touch.y;
       p->touch_sent_pressed = ev->state.touch.pressed;
       p->touch_at = now + VT_NET_INPUT_INTERVAL_NS;
-      p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
+      if (!endpoint && !pen && !has_desktop) {
+        p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
+      }
     } else if (ev->device == VT_DEVICE_PEN) {
       p->pen_sent = ev->state.pen;
       p->pen_at = now + VT_NET_INPUT_INTERVAL_NS;
-      p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
+      if (pen_sole_device) {
+        p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
+      }
     }
     p->input_head = (p->input_head + 1) % VT_CLIENT_INPUT_QUEUE;
     p->input_count--;
@@ -2199,10 +2225,11 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
       p->pad_mask = mask;
       p->pad_sent_axes = axes;
       p->pad_at = now + VT_NET_INPUT_INTERVAL_NS;
-      p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
+      if (!touch && !pen) {
+        p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
+      }
     }
   }
-  const vt_endpoint *touch = vt_client_input_endpoint(rt, VT_DEVICE_TOUCH);
   if (touch && !p->input_count) {
     bool pressed = !rt->paused && p->touch_pressed;
     int16_t tx = pressed ? p->touch_x : 0;
@@ -2229,11 +2256,12 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
         p->touch_sent_y = ty;
         p->touch_sent_pressed = pressed;
         p->touch_at = now + VT_NET_INPUT_INTERVAL_NS;
-        p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
+        if (!endpoint && !pen && !has_desktop) {
+          p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
+        }
       }
     }
   }
-  const vt_endpoint *pen = vt_client_input_endpoint(rt, VT_DEVICE_PEN);
   if (pen && !p->input_count) {
     vt_pen_state next_pen = !rt->paused ? p->pen_state : (vt_pen_state){0};
     bool pen_changed = !p->pen_at || !pen_state_equal(&next_pen, &p->pen_sent);
@@ -2254,7 +2282,9 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
           result != QLINQ_SEND_NO_SUBSCRIBERS) {
         p->pen_sent = next_pen;
         p->pen_at = now + VT_NET_INPUT_INTERVAL_NS;
-        p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
+        if (pen_sole_device) {
+          p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
+        }
       }
     }
   }
@@ -2339,9 +2369,6 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
         p->pen_at = now + VT_NET_INPUT_INTERVAL_NS;
       }
     }
-    bool has_desktop =
-        !endpoint && (vt_client_input_endpoint(rt, VT_DEVICE_KEYBOARD) ||
-                      vt_client_input_endpoint(rt, VT_DEVICE_POINTER));
     if (has_desktop && resync_ok) {
       qlinq_send_result_t result =
           vt_net_send_desktop_state(rt->events_stream, &rt->grant,
@@ -2397,6 +2424,8 @@ static void apply_decision(vt_client_runtime *rt,
         rt->release = true;
       }
       p->pad_at = 0;
+      p->touch_at = 0;
+      p->pen_at = 0;
       p->desktop_at = 0;
       if (rt->callbacks.on_seat_claimed) {
         rt->callbacks.on_seat_claimed(rt->callbacks.opaque, &rt->grant);

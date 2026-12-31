@@ -583,6 +583,15 @@ static void test_pen_input_state(void) {
   assert(rt->priv->inputs[2].device == VT_DEVICE_PEN &&
          memcmp(&rt->priv->inputs[2].state.pen, &zero, sizeof(zero)) == 0);
 
+  /* clear_grant must clear pen_state so no ghost stroke leaks to next seat */
+  rt->priv->pen_state = s1;
+  rt->priv->pen_sent = s1;
+  rt->priv->pen_at = 12345;
+  clear_grant(rt);
+  assert(memcmp(&rt->priv->pen_state, &zero, sizeof(zero)) == 0);
+  assert(memcmp(&rt->priv->pen_sent, &zero, sizeof(zero)) == 0);
+  assert(rt->priv->pen_at == 0);
+
   vt_client_destroy(rt);
 }
 

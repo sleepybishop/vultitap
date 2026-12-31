@@ -1505,9 +1505,15 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
   bool state_input = input.device == VT_DEVICE_GAMEPAD ||
                      input.device == VT_DEVICE_TOUCH ||
                      input.device == VT_DEVICE_PEN;
+  bool desktop_pen_blocked =
+      input.device == VT_DEVICE_PEN && event->stream == host->events &&
+      !seat_has_pad(view, grant.seat) && lease->desktop_state &&
+      (lease->neutralized || (lease->desktop_resume_after &&
+                              input.sequence <= lease->desktop_resume_after));
   if ((!state_input && event->stream != host->events) ||
       (state_input && event->stream != host->pad &&
        event->stream != host->events) ||
+      desktop_pen_blocked ||
       (!state_input && (lease->neutralized || lease->desktop_resume_after ||
                         input.sequence <= lease->desktop_floor))) {
     return;
@@ -1516,10 +1522,6 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
       vt_session_input(host->session, event->peer_id, &grant, &input);
   if (applied && state_input) {
     lease->refreshed_at = now_ns;
-    if (!seat_has_pad(view, grant.seat) && lease->neutralized &&
-        lease->desktop_state) {
-      lease->desktop_resume_after = input.sequence;
-    }
     lease->neutralized = false;
   }
 }

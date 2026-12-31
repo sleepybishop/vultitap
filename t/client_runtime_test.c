@@ -3650,6 +3650,8 @@ typedef struct {
   vt_pen_state last_pen;
   uint64_t pen_events;
   uint64_t key_events;
+  uint8_t last_key;
+  bool last_key_down;
   uint64_t resets;
   uint64_t frame_index;
   uint64_t next_ns;
@@ -3694,6 +3696,8 @@ static bool pen_probe_input(vt_app *opaque, const vt_input *in) {
   }
   if (in->device == VT_DEVICE_KEYBOARD && in->endpoint == 1) {
     a->key_events++;
+    a->last_key = in->state.key.code;
+    a->last_key_down = in->state.key.pressed;
     a->last_seq[0] = in->sequence;
     return true;
   }
@@ -3704,6 +3708,8 @@ static int pen_probe_reset_seat(vt_app *opaque, uint32_t seat) {
   pen_probe_app *a = (pen_probe_app *)opaque;
   if (a && seat == 1) {
     a->last_pen = (vt_pen_state){0};
+    a->last_key = 0;
+    a->last_key_down = false;
     a->resets++;
   }
   return 0;
@@ -3726,6 +3732,9 @@ static int pen_probe_step(vt_app *opaque, uint64_t now_ns,
     a->pixels[7] = (uint16_t)a->last_pen.rotation;
     a->pixels[8] = a->last_pen.slider;
     a->pixels[9] = a->last_pen.tangential_pressure;
+    a->pixels[10] = (uint16_t)a->key_events;
+    a->pixels[11] =
+        (uint16_t)((a->last_key_down ? 0x100u : 0u) | (uint16_t)a->last_key);
     vt_video frame = {
         .pixels = a->pixels,
         .width = 32,
@@ -3757,7 +3766,7 @@ static const vt_app_ops_v1 pen_probe_ops = {
 
 typedef struct {
   test_client client;
-  uint16_t px[10];
+  uint16_t px[12];
   bool have_frame;
 } pen_video_probe;
 
@@ -3765,18 +3774,25 @@ static bool on_pen_video_frame(void *opaque, const vt_video *frame,
                                const vt_client_video_timing *timing) {
   (void)timing;
   pen_video_probe *p = opaque;
-  if (frame && frame->pixels && frame->width >= 10) {
+  if (frame && frame->pixels && frame->width >= 12) {
     memcpy(p->px, frame->pixels, sizeof(p->px));
     p->have_frame = true;
   }
   return true;
 }
 
-static void test_pen_input_over_qlinq(const char *cert, const char *key) {
-  static const vt_catalog_entry catalog[] = {{
+static void run_pen_input_case(const char *cert, const char *key, bool use_uds,
+                               const char *self_exe) {
+  vt_catalog_entry catalog[1] = {{
       .id = "pen-probe",
-      .ops = &pen_probe_ops,
-      .config = {.width = 32, .height = 32},
+      .ops = use_uds ? &vt_uds_ops : &pen_probe_ops,
+      .config =
+          {
+              .width = 32,
+              .height = 32,
+              .helper_path = use_uds ? self_exe : NULL,
+              .config_text = use_uds ? "pen-probe=1" : NULL,
+          },
   }};
   vt_session *session = vt_session_create(catalog, 1);
   assert(session && vt_session_select(session, "pen-probe") == VT_SELECT_OK);
@@ -3819,7 +3835,7 @@ static void test_pen_input_over_qlinq(const char *cert, const char *key) {
     pump_all(hctx, host, session, clients, 1);
   }
 
-  /* base 32-byte pen input: position, pressure, tilt, flags */
+  /* base 32-byte pen input + keyboard input on same seat */
   vt_pen_state stroke = {
       .x = 24000,
       .y = 48000,
@@ -3829,11 +3845,12 @@ static void test_pen_input_over_qlinq(const char *cert, const char *key) {
       .flags = VT_PEN_IN_PROXIMITY | VT_PEN_DOWN | VT_PEN_BUTTON_2,
   };
   vt_client_set_pen_state(probe.client.rt, &stroke);
+  vt_client_queue_key(probe.client.rt, 17, true);
   end = vt_ipc_now() + UINT64_C(4000000000);
   while (!(probe.px[0] == stroke.flags && probe.px[1] == stroke.pressure &&
            (int16_t)probe.px[2] == stroke.tilt_x &&
            (int16_t)probe.px[3] == stroke.tilt_y && probe.px[4] == stroke.x &&
-           probe.px[5] == stroke.y)) {
+           probe.px[5] == stroke.y && probe.px[11] == (0x100u | 17u))) {
     assert(vt_ipc_now() < end);
     pump_all(hctx, host, session, clients, 1);
   }
@@ -3854,13 +3871,39 @@ static void test_pen_input_over_qlinq(const char *cert, const char *key) {
     pump_all(hctx, host, session, clients, 1);
   }
 
-  /* neutralizing inputs immediately clears pen state on host */
+  /* wait long enough for DESKTOP_STATE to mark desktop_state on host, then
+   * neutralize and pause > 200 ms so host neutralizes the seat */
+  uint64_t wait_desktop = vt_ipc_now() + UINT64_C(150000000);
+  while (vt_ipc_now() < wait_desktop) {
+    pump_all(hctx, host, session, clients, 1);
+  }
   vt_client_neutralize_input(probe.client.rt);
   vt_client_set_paused(probe.client.rt, true);
-  end = vt_ipc_now() + UINT64_C(4000000000);
-  while (!(probe.px[0] == 0 && probe.px[1] == 0 && probe.px[2] == 0 &&
-           probe.px[3] == 0 && probe.px[6] == 0 && probe.px[7] == 0)) {
-    assert(vt_ipc_now() < end);
+  uint64_t pause_until = vt_ipc_now() + UINT64_C(250000000);
+  while (vt_ipc_now() < pause_until ||
+         !(probe.px[0] == 0 && probe.px[1] == 0 && probe.px[2] == 0 &&
+           probe.px[3] == 0 && probe.px[6] == 0 && probe.px[7] == 0 &&
+           probe.px[11] == 0)) {
+    assert(vt_ipc_now() < pause_until + UINT64_C(4000000000));
+    pump_all(hctx, host, session, clients, 1);
+  }
+
+  /* unpause and stream continuous pen motion: DESKTOP_STATE must not starve,
+   * so keyboard input resumes cleanly alongside live pen motion */
+  vt_client_set_paused(probe.client.rt, false);
+  vt_pen_state move = stroke;
+  uint64_t resume_end = vt_ipc_now() + UINT64_C(4000000000);
+  bool key_sent = false;
+  while (probe.px[11] != (0x100u | 42u)) {
+    assert(vt_ipc_now() < resume_end);
+    move.x = (uint16_t)(move.x + 17u);
+    vt_client_set_pen_state(probe.client.rt, &move);
+    if (!key_sent && probe.px[0] == move.flags) {
+      vt_client_queue_key(probe.client.rt, 42, true);
+      key_sent = true;
+    } else if (key_sent) {
+      vt_client_queue_key(probe.client.rt, 42, true);
+    }
     pump_all(hctx, host, session, clients, 1);
   }
 
@@ -3869,7 +3912,13 @@ static void test_pen_input_over_qlinq(const char *cert, const char *key) {
   qlinq_context_destroy(hctx);
   vt_invites_clear(&invites);
   vt_session_destroy(session);
-  puts("Pen/tilt/pressure input over QLINQ passed.");
+}
+
+static void test_pen_input_over_qlinq(const char *cert, const char *key,
+                                      const char *self_exe) {
+  run_pen_input_case(cert, key, false, self_exe);
+  run_pen_input_case(cert, key, true, self_exe);
+  puts("Pen/tilt/pressure input over QLINQ (native and UDS) passed.");
 }
 
 static void test_data_contracts(const char *cert, const char *key,
@@ -3878,7 +3927,7 @@ static void test_data_contracts(const char *cert, const char *key,
   test_per_binding_keyframe_request(cert, key);
   test_app_messages_over_qlinq(cert, key);
   test_symmetric_inputs_over_qlinq(cert, key);
-  test_pen_input_over_qlinq(cert, key);
+  test_pen_input_over_qlinq(cert, key, self_exe);
   test_audio_contract_observation(cert, key);
   test_shared_audio_discovery(cert, key);
   run_data_contracts_case(cert, key, false, self_exe);
@@ -3897,10 +3946,13 @@ static int hd_open(const vt_config *c, const vt_outputs *o, vt_app **out) {
   if (!h) {
     return -1;
   }
-  h->ops =
-      (c && c->config_text && strstr(c->config_text, "multi-media-probe=1"))
-          ? &multi_media_probe_ops
-          : &contracts_ops;
+  if (c && c->config_text && strstr(c->config_text, "multi-media-probe=1")) {
+    h->ops = &multi_media_probe_ops;
+  } else if (c && c->config_text && strstr(c->config_text, "pen-probe=1")) {
+    h->ops = &pen_probe_ops;
+  } else {
+    h->ops = &contracts_ops;
+  }
   if (h->ops->open(c, o, &h->inner) != 0) {
     free(h);
     return -1;
