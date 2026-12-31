@@ -164,6 +164,26 @@ vt_net_send_microphone(qlinq_stream_t *stream, const vt_grant *grant,
                              VT_NET_MIC_HEADER + frame_count * 2);
 }
 
+qlinq_send_result_t
+vt_net_send_microphone_opus(qlinq_stream_t *stream, const vt_grant *grant,
+                            uint32_t sample_rate, uint64_t first_sample,
+                            uint16_t frame_count, const uint8_t *opus_bytes,
+                            size_t opus_len) {
+  if (!stream || !grant || !opus_bytes || !opus_len ||
+      opus_len > VT_OPUS_PACKET_MAX || !frame_count ||
+      frame_count > VT_AUDIO_FRAMES) {
+    return QLINQ_SEND_INVALID;
+  }
+  uint8_t bytes[VT_NET_MIC_HEADER + VT_OPUS_PACKET_MAX];
+  vt_put32(bytes + 24, sample_rate);
+  vt_put64(bytes + 28, first_sample);
+  vt_put16(bytes + 36, (uint16_t)(VT_NET_MIC_CODEC_OPUS | 2u));
+  vt_put16(bytes + 38, frame_count);
+  memcpy(bytes + VT_NET_MIC_HEADER, opus_bytes, opus_len);
+  return send_granted_record(stream, grant, MICROPHONE, first_sample + 1, bytes,
+                             VT_NET_MIC_HEADER + opus_len);
+}
+
 qlinq_send_result_t vt_net_send_camera(qlinq_stream_t *stream,
                                        const vt_grant *grant, uint64_t sequence,
                                        uint32_t width, uint32_t height,

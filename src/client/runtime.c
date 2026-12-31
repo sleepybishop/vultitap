@@ -216,6 +216,7 @@ struct vt_client_priv {
   uint16_t pointer_buttons;
 
   vt_audio_receiver audio_rx;
+  vt_opus *mic_encoder;
 
   vt_video_decoder default_decoder;
   vt_video_decoder stream_decoders[VT_CATALOG_TRACKS];
@@ -439,6 +440,7 @@ static void clear_grant(vt_client_runtime *rt) {
   p->pad_mask = 0;
   p->touch_at = 0;
   p->touch_sent_pressed = false;
+  vt_opus_close(&p->mic_encoder);
 }
 
 bool vt_client_can_present(const vt_client_runtime *rt) {
@@ -833,6 +835,7 @@ void vt_client_destroy(vt_client_runtime *rt) {
   if (rt->priv) {
     vt_streams_destroy(rt->priv->streams);
     vt_audio_receiver_close(&rt->priv->audio_rx);
+    vt_opus_close(&rt->priv->mic_encoder);
     vt_frame_worker_close(rt->priv->decoder);
     vt_video_decoder_close(&rt->priv->default_decoder);
     for (size_t i = 0; i < VT_CATALOG_TRACKS; i++) {
@@ -1345,6 +1348,27 @@ void vt_client_set_touch(vt_client_runtime *rt, int16_t x, int16_t y,
                                              .pressed = pressed}});
 }
 
+typedef struct {
+  vt_client_runtime *rt;
+  qlinq_send_result_t result;
+  bool sent;
+} mic_opus_tx;
+
+static bool send_mic_opus_packet(void *context, uint64_t first_sample,
+                                 uint64_t pts_ns, const uint8_t *bytes,
+                                 size_t length) {
+  (void)pts_ns;
+  mic_opus_tx *tx = context;
+  tx->result = vt_net_send_microphone_opus(tx->rt->mic_stream, &tx->rt->grant,
+                                           VT_OPUS_RATE, first_sample,
+                                           VT_OPUS_SAMPLES, bytes, length);
+  if (tx->result == QLINQ_SEND_SENT || tx->result == QLINQ_SEND_BUFFERED) {
+    tx->sent = true;
+    return true;
+  }
+  return false;
+}
+
 bool vt_client_send_microphone(vt_client_runtime *rt, const int16_t *mono,
                                size_t frame_count, uint32_t sample_rate) {
   if (!rt || !rt->priv || !rt->ready || !rt->grant.lease || rt->release ||
@@ -1354,6 +1378,34 @@ bool vt_client_send_microphone(vt_client_runtime *rt, const int16_t *mono,
     return false;
   }
   vt_client_priv *p = rt->priv;
+  if (vt_opus_available() && sample_rate == VT_OPUS_RATE &&
+      frame_count % VT_OPUS_SAMPLES == 0) {
+    size_t offset = 0;
+    int16_t stereo[VT_OPUS_SAMPLES * 2];
+    while (offset < frame_count) {
+      for (size_t i = 0; i < VT_OPUS_SAMPLES; i++) {
+        int16_t s = mono[offset + i];
+        stereo[i * 2] = s;
+        stereo[i * 2 + 1] = s;
+      }
+      vt_audio audio = {.samples = stereo,
+                        .frame_count = VT_OPUS_SAMPLES,
+                        .first_sample = p->mic_sample};
+      mic_opus_tx tx = {.rt = rt, .result = QLINQ_SEND_FAILED};
+      if (!vt_opus_encode(&p->mic_encoder, VT_OPUS_RATE, &audio,
+                          send_mic_opus_packet, &tx)) {
+        if (tx.result == QLINQ_SEND_WOULD_BLOCK ||
+            tx.result == QLINQ_SEND_NO_SUBSCRIBERS) {
+          break;
+        }
+        return false;
+      }
+      p->mic_sample += VT_OPUS_SAMPLES;
+      offset += VT_OPUS_SAMPLES;
+    }
+    return offset > 0;
+  }
+  vt_opus_close(&p->mic_encoder);
   size_t offset = 0;
   while (offset < frame_count) {
     size_t chunk = frame_count - offset;

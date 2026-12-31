@@ -193,6 +193,7 @@ struct vt_net_host {
   size_t peer_count;
   uint16_t peer_map[PEER_MAP_SIZE]; /* slot + 1, or 0 if empty */
   input_lease input_leases[VT_MAX_ENDPOINTS];
+  vt_opus *mic_decoders[VT_MAX_ENDPOINTS];
   uint64_t synced_inputs_gen, synced_inputs_rev;
   _Atomic uint64_t video_sequence;
   uint64_t audio_sequence;
@@ -619,6 +620,9 @@ void vt_net_host_close(vt_net_host *host) {
     vt_compact_close(host->compressor);
     vt_predictive_close(&host->predictive_encoder);
     vt_opus_close(&host->opus_encoder);
+    for (size_t i = 0; i < VT_MAX_ENDPOINTS; i++) {
+      vt_opus_close(&host->mic_decoders[i]);
+    }
     free(host);
   }
 }
@@ -887,6 +891,7 @@ bool vt_net_host_release_seat(vt_net_host *host, uint32_t seat) {
       if (vt_session_release(host->session, lease->owner, &lease->grant)) {
         released = true;
       }
+      vt_opus_close(&host->mic_decoders[i]);
       *lease = (input_lease){0};
     }
   }
@@ -925,6 +930,7 @@ bool vt_net_host_release_member_seat(vt_net_host *host, uint32_t member_id) {
       if (vt_session_release(host->session, lease->owner, &lease->grant)) {
         released = true;
       }
+      vt_opus_close(&host->mic_decoders[i]);
       *lease = (input_lease){0};
     }
   }
@@ -1317,6 +1323,7 @@ uint64_t vt_net_host_expire_inputs(vt_net_host *host, uint64_t now_ns) {
         lease->grant.lease != view.leases[i]) {
       if (host->mic_owner == lease->owner)
         release_mic_grant(host);
+      vt_opus_close(&host->mic_decoders[i]);
       *lease = (input_lease){0};
       host->roster_pending = true;
       continue;
@@ -1329,6 +1336,7 @@ uint64_t vt_net_host_expire_inputs(vt_net_host *host, uint64_t now_ns) {
         release_mic_grant(host);
       }
       vt_session_release(host->session, lease->owner, &lease->grant);
+      vt_opus_close(&host->mic_decoders[i]);
       *lease = (input_lease){0};
       host->roster_pending = true;
     } else {
@@ -1338,6 +1346,7 @@ uint64_t vt_net_host_expire_inputs(vt_net_host *host, uint64_t now_ns) {
           lease->neutralized = true;
         } else if (!vt_session_neutralize(host->session, lease->owner,
                                           &lease->grant)) {
+          vt_opus_close(&host->mic_decoders[i]);
           *lease = (input_lease){0};
           continue;
         } else {
@@ -1528,32 +1537,48 @@ static void handle_microphone(vt_net_host *host, const qlinq_event_t *event,
     return;
   }
   uint64_t first_sample = vt_get64(bytes + 28);
-  uint16_t channels = vt_get16(bytes + 36);
+  uint16_t raw_channels = vt_get16(bytes + 36);
   uint16_t frame_count = vt_get16(bytes + 38);
-  if ((channels != 1 && channels != 2) || !frame_count ||
-      frame_count > VT_AUDIO_FRAMES ||
-      event->record.size !=
-          VT_NET_MIC_HEADER + (size_t)frame_count * channels * 2) {
-    return;
-  }
-  int16_t stereo[VT_AUDIO_FRAMES * 2];
-  const uint8_t *pcm = bytes + VT_NET_MIC_HEADER;
-  if (channels == 1) {
-    for (size_t i = 0; i < frame_count; i++) {
-      int16_t s = vt_get_s16(pcm + i * 2);
-      stereo[i * 2] = s;
-      stereo[i * 2 + 1] = s;
+  int16_t stereo[VT_OPUS_MAX_FRAMES * 2];
+  size_t decoded_frames = 0;
+  if ((raw_channels & VT_NET_MIC_CODEC_OPUS) != 0) {
+    size_t opus_len = event->record.size - VT_NET_MIC_HEADER;
+    if (!vt_opus_available() || !opus_len || opus_len > VT_OPUS_PACKET_MAX) {
+      return;
+    }
+    decoded_frames =
+        vt_opus_decode(&host->mic_decoders[index], bytes + VT_NET_MIC_HEADER,
+                       opus_len, stereo, VT_AUDIO_FRAMES);
+    if (!decoded_frames || decoded_frames > VT_AUDIO_FRAMES) {
+      return;
     }
   } else {
-    for (size_t i = 0; i < (size_t)frame_count * 2; i++) {
-      stereo[i] = vt_get_s16(pcm + i * 2);
+    uint16_t channels = raw_channels;
+    if ((channels != 1 && channels != 2) || !frame_count ||
+        frame_count > VT_AUDIO_FRAMES ||
+        event->record.size !=
+            VT_NET_MIC_HEADER + (size_t)frame_count * channels * 2) {
+      return;
     }
+    const uint8_t *pcm = bytes + VT_NET_MIC_HEADER;
+    if (channels == 1) {
+      for (size_t i = 0; i < frame_count; i++) {
+        int16_t s = vt_get_s16(pcm + i * 2);
+        stereo[i * 2] = s;
+        stereo[i * 2 + 1] = s;
+      }
+    } else {
+      for (size_t i = 0; i < (size_t)frame_count * 2; i++) {
+        stereo[i] = vt_get_s16(pcm + i * 2);
+      }
+    }
+    decoded_frames = frame_count;
   }
   vt_media_input media = {
       .endpoint = VT_MEDIA_MICROPHONE,
       .seat = grant.seat,
       .data.audio = {.samples = stereo,
-                     .frame_count = frame_count,
+                     .frame_count = decoded_frames,
                      .first_sample = first_sample,
                      .pts_ns = now_ns},
   };
@@ -2131,6 +2156,7 @@ static void handle_seat_req(vt_net_host *host, const qlinq_event_t *event,
         grant.generation == view.generation &&
         vt_session_claim(host->session, event->peer_id, grant.seat, &grant);
     if (accepted) {
+      vt_opus_close(&host->mic_decoders[index]);
       host->input_leases[index] = (input_lease){
           .grant = grant,
           .owner = event->peer_id,
@@ -2150,6 +2176,7 @@ static void handle_seat_req(vt_net_host *host, const qlinq_event_t *event,
       for (size_t i = 0; i < VT_MAX_ENDPOINTS; i++) {
         if (host->input_leases[i].owner == event->peer_id &&
             host->input_leases[i].grant.lease == grant.lease) {
+          vt_opus_close(&host->mic_decoders[i]);
           host->input_leases[i] = (input_lease){0};
         }
       }

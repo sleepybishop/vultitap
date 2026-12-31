@@ -27,6 +27,7 @@ enum {
   VT_NET_WELCOME_SIZE = 17,
   VT_NET_REPORT_SIZE = 32,
   VT_NET_MIC_HEADER = 40,
+  VT_NET_MIC_CODEC_OPUS = 0x8000u,
   VT_NET_CAM_HEADER = 40
 };
 
@@ -175,6 +176,11 @@ qlinq_send_result_t vt_net_send_microphone(qlinq_stream_t *, const vt_grant *,
                                            uint64_t first_sample,
                                            const int16_t *mono,
                                            size_t frame_count);
+qlinq_send_result_t
+vt_net_send_microphone_opus(qlinq_stream_t *, const vt_grant *,
+                            uint32_t sample_rate, uint64_t first_sample,
+                            uint16_t frame_count, const uint8_t *opus_bytes,
+                            size_t opus_len);
 qlinq_send_result_t vt_net_send_camera(qlinq_stream_t *, const vt_grant *,
                                        uint64_t sequence, uint32_t width,
                                        uint32_t height, uint8_t codec,
