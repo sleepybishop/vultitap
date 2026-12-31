@@ -2,6 +2,7 @@
 #include "ipc/codec.h"
 
 #include <arpa/inet.h>
+#include <stdlib.h>
 #include <string.h>
 
 const qlinq_stream_config_t vt_net_state_stream = {
@@ -33,6 +34,15 @@ const qlinq_stream_config_t vt_net_mic_stream = {
     .name = "media/microphone",
     .content_type = QLINQ_CONTENT_AUDIO,
     .delivery = QLINQ_DELIVERY_DATAGRAM,
+};
+const qlinq_stream_config_t vt_net_cam_stream = {
+    .name = "media/camera",
+    .content_type = QLINQ_CONTENT_VIDEO,
+    .delivery = QLINQ_DELIVERY_FIXEDRATE,
+    .repair_policy = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA |
+                                 QLINQ_REPAIR_REACTIVE,
+                      .max_initial_extra_percent = VIDEO_PARITY_PERCENT,
+                      .reactive_repair = true},
 };
 const qlinq_stream_config_t vt_net_video_stream = {
     .name = "video/main",
@@ -152,6 +162,44 @@ vt_net_send_microphone(qlinq_stream_t *stream, const vt_grant *grant,
   }
   return send_granted_record(stream, grant, MICROPHONE, first_sample + 1, bytes,
                              VT_NET_MIC_HEADER + frame_count * 2);
+}
+
+qlinq_send_result_t vt_net_send_camera(qlinq_stream_t *stream,
+                                       const vt_grant *grant, uint64_t sequence,
+                                       uint32_t width, uint32_t height,
+                                       uint8_t codec, bool keyframe,
+                                       uint64_t pts_ns, const uint8_t *bytes,
+                                       size_t size) {
+  if (!stream || !grant || !sequence || !width || !height ||
+      width > VT_VIDEO_MAX_WIDTH || height > VT_VIDEO_MAX_HEIGHT || !bytes ||
+      !size || size > VT_VIDEO_ENCODED_MAX) {
+    return QLINQ_SEND_INVALID;
+  }
+  uint8_t *buf = malloc(VT_NET_CAM_HEADER + size);
+  if (!buf) {
+    return QLINQ_SEND_FAILED;
+  }
+  vt_put16(buf, VERSION);
+  vt_put16(buf + 2, CAMERA);
+  vt_net_put_grant(buf + 4, grant);
+  vt_put16(buf + 24, (uint16_t)width);
+  vt_put16(buf + 26, (uint16_t)height);
+  buf[28] = codec;
+  buf[29] = keyframe ? 1u : 0u;
+  vt_put16(buf + 30, 0);
+  vt_put64(buf + 32, pts_ns);
+  memcpy(buf + VT_NET_CAM_HEADER, bytes, size);
+  qlinq_record_t record = {
+      .sequence = sequence,
+      .group_id = grant->generation,
+      .keyframe = keyframe,
+      .data = buf,
+      .size = VT_NET_CAM_HEADER + size,
+      .priority = keyframe ? VT_NET_PRIO_HIGH : VT_NET_PRIO_DELTA,
+  };
+  qlinq_send_result_t res = qlinq_stream_send(stream, &record);
+  free(buf);
+  return res;
 }
 
 qlinq_send_result_t vt_net_send_refresh(qlinq_stream_t *stream,

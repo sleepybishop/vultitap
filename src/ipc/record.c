@@ -106,10 +106,14 @@ static bool valid_length(vt_ipc_kind kind, uint32_t length) {
            length <= 28 + 12 * VT_MAX_ENDPOINTS + (3 * VT_VIDEO_MAX_PIXELS) / 2;
   case VT_IPC_CAMERA:
     return length >= 32 && length <= 32 + 2 * VT_VIDEO_PIXELS;
+  case VT_IPC_CAMERA_H264:
+    return length > 29 && length <= 29 + VT_VIDEO_ENCODED_MAX;
   case VT_IPC_AUDIO:
     return length >= 20 && length <= 20 + 4 * VT_AUDIO_FRAMES;
   case VT_IPC_MICROPHONE:
     return length >= 28 && length <= 28 + 4 * VT_AUDIO_FRAMES;
+  case VT_IPC_MICROPHONE_SEAT:
+    return length >= 32 && length <= 32 + 4 * VT_AUDIO_FRAMES;
   case VT_IPC_CONFIGURE:
     return length <= VT_IPC_CONTROL_MAX;
   case VT_IPC_MESSAGE:
@@ -171,6 +175,18 @@ static bool valid_kind_in_range(vt_ipc_kind kind, vt_ipc_kind first,
     case VT_IPC_MESSAGE:
     case VT_IPC_INPUT_DATA:
     case VT_IPC_INPUT_RESET:
+      return true;
+    default:
+      return false;
+    }
+  }
+  if (first == VT_IPC_CAMERA && last == VT_IPC_MICROPHONE_SEAT) {
+    /* media socket from host to helper */
+    switch (kind) {
+    case VT_IPC_CAMERA:
+    case VT_IPC_MICROPHONE:
+    case VT_IPC_CAMERA_H264:
+    case VT_IPC_MICROPHONE_SEAT:
       return true;
     default:
       return false;

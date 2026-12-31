@@ -134,7 +134,7 @@ HD_INTERACTIVE_BENCH = $(BUILD_DIR)/hd-interactive-bench
 UHD_PASSTHROUGH_TEST = $(BUILD_DIR)/uhd-passthrough-test
 CLIENT_UI_SOURCES = src/client/prefs.c src/client/ui_state.c
 CLIENT_RUNTIME_SOURCES = src/client/runtime.c src/client/streams.c src/client/ui_state.c src/client/return_store.c src/client/launch_args.c src/client/intent_cli.c $(CMSGPACK_SOURCE)
-CLIENT_SOURCES = src/client/main.c src/client/av_sync.c src/media/picture.c src/client/prefs.c src/client/sdl_common.c
+CLIENT_SOURCES = src/client/main.c src/client/av_sync.c src/media/picture.c src/client/prefs.c src/client/sdl_common.c src/client/media_capture.c
 QLINQ_HOST = $(BUILD_DIR)/vultitap-host
 QLINQ_CLIENT = $(BUILD_DIR)/vultitap-client
 ADMIN_CLI = $(BUILD_DIR)/vultitap-admin
@@ -148,7 +148,7 @@ QLINQ_HEADERS = $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/repair_p
 HOST_PROVISION_SOURCES = src/host/display.c src/host/control.c src/host/app_upload.c $(CMSGPACK_SOURCE)
 
 CODEC_SENSITIVE = src/fabric/qlinq_session.c src/media/codecs.c src/client/runtime.c t/client_recovery.c t/passthrough_pacing_test.c
-SDL_SENSITIVE = src/client/sdl_common.c src/client/main.c
+SDL_SENSITIVE = src/client/sdl_common.c src/client/main.c src/client/media_capture.c
 to_objs = $(foreach s,$(1),$(if $(filter $(s),$(SDL_SENSITIVE)),$(BUILD_DIR)/sdl/$(s:.c=.o),$(if $(filter $(s),$(CODEC_SENSITIVE)),$(BUILD_DIR)/codec/$(s:.c=.o),$(BUILD_DIR)/obj/$(s:.c=.o))))
 
 # Compare the complete effective configuration before reusing objects. A single

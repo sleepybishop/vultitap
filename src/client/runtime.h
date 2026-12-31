@@ -86,6 +86,9 @@ typedef struct {
                         uint64_t received_sequence);
   bool (*on_stream_video)(void *opaque, const vt_stream_offer *offer,
                           const vt_video *frame, uint64_t sequence);
+  bool (*on_stream_audio)(void *opaque, const vt_stream_offer *offer,
+                          const vt_audio *block, uint32_t sample_rate,
+                          bool opus, size_t wire_bytes);
   void (*on_app_message_reply)(void *opaque, uint64_t request_id, bool ok,
                                const uint8_t *reply, size_t reply_len);
   void (*on_input_grant)(void *opaque, uint64_t request_id,
@@ -120,7 +123,8 @@ typedef struct vt_client_priv vt_client_priv;
 typedef struct {
   qlinq_context_t *context;
   qlinq_endpoint_t *endpoint;
-  qlinq_stream_t *requests, *pad_stream, *events_stream, *mic_stream;
+  qlinq_stream_t *requests, *pad_stream, *events_stream, *mic_stream,
+      *cam_stream;
   qlinq_stream_t *video_stream, *audio_stream;
 
   vt_net_state state;
@@ -223,6 +227,10 @@ void vt_client_set_touch(vt_client_runtime *rt, int16_t x, int16_t y,
                          bool pressed);
 bool vt_client_send_microphone(vt_client_runtime *rt, const int16_t *mono,
                                size_t frame_count, uint32_t sample_rate);
+/* encode and send a local camera frame (YUV420P or RGB565) over media/camera */
+bool vt_client_send_camera_frame(vt_client_runtime *rt, const vt_video *frame,
+                                 unsigned fps, unsigned bitrate_kbps,
+                                 bool force_key);
 /* send an opaque app message on the active generation; returns request_id or 0
  */
 uint64_t vt_client_send_app_message(vt_client_runtime *rt,

@@ -873,6 +873,18 @@ static int uds_bind_media(vt_app *opaque, vt_media_endpoint endpoint,
   return request(app, VT_IPC_BIND_MEDIA, data, sizeof(data), 4);
 }
 
+static vt_ipc_tx *enqueue_media_ordered(uds_app *app, size_t rec_len) {
+  vt_ipc_tx *tx = vt_ipc_enqueue_stream_ordered(&app->media_tx, rec_len);
+  if (!tx && !app->manual_clock) {
+    if (vt_ipc_flush(app->media, &app->media_tx) < 0) {
+      app->failed = true;
+      return NULL;
+    }
+    tx = vt_ipc_enqueue_stream_ordered(&app->media_tx, rec_len);
+  }
+  return tx;
+}
+
 static bool uds_media(vt_app *opaque, uint64_t lease,
                       const vt_media_input *input) {
   uds_app *app = (uds_app *)opaque;
@@ -880,10 +892,37 @@ static bool uds_media(vt_app *opaque, uint64_t lease,
     return false;
   }
   bool encoded;
-  if (input->endpoint == VT_MEDIA_CAMERA) {
+  if (input->endpoint == VT_MEDIA_CAMERA &&
+      input->data.video.format == VT_PIXFMT_H264) {
+    size_t rec_len = VT_IPC_HEADER + 29u + input->data.video.encoded_size;
+    vt_ipc_tx *tx = enqueue_media_ordered(app, rec_len);
+    if (!tx) {
+      return false;
+    }
+    encoded = vt_ipc_encode_camera_h264(tx, app->outputs.generation, lease,
+                                        input->seat, &input->data.video);
+    if (encoded) {
+      vt_ipc_commit_stream_ordered(&app->media_tx, tx->length);
+    } else {
+      vt_ipc_abort_stream_ordered(&app->media_tx);
+    }
+  } else if (input->endpoint == VT_MEDIA_CAMERA) {
     encoded =
         vt_ipc_encode_video(vt_ipc_latest(&app->media_tx, 0),
                             app->outputs.generation, lease, &input->data.video);
+  } else if (app->manifest.multi_media) {
+    size_t rec_len = VT_IPC_HEADER + 32u + 4u * input->data.audio.frame_count;
+    vt_ipc_tx *tx = enqueue_media_ordered(app, rec_len);
+    if (!tx) {
+      return false;
+    }
+    encoded = vt_ipc_encode_mic_seat(tx, app->outputs.generation, lease,
+                                     input->seat, &input->data.audio);
+    if (encoded) {
+      vt_ipc_commit_stream_ordered(&app->media_tx, tx->length);
+    } else {
+      vt_ipc_abort_stream_ordered(&app->media_tx);
+    }
   } else {
     encoded =
         vt_ipc_encode_audio(vt_ipc_latest(&app->media_tx, 1),

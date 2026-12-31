@@ -931,6 +931,9 @@ bool vt_session_claim(vt_session *session, uint64_t owner, uint32_t seat,
   if (!vt_router_claim(&session->router, owner, seat, grant)) {
     return false;
   }
+  if (session->runner) {
+    vt_app_runner_set_seat_lease(session->runner, grant->seat, grant->lease);
+  }
   session->revision++;
   return true;
 }
@@ -956,6 +959,9 @@ bool vt_session_release(vt_session *session, uint64_t owner,
                         const vt_grant *grant) {
   if (!vt_router_release(&session->router, owner, grant)) {
     return false;
+  }
+  if (session->runner) {
+    vt_app_runner_set_seat_lease(session->runner, grant->seat, 0);
   }
   session->revision++;
   return reset_input(session, grant);
@@ -1037,6 +1043,39 @@ bool vt_session_media(vt_session *session, uint64_t owner,
   return session->runner
              ? vt_app_runner_media(session->runner, grant->lease, input)
              : session->entry->ops->media(session->app, grant->lease, input);
+}
+
+bool vt_session_media_seat(vt_session *session, const vt_grant *grant,
+                           const vt_media_input *input) {
+  if (!session || !grant || !grant->seat || !grant->lease || !input ||
+      !session->router.generation ||
+      grant->generation != session->router.generation ||
+      !session->router.manifest.multi_media) {
+    return false;
+  }
+  size_t first = 0;
+  while (first < session->router.manifest.endpoint_count &&
+         session->router.manifest.endpoints[first].seat != grant->seat) {
+    first++;
+  }
+  if (first >= session->router.manifest.endpoint_count ||
+      session->router.seats[first].lease != grant->lease) {
+    return false;
+  }
+  if (input->endpoint == VT_MEDIA_CAMERA && !session->router.manifest.camera) {
+    return false;
+  }
+  if (input->endpoint == VT_MEDIA_MICROPHONE &&
+      !session->router.manifest.microphone) {
+    return false;
+  }
+  vt_media_input tagged = *input;
+  tagged.seat = grant->seat;
+  return session->runner
+             ? vt_app_runner_media(session->runner, grant->lease, &tagged)
+             : (session->entry && session->app && session->entry->ops->media &&
+                session->entry->ops->media(session->app, grant->lease,
+                                           &tagged));
 }
 
 static void reset_declared_input(vt_session *session, const char *name,

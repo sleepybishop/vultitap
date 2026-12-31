@@ -111,6 +111,46 @@ static void free_decoded_video(void *opaque) {
   decoded->yuv_cap = 0;
 }
 
+typedef struct {
+  vt_grant grant;
+  uint32_t width;
+  uint32_t height;
+  uint32_t occupied;
+  unsigned fps;
+  unsigned bitrate_kbps;
+  bool force_key;
+  uint64_t pts_ns;
+  vt_video_format format;
+  uint8_t *pixels;
+  size_t pixels_cap;
+} cam_encode_job;
+
+typedef struct {
+  vt_grant grant;
+  uint32_t width;
+  uint32_t height;
+  uint32_t occupied;
+  uint64_t pts_ns;
+  bool keyframe;
+  uint8_t *bytes;
+  size_t cap;
+  size_t size;
+} cam_encode_result;
+
+static void free_cam_encode_job(void *opaque) {
+  cam_encode_job *job = opaque;
+  free(job->pixels);
+  job->pixels = NULL;
+  job->pixels_cap = 0;
+}
+
+static void free_cam_encode_result(void *opaque) {
+  cam_encode_result *res = opaque;
+  free(res->bytes);
+  res->bytes = NULL;
+  res->cap = res->size = 0;
+}
+
 struct vt_client_priv {
   vt_net_request pending;
   uint64_t request_id;
@@ -194,6 +234,12 @@ struct vt_client_priv {
   size_t audio_reorder_count;
 
   vt_predictive *predictive_decoder;
+  vt_predictive *cam_encoder;
+  vt_frame_worker *cam_worker;
+  uint64_t cam_seq;
+  uint64_t cam_last_key_ns;
+  uint32_t cam_last_occupied;
+  bool cam_submitted;
   uint32_t predictive_width;
   uint32_t predictive_height;
   vt_opus *opus_decoder;
@@ -351,7 +397,12 @@ vt_frame_worker_stats vt_client_get_decoder_stats(const vt_client_runtime *rt) {
 }
 
 bool vt_client_has_pending_predictive(const vt_client_runtime *rt) {
-  return rt && rt->priv && rt->priv->predictive_count > 0;
+  if (!rt || !rt->priv) {
+    return false;
+  }
+  return rt->priv->predictive_count > 0 ||
+         (rt->priv->cam_worker &&
+          vt_frame_worker_output_pending(rt->priv->cam_worker));
 }
 
 static void clear_predictive_queue(vt_client_runtime *rt) {
@@ -785,7 +836,8 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   }
   rt->endpoint = NULL;
   rt->priv->state_stream = NULL;
-  rt->requests = rt->pad_stream = rt->events_stream = rt->mic_stream = NULL;
+  rt->requests = rt->pad_stream = rt->events_stream = rt->mic_stream =
+      rt->cam_stream = NULL;
   rt->video_stream = rt->audio_stream = NULL;
   if (rt->callbacks.on_audio_reset) {
     rt->callbacks.on_audio_reset(rt->callbacks.opaque);
@@ -794,6 +846,13 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   clear_predictive_queue(rt);
   p->assembly.size = 0;
   p->assembly.dropping = p->assembly.need_key = p->assembly.completed = false;
+  vt_frame_worker_close(p->cam_worker);
+  p->cam_worker = NULL;
+  vt_predictive_close(&p->cam_encoder);
+  p->cam_seq = 0;
+  p->cam_last_key_ns = 0;
+  p->cam_last_occupied = 0;
+  p->cam_submitted = false;
   vt_opus_close(&p->opus_decoder);
   p->opus_frame_samples = 0;
   clear_grant(rt);
@@ -868,7 +927,8 @@ static bool connect_qlinq(vt_client_runtime *rt,
   rt->pad_stream = qlinq_publish(rt->endpoint, &vt_net_pad_stream);
   rt->events_stream = qlinq_publish(rt->endpoint, &vt_net_events_stream);
   rt->mic_stream = qlinq_publish(rt->endpoint, &vt_net_mic_stream);
-  if (rt->pad_stream && rt->events_stream && rt->mic_stream)
+  rt->cam_stream = qlinq_publish(rt->endpoint, &vt_net_cam_stream);
+  if (rt->pad_stream && rt->events_stream && rt->mic_stream && rt->cam_stream)
     return true;
 fail:
   if (rt->context) {
@@ -877,7 +937,8 @@ fail:
   }
   rt->endpoint = NULL;
   rt->priv->state_stream = NULL;
-  rt->requests = rt->pad_stream = rt->events_stream = rt->mic_stream = NULL;
+  rt->requests = rt->pad_stream = rt->events_stream = rt->mic_stream =
+      rt->cam_stream = NULL;
   rt->video_stream = rt->audio_stream = NULL;
   return false;
 }
@@ -1351,8 +1412,9 @@ void vt_client_set_touch(vt_client_runtime *rt, int16_t x, int16_t y,
 bool vt_client_send_microphone(vt_client_runtime *rt, const int16_t *mono,
                                size_t frame_count, uint32_t sample_rate) {
   if (!rt || !rt->priv || !rt->ready || !rt->grant.lease || rt->release ||
-      !vt_client_can_present(rt) || !rt->mic_stream ||
-      !rt->state.manifest.microphone || !mono || !frame_count) {
+      (!rt->state.manifest.multi_media && !vt_client_can_present(rt)) ||
+      !rt->mic_stream || !rt->state.manifest.microphone || !mono ||
+      !frame_count) {
     return false;
   }
   vt_client_priv *p = rt->priv;
@@ -1376,6 +1438,185 @@ bool vt_client_send_microphone(vt_client_runtime *rt, const int16_t *mono,
     offset += chunk;
   }
   return offset > 0;
+}
+
+static bool encode_camera_job(void *opaque, const void *input, void *output) {
+  vt_client_runtime *rt = opaque;
+  const cam_encode_job *job = input;
+  cam_encode_result *res = output;
+  vt_client_priv *p = rt->priv;
+  res->size = 0;
+  res->keyframe = false;
+  if (!job->pixels || !job->width || !job->height || !job->fps ||
+      !job->bitrate_kbps) {
+    return false;
+  }
+  if (!res->bytes) {
+    res->bytes = malloc(VT_VIDEO_ENCODED_MAX);
+    if (!res->bytes) {
+      return false;
+    }
+    res->cap = VT_VIDEO_ENCODED_MAX;
+  }
+  vt_video frame = {
+      .width = job->width,
+      .height = job->height,
+      .pts_ns = job->pts_ns,
+      .format = job->format,
+  };
+  if (job->format == VT_PIXFMT_YUV420P) {
+    size_t y_size = (size_t)job->width * job->height;
+    size_t cw = job->width / 2u;
+    size_t uv_size = cw * (job->height / 2u);
+    frame.planes[0] = job->pixels;
+    frame.planes[1] = job->pixels + y_size;
+    frame.planes[2] = job->pixels + y_size + uv_size;
+    frame.plane_pitch[0] = job->width;
+    frame.plane_pitch[1] = cw;
+    frame.plane_pitch[2] = cw;
+  } else {
+    frame.pixels = (const uint16_t *)job->pixels;
+    frame.pitch_bytes = (size_t)job->width * 2u;
+  }
+  size_t n = vt_predictive_encode(&p->cam_encoder, VT_VIDEO_H264, &frame,
+                                  job->fps, job->bitrate_kbps, job->force_key,
+                                  res->bytes, res->cap, &res->keyframe);
+  if (!n) {
+    return false;
+  }
+  res->grant = job->grant;
+  res->width = job->width;
+  res->height = job->height;
+  res->occupied = job->occupied;
+  res->pts_ns = job->pts_ns;
+  res->size = n;
+  return true;
+}
+
+static void flush_camera_worker(vt_client_runtime *rt) {
+  if (!rt || !rt->priv || !rt->priv->cam_worker) {
+    return;
+  }
+  vt_client_priv *p = rt->priv;
+  bool ok = false;
+  const cam_encode_result *res = vt_frame_worker_take(p->cam_worker, &ok);
+  if (!res || !ok || !res->size) {
+    return;
+  }
+  if (!rt->ready || rt->release || !rt->cam_stream || !rt->grant.lease ||
+      res->grant.generation != rt->grant.generation ||
+      res->grant.seat != rt->grant.seat ||
+      res->grant.lease != rt->grant.lease) {
+    return;
+  }
+  uint64_t seq = ++p->cam_seq;
+  qlinq_send_result_t sent = vt_net_send_camera(
+      rt->cam_stream, &rt->grant, seq, res->width, res->height, VT_VIDEO_H264,
+      res->keyframe, res->pts_ns, res->bytes, res->size);
+  if (sent == QLINQ_SEND_SENT || sent == QLINQ_SEND_BUFFERED) {
+    p->cam_last_occupied = res->occupied;
+    if (res->keyframe) {
+      p->cam_last_key_ns = vt_ipc_now();
+    }
+  }
+}
+
+bool vt_client_send_camera_frame(vt_client_runtime *rt, const vt_video *frame,
+                                 unsigned fps, unsigned bitrate_kbps,
+                                 bool force_key) {
+  if (!rt || !rt->priv || !rt->ready || !rt->grant.lease || rt->release ||
+      !rt->cam_stream || !rt->state.manifest.camera ||
+      !rt->state.manifest.multi_media || !frame || !fps || !bitrate_kbps ||
+      !vt_predictive_dimensions_supported(VT_VIDEO_H264, frame->width,
+                                          frame->height)) {
+    return false;
+  }
+  vt_client_priv *p = rt->priv;
+  flush_camera_worker(rt);
+  bool is_yuv = frame->format == VT_PIXFMT_YUV420P;
+  size_t need = 0;
+  if (is_yuv) {
+    if (!frame->planes[0] || !frame->planes[1] || !frame->planes[2] ||
+        frame->plane_pitch[0] < frame->width ||
+        frame->plane_pitch[1] < frame->width / 2u ||
+        frame->plane_pitch[2] < frame->width / 2u) {
+      return false;
+    }
+    size_t y_size = (size_t)frame->width * frame->height;
+    size_t uv_size = (size_t)(frame->width / 2u) * (frame->height / 2u);
+    need = y_size + 2u * uv_size;
+  } else if (frame->format == VT_PIXFMT_RGB565) {
+    if (!frame->pixels || frame->pitch_bytes < (size_t)frame->width * 2u) {
+      return false;
+    }
+    need = (size_t)frame->width * frame->height * 2u;
+  } else {
+    return false;
+  }
+  if (!p->cam_worker) {
+    p->cam_worker = vt_frame_worker_open_ex(
+        sizeof(cam_encode_job), sizeof(cam_encode_result), encode_camera_job,
+        free_cam_encode_job, free_cam_encode_result, rt);
+    if (!p->cam_worker) {
+      return false;
+    }
+  }
+  bool pending_input = vt_frame_worker_input_pending(p->cam_worker);
+  cam_encode_job *job = vt_frame_worker_input(p->cam_worker);
+  if (need > job->pixels_cap) {
+    uint8_t *grown = realloc(job->pixels, need);
+    if (!grown) {
+      return false;
+    }
+    job->pixels = grown;
+    job->pixels_cap = need;
+  }
+  if (is_yuv) {
+    uint32_t w = frame->width;
+    uint32_t h = frame->height;
+    uint32_t cw = w / 2u;
+    uint32_t ch = h / 2u;
+    uint8_t *dy = job->pixels;
+    uint8_t *du = dy + (size_t)w * h;
+    uint8_t *dv = du + (size_t)cw * ch;
+    for (uint32_t y = 0; y < h; y++) {
+      memcpy(dy + (size_t)y * w,
+             frame->planes[0] + (size_t)y * frame->plane_pitch[0], w);
+    }
+    for (uint32_t y = 0; y < ch; y++) {
+      memcpy(du + (size_t)y * cw,
+             frame->planes[1] + (size_t)y * frame->plane_pitch[1], cw);
+      memcpy(dv + (size_t)y * cw,
+             frame->planes[2] + (size_t)y * frame->plane_pitch[2], cw);
+    }
+  } else {
+    size_t row = (size_t)frame->width * 2u;
+    const uint8_t *src = (const uint8_t *)frame->pixels;
+    for (uint32_t y = 0; y < frame->height; y++) {
+      memcpy(job->pixels + (size_t)y * row,
+             src + (size_t)y * frame->pitch_bytes, row);
+    }
+  }
+  uint64_t now_ns = vt_ipc_now();
+  bool need_key = force_key || !p->cam_submitted ||
+                  p->cam_last_occupied != rt->state.occupied_endpoints ||
+                  now_ns - p->cam_last_key_ns >= UINT64_C(3000000000);
+  job->grant = rt->grant;
+  job->width = frame->width;
+  job->height = frame->height;
+  job->occupied = rt->state.occupied_endpoints;
+  job->fps = fps;
+  job->bitrate_kbps = bitrate_kbps;
+  job->force_key = need_key || (pending_input && job->force_key);
+  job->pts_ns = frame->pts_ns ? frame->pts_ns : now_ns;
+  job->format = frame->format;
+  p->cam_submitted = true;
+  if (need_key) {
+    p->cam_last_occupied = rt->state.occupied_endpoints;
+    p->cam_last_key_ns = now_ns;
+  }
+  vt_frame_worker_submit(p->cam_worker);
+  return true;
 }
 
 uint64_t vt_client_send_app_message(vt_client_runtime *rt,
@@ -1492,6 +1733,7 @@ void vt_client_note_stream_video(vt_client_runtime *rt, uint64_t sequence,
     return;
   }
   vt_client_priv *p = rt->priv;
+  flush_camera_worker(rt);
   uint64_t now = vt_ipc_now();
   /* deduplicate companion screens sharing or lagging on a frame sequence */
   if (sequence && sequence <= p->stream_fps_last_seq) {
@@ -1662,8 +1904,9 @@ static bool service_requests(vt_client_runtime *rt, uint64_t now) {
       begin_request(
           rt, (vt_net_request){.operation = VT_NET_RELEASE, .grant = rt->grant},
           now);
-    } else if (!rt->grant.lease && rt->focused && rt->can_play &&
-               (!rt->invited || rt->have_welcome) && playable &&
+    } else if (!rt->grant.lease &&
+               (rt->focused || rt->state.manifest.multi_media) &&
+               rt->can_play && (!rt->invited || rt->have_welcome) && playable &&
                now >= p->claim_at) {
       uint32_t target =
           rt->seat
@@ -1732,7 +1975,8 @@ static int send_neutral_input(vt_client_runtime *rt, vt_input input) {
 
 static bool service_input(vt_client_runtime *rt, uint64_t now) {
   vt_client_priv *p = rt->priv;
-  if (!rt->ready || !rt->grant.lease || rt->release || !rt->focused) {
+  bool active = rt->focused || rt->state.manifest.multi_media;
+  if (!rt->ready || !rt->grant.lease || rt->release || !active) {
     return true;
   }
   const vt_endpoint *endpoint = vt_client_input_endpoint(rt, VT_DEVICE_GAMEPAD);
@@ -2008,6 +2252,9 @@ static void apply_decision(vt_client_runtime *rt,
       p->desktop_at = 0;
       if (rt->callbacks.on_seat_claimed) {
         rt->callbacks.on_seat_claimed(rt->callbacks.opaque, &rt->grant);
+      }
+      if (rt->state.manifest.multi_media) {
+        (void)vt_streams_sync(p->streams, rt);
       }
       char msg[64];
       snprintf(msg, sizeof(msg), "Playing as Player %u", rt->grant.seat);
@@ -2822,10 +3069,9 @@ static bool on_qlinq_record(void *opaque, const qlinq_event_t *event) {
   }
   vt_client_priv *p = rt->priv;
   bool is_watch = event->stream == vt_streams_watch_handle(p->streams);
-  if (event->stream == p->state_stream || is_watch ||
-      (p->explicit_discover &&
-       (event->stream != rt->audio_stream ||
-        vt_streams_user_selected(p->streams, event->stream)))) {
+  bool user_sel = vt_streams_user_selected(p->streams, event->stream);
+  if (event->stream == p->state_stream || is_watch || user_sel ||
+      (p->explicit_discover && event->stream != rt->audio_stream)) {
     /* control and discovery can change subscriptions; defer dispatch */
     bool control = event->stream == p->state_stream || is_watch;
     size_t size = event->record.size;
@@ -2976,7 +3222,8 @@ static bool dispatch_record(vt_client_runtime *rt, const qlinq_event_t *event) {
   if (event->stream == p->state_stream) {
     return handle_control_record(rt, &event->record);
   }
-  if (!p->explicit_discover && event->stream == rt->video_stream) {
+  if (!p->explicit_discover && event->stream == rt->video_stream &&
+      !vt_streams_user_selected(p->streams, event->stream)) {
     return !rt->have_state || !vt_client_wants_app(rt) ||
            receive_av_video(rt, event);
   }
@@ -3063,6 +3310,10 @@ static bool receive(vt_client_runtime *rt, const qlinq_event_t *event) {
       }
       clear_deferred_ctrl(rt);
       clear_predictive_queue(rt);
+      if (p->cam_worker) {
+        vt_frame_worker_cancel(p->cam_worker);
+      }
+      p->cam_submitted = false;
       p->assembly.size = 0;
       p->assembly.dropping = p->assembly.need_key = p->assembly.completed =
           false;
@@ -3147,6 +3398,7 @@ bool vt_client_step(vt_client_runtime *rt, int service_timeout_ms) {
     return false;
   }
   vt_client_priv *p = rt->priv;
+  flush_camera_worker(rt);
   uint64_t now = vt_ipc_now();
   if (!service_input(rt, now)) {
     fputs("Could not publish Vultitap input.\n", stderr);
@@ -3196,6 +3448,7 @@ bool vt_client_step(vt_client_runtime *rt, int service_timeout_ms) {
     return false;
   }
   pump_predictive_queue(rt);
+  flush_camera_worker(rt);
   now = vt_ipc_now();
   if (!rt->observe && rt->ready && !rt->reconnecting && rt->video_stream &&
       rt->have_state && vt_client_wants_app(rt) &&

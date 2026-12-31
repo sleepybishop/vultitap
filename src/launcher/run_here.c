@@ -567,6 +567,21 @@ bool vt_launcher_wait_selection(vt_status_query_fn query_status, void *ctx,
     }
     return false;
   }
+  bool idle = false;
+  char active_app[VT_INVITE_APP_SIZE] = {0};
+  (void)vt_admin_reply_get_bool(final_reply, "idle", &idle);
+  (void)vt_admin_reply_get_str(final_reply, "app", active_app,
+                               sizeof(active_app));
+  if (idle || strcmp(active_app, app_id) != 0) {
+    if (err && err_cap) {
+      if (notice[0]) {
+        snprintf(err, err_cap, "app failed after startup (%s)", notice);
+      } else {
+        snprintf(err, err_cap, "app failed after startup");
+      }
+    }
+    return false;
+  }
   return true;
 }
 

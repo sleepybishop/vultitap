@@ -24,6 +24,8 @@ void vt_app_runner_close_notices(vt_app_runner *,
 bool vt_app_runner_failed(vt_app_runner *);
 bool vt_app_runner_inputs(vt_app_runner *, const vt_input *, size_t count);
 bool vt_app_runner_reset(vt_app_runner *, uint32_t seat);
+void vt_app_runner_set_seat_lease(vt_app_runner *, uint32_t seat,
+                                  uint64_t lease);
 bool vt_app_runner_bind_media(vt_app_runner *, vt_media_endpoint,
                               uint64_t lease);
 bool vt_app_runner_media(vt_app_runner *, uint64_t lease,

@@ -36,8 +36,8 @@ enum {
   VT_V4L2_DEC_OUT_BUFS = 4,
   VT_V4L2_DEC_MAX_BUFS = 24,
   VT_V4L2_MAX_PLANES = 2,
-  VT_V4L2_POLL_MS = 250,
-  VT_V4L2_INIT_POLL_MS = 400,
+  VT_V4L2_POLL_MS = 60,
+  VT_V4L2_INIT_POLL_MS = 150,
   VT_V4L2_HEADER_CAP = 512,
 };
 
@@ -67,6 +67,7 @@ typedef struct {
   vt_v4l2_buf cap_bufs[VT_V4L2_MAX_BUFS];
   bool out_streaming;
   bool cap_streaming;
+  bool is_venus;
   uint8_t sps_pps[VT_V4L2_HEADER_CAP];
   size_t sps_pps_len;
 } vt_v4l2_enc;
@@ -374,6 +375,7 @@ static vt_v4l2_enc *v4l2_encoder_open(unsigned width, unsigned height,
   enc->out_pixfmt = out_pixfmt;
   enc->fps = fps;
   enc->bitrate_kbps = bitrate_kbps;
+  enc->is_venus = strncmp(driver, "qcom-venus", 10) == 0;
 
   size_t pixels = (size_t)width * height;
   uint32_t cap_size = (uint32_t)(pixels > 512u * 1024u ? pixels : 512u * 1024u);
@@ -468,7 +470,8 @@ static vt_v4l2_enc *v4l2_encoder_open(unsigned width, unsigned height,
   parm.parm.output.timeperframe.denominator = fps;
   (void)v4l2_xioctl(fd, VIDIOC_S_PARM, &parm);
 
-  int32_t gop = pixels > 640u * 360u ? (int32_t)(fps * 4u) : (int32_t)fps;
+  int32_t gop = (!enc->is_venus && pixels > 640u * 360u) ? (int32_t)(fps * 4u)
+                                                         : (int32_t)fps;
   if (gop < 1) {
     gop = 1;
   }
@@ -484,6 +487,13 @@ static vt_v4l2_enc *v4l2_encoder_open(unsigned width, unsigned height,
     (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_PROFILE,
                         V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE);
   }
+#ifdef V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE
+  (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE,
+                      V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC);
+#endif
+#ifdef V4L2_CID_MPEG_VIDEO_H264_8X8_TRANSFORM
+  (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_8X8_TRANSFORM, 0);
+#endif
   (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_LEVEL,
                       v4l2_pick_h264_level(width, height, fps));
 #ifdef V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_MODE
@@ -758,7 +768,9 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
     }
   }
 
-  if (force_key) {
+  /* qcom-venus 4.2.x firmware can reset the SoC on mid-stream sync-frame
+   * requests; rely on its 1-second GOP cadence instead */
+  if (force_key && !enc->is_venus) {
     (void)v4l2_set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 1);
   }
 
@@ -1613,7 +1625,7 @@ static vt_predictive *open_video_codec(const AVCodec *implementation,
   size_t pixels = (size_t)width * height;
   if (pixels >= 640u * 360u) {
     ctx->thread_type = FF_THREAD_SLICE;
-    ctx->thread_count = pixels >= 1920u * 1080u ? 4 : 2;
+    ctx->thread_count = pixels >= 1280u * 720u ? 4 : 2;
   } else {
     ctx->thread_count = 1;
   }
@@ -1660,7 +1672,8 @@ static vt_predictive *open_video_codec(const AVCodec *implementation,
     } else {
       if (av_opt_set(ctx->priv_data, "profile", "constrained_baseline", 0) <
               0 ||
-          av_opt_set_int(ctx->priv_data, "allow_skip_frames", 0, 0) < 0) {
+          av_opt_set(ctx->priv_data, "rc_mode", "bitrate", 0) < 0 ||
+          av_opt_set_int(ctx->priv_data, "allow_skip_frames", 1, 0) < 0) {
         goto fail;
       }
     }

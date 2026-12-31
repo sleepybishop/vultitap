@@ -160,6 +160,98 @@ bool vt_sdl_audio_push(vt_sdl_audio *audio, const vt_audio *block,
   return true;
 }
 
+void vt_sdl_mixer_reset(vt_sdl_mixer *mixer) {
+  if (!mixer) {
+    return;
+  }
+  for (size_t i = 0; i < VT_SDL_MIXER_SLOTS; i++) {
+    if (mixer->slots[i].stream) {
+      SDL_DestroyAudioStream(mixer->slots[i].stream);
+    }
+    mixer->slots[i] = (vt_sdl_mixer_slot){0};
+  }
+  if (mixer->dev) {
+    SDL_CloseAudioDevice(mixer->dev);
+    mixer->dev = 0;
+  }
+}
+
+void vt_sdl_mixer_apply_gain(vt_sdl_mixer *mixer, int volume_pct, bool muted) {
+  if (!mixer) {
+    return;
+  }
+  float gain = muted ? 0.0f : (float)volume_pct / 100.0f;
+  for (size_t i = 0; i < VT_SDL_MIXER_SLOTS; i++) {
+    if (mixer->slots[i].stream) {
+      SDL_SetAudioStreamGain(mixer->slots[i].stream, gain);
+    }
+  }
+}
+
+bool vt_sdl_mixer_push(vt_sdl_mixer *mixer, uint64_t binding,
+                       const vt_audio *block, uint32_t sample_rate,
+                       int volume_pct, bool muted) {
+  if (!mixer || !binding || !block || !block->samples || !block->frame_count ||
+      !sample_rate) {
+    return true;
+  }
+  if (!mixer->dev) {
+    SDL_AudioSpec dev_spec = {SDL_AUDIO_S16, 2, (int)sample_rate};
+    mixer->dev =
+        SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &dev_spec);
+    if (!mixer->dev) {
+      return false;
+    }
+  }
+  uint64_t now = vt_ipc_now();
+  size_t slot = VT_SDL_MIXER_SLOTS;
+  size_t oldest = 0;
+  for (size_t i = 0; i < VT_SDL_MIXER_SLOTS; i++) {
+    if (mixer->slots[i].binding == binding) {
+      slot = i;
+      break;
+    }
+    if (!mixer->slots[i].stream && slot == VT_SDL_MIXER_SLOTS) {
+      slot = i;
+    }
+    if (mixer->slots[i].last_ns < mixer->slots[oldest].last_ns) {
+      oldest = i;
+    }
+  }
+  if (slot == VT_SDL_MIXER_SLOTS) {
+    slot = oldest;
+  }
+  vt_sdl_mixer_slot *s = &mixer->slots[slot];
+  if (!s->stream || s->sample_rate != sample_rate || s->binding != binding) {
+    if (s->stream) {
+      SDL_DestroyAudioStream(s->stream);
+      s->stream = NULL;
+    }
+    SDL_AudioSpec src_spec = {SDL_AUDIO_S16, 2, (int)sample_rate};
+    s->stream = SDL_CreateAudioStream(&src_spec, NULL);
+    if (!s->stream) {
+      return false;
+    }
+    if (!SDL_BindAudioStream(mixer->dev, s->stream)) {
+      SDL_DestroyAudioStream(s->stream);
+      s->stream = NULL;
+      return false;
+    }
+    s->binding = binding;
+    s->sample_rate = sample_rate;
+    float gain = muted ? 0.0f : (float)volume_pct / 100.0f;
+    SDL_SetAudioStreamGain(s->stream, gain);
+  }
+  s->last_ns = now;
+  int queued = SDL_GetAudioStreamQueued(s->stream);
+  uint64_t max_queued = (uint64_t)sample_rate * 4u * AUDIO_QUEUE_MS / 1000u;
+  if (queued > 0 && (uint64_t)queued > max_queued) {
+    SDL_ClearAudioStream(s->stream);
+  }
+  return SDL_PutAudioStreamData(s->stream, block->samples,
+                                (int)(block->frame_count * 4u));
+}
+
 uint16_t vt_sdl_pad_poll_held(SDL_Gamepad *pad, const vt_client_prefs *prefs) {
   const bool *keyboard = SDL_GetKeyboardState(NULL);
   uint16_t held = 0;

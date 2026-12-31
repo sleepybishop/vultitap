@@ -26,7 +26,8 @@ enum {
   VT_NET_DECISION_SIZE = 44,
   VT_NET_WELCOME_SIZE = 17,
   VT_NET_REPORT_SIZE = 32,
-  VT_NET_MIC_HEADER = 40
+  VT_NET_MIC_HEADER = 40,
+  VT_NET_CAM_HEADER = 40
 };
 
 typedef enum {
@@ -150,7 +151,7 @@ typedef struct {
 extern const qlinq_stream_config_t vt_net_state_stream, vt_net_request_stream;
 extern const qlinq_stream_config_t vt_net_catalog_stream;
 extern const qlinq_stream_config_t vt_net_pad_stream, vt_net_events_stream;
-extern const qlinq_stream_config_t vt_net_mic_stream;
+extern const qlinq_stream_config_t vt_net_mic_stream, vt_net_cam_stream;
 extern const qlinq_stream_config_t vt_net_video_stream,
     vt_net_compact_video_stream;
 extern const qlinq_stream_config_t vt_net_audio_stream, vt_net_h264_stream,
@@ -174,6 +175,11 @@ qlinq_send_result_t vt_net_send_microphone(qlinq_stream_t *, const vt_grant *,
                                            uint64_t first_sample,
                                            const int16_t *mono,
                                            size_t frame_count);
+qlinq_send_result_t vt_net_send_camera(qlinq_stream_t *, const vt_grant *,
+                                       uint64_t sequence, uint32_t width,
+                                       uint32_t height, uint8_t codec,
+                                       bool keyframe, uint64_t pts_ns,
+                                       const uint8_t *bytes, size_t size);
 qlinq_send_result_t vt_net_send_refresh(qlinq_stream_t *, const vt_grant *,
                                         uint64_t sequence);
 qlinq_send_result_t

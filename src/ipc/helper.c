@@ -508,6 +508,10 @@ static vt_stream_post_result on_stream_post_ex(void *context,
     h->failed = true;
     return VT_STREAM_POST_ERROR;
   }
+  if (!h->manual_clock && vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) < 0) {
+    h->failed = true;
+    return VT_STREAM_POST_ERROR;
+  }
   return VT_STREAM_POST_OK;
 }
 
@@ -515,7 +519,7 @@ static int receive_media(helper_ctx *h, bool *got_any) {
   for (unsigned budget = 0; budget < 16; budget++) {
     vt_ipc_rx *rx = &h->media;
     int ready =
-        vt_ipc_read(VT_IPC_MEDIA_FD, rx, VT_IPC_CAMERA, VT_IPC_MICROPHONE);
+        vt_ipc_read(VT_IPC_MEDIA_FD, rx, VT_IPC_CAMERA, VT_IPC_MICROPHONE_SEAT);
     if (ready <= 0) {
       return ready;
     }
@@ -527,8 +531,16 @@ static int receive_media(helper_ctx *h, bool *got_any) {
       return -1;
     }
     uint64_t lease = vt_get64(rx->payload);
-    if (rx->header.kind == VT_IPC_CAMERA && lease && lease == h->camera_lease &&
+    if (rx->header.kind == VT_IPC_CAMERA_H264 && lease &&
+        (h->manifest.multi_media || lease == h->camera_lease) &&
         h->ops->media) {
+      vt_media_input input = {.endpoint = VT_MEDIA_CAMERA};
+      if (!vt_ipc_decode_camera_h264(rx, &input.seat, &input.data.video) ||
+          !h->ops->media(h->app, lease, &input)) {
+        return -1;
+      }
+    } else if (rx->header.kind == VT_IPC_CAMERA && lease &&
+               lease == h->camera_lease && h->ops->media) {
       vt_media_input input = {.endpoint = VT_MEDIA_CAMERA};
       if (!vt_ipc_decode_video(rx, &h->manifest, h->pixels,
                                (size_t)h->manifest.width * h->manifest.height,
@@ -536,9 +548,16 @@ static int receive_media(helper_ctx *h, bool *got_any) {
           !h->ops->media(h->app, lease, &input)) {
         return -1;
       }
-    }
-    if (rx->header.kind == VT_IPC_MICROPHONE && lease &&
-        lease == h->microphone_lease && h->ops->media) {
+    } else if (rx->header.kind == VT_IPC_MICROPHONE_SEAT && lease &&
+               h->manifest.multi_media && h->ops->media) {
+      vt_media_input input = {.endpoint = VT_MEDIA_MICROPHONE};
+      if (!vt_ipc_decode_mic_seat(rx, &input.seat, h->samples,
+                                  &input.data.audio) ||
+          !h->ops->media(h->app, lease, &input)) {
+        return -1;
+      }
+    } else if (rx->header.kind == VT_IPC_MICROPHONE && lease &&
+               lease == h->microphone_lease && h->ops->media) {
       vt_media_input input = {.endpoint = VT_MEDIA_MICROPHONE};
       if (!vt_ipc_decode_audio(rx, h->samples, &input.data.audio) ||
           !h->ops->media(h->app, lease, &input)) {

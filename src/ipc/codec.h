@@ -94,6 +94,13 @@ bool vt_ipc_encode_video_shm(vt_ipc_tx *, uint64_t generation, uint32_t slot,
                              const vt_video *);
 bool vt_ipc_encode_audio(vt_ipc_tx *, uint64_t generation, uint64_t lease,
                          const vt_audio *);
+bool vt_ipc_encode_mic_seat(vt_ipc_tx *, uint64_t generation, uint64_t lease,
+                            uint32_t seat, const vt_audio *);
+bool vt_ipc_decode_mic_seat(const vt_ipc_rx *, uint32_t *seat, int16_t *,
+                            vt_audio *);
+bool vt_ipc_encode_camera_h264(vt_ipc_tx *, uint64_t generation, uint64_t lease,
+                               uint32_t seat, const vt_video *);
+bool vt_ipc_decode_camera_h264(const vt_ipc_rx *, uint32_t *seat, vt_video *);
 bool vt_ipc_decode_video(const vt_ipc_rx *, const vt_manifest *, uint16_t *,
                          size_t pixels_cap, vt_video *);
 bool vt_ipc_decode_video_yuv(const vt_ipc_rx *, const vt_manifest *, uint8_t *,

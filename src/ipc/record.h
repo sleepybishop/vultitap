@@ -48,6 +48,10 @@ typedef enum {
   /* declared-input opaque payload and reset over the control socket */
   VT_IPC_INPUT_DATA,
   VT_IPC_INPUT_RESET,
+  /* encoded Annex B H.264 camera frame from host to helper over media socket */
+  VT_IPC_CAMERA_H264,
+  /* per-seat microphone PCM with actual seat lease for multi-media apps */
+  VT_IPC_MICROPHONE_SEAT,
 } vt_ipc_kind;
 
 typedef struct {

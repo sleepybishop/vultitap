@@ -24,6 +24,20 @@ typedef struct {
   uint64_t clears;
 } vt_sdl_audio;
 
+enum { VT_SDL_MIXER_SLOTS = 8 };
+
+typedef struct {
+  SDL_AudioStream *stream;
+  uint64_t binding;
+  uint32_t sample_rate;
+  uint64_t last_ns;
+} vt_sdl_mixer_slot;
+
+typedef struct {
+  SDL_AudioDeviceID dev;
+  vt_sdl_mixer_slot slots[VT_SDL_MIXER_SLOTS];
+} vt_sdl_mixer;
+
 bool vt_sdl_audio_prepare(void);
 void vt_sdl_audio_warmup(void);
 void vt_sdl_audio_reset(vt_sdl_audio *audio);
@@ -33,6 +47,12 @@ bool vt_sdl_audio_push(vt_sdl_audio *audio, const vt_audio *block,
                        uint32_t sample_rate, bool opus, bool protected_audio,
                        bool concealed, uint64_t missing_samples, int volume_pct,
                        bool muted, FILE *trace, uint64_t generation);
+
+void vt_sdl_mixer_reset(vt_sdl_mixer *mixer);
+void vt_sdl_mixer_apply_gain(vt_sdl_mixer *mixer, int volume_pct, bool muted);
+bool vt_sdl_mixer_push(vt_sdl_mixer *mixer, uint64_t binding,
+                       const vt_audio *block, uint32_t sample_rate,
+                       int volume_pct, bool muted);
 
 uint16_t vt_sdl_pad_poll_held(SDL_Gamepad *pad, const vt_client_prefs *prefs);
 vt_pad_axes vt_sdl_pad_poll_axes(SDL_Gamepad *pad);

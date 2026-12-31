@@ -3,6 +3,7 @@
 #include "client/av_sync.h"
 #include "client/intent_cli.h"
 #include "client/launch_args.h"
+#include "client/media_capture.h"
 #include "client/prefs.h"
 #include "client/runtime.h"
 #include "client/sdl_common.h"
@@ -42,13 +43,39 @@ typedef struct {
   int refs;
 } dialog_state;
 
+enum { VT_MULTI_MAX_REMOTE = 4 };
+
+typedef enum {
+  MULTI_LAYOUT_PIP = 0,
+  MULTI_LAYOUT_SPLIT,
+} multi_layout;
+
+typedef struct {
+  SDL_Texture *tex;
+  uint32_t w;
+  uint32_t h;
+  vt_video_format format;
+  uint64_t binding;
+  uint64_t last_ns;
+  char label[32];
+} remote_video_slot;
+
 typedef struct {
   SDL_Window *window;
   SDL_Renderer *renderer;
   SDL_Texture *texture;
   uint32_t texture_w, texture_h;
   vt_video_format texture_format;
+  remote_video_slot remote[VT_MULTI_MAX_REMOTE];
+  SDL_Texture *self_tex;
+  uint32_t self_w, self_h;
+  vt_media_capture *capture;
+  bool want_camera, want_mic;
+  bool cam_muted, mic_muted;
+  uint64_t mic_lease, mic_generation;
+  multi_layout layout;
   vt_sdl_audio audio;
+  vt_sdl_mixer mixer;
   vt_av_sync *av_sync;
   SDL_Gamepad *pad;
   dialog_state *dialog;
@@ -116,6 +143,42 @@ static void save_prefs(const client *viewer) {
 static void apply_audio_gain(client *viewer) {
   vt_sdl_audio_apply_gain(&viewer->audio, viewer->prefs.volume,
                           viewer->rt->mute);
+  vt_sdl_mixer_apply_gain(&viewer->mixer, viewer->prefs.volume,
+                          viewer->rt->mute);
+}
+
+static bool is_multi_media_session(const client *viewer) {
+  const vt_client_runtime *rt = viewer->rt;
+  return !viewer->discover && !viewer->in_launch && rt->have_state &&
+         vt_client_wants_app(rt) && rt->state.manifest.multi_media;
+}
+
+static bool mic_should_capture(const client *viewer) {
+  const vt_client_runtime *rt = viewer->rt;
+  return !viewer->in_launch && !rt->observe && viewer->want_mic &&
+         !viewer->mic_muted && rt->ready && rt->grant.lease != 0 &&
+         vt_client_wants_app(rt) && rt->state.manifest.microphone;
+}
+
+static void sync_mic_capture(client *viewer) {
+  if (!viewer->capture || !viewer->want_mic) {
+    return;
+  }
+  const vt_client_runtime *rt = viewer->rt;
+  bool active = mic_should_capture(viewer);
+  if (!active) {
+    vt_media_capture_set_mic_paused(viewer->capture, true);
+    viewer->mic_lease = 0;
+    viewer->mic_generation = 0;
+    return;
+  }
+  if (viewer->mic_lease != rt->grant.lease ||
+      viewer->mic_generation != rt->state.generation) {
+    vt_media_capture_clear_mic(viewer->capture);
+    viewer->mic_lease = rt->grant.lease;
+    viewer->mic_generation = rt->state.generation;
+  }
+  vt_media_capture_set_mic_paused(viewer->capture, false);
 }
 
 static bool apply_logical_presentation(client *viewer, int w, int h) {
@@ -281,6 +344,15 @@ static bool apply_texture_scale(client *viewer) {
                                     viewer->pixel_art);
 }
 
+static void clear_remote_textures(client *viewer) {
+  for (size_t i = 0; i < VT_MULTI_MAX_REMOTE; i++) {
+    if (viewer->remote[i].tex) {
+      SDL_DestroyTexture(viewer->remote[i].tex);
+    }
+    viewer->remote[i] = (remote_video_slot){0};
+  }
+}
+
 static void clear_texture(client *viewer) {
   viewer->have_data_sample = false;
   viewer->data_sequence = 0;
@@ -291,22 +363,21 @@ static void clear_texture(client *viewer) {
     viewer->texture_w = viewer->texture_h = 0;
     viewer->texture_format = VT_PIXFMT_RGB565;
   }
+  clear_remote_textures(viewer);
   viewer->new_frame = false;
 }
 
-static bool create_texture(client *viewer, uint32_t width, uint32_t height,
-                           vt_video_format format) {
-  clear_texture(viewer);
-  if (!apply_logical_presentation(viewer, (int)width, (int)height)) {
-    return false;
-  }
+static SDL_Texture *create_video_texture(SDL_Renderer *renderer, uint32_t width,
+                                         uint32_t height,
+                                         vt_video_format format) {
   SDL_PixelFormat sdl_fmt = format == VT_PIXFMT_YUV420P
                                 ? SDL_PIXELFORMAT_IYUV
                                 : SDL_PIXELFORMAT_RGB565;
+  SDL_Texture *tex = NULL;
   if (format == VT_PIXFMT_YUV420P) {
     SDL_PropertiesID props = SDL_CreateProperties();
     if (!props) {
-      return false;
+      return NULL;
     }
     SDL_Colorspace cs = (uint64_t)width * height >= 1280u * 720u
                             ? SDL_COLORSPACE_BT709_LIMITED
@@ -320,13 +391,106 @@ static bool create_texture(client *viewer, uint32_t width, uint32_t height,
     SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER,
                           (Sint64)height);
     SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, cs);
-    viewer->texture = SDL_CreateTextureWithProperties(viewer->renderer, props);
+    tex = SDL_CreateTextureWithProperties(renderer, props);
     SDL_DestroyProperties(props);
   } else {
-    viewer->texture =
-        SDL_CreateTexture(viewer->renderer, sdl_fmt,
-                          SDL_TEXTUREACCESS_STREAMING, (int)width, (int)height);
+    tex = SDL_CreateTexture(renderer, sdl_fmt, SDL_TEXTUREACCESS_STREAMING,
+                            (int)width, (int)height);
   }
+  if (tex) {
+    SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
+  }
+  return tex;
+}
+
+static bool upload_video_texture(SDL_Texture *tex, const vt_video *frame) {
+  if (frame->format == VT_PIXFMT_YUV420P) {
+    return SDL_UpdateYUVTexture(tex, NULL, frame->planes[0],
+                                (int)frame->plane_pitch[0], frame->planes[1],
+                                (int)frame->plane_pitch[1], frame->planes[2],
+                                (int)frame->plane_pitch[2]);
+  }
+  return SDL_UpdateTexture(tex, NULL, frame->pixels, (int)frame->pitch_bytes);
+}
+
+static bool update_self_texture(client *viewer, const vt_video *frame) {
+  if (!viewer->renderer || !frame || !frame->width || !frame->height) {
+    return true;
+  }
+  if (!viewer->self_tex || viewer->self_w != frame->width ||
+      viewer->self_h != frame->height) {
+    if (viewer->self_tex) {
+      SDL_DestroyTexture(viewer->self_tex);
+      viewer->self_tex = NULL;
+    }
+    viewer->self_tex = create_video_texture(viewer->renderer, frame->width,
+                                            frame->height, frame->format);
+    if (!viewer->self_tex) {
+      return false;
+    }
+    viewer->self_w = frame->width;
+    viewer->self_h = frame->height;
+  }
+  viewer->dirty = true;
+  return upload_video_texture(viewer->self_tex, frame);
+}
+
+static bool update_remote_texture(client *viewer, const vt_stream_offer *offer,
+                                  const vt_video *frame) {
+  if (!viewer->renderer || !offer || !frame || !frame->width ||
+      !frame->height) {
+    return true;
+  }
+  uint64_t now = vt_ipc_now();
+  size_t slot = VT_MULTI_MAX_REMOTE;
+  size_t oldest = 0;
+  for (size_t i = 0; i < VT_MULTI_MAX_REMOTE; i++) {
+    if (viewer->remote[i].binding == offer->binding) {
+      slot = i;
+      break;
+    }
+    if (!viewer->remote[i].binding && slot == VT_MULTI_MAX_REMOTE) {
+      slot = i;
+    }
+    if (viewer->remote[i].last_ns < viewer->remote[oldest].last_ns) {
+      oldest = i;
+    }
+  }
+  if (slot == VT_MULTI_MAX_REMOTE) {
+    slot = oldest;
+  }
+  remote_video_slot *r = &viewer->remote[slot];
+  if (!r->tex || r->w != frame->width || r->h != frame->height ||
+      r->format != frame->format) {
+    if (r->tex) {
+      SDL_DestroyTexture(r->tex);
+      r->tex = NULL;
+    }
+    r->tex = create_video_texture(viewer->renderer, frame->width, frame->height,
+                                  frame->format);
+    if (!r->tex) {
+      return false;
+    }
+    r->w = frame->width;
+    r->h = frame->height;
+    r->format = frame->format;
+  }
+  r->binding = offer->binding;
+  r->last_ns = now;
+  vt_str_copy(r->label, sizeof(r->label),
+              offer->label[0] ? offer->label : offer->stream);
+  viewer->new_frame = viewer->dirty = true;
+  return upload_video_texture(r->tex, frame);
+}
+
+static bool create_texture(client *viewer, uint32_t width, uint32_t height,
+                           vt_video_format format) {
+  clear_texture(viewer);
+  if (!apply_logical_presentation(viewer, (int)width, (int)height)) {
+    return false;
+  }
+  viewer->texture =
+      create_video_texture(viewer->renderer, width, height, format);
   if (!viewer->texture || !apply_texture_scale(viewer)) {
     return false;
   }
@@ -369,6 +533,8 @@ static void on_rt_connected(void *opaque, bool reconnected) {
 static void on_rt_reconnecting(void *opaque) {
   client *viewer = opaque;
   vt_av_sync_reset(viewer->av_sync);
+  sync_mic_capture(viewer);
+  vt_sdl_mixer_reset(&viewer->mixer);
   if (viewer->discover) {
     clear_texture(viewer);
     viewer->next_sample = 0;
@@ -404,6 +570,13 @@ static bool on_rt_playback_refresh(void *opaque, bool wants_app,
                                    bool reconnecting) {
   client *viewer = opaque;
   vt_av_sync_reset(viewer->av_sync);
+  sync_mic_capture(viewer);
+  vt_sdl_mixer_reset(&viewer->mixer);
+  if (!is_multi_media_session(viewer) && viewer->self_tex) {
+    SDL_DestroyTexture(viewer->self_tex);
+    viewer->self_tex = NULL;
+    viewer->self_w = viewer->self_h = 0;
+  }
   viewer->new_frame = false;
   viewer->dirty = true;
   if (viewer->rt->observe) {
@@ -431,8 +604,11 @@ static bool on_rt_playback_refresh(void *opaque, bool wants_app,
 
 static void on_rt_state(void *opaque, const vt_net_state *state,
                         bool app_changed) {
-  (void)app_changed;
   client *viewer = opaque;
+  if (app_changed) {
+    vt_media_capture_clear_mic(viewer->capture);
+    sync_mic_capture(viewer);
+  }
   if (viewer->rt->observe) {
     observe_state(state);
   }
@@ -544,6 +720,9 @@ static bool on_rt_stream_video(void *opaque, const vt_stream_offer *offer,
   }
   const vt_net_state *state = &viewer->rt->state;
   if (!viewer->rt->observe) {
+    if (!viewer->discover) {
+      return update_remote_texture(viewer, offer, frame);
+    }
     viewer->discovery_count++;
     return update_texture(viewer, frame);
   }
@@ -573,7 +752,8 @@ static void on_rt_toast(void *opaque, vt_toast_level level, const char *text) {
 }
 
 static void on_rt_seat_claimed(void *opaque, const vt_grant *grant) {
-  (void)opaque;
+  client *viewer = opaque;
+  sync_mic_capture(viewer);
   printf("Claimed seat %u in generation %" PRIu64 "\n", grant->seat,
          grant->generation);
 }
@@ -600,6 +780,20 @@ static bool on_rt_audio_prepare(void *opaque) {
 static void on_rt_audio_reset(void *opaque) {
   client *viewer = opaque;
   vt_sdl_audio_reset(&viewer->audio);
+  vt_sdl_mixer_reset(&viewer->mixer);
+}
+
+static bool on_rt_stream_audio(void *opaque, const vt_stream_offer *offer,
+                               const vt_audio *block, uint32_t sample_rate,
+                               bool opus, size_t wire_bytes) {
+  (void)opus;
+  (void)wire_bytes;
+  client *viewer = opaque;
+  if (viewer->rt->observe || !offer) {
+    return true;
+  }
+  return vt_sdl_mixer_push(&viewer->mixer, offer->binding, block, sample_rate,
+                           viewer->prefs.volume, viewer->rt->mute);
 }
 
 static bool on_rt_audio_block(void *opaque, const vt_audio *block,
@@ -707,9 +901,16 @@ static void toggle_overlay(client *viewer) {
 
 static void disconnect_session(client *viewer) {
   vt_client_disconnect(viewer->rt);
+  sync_mic_capture(viewer);
   vt_av_sync_reset(viewer->av_sync);
   clear_texture(viewer);
+  if (viewer->self_tex) {
+    SDL_DestroyTexture(viewer->self_tex);
+    viewer->self_tex = NULL;
+    viewer->self_w = viewer->self_h = 0;
+  }
   vt_sdl_audio_reset(&viewer->audio);
+  vt_sdl_mixer_reset(&viewer->mixer);
   if (viewer->window) {
     SDL_StopTextInput(viewer->window);
     SDL_SetWindowRelativeMouseMode(viewer->window, false);
@@ -724,11 +925,14 @@ static void disconnect_session(client *viewer) {
   vt_client_set_paused(viewer->rt, gameplay_paused(viewer));
 }
 
+static bool profile_supported(const char *profile) {
+  return !profile || !profile[0] || strcmp(profile, "av-v1") == 0;
+}
+
 static bool invite_compatible(const client *viewer, const vt_invite *invite,
                               char *error, size_t error_size) {
   if (invite && !viewer->rt->follow && !viewer->rt->observe &&
-      !viewer->discover && invite->app_profile[0] &&
-      strcmp(invite->app_profile, "av-v1") != 0) {
+      !viewer->discover && !profile_supported(invite->app_profile)) {
     snprintf(error, error_size,
              "%.32s requires profile '%.32s' (use vultitap open, a matching "
              "client, or --follow).",
@@ -1161,7 +1365,7 @@ static bool local_events(client *viewer, bool *quit) {
       break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
       vt_client_set_focused(rt, false);
-      if (!viewer->in_launch) {
+      if (!viewer->in_launch && !is_multi_media_session(viewer)) {
         viewer->pointer_buttons = 0;
         vt_client_suspend_seat(rt);
       }
@@ -1354,6 +1558,34 @@ static bool local_events(client *viewer, bool *quit) {
           }
         }
         break;
+      }
+      if (is_multi_media_session(viewer) && event.key.down &&
+          !event.key.repeat) {
+        if (sc == SDL_SCANCODE_V) {
+          viewer->layout = viewer->layout == MULTI_LAYOUT_PIP
+                               ? MULTI_LAYOUT_SPLIT
+                               : MULTI_LAYOUT_PIP;
+          push_toast(viewer, VT_TOAST_INFO,
+                     viewer->layout == MULTI_LAYOUT_SPLIT ? "View: Split"
+                                                          : "View: PiP");
+          viewer->dirty = true;
+          break;
+        }
+        if (sc == SDL_SCANCODE_M && viewer->want_mic) {
+          viewer->mic_muted = !viewer->mic_muted;
+          sync_mic_capture(viewer);
+          push_toast(viewer, VT_TOAST_INFO,
+                     viewer->mic_muted ? "Mic muted" : "Mic live");
+          viewer->dirty = true;
+          break;
+        }
+        if (sc == SDL_SCANCODE_C && viewer->want_camera) {
+          viewer->cam_muted = !viewer->cam_muted;
+          push_toast(viewer, VT_TOAST_INFO,
+                     viewer->cam_muted ? "Camera off" : "Camera on");
+          viewer->dirty = true;
+          break;
+        }
       }
 #if SDL_VERSION_ATLEAST(3, 4, 0)
       if (sc == SDL_SCANCODE_F4 &&
@@ -1877,6 +2109,146 @@ static bool paint_data_stream(client *viewer) {
   return true;
 }
 
+static void render_fit_tex(SDL_Renderer *r, SDL_Texture *tex, uint32_t tw,
+                           uint32_t th, SDL_FRect box, bool mirror) {
+  if (!tex || !tw || !th || box.w <= 0.0f || box.h <= 0.0f) {
+    return;
+  }
+  float sx = box.w / (float)tw;
+  float sy = box.h / (float)th;
+  float scale = sx < sy ? sx : sy;
+  SDL_FRect dst = {
+      .w = (float)tw * scale,
+      .h = (float)th * scale,
+  };
+  dst.x = box.x + (box.w - dst.w) * 0.5f;
+  dst.y = box.y + (box.h - dst.h) * 0.5f;
+  SDL_RenderTextureRotated(r, tex, NULL, &dst, 0.0, NULL,
+                           mirror ? SDL_FLIP_HORIZONTAL : SDL_FLIP_NONE);
+}
+
+static bool paint_multi_media_view(client *viewer, uint64_t now_ns) {
+  SDL_Renderer *r = viewer->renderer;
+  int out_w = 0, out_h = 0;
+  SDL_SetRenderLogicalPresentation(r, 0, 0, SDL_LOGICAL_PRESENTATION_DISABLED);
+  SDL_GetCurrentRenderOutputSize(r, &out_w, &out_h);
+  if (out_w <= 0 || out_h <= 0) {
+    SDL_GetWindowSizeInPixels(viewer->window, &out_w, &out_h);
+  }
+  if (out_w <= 0 || out_h <= 0) {
+    out_w = 1280;
+    out_h = 720;
+  }
+  SDL_SetRenderDrawColor(r, 18, 22, 30, 255);
+  SDL_RenderClear(r);
+
+  const uint64_t stale_ns = UINT64_C(3000000000);
+  size_t remotes[VT_MULTI_MAX_REMOTE];
+  size_t nremote = 0;
+  for (size_t i = 0; i < VT_MULTI_MAX_REMOTE; i++) {
+    if (viewer->remote[i].tex && viewer->remote[i].last_ns &&
+        now_ns - viewer->remote[i].last_ns < stale_ns) {
+      remotes[nremote++] = i;
+    }
+  }
+  bool have_self = viewer->self_tex && !viewer->cam_muted;
+
+  if (viewer->layout == MULTI_LAYOUT_SPLIT &&
+      (nremote + (have_self ? 1u : 0u)) >= 2u) {
+    size_t total = nremote + (have_self ? 1u : 0u);
+    int cols = total <= 2u ? 2 : 2;
+    int rows = total <= 2u ? 1 : 2;
+    float gap = 8.0f;
+    float cell_w = ((float)out_w - gap * (float)(cols + 1)) / (float)cols;
+    float cell_h = ((float)out_h - gap * (float)(rows + 1)) / (float)rows;
+    for (size_t idx = 0; idx < total; idx++) {
+      int c = (int)(idx % (size_t)cols);
+      int row = (int)(idx / (size_t)cols);
+      SDL_FRect box = {
+          .x = gap + (float)c * (cell_w + gap),
+          .y = gap + (float)row * (cell_h + gap),
+          .w = cell_w,
+          .h = cell_h,
+      };
+      SDL_SetRenderDrawColor(r, 28, 34, 46, 255);
+      SDL_RenderFillRect(r, &box);
+      if (idx < nremote) {
+        remote_video_slot *rv = &viewer->remote[remotes[idx]];
+        render_fit_tex(r, rv->tex, rv->w, rv->h, box, false);
+      } else if (have_self) {
+        render_fit_tex(r, viewer->self_tex, viewer->self_w, viewer->self_h, box,
+                       true);
+      }
+      SDL_SetRenderDrawColor(r, 67, 76, 94, 255);
+      SDL_RenderRect(r, &box);
+    }
+  } else if (nremote == 1u) {
+    remote_video_slot *rv = &viewer->remote[remotes[0]];
+    render_fit_tex(r, rv->tex, rv->w, rv->h,
+                   (SDL_FRect){0, 0, (float)out_w, (float)out_h}, false);
+    if (have_self && viewer->self_w && viewer->self_h) {
+      float pip_w = (float)out_w * 0.24f;
+      if (pip_w < 160.0f) {
+        pip_w = 160.0f;
+      }
+      float pip_h = pip_w * (float)viewer->self_h / (float)viewer->self_w;
+      float margin = 16.0f;
+      SDL_FRect pip = {
+          .x = (float)out_w - pip_w - margin,
+          .y = (float)out_h - pip_h - margin,
+          .w = pip_w,
+          .h = pip_h,
+      };
+      SDL_FRect border = {pip.x - 2.0f, pip.y - 2.0f, pip.w + 4.0f,
+                          pip.h + 4.0f};
+      SDL_SetRenderDrawColor(r, 136, 192, 208, 220);
+      SDL_RenderFillRect(r, &border);
+      render_fit_tex(r, viewer->self_tex, viewer->self_w, viewer->self_h, pip,
+                     true);
+    }
+  } else if (nremote > 1u) {
+    int cols = 2;
+    int rows = nremote <= 2u ? 1 : 2;
+    float gap = 8.0f;
+    float cell_w = ((float)out_w - gap * (float)(cols + 1)) / (float)cols;
+    float cell_h = ((float)out_h - gap * (float)(rows + 1)) / (float)rows;
+    for (size_t idx = 0; idx < nremote; idx++) {
+      SDL_FRect box = {
+          .x = gap + (float)(idx % 2u) * (cell_w + gap),
+          .y = gap + (float)(idx / 2u) * (cell_h + gap),
+          .w = cell_w,
+          .h = cell_h,
+      };
+      remote_video_slot *rv = &viewer->remote[remotes[idx]];
+      render_fit_tex(r, rv->tex, rv->w, rv->h, box, false);
+    }
+  } else if (have_self) {
+    render_fit_tex(r, viewer->self_tex, viewer->self_w, viewer->self_h,
+                   (SDL_FRect){0, 0, (float)out_w, (float)out_h}, true);
+  } else if (viewer->rt->have_video && viewer->texture) {
+    render_fit_tex(r, viewer->texture, viewer->texture_w, viewer->texture_h,
+                   (SDL_FRect){0, 0, (float)out_w, (float)out_h}, false);
+  }
+
+  /* compact bottom-left multi-media status pill */
+  float scale = out_h >= 600 ? 1.5f : 1.0f;
+  SDL_SetRenderScale(r, scale, scale);
+  float pill_y = ((float)out_h / scale) - 26.0f;
+  SDL_FRect pill = {10.0f, pill_y - 4.0f, 340.0f, 20.0f};
+  SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+  SDL_SetRenderDrawColor(r, 18, 22, 30, 180);
+  SDL_RenderFillRect(r, &pill);
+  SDL_SetRenderDrawColor(r, 216, 222, 233, 255);
+  SDL_RenderDebugTextFormat(
+      r, 16.0f, pill_y, "%s | Cam:%s Mic:%s | [V] %s",
+      nremote ? "Live" : "Waiting",
+      !viewer->want_camera ? "N/A" : (viewer->cam_muted ? "OFF" : "ON"),
+      !viewer->want_mic ? "N/A" : (viewer->mic_muted ? "MUTE" : "ON"),
+      viewer->layout == MULTI_LAYOUT_PIP ? "Split" : "PiP");
+  SDL_SetRenderScale(r, 1.0f, 1.0f);
+  return true;
+}
+
 static bool present(client *viewer) {
   vt_client_runtime *rt = viewer->rt;
   uint64_t now_ns = vt_ipc_now();
@@ -1895,6 +2267,10 @@ static bool present(client *viewer) {
   } else {
     if (viewer->data_dashboard && viewer->have_data_sample) {
       if (!paint_data_stream(viewer)) {
+        return false;
+      }
+    } else if (is_multi_media_session(viewer)) {
+      if (!paint_multi_media_view(viewer, now_ns)) {
         return false;
       }
     } else if (rt->have_video && viewer->texture) {
@@ -2066,6 +2442,32 @@ static bool run(client *viewer, uint64_t frame_limit) {
 
     if (!rt->observe) {
       sync_pad_state(viewer);
+      sync_mic_capture(viewer);
+      if (viewer->capture && viewer->want_camera && !viewer->cam_muted &&
+          is_multi_media_session(viewer)) {
+        vt_video cam_frame = {0};
+        if (vt_media_capture_poll_camera(viewer->capture, &cam_frame)) {
+          (void)update_self_texture(viewer, &cam_frame);
+          if (rt->ready && rt->grant.lease && rt->state.manifest.camera) {
+            unsigned fps = vt_media_capture_camera_fps(viewer->capture);
+            unsigned kbps =
+                (size_t)cam_frame.width * cam_frame.height >= 1280u * 720u
+                    ? 1500u
+                    : 800u;
+            (void)vt_client_send_camera_frame(rt, &cam_frame, fps, kbps, false);
+          }
+        }
+      }
+      if (viewer->capture && mic_should_capture(viewer)) {
+        int16_t mic_pcm[480];
+        for (int burst = 0; burst < 4; burst++) {
+          size_t got = vt_media_capture_poll_mic(viewer->capture, mic_pcm, 480);
+          if (!got) {
+            break;
+          }
+          (void)vt_client_send_microphone(rt, mic_pcm, got, 48000u);
+        }
+      }
     }
     int wait_ms = vt_client_has_pending_predictive(rt) ? 1 : 4;
     if (viewer->av_sync && vt_av_sync_get_stats(viewer->av_sync).queue_depth) {
@@ -2377,6 +2779,9 @@ int main(int argc, char **argv) {
     multicast_iface = NULL;
   }
   unsigned long sample_hz = 0;
+  bool want_camera = false;
+  bool want_mic = false;
+  multi_layout layout = MULTI_LAYOUT_PIP;
   unsigned long playout_ms = 0;
   const char *sample_file = NULL;
   const char *cli_name = NULL;
@@ -2451,6 +2856,19 @@ int main(int argc, char **argv) {
       }
     } else if (!strcmp(argv[i], "--mute")) {
       mute = cli_mute = true;
+    } else if (!strcmp(argv[i], "--camera")) {
+      want_camera = true;
+    } else if (!strcmp(argv[i], "--mic")) {
+      want_mic = true;
+    } else if (!strcmp(argv[i], "--layout") && i + 1 < argc) {
+      const char *mode = argv[++i];
+      if (!strcmp(mode, "split")) {
+        layout = MULTI_LAYOUT_SPLIT;
+      } else if (!strcmp(mode, "pip")) {
+        layout = MULTI_LAYOUT_PIP;
+      } else {
+        goto usage;
+      }
     } else if (!strcmp(argv[i], "--name") && i + 1 < argc) {
       cli_name = argv[++i];
     } else if (!strcmp(argv[i], "--seat") && i + 1 < argc) {
@@ -2504,7 +2922,7 @@ int main(int argc, char **argv) {
           stderr);
     goto usage;
   }
-  if (local_observer) {
+  if (local_observer && !want_camera && !want_mic) {
     seat = 0;
   }
   if ((observe && (!invited || seat || pixel_art || playout_ms)) ||
@@ -2590,7 +3008,8 @@ int main(int argc, char **argv) {
                                       ? on_rt_stream_record
                                       : NULL,
               .on_stream_gap = discover && observe ? on_rt_stream_gap : NULL,
-              .on_stream_video = discover ? on_rt_stream_video : NULL,
+              .on_stream_video = on_rt_stream_video,
+              .on_stream_audio = on_rt_stream_audio,
               .on_roster = on_rt_roster,
               .on_toast = on_rt_toast,
               .on_seat_claimed = on_rt_seat_claimed,
@@ -2637,6 +3056,9 @@ int main(int argc, char **argv) {
   viewer->return_file = launch.return_file;
   viewer->pixel_art = pixel_art;
   viewer->abs_pointer = abs_pointer;
+  viewer->want_camera = want_camera;
+  viewer->want_mic = want_mic;
+  viewer->layout = layout;
   if (playout_ms && !observe) {
     viewer->av_sync = vt_av_sync_create((uint32_t)playout_ms);
     if (!viewer->av_sync) {
@@ -2686,8 +3108,10 @@ int main(int argc, char **argv) {
       }
     }
     ok = viewer->dialog != NULL;
-    vt_client_set_focused(viewer->rt, (SDL_GetWindowFlags(viewer->window) &
-                                       SDL_WINDOW_INPUT_FOCUS) != 0);
+    vt_client_set_focused(
+        viewer->rt,
+        (local_observer && (want_camera || want_mic)) ||
+            (SDL_GetWindowFlags(viewer->window) & SDL_WINDOW_INPUT_FOCUS) != 0);
     vt_client_set_paused(viewer->rt, launch_screen);
     if (viewer->prefs.fullscreen && !frame_limit) {
       SDL_SetWindowFullscreen(viewer->window, true);
@@ -2695,6 +3119,20 @@ int main(int argc, char **argv) {
   }
   if (ok && !observe && !mute) {
     vt_sdl_audio_warmup();
+  }
+  if (ok && !observe && (want_camera || want_mic)) {
+    viewer->capture = vt_media_capture_create();
+    if (viewer->capture) {
+      if (want_camera &&
+          !vt_media_capture_open_camera(viewer->capture, 1280, 720, 30)) {
+        viewer->want_camera = false;
+      }
+      if (want_mic && !vt_media_capture_open_mic(viewer->capture, 48000u)) {
+        viewer->want_mic = false;
+      } else if (want_mic) {
+        vt_media_capture_set_mic_paused(viewer->capture, true);
+      }
+    }
   }
   if (ok && !launch_screen) {
     char err[160] = {0};
@@ -2735,6 +3173,12 @@ int main(int argc, char **argv) {
             detail);
   }
   disconnect_session(viewer);
+  if (viewer->self_tex) {
+    SDL_DestroyTexture(viewer->self_tex);
+    viewer->self_tex = NULL;
+  }
+  vt_media_capture_destroy(viewer->capture);
+  viewer->capture = NULL;
   vt_av_sync_destroy(viewer->av_sync);
   vt_client_destroy(viewer->rt);
   if (viewer->trace) {

@@ -73,8 +73,9 @@ typedef struct {
   uint32_t audio_rate;
   size_t endpoint_count;
   vt_endpoint endpoints[VT_MAX_ENDPOINTS];
-  bool camera;     /* packed RGB565 at the declared width and height */
-  bool microphone; /* stereo PCM16 at the declared audio rate */
+  bool camera;      /* packed RGB565 at the declared width and height */
+  bool microphone;  /* stereo PCM16 at the declared audio rate */
+  bool multi_media; /* true when app accepts per-seat camera/mic streams */
   /* scheduling hint for named displays, carried by IPC v2 */
   uint32_t native_video_fps;
   bool checkpoints;       /* true when app supports snapshot/restore */
@@ -167,6 +168,7 @@ typedef struct {
 
 typedef struct {
   vt_media_endpoint endpoint;
+  uint32_t seat; /* nonzero for multi_media per-seat media delivery */
   union {
     vt_video video;
     vt_audio audio;

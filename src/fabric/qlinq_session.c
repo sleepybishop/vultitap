@@ -132,7 +132,7 @@ struct vt_net_host {
   uint64_t shutdown_deadline;
   admin_pending_reply admin_replies[ADMIN_REPLY_SLOTS];
   vt_outputs_net *outputs;
-  qlinq_stream_t *state, *request, *pad, *events, *microphone, *video,
+  qlinq_stream_t *state, *request, *pad, *events, *microphone, *camera, *video,
       *compact_video, *audio;
   vt_media_grant mic_grant;
   uint32_t mic_owner;
@@ -477,6 +477,7 @@ static vt_net_host *open_host(qlinq_context_t *context,
     host->pad = qlinq_subscribe(host->listener, &vt_net_pad_stream);
     host->events = qlinq_subscribe(host->listener, &vt_net_events_stream);
     host->microphone = qlinq_subscribe(host->listener, &vt_net_mic_stream);
+    host->camera = qlinq_subscribe(host->listener, &vt_net_cam_stream);
     qlinq_stream_config_t video = vt_net_video_stream;
     qlinq_stream_config_t compact = vt_net_compact_video_stream;
     qlinq_repair_policy_t vpolicy = vt_net_video_stream.repair_policy;
@@ -527,8 +528,9 @@ static vt_net_host *open_host(qlinq_context_t *context,
   }
   if ((discovery && (!host->catalog || !host->outputs)) || !host->state ||
       !host->request || !host->pad || !host->events || !host->microphone ||
-      !host->video || (compact_enabled && !host->compact_video) ||
-      !host->audio || (codecs && !host->predictive) ||
+      !host->camera || !host->video ||
+      (compact_enabled && !host->compact_video) || !host->audio ||
+      (codecs && !host->predictive) ||
       ((codecs || host->audio_fec) && !host->opus)) {
     vt_net_host_close(host);
     return NULL;
@@ -1331,13 +1333,17 @@ uint64_t vt_net_host_expire_inputs(vt_net_host *host, uint64_t now_ns) {
       host->roster_pending = true;
     } else {
       if (!lease->neutralized && now_ns >= neutral_at) {
-        if (!vt_session_neutralize(host->session, lease->owner,
-                                   &lease->grant)) {
+        if (view.manifest && view.manifest->multi_media) {
+          /* multi_media seats have no held gamepad buttons to neutralize */
+          lease->neutralized = true;
+        } else if (!vt_session_neutralize(host->session, lease->owner,
+                                          &lease->grant)) {
           *lease = (input_lease){0};
           continue;
+        } else {
+          lease->neutralized = true;
+          lease->desktop_resume_after = 0;
         }
-        lease->neutralized = true;
-        lease->desktop_resume_after = 0;
       }
       uint64_t deadline = lease->neutralized ? revoke_at : neutral_at;
       if (deadline < wake) {
@@ -1530,15 +1536,6 @@ static void handle_microphone(vt_net_host *host, const qlinq_event_t *event,
           VT_NET_MIC_HEADER + (size_t)frame_count * channels * 2) {
     return;
   }
-  if (host->mic_owner != event->peer_id ||
-      host->mic_grant.generation != view.generation || !host->mic_grant.lease) {
-    release_mic_grant(host);
-    if (!vt_session_claim_media(host->session, event->peer_id,
-                                VT_MEDIA_MICROPHONE, &host->mic_grant)) {
-      return;
-    }
-    host->mic_owner = event->peer_id;
-  }
   int16_t stereo[VT_AUDIO_FRAMES * 2];
   const uint8_t *pcm = bytes + VT_NET_MIC_HEADER;
   if (channels == 1) {
@@ -1554,13 +1551,76 @@ static void handle_microphone(vt_net_host *host, const qlinq_event_t *event,
   }
   vt_media_input media = {
       .endpoint = VT_MEDIA_MICROPHONE,
+      .seat = grant.seat,
       .data.audio = {.samples = stereo,
                      .frame_count = frame_count,
                      .first_sample = first_sample,
                      .pts_ns = now_ns},
   };
+  if (view.manifest->multi_media) {
+    host->input_leases[index].refreshed_at = now_ns;
+    host->input_leases[index].neutralized = false;
+    (void)vt_session_media_seat(host->session, &grant, &media);
+    return;
+  }
+  if (host->mic_owner != event->peer_id ||
+      host->mic_grant.generation != view.generation || !host->mic_grant.lease) {
+    release_mic_grant(host);
+    if (!vt_session_claim_media(host->session, event->peer_id,
+                                VT_MEDIA_MICROPHONE, &host->mic_grant)) {
+      return;
+    }
+    host->mic_owner = event->peer_id;
+  }
   (void)vt_session_media(host->session, event->peer_id, &host->mic_grant,
                          &media);
+}
+
+static void handle_camera(vt_net_host *host, const qlinq_event_t *event,
+                          uint64_t now_ns) {
+  const uint8_t *bytes = event->record.data;
+  if (!find_peer(host, event->peer_id) || !can_play(host, event->peer_id) ||
+      !bytes || event->record.size <= VT_NET_CAM_HEADER ||
+      vt_get16(bytes) != VERSION || vt_get16(bytes + 2) != CAMERA) {
+    return;
+  }
+  vt_grant grant = vt_net_get_grant(bytes + 4);
+  vt_session_view view = vt_session_status(host->session);
+  size_t index = seat_index(view, grant.seat);
+  if (!view.manifest || !view.manifest->camera || !view.manifest->multi_media ||
+      index == VT_MAX_ENDPOINTS || grant.generation != view.generation ||
+      !grant.lease || grant.lease != view.leases[index] ||
+      host->input_leases[index].owner != event->peer_id) {
+    return;
+  }
+  uint32_t width = vt_get16(bytes + 24);
+  uint32_t height = vt_get16(bytes + 26);
+  uint8_t codec = bytes[28];
+  bool keyframe = (bytes[29] & 1u) != 0;
+  uint64_t pts_ns = vt_get64(bytes + 32);
+  size_t payload_len = event->record.size - VT_NET_CAM_HEADER;
+  if (codec != VT_VIDEO_H264 || !width || !height ||
+      width > VT_VIDEO_MAX_WIDTH || height > VT_VIDEO_MAX_HEIGHT ||
+      !payload_len || payload_len > VT_VIDEO_ENCODED_MAX) {
+    return;
+  }
+  vt_media_input media = {
+      .endpoint = VT_MEDIA_CAMERA,
+      .seat = grant.seat,
+      .data.video =
+          {
+              .width = width,
+              .height = height,
+              .pts_ns = pts_ns ? pts_ns : now_ns,
+              .format = VT_PIXFMT_H264,
+              .encoded = bytes + VT_NET_CAM_HEADER,
+              .encoded_size = payload_len,
+              .keyframe = keyframe,
+          },
+  };
+  host->input_leases[index].refreshed_at = now_ns;
+  host->input_leases[index].neutralized = false;
+  (void)vt_session_media_seat(host->session, &grant, &media);
 }
 
 static unsigned default_resolution_bitrate_kbps(size_t pixels,
@@ -2712,6 +2772,8 @@ void vt_net_host_event(vt_net_host *host, const qlinq_event_t *event) {
       handle_input(host, event, now_ns);
     } else if (event->stream == host->microphone) {
       handle_microphone(host, event, now_ns);
+    } else if (event->stream == host->camera) {
+      handle_camera(host, event, now_ns);
     }
   }
 }

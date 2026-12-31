@@ -50,6 +50,12 @@ typedef struct app_call {
   size_t input_size;
   bool is_input_data;
   bool is_input_reset;
+  bool is_camera_h264;
+  uint32_t cam_seat;
+  uint32_t cam_width;
+  uint32_t cam_height;
+  uint64_t cam_pts_ns;
+  bool cam_keyframe;
   bool ok;
 } app_call;
 
@@ -91,6 +97,7 @@ struct vt_app_runner {
   size_t input_count;
   uint32_t resets[VT_MAX_ENDPOINTS];
   size_t reset_count;
+  uint64_t seat_leases[VT_MAX_ENDPOINTS];
   struct {
     uint64_t lease;
     vt_media_input input;
@@ -242,8 +249,72 @@ static bool only_seat(const vt_app_runner *runner, uint32_t seat) {
   return true;
 }
 
+static size_t seat_slot_locked(const vt_app_runner *runner, uint32_t seat) {
+  for (size_t i = 0;
+       i < runner->manifest.endpoint_count && i < VT_MAX_ENDPOINTS; i++) {
+    if (runner->manifest.endpoints[i].seat == seat) {
+      return i;
+    }
+  }
+  return VT_MAX_ENDPOINTS;
+}
+
+static uint64_t seat_lease_locked(const vt_app_runner *runner, uint32_t seat) {
+  size_t slot = seat_slot_locked(runner, seat);
+  return slot < VT_MAX_ENDPOINTS ? runner->seat_leases[slot] : 0;
+}
+
+/* drop queued multi-media camera and mic items for seat not matching keep */
+static void purge_seat_media_locked(vt_app_runner *runner, uint32_t seat,
+                                    uint64_t keep_lease) {
+  app_call *prev = NULL;
+  app_call *cur = runner->deferred_head;
+  while (cur) {
+    app_call *next = cur->next;
+    if (cur->is_camera_h264 && cur->cam_seat == seat &&
+        (!keep_lease || cur->lease != keep_lease)) {
+      if (prev) {
+        prev->next = next;
+      } else {
+        runner->deferred_head = next;
+      }
+      if (runner->deferred_tail == cur) {
+        runner->deferred_tail = prev;
+      }
+      if (runner->deferred_count) {
+        runner->deferred_count--;
+      }
+      if (cur->owned) {
+        free(cur);
+      }
+    } else {
+      prev = cur;
+    }
+    cur = next;
+  }
+  if (runner->manifest.multi_media && runner->media_count) {
+    size_t keep = 0;
+    for (size_t i = 0; i < runner->media_count; i++) {
+      size_t src = (runner->media_head + i) % MIC_SLOTS;
+      bool drop = runner->media_queue[src].input.seat == seat &&
+                  (!keep_lease || runner->media_queue[src].lease != keep_lease);
+      if (!drop) {
+        size_t dst = (runner->media_head + keep) % MIC_SLOTS;
+        if (dst != src) {
+          runner->media_queue[dst] = runner->media_queue[src];
+          runner->media_queue[dst].input.data.audio.samples =
+              runner->media_queue[dst].samples;
+        }
+        keep++;
+      }
+    }
+    runner->media_count = keep;
+  }
+}
+
 static void add_reset(vt_app_runner *runner, uint32_t seat) {
   remove_seat_inputs(runner, seat);
+  purge_seat_media_locked(runner, seat, 0);
   if (only_seat(runner, seat)) {
     runner->media_head = runner->media_count = 0;
   }
@@ -289,6 +360,23 @@ static bool run_control(vt_app_runner *runner, app_call *call) {
       ops->input_reset(runner->app, call->input_name, call->input_binding);
     }
     return true;
+  }
+  if (call->is_camera_h264) {
+    vt_media_input media = {
+        .endpoint = VT_MEDIA_CAMERA,
+        .seat = call->cam_seat,
+        .data.video =
+            {
+                .width = call->cam_width,
+                .height = call->cam_height,
+                .pts_ns = call->cam_pts_ns,
+                .format = VT_PIXFMT_H264,
+                .encoded = call->input_bytes,
+                .encoded_size = call->input_size,
+                .keyframe = call->cam_keyframe,
+            },
+    };
+    return ops->media && ops->media(runner->app, call->lease, &media);
   }
   if (call->is_message) {
     call->dispatched = true;
@@ -389,15 +477,20 @@ static void *run_app(void *opaque) {
     while (ok && queued_count-- && runner->media_count &&
            !runner->mic_bind_pending) {
       size_t index = runner->media_head;
+      uint64_t mlease = runner->media_queue[index].lease;
       vt_media_input input = runner->media_queue[index].input;
       int16_t samples[VT_AUDIO_FRAMES * 2];
       memcpy(samples, runner->media_queue[index].samples,
              input.data.audio.frame_count * 2 * sizeof(int16_t));
       input.data.audio.samples = samples;
-      app_call queued = {.lease = runner->media_queue[index].lease,
-                         .input = &input};
+      bool stale = runner->manifest.multi_media &&
+                   (!mlease || mlease != seat_lease_locked(runner, input.seat));
+      app_call queued = {.lease = mlease, .input = &input};
       runner->media_head = (index + 1) % MIC_SLOTS;
       runner->media_count--;
+      if (stale) {
+        continue;
+      }
       media_sent = true;
       pthread_mutex_unlock(&runner->lock);
       run_control(runner, &queued);
@@ -420,7 +513,14 @@ static void *run_app(void *opaque) {
     for (size_t i = 0; ok && i < input_count; i++) {
       ok = ops->input(runner->app, &inputs[i]);
     }
-    bool control_ok = ok && call && run_control(runner, call);
+    bool call_stale = false;
+    if (call && call->is_camera_h264) {
+      pthread_mutex_lock(&runner->lock);
+      call_stale = !call->lease ||
+                   call->lease != seat_lease_locked(runner, call->cam_seat);
+      pthread_mutex_unlock(&runner->lock);
+    }
+    bool control_ok = ok && call && !call_stale && run_control(runner, call);
     if (call && call->reconfig_text && runner->entry->config.streams) {
       notify(runner);
     }
@@ -636,6 +736,20 @@ bool vt_app_runner_reset(vt_app_runner *runner, uint32_t seat) {
   return up;
 }
 
+void vt_app_runner_set_seat_lease(vt_app_runner *runner, uint32_t seat,
+                                  uint64_t lease) {
+  if (!runner || !seat) {
+    return;
+  }
+  pthread_mutex_lock(&runner->lock);
+  size_t slot = seat_slot_locked(runner, seat);
+  if (slot < VT_MAX_ENDPOINTS) {
+    runner->seat_leases[slot] = lease;
+  }
+  purge_seat_media_locked(runner, seat, lease);
+  pthread_mutex_unlock(&runner->lock);
+}
+
 static bool call_app(vt_app_runner *runner, app_call *call) {
   pthread_mutex_lock(&runner->lock);
   while (runner->control && !runner->failed && !runner->stopping) {
@@ -681,7 +795,10 @@ static bool defer_app(vt_app_runner *r, app_call call) {
   pthread_mutex_lock(&r->lock);
   /* Reserve room for lease-revocation resets after data admission fills up. */
   size_t limit = call.is_input_reset ? INPUT_SLOTS * 2 : INPUT_SLOTS;
-  bool ok = !r->failed && !r->stopping && r->deferred_count < limit;
+  bool lease_ok =
+      !call.is_camera_h264 ||
+      (call.lease && call.lease == seat_lease_locked(r, call.cam_seat));
+  bool ok = !r->failed && !r->stopping && lease_ok && r->deferred_count < limit;
   if (ok) {
     if (r->deferred_tail)
       r->deferred_tail->next = queued;
@@ -858,6 +975,25 @@ bool vt_app_runner_bind_media(vt_app_runner *runner, vt_media_endpoint endpoint,
 
 bool vt_app_runner_media(vt_app_runner *runner, uint64_t lease,
                          const vt_media_input *input) {
+  if (input && input->endpoint == VT_MEDIA_CAMERA &&
+      input->data.video.format == VT_PIXFMT_H264) {
+    const vt_video *v = &input->data.video;
+    if (!lease || !v->encoded || !v->encoded_size ||
+        v->encoded_size > VT_VIDEO_ENCODED_MAX || !v->width || !v->height) {
+      return false;
+    }
+    return defer_app(runner, (app_call){
+                                 .lease = lease,
+                                 .input_bytes = v->encoded,
+                                 .input_size = v->encoded_size,
+                                 .is_camera_h264 = true,
+                                 .cam_seat = input->seat,
+                                 .cam_width = v->width,
+                                 .cam_height = v->height,
+                                 .cam_pts_ns = v->pts_ns,
+                                 .cam_keyframe = v->keyframe,
+                             });
+  }
   if (input && input->endpoint != VT_MEDIA_MICROPHONE) {
     return call_app(runner, &(app_call){.lease = lease, .input = input});
   }
@@ -866,8 +1002,12 @@ bool vt_app_runner_media(vt_app_runner *runner, uint64_t lease,
     return false;
   }
   pthread_mutex_lock(&runner->lock);
-  bool ok = !runner->failed && !runner->stopping && lease &&
-            lease == runner->mic_lease && runner->media_count < MIC_SLOTS;
+  bool lease_ok =
+      lease && (runner->manifest.multi_media
+                    ? lease == seat_lease_locked(runner, input->seat)
+                    : lease == runner->mic_lease);
+  bool ok = !runner->failed && !runner->stopping && lease_ok &&
+            runner->media_count < MIC_SLOTS;
   if (ok) {
     size_t i = (runner->media_head + runner->media_count++) % MIC_SLOTS;
     runner->media_queue[i].lease = lease;

@@ -16,6 +16,9 @@ typedef struct {
   vt_video_assembly assembly;
   vt_predictive *decoder;
   uint32_t decoder_w, decoder_h;
+  vt_opus *opus_decoder;
+  bool have_audio_sample;
+  uint64_t next_audio_sample;
 } subscription;
 
 struct vt_client_streams {
@@ -27,6 +30,7 @@ struct vt_client_streams {
   size_t data_schema_count;
   vt_data_schema data_schemas[VT_MAX_DATA_SCHEMAS];
   bool compatible, invalid, reported;
+  bool multi_audio_prepared;
   size_t budget;
   uint64_t max_binding;
   vt_discovery_status status;
@@ -36,12 +40,14 @@ struct vt_client_streams {
   size_t size;
   subscription subscriptions[VT_CATALOG_TRACKS];
   bool user_selected[VT_CATALOG_TRACKS];
+  bool multi_audio[VT_CATALOG_TRACKS];
   int video_track;
   int audio_track;
   uint16_t *pixels;
   size_t pixels_cap;
   uint8_t *yuv;
   size_t yuv_cap;
+  int16_t pcm[VT_OPUS_MAX_FRAMES * 2];
 };
 
 static bool copy_intents(vt_client_streams *s, const vt_stream_intent *intents,
@@ -120,9 +126,11 @@ static void release_track(vt_client_streams *s, size_t index,
     qlinq_stream_close(sub->handle);
   }
   vt_predictive_close(&sub->decoder);
+  vt_opus_close(&sub->opus_decoder);
   free(sub->assembly.bytes);
   *sub = (subscription){0};
   s->user_selected[index] = false;
+  s->multi_audio[index] = false;
 }
 
 void vt_streams_reset(vt_client_streams *s, vt_client_runtime *rt) {
@@ -134,6 +142,7 @@ void vt_streams_reset(vt_client_streams *s, vt_client_runtime *rt) {
   }
   s->video_track = -1;
   s->audio_track = -1;
+  s->multi_audio_prepared = false;
   if (rt) {
     vt_client_on_video_offer_changed(rt, NULL, NULL);
     vt_client_on_audio_offer_changed(rt, NULL, NULL);
@@ -166,11 +175,12 @@ qlinq_stream_t *vt_streams_watch_handle(const vt_client_streams *s) {
 
 bool vt_streams_user_selected(const vt_client_streams *s,
                               const qlinq_stream_t *handle) {
-  if (!s || !handle || !s->explicit_discover) {
+  if (!s || !handle) {
     return false;
   }
   for (size_t i = 0; i < s->catalog.count; i++) {
-    if (s->subscriptions[i].handle == handle && s->user_selected[i]) {
+    if (s->subscriptions[i].handle == handle &&
+        (s->user_selected[i] || s->multi_audio[i])) {
       return true;
     }
   }
@@ -353,10 +363,24 @@ static int resolve_audio_track(vt_client_streams *s, vt_client_runtime *rt,
   return (int)idx;
 }
 
+static uint32_t parse_seat_stream(const char *stream, const char *prefix) {
+  size_t plen = strlen(prefix);
+  if (!stream || strncmp(stream, prefix, plen) != 0) {
+    return 0;
+  }
+  const char *p = stream + plen;
+  if (*p < '1' || *p > '9' || p[1] != '\0') {
+    return 0;
+  }
+  return (uint32_t)(*p - '0');
+}
+
 static bool resolve(vt_client_streams *s, vt_client_runtime *rt,
                     bool notify_discovery) {
   bool eligible[VT_CATALOG_TRACKS] = {0}, current[VT_CATALOG_TRACKS] = {0},
-       wanted[VT_CATALOG_TRACKS] = {0}, user_wanted[VT_CATALOG_TRACKS] = {0};
+       wanted[VT_CATALOG_TRACKS] = {0}, user_wanted[VT_CATALOG_TRACKS] = {0},
+       multi_audio_wanted[VT_CATALOG_TRACKS] = {0};
+  bool any_multi_audio = false;
   vt_stream_catalog *c = &s->catalog;
   size_t remaining = s->budget;
   bool wants = vt_client_wants_app(rt);
@@ -399,6 +423,64 @@ static bool resolve(vt_client_streams *s, vt_client_runtime *rt,
       next_audio = resolve_audio_track(s, rt, eligible, current, user_wanted,
                                        wanted, &remaining);
     }
+  } else if (rt->state.manifest.multi_media) {
+    /* subscribe to all remote participant video tracks and remote audio */
+    uint32_t my_seat = rt->grant.lease ? rt->seat : 0u;
+    for (size_t i = 0; i < c->count && remaining > 0; i++) {
+      if (!eligible[i] || s->subscriptions[i].failed ||
+          c->tracks[i].type != QLINQ_CONTENT_VIDEO) {
+        continue;
+      }
+      uint32_t track_seat =
+          parse_seat_stream(c->tracks[i].stream, "video/seat");
+      if (!track_seat || track_seat == my_seat) {
+        continue;
+      }
+      wanted[i] = true;
+      user_wanted[i] = true;
+      remaining--;
+      if (next_video < 0) {
+        next_video = (int)i;
+      }
+    }
+    if (next_video < 0) {
+      vt_stream_intent video_intent = {
+          .type = QLINQ_CONTENT_VIDEO,
+          .stream = "video/main",
+          .purpose = "display",
+          .schema = "video-v1",
+          .codecs = {"hevc", "h264", "zstd", "rgb565"},
+      };
+      vt_stream_selection vsel =
+          vt_resolve_intent(c, &video_intent, eligible, current);
+      if (vsel.status == VT_DISCOVERY_READY && vsel.count == 1) {
+        size_t idx = vsel.tracks[0];
+        if (!s->subscriptions[idx].failed && remaining >= 1) {
+          remaining--;
+          wanted[idx] = true;
+          next_video = (int)idx;
+        }
+      }
+    }
+    if (!rt->mute && remaining > 0) {
+      for (size_t i = 0; i < c->count && remaining > 0; i++) {
+        if (!eligible[i] || s->subscriptions[i].failed ||
+            c->tracks[i].type != QLINQ_CONTENT_AUDIO ||
+            !vt_streams_audio_playable(&c->tracks[i],
+                                       rt->state.manifest.audio_rate)) {
+          continue;
+        }
+        uint32_t track_seat =
+            parse_seat_stream(c->tracks[i].stream, "audio/seat");
+        if (!track_seat || track_seat == my_seat) {
+          continue;
+        }
+        wanted[i] = true;
+        multi_audio_wanted[i] = true;
+        any_multi_audio = true;
+        remaining--;
+      }
+    }
   } else {
     vt_stream_intent video_intent = {
         .type = QLINQ_CONTENT_VIDEO,
@@ -437,11 +519,17 @@ static bool resolve(vt_client_streams *s, vt_client_runtime *rt,
     rt->have_video = false;
   }
   memcpy(s->user_selected, user_wanted, sizeof(s->user_selected));
+  memcpy(s->multi_audio, multi_audio_wanted, sizeof(s->multi_audio));
 
   /* prepare audio device before subscribing or adopting playback audio */
-  if (next_audio >= 0 && !rt->audio_stream && rt->callbacks.on_audio_prepare) {
+  if (((next_audio >= 0 && !rt->audio_stream) ||
+       (any_multi_audio && !s->multi_audio_prepared)) &&
+      rt->callbacks.on_audio_prepare) {
     if (!rt->callbacks.on_audio_prepare(rt->callbacks.opaque)) {
       return false;
+    }
+    if (any_multi_audio) {
+      s->multi_audio_prepared = true;
     }
   }
 
@@ -649,6 +737,7 @@ static bool snapshot(vt_client_streams *s, vt_client_runtime *rt,
   /* move subscriptions by binding; validate whole replacement first */
   subscription keep[VT_CATALOG_TRACKS] = {0};
   bool keep_user[VT_CATALOG_TRACKS] = {0};
+  bool keep_multi_audio[VT_CATALOG_TRACKS] = {0};
   bool retained[VT_CATALOG_TRACKS] = {0};
   int next_video = -1, next_audio = -1;
   /* binding IDs increase within a generation to catch reuse after withdrawal */
@@ -668,6 +757,7 @@ static bool snapshot(vt_client_streams *s, vt_client_runtime *rt,
           }
           keep[i] = s->subscriptions[j];
           keep_user[i] = s->user_selected[j];
+          keep_multi_audio[i] = s->multi_audio[j];
           if ((int)j == s->video_track) {
             next_video = (int)i;
           }
@@ -738,6 +828,7 @@ static bool snapshot(vt_client_streams *s, vt_client_runtime *rt,
   }
   memcpy(s->subscriptions, keep, sizeof(keep));
   memcpy(s->user_selected, keep_user, sizeof(keep_user));
+  memcpy(s->multi_audio, keep_multi_audio, sizeof(keep_multi_audio));
   s->video_track = next_video;
   s->audio_track = next_audio;
   s->catalog = *next;
@@ -839,14 +930,17 @@ static int decode_predictive_sample(vt_client_streams *s, vt_client_runtime *rt,
       sample.sequence <= sub->last_decoded_sequence) {
     return 0;
   }
-  if ((sub->last_decoded_sequence && (seq_gap || sub->assembly.recovered)) ||
-      sub->decoder_w != fw || sub->decoder_h != fh) {
+  if (sub->decoder_w != fw || sub->decoder_h != fh) {
     vt_predictive_close(&sub->decoder);
     sub->decoder_w = fw;
     sub->decoder_h = fh;
     sub->last_decoded_sequence = 0;
+  } else if (sub->last_decoded_sequence &&
+             (seq_gap || sub->assembly.recovered)) {
+    /* keep the decoder instance open across packet loss and wait for an IDR */
+    sub->last_decoded_sequence = 0;
   }
-  if (!sample.keyframe && !sub->decoder) {
+  if (!sample.keyframe && (!sub->decoder || !sub->last_decoded_sequence)) {
     vt_client_note_keyframe_state(rt, o->binding, sample.sequence, false, true);
     return 0;
   }
@@ -861,8 +955,10 @@ static int decode_predictive_sample(vt_client_streams *s, vt_client_runtime *rt,
     return 0;
   }
   if (dres != VT_DECODE_OK) {
-    vt_predictive_close(&sub->decoder);
-    sub->decoder_w = sub->decoder_h = 0;
+    if (sample.keyframe) {
+      vt_predictive_close(&sub->decoder);
+      sub->decoder_w = sub->decoder_h = 0;
+    }
     sub->last_decoded_sequence = 0;
     vt_client_note_keyframe_state(rt, o->binding, sample.sequence, false, true);
     return 0;
@@ -1059,6 +1155,67 @@ void vt_streams_flush_overruns(vt_client_streams *s, vt_client_runtime *rt) {
   }
 }
 
+static bool receive_multi_audio(vt_client_streams *s, vt_client_runtime *rt,
+                                size_t i, const qlinq_event_t *event,
+                                const vt_stream_sample *sample) {
+  const vt_stream_offer *o = &s->catalog.tracks[i];
+  subscription *sub = &s->subscriptions[i];
+  bool opus = !strcmp(o->codec, "opus");
+  uint32_t audio_rate =
+      o->sample_rate ? o->sample_rate
+                     : (opus ? VT_OPUS_RATE : rt->state.manifest.audio_rate);
+  if (!audio_rate || audio_rate > 192000u) {
+    return true;
+  }
+  vt_audio block = {0};
+  if (opus) {
+    uint64_t first = 0;
+    const uint8_t *pkt = NULL;
+    size_t pkt_len = 0;
+    if (!vt_audio_v1_decode_opus(sample, &first, &pkt, &pkt_len)) {
+      return true;
+    }
+    size_t decoded = vt_opus_decode(&sub->opus_decoder, pkt, pkt_len, s->pcm,
+                                    VT_OPUS_MAX_FRAMES);
+    if (!decoded) {
+      return true;
+    }
+    block = (vt_audio){
+        .samples = s->pcm,
+        .frame_count = decoded,
+        .first_sample = first,
+        .pts_ns = sample->pts_ns,
+    };
+  } else {
+    if (!vt_audio_v1_decode_pcm(sample, s->pcm, VT_AUDIO_FRAMES, &block)) {
+      return true;
+    }
+    block.pts_ns = sample->pts_ns;
+  }
+  uint64_t missing = 0;
+  if (sub->have_audio_sample && block.first_sample > sub->next_audio_sample) {
+    missing = block.first_sample - sub->next_audio_sample;
+  }
+  sub->have_audio_sample = true;
+  sub->next_audio_sample = block.first_sample + block.frame_count;
+  vt_client_perf_note_audio(&rt->perf, vt_ipc_now(), event->record.size);
+  rt->blocks++;
+  if (missing) {
+    rt->audio_missing_samples += missing;
+    rt->audio_gaps++;
+  }
+  if (rt->callbacks.on_stream_audio) {
+    return rt->callbacks.on_stream_audio(rt->callbacks.opaque, o, &block,
+                                         audio_rate, opus, event->record.size);
+  }
+  if (rt->callbacks.on_audio_block) {
+    return rt->callbacks.on_audio_block(rt->callbacks.opaque, &block,
+                                        audio_rate, opus, false, false, missing,
+                                        event->record.size);
+  }
+  return true;
+}
+
 bool vt_streams_receive(vt_client_streams *s, vt_client_runtime *rt,
                         const qlinq_event_t *event, uint8_t *scratch) {
   if (!s || !event->stream) {
@@ -1092,6 +1249,9 @@ bool vt_streams_receive(vt_client_streams *s, vt_client_runtime *rt,
     }
     if (o->type == QLINQ_CONTENT_VIDEO) {
       return video(s, rt, i, event, sample, scratch);
+    }
+    if (s->multi_audio[i]) {
+      return receive_multi_audio(s, rt, i, event, &sample);
     }
     if ((int)i == s->audio_track &&
         !vt_client_receive_audio_sample(rt, o, &sample, event->record.size,

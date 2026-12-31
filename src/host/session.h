@@ -119,6 +119,9 @@ bool vt_session_release_media(vt_session *, uint64_t owner,
                               const vt_media_grant *);
 bool vt_session_media(vt_session *, uint64_t owner, const vt_media_grant *,
                       const vt_media_input *);
+/* per-seat media delivery for apps with manifest.multi_media */
+bool vt_session_media_seat(vt_session *, const vt_grant *,
+                           const vt_media_input *);
 
 /* generalized per-binding declared input grants */
 void vt_session_sync_inputs(vt_session *, const vt_input_offer *inputs,

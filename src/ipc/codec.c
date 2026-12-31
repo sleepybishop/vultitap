@@ -122,7 +122,8 @@ size_t vt_encode_session_manifest(uint8_t *bytes, const vt_manifest *manifest) {
   vt_put32(bytes + 16, (uint32_t)manifest->endpoint_count);
   vt_put32(bytes + 20, (uint32_t)manifest->camera |
                            ((uint32_t)manifest->microphone << 1) |
-                           ((uint32_t)manifest->app_messages << 2));
+                           ((uint32_t)manifest->app_messages << 2) |
+                           ((uint32_t)manifest->multi_media << 3));
   for (size_t index = 0; index < manifest->endpoint_count; index++) {
     uint8_t *endpoint = bytes + 24 + index * 12;
     vt_put32(endpoint, manifest->endpoints[index].seat);
@@ -139,7 +140,7 @@ bool vt_decode_session_manifest(const uint8_t *bytes, size_t length,
   }
   uint32_t count = vt_get32(bytes + 16);
   uint32_t media = vt_get32(bytes + 20);
-  if (count > VT_MAX_ENDPOINTS || length != 24 + 12 * count || media > 7) {
+  if (count > VT_MAX_ENDPOINTS || length != 24 + 12 * count || media > 15) {
     return false;
   }
   vt_manifest decoded = {
@@ -151,6 +152,7 @@ bool vt_decode_session_manifest(const uint8_t *bytes, size_t length,
       .camera = (media & 1) != 0,
       .microphone = (media & 2) != 0,
       .app_messages = (media & 4) != 0,
+      .multi_media = (media & 8) != 0,
   };
   bool has_video = decoded.width != 0 || decoded.height != 0;
   if (has_video && (!decoded.width || !decoded.height ||
@@ -473,9 +475,7 @@ static size_t decode_video_meta(const vt_ipc_rx *rx,
   }
   bool camera = rx->header.kind == VT_IPC_CAMERA;
   size_t base = camera ? 32 : rx->header.kind == VT_IPC_VIDEO_SHM ? 36 : 28;
-  size_t echoes = camera ? 0 : manifest->endpoint_count;
-  size_t metadata = base + 12 * echoes;
-  if (rx->header.length < metadata) {
+  if (rx->header.length < base) {
     return 0;
   }
   const uint8_t *fields = rx->payload + (camera ? 8 : 0);
@@ -486,11 +486,20 @@ static size_t decode_video_meta(const vt_ipc_rx *rx,
       height > VT_VIDEO_MAX_HEIGHT || width > max_pixels / height) {
     return 0;
   }
+  size_t echoes = 0;
   if (camera) {
     if (width != manifest->width || height != manifest->height) {
       return 0;
     }
-  } else if (vt_get32(fields + 24) != echoes) {
+  } else {
+    uint32_t raw_echoes = vt_get32(fields + 24);
+    if (raw_echoes != 0 && raw_echoes != manifest->endpoint_count) {
+      return 0;
+    }
+    echoes = raw_echoes;
+  }
+  size_t metadata = base + 12 * echoes;
+  if (rx->header.length < metadata) {
     return 0;
   }
   *video = (vt_video){
@@ -508,6 +517,63 @@ static size_t decode_video_meta(const vt_ipc_rx *rx,
     }
   }
   return metadata;
+}
+
+bool vt_ipc_encode_camera_h264(vt_ipc_tx *tx, uint64_t generation,
+                               uint64_t lease, uint32_t seat,
+                               const vt_video *video) {
+  if (!tx || !lease || !video || video->format != VT_PIXFMT_H264 ||
+      !video->encoded || !video->encoded_size ||
+      video->encoded_size > VT_VIDEO_ENCODED_MAX || !video->width ||
+      !video->height || video->width > VT_VIDEO_MAX_WIDTH ||
+      video->height > VT_VIDEO_MAX_HEIGHT) {
+    return false;
+  }
+  uint8_t *bytes = vt_ipc_record(tx, (vt_ipc_header){
+                                         VT_IPC_CAMERA_H264,
+                                         (uint32_t)(29u + video->encoded_size),
+                                         generation,
+                                         0,
+                                     });
+  if (!bytes) {
+    return false;
+  }
+  vt_put64(bytes, lease);
+  vt_put32(bytes + 8, seat);
+  vt_put32(bytes + 12, video->width);
+  vt_put32(bytes + 16, video->height);
+  vt_put64(bytes + 20, video->pts_ns);
+  bytes[28] = video->keyframe ? 1u : 0u;
+  memcpy(bytes + 29, video->encoded, video->encoded_size);
+  return true;
+}
+
+bool vt_ipc_decode_camera_h264(const vt_ipc_rx *rx, uint32_t *seat,
+                               vt_video *video) {
+  if (!rx || !rx->payload || !video || rx->header.kind != VT_IPC_CAMERA_H264 ||
+      rx->header.length <= 29u) {
+    return false;
+  }
+  uint32_t w = vt_get32(rx->payload + 12);
+  uint32_t h = vt_get32(rx->payload + 16);
+  size_t len = rx->header.length - 29u;
+  if (!w || !h || w > VT_VIDEO_MAX_WIDTH || h > VT_VIDEO_MAX_HEIGHT ||
+      len > VT_VIDEO_ENCODED_MAX) {
+    return false;
+  }
+  if (seat) {
+    *seat = vt_get32(rx->payload + 8);
+  }
+  *video = (vt_video){
+      .width = w,
+      .height = h,
+      .pts_ns = vt_get64(rx->payload + 20),
+      .format = VT_PIXFMT_H264,
+      .encoded = rx->payload + 29,
+      .encoded_size = len,
+      .keyframe = (rx->payload[28] & 1u) != 0,
+  };
+  return true;
 }
 
 bool vt_ipc_decode_video(const vt_ipc_rx *rx, const vt_manifest *manifest,
@@ -644,6 +710,58 @@ bool vt_ipc_decode_audio(const vt_ipc_rx *rx, int16_t *samples,
   if (frames == 0 || frames > VT_AUDIO_FRAMES ||
       rx->header.length != offset + 20 + 4 * frames) {
     return false;
+  }
+  *audio =
+      (vt_audio){samples, frames, vt_get64(fields + 4), vt_get64(fields + 12)};
+  for (size_t index = 0; index < 2 * frames; index++) {
+    samples[index] = vt_get_s16(fields + 20 + 2 * index);
+  }
+  return true;
+}
+
+bool vt_ipc_encode_mic_seat(vt_ipc_tx *tx, uint64_t generation, uint64_t lease,
+                            uint32_t seat, const vt_audio *audio) {
+  if (!tx || !lease || !seat || !audio || !audio->samples ||
+      audio->frame_count == 0 || audio->frame_count > VT_AUDIO_FRAMES) {
+    return false;
+  }
+  uint8_t *bytes =
+      vt_ipc_record(tx, (vt_ipc_header){
+                            VT_IPC_MICROPHONE_SEAT,
+                            (uint32_t)(32u + 4u * audio->frame_count),
+                            generation,
+                            0,
+                        });
+  if (!bytes) {
+    return false;
+  }
+  vt_put64(bytes, lease);
+  vt_put32(bytes + 8, seat);
+  uint8_t *fields = bytes + 12;
+  vt_put32(fields, (uint32_t)audio->frame_count);
+  vt_put64(fields + 4, audio->first_sample);
+  vt_put64(fields + 12, audio->pts_ns);
+  for (size_t index = 0; index < 2 * audio->frame_count; index++) {
+    vt_put16(fields + 20 + 2 * index, (uint16_t)audio->samples[index]);
+  }
+  return true;
+}
+
+bool vt_ipc_decode_mic_seat(const vt_ipc_rx *rx, uint32_t *seat,
+                            int16_t *samples, vt_audio *audio) {
+  if (!rx || !rx->payload || !samples || !audio ||
+      rx->header.kind != VT_IPC_MICROPHONE_SEAT || rx->header.length < 32u) {
+    return false;
+  }
+  uint32_t s = vt_get32(rx->payload + 8);
+  const uint8_t *fields = rx->payload + 12;
+  uint32_t frames = vt_get32(fields);
+  if (!s || frames == 0 || frames > VT_AUDIO_FRAMES ||
+      rx->header.length != 32u + 4u * frames) {
+    return false;
+  }
+  if (seat) {
+    *seat = s;
   }
   *audio =
       (vt_audio){samples, frames, vt_get64(fields + 4), vt_get64(fields + 12)};

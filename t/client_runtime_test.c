@@ -3143,8 +3143,510 @@ static void test_per_binding_keyframe_request(const char *cert,
   puts("Per-binding keyframe request passed.");
 }
 
+enum { MULTI_MEDIA_PROBE_SEATS = 3 };
+
+typedef struct {
+  vt_outputs outputs;
+  vt_stream_source *streams;
+  uint16_t bg[64 * 64];
+  bool seat_vid[MULTI_MEDIA_PROBE_SEATS];
+  bool seat_aud[MULTI_MEDIA_PROBE_SEATS];
+  uint32_t seat_w[MULTI_MEDIA_PROBE_SEATS], seat_h[MULTI_MEDIA_PROBE_SEATS];
+  uint64_t active_lease[MULTI_MEDIA_PROBE_SEATS],
+      revoked_lease[MULTI_MEDIA_PROBE_SEATS];
+  uint64_t vseq[MULTI_MEDIA_PROBE_SEATS], aseq[MULTI_MEDIA_PROBE_SEATS];
+  size_t vslot[MULTI_MEDIA_PROBE_SEATS], aslot[MULTI_MEDIA_PROBE_SEATS];
+  vt_opus *opus[MULTI_MEDIA_PROBE_SEATS];
+} multi_media_probe_app;
+
+static void multi_media_probe_declare(multi_media_probe_app *a) {
+  vt_stream_offer offers[MULTI_MEDIA_PROBE_SEATS * 2];
+  size_t n = 0;
+  bool use_opus = vt_opus_available();
+  for (size_t i = 0; i < MULTI_MEDIA_PROBE_SEATS; i++) {
+    a->vslot[i] = a->aslot[i] = VT_CATALOG_TRACKS;
+    if (a->seat_vid[i]) {
+      vt_stream_offer o = {
+          .type = QLINQ_CONTENT_VIDEO,
+          .delivery = QLINQ_DELIVERY_FIXEDRATE,
+          .width = a->seat_w[i],
+          .height = a->seat_h[i],
+      };
+      snprintf(o.name, sizeof(o.name), "video/seat%zu", i + 1);
+      snprintf(o.stream, sizeof(o.stream), "video/seat%zu", i + 1);
+      snprintf(o.label, sizeof(o.label), "Seat %zu", i + 1);
+      snprintf(o.purpose, sizeof(o.purpose), "display");
+      snprintf(o.schema, sizeof(o.schema), "video-v1");
+      snprintf(o.codec, sizeof(o.codec), "h264");
+      a->vslot[i] = n;
+      offers[n++] = o;
+    }
+    if (a->seat_aud[i]) {
+      vt_stream_offer o = {
+          .type = QLINQ_CONTENT_AUDIO,
+          .delivery = QLINQ_DELIVERY_DATAGRAM,
+          .sample_rate = 48000,
+          .channels = 2,
+      };
+      snprintf(o.name, sizeof(o.name), "audio/seat%zu", i + 1);
+      snprintf(o.stream, sizeof(o.stream), "audio/seat%zu", i + 1);
+      snprintf(o.label, sizeof(o.label), "Mic %zu", i + 1);
+      snprintf(o.purpose, sizeof(o.purpose), "audio");
+      snprintf(o.schema, sizeof(o.schema), "audio-v1");
+      snprintf(o.codec, sizeof(o.codec), "%s", use_opus ? "opus" : "pcm16");
+      a->aslot[i] = n;
+      offers[n++] = o;
+    }
+  }
+  assert(
+      vt_stream_source_declare(a->streams, a->outputs.generation, offers, n));
+}
+
+typedef struct {
+  multi_media_probe_app *app;
+  size_t idx;
+} multi_media_opus_ctx;
+
+static bool multi_media_probe_opus(void *ctx, uint64_t first, uint64_t pts,
+                                   const uint8_t *pkt, size_t len) {
+  multi_media_opus_ctx *c = ctx;
+  uint8_t buf[VT_AUDIO_V1_HEADER + VT_OPUS_PACKET_MAX];
+  vt_put64(buf, first);
+  memcpy(buf + VT_AUDIO_V1_HEADER, pkt, len);
+  (void)vt_stream_source_post(c->app->streams, c->app->outputs.generation,
+                              c->app->aslot[c->idx], ++c->app->aseq[c->idx],
+                              pts, false, buf, VT_AUDIO_V1_HEADER + len);
+  return true;
+}
+
+static int multi_media_probe_open(const vt_config *c, const vt_outputs *o,
+                                  vt_app **out) {
+  multi_media_probe_app *a = calloc(1, sizeof(*a));
+  if (!a) {
+    return -1;
+  }
+  a->outputs = *o;
+  a->streams = c->streams;
+  for (size_t i = 0; i < MULTI_MEDIA_PROBE_SEATS; i++) {
+    a->vslot[i] = a->aslot[i] = VT_CATALOG_TRACKS;
+  }
+  *out = (vt_app *)a;
+  return 0;
+}
+
+static int multi_media_probe_describe(vt_app *opaque, vt_manifest *m) {
+  (void)opaque;
+  *m = (vt_manifest){
+      .width = 64,
+      .height = 64,
+      .ticks_per_second = 30,
+      .audio_rate = 48000,
+      .endpoint_count = MULTI_MEDIA_PROBE_SEATS,
+      .endpoints = {{1, 1, VT_DEVICE_GAMEPAD},
+                    {2, 2, VT_DEVICE_GAMEPAD},
+                    {3, 3, VT_DEVICE_GAMEPAD}},
+      .camera = true,
+      .microphone = true,
+      .multi_media = true,
+      .profile = "av-v1",
+  };
+  return 0;
+}
+
+static bool multi_media_probe_input(vt_app *a, const vt_input *i) {
+  (void)a;
+  (void)i;
+  return true;
+}
+static int multi_media_probe_reset(vt_app *opaque, uint32_t seat) {
+  multi_media_probe_app *a = (multi_media_probe_app *)opaque;
+  if (!a || !seat || seat > MULTI_MEDIA_PROBE_SEATS) {
+    return 0;
+  }
+  size_t idx = seat - 1;
+  if (a->active_lease[idx] > a->revoked_lease[idx]) {
+    a->revoked_lease[idx] = a->active_lease[idx];
+  }
+  a->active_lease[idx] = 0;
+  if (a->seat_vid[idx] || a->seat_aud[idx]) {
+    a->seat_vid[idx] = a->seat_aud[idx] = false;
+    a->seat_w[idx] = a->seat_h[idx] = 0;
+    vt_opus_close(&a->opus[idx]);
+    multi_media_probe_declare(a);
+  }
+  return 0;
+}
+static int multi_media_probe_bind(vt_app *a, vt_media_endpoint e, uint64_t l) {
+  (void)a;
+  (void)e;
+  (void)l;
+  return 0;
+}
+
+static bool multi_media_probe_media(vt_app *opaque, uint64_t lease,
+                                    const vt_media_input *in) {
+  multi_media_probe_app *a = (multi_media_probe_app *)opaque;
+  if (!in || !lease || !in->seat || in->seat > MULTI_MEDIA_PROBE_SEATS) {
+    return true;
+  }
+  size_t idx = in->seat - 1;
+  if (lease <= a->revoked_lease[idx] ||
+      (a->active_lease[idx] && lease < a->active_lease[idx])) {
+    return true;
+  }
+  a->active_lease[idx] = lease;
+  if (in->endpoint == VT_MEDIA_CAMERA) {
+    const vt_video *v = &in->data.video;
+    if (!a->seat_vid[idx] || a->seat_w[idx] != v->width ||
+        a->seat_h[idx] != v->height) {
+      a->seat_vid[idx] = true;
+      a->seat_w[idx] = v->width;
+      a->seat_h[idx] = v->height;
+      multi_media_probe_declare(a);
+    }
+    (void)vt_stream_source_post(a->streams, a->outputs.generation,
+                                a->vslot[idx], ++a->vseq[idx], v->pts_ns,
+                                v->keyframe, v->encoded, v->encoded_size);
+  } else if (in->endpoint == VT_MEDIA_MICROPHONE) {
+    if (!a->seat_aud[idx]) {
+      a->seat_aud[idx] = true;
+      multi_media_probe_declare(a);
+    }
+    if (vt_opus_available()) {
+      multi_media_opus_ctx ctx = {a, idx};
+      (void)vt_opus_encode(&a->opus[idx], 48000, &in->data.audio,
+                           multi_media_probe_opus, &ctx);
+    }
+  }
+  return true;
+}
+
+static int multi_media_probe_step(vt_app *opaque, uint64_t now,
+                                  uint64_t *next) {
+  multi_media_probe_app *a = (multi_media_probe_app *)opaque;
+  vt_video f = {.pixels = a->bg,
+                .width = 64,
+                .height = 64,
+                .pitch_bytes = 128,
+                .index = 1,
+                .pts_ns = now};
+  a->outputs.video(a->outputs.context, a->outputs.generation, &f);
+  *next = now + UINT64_C(200000000);
+  return 0;
+}
+
+static void multi_media_probe_close(vt_app *opaque) {
+  multi_media_probe_app *a = (multi_media_probe_app *)opaque;
+  for (size_t i = 0; i < MULTI_MEDIA_PROBE_SEATS; i++) {
+    vt_opus_close(&a->opus[i]);
+  }
+  free(a);
+}
+
+static const vt_app_ops_v1 multi_media_probe_ops = {
+    .version = VT_APP_VERSION,
+    .open = multi_media_probe_open,
+    .describe = multi_media_probe_describe,
+    .input = multi_media_probe_input,
+    .reset_seat = multi_media_probe_reset,
+    .bind_media = multi_media_probe_bind,
+    .media = multi_media_probe_media,
+    .step = multi_media_probe_step,
+    .close = multi_media_probe_close,
+};
+
+typedef struct {
+  uint32_t self_seat;
+  uint32_t vid_by_seat[4];
+  uint32_t aud_by_seat[4];
+  uint32_t remote_video_frames;
+  uint32_t remote_w, remote_h;
+  char last_stream[64];
+  uint32_t audio_blocks;
+  bool got_self_video;
+  bool got_self_audio;
+} multi_media_client_probe;
+
+static uint32_t parse_seat_stream_id(const char *stream, const char *prefix) {
+  size_t plen = strlen(prefix);
+  if (!stream || strncmp(stream, prefix, plen) != 0) {
+    return 0;
+  }
+  char c = stream[plen];
+  return (c >= '1' && c <= '4' && stream[plen + 1] == '\0')
+             ? (uint32_t)(c - '0')
+             : 0u;
+}
+
+static bool on_multi_stream_video(void *opaque, const vt_stream_offer *offer,
+                                  const vt_video *frame, uint64_t sequence) {
+  (void)sequence;
+  multi_media_client_probe *p = opaque;
+  uint32_t s = parse_seat_stream_id(offer->stream, "video/seat");
+  if (s && s <= 4) {
+    if (s == p->self_seat) {
+      p->got_self_video = true;
+    }
+    p->vid_by_seat[s - 1]++;
+  }
+  p->remote_video_frames++;
+  p->remote_w = frame->width;
+  p->remote_h = frame->height;
+  snprintf(p->last_stream, sizeof(p->last_stream), "%s", offer->stream);
+  return true;
+}
+
+static bool on_multi_stream_audio(void *opaque, const vt_stream_offer *offer,
+                                  const vt_audio *audio, uint32_t rate,
+                                  bool opus, size_t wire_bytes) {
+  (void)audio;
+  (void)rate;
+  (void)opus;
+  (void)wire_bytes;
+  multi_media_client_probe *p = opaque;
+  uint32_t s = parse_seat_stream_id(offer->stream, "audio/seat");
+  if (s && s <= 4) {
+    if (s == p->self_seat) {
+      p->got_self_audio = true;
+    }
+    p->aud_by_seat[s - 1]++;
+  }
+  p->audio_blocks++;
+  return true;
+}
+
+static void run_multi_media_three_way_case(const char *cert, const char *key,
+                                           const char *helper_path) {
+  if (!vt_predictive_available(VT_VIDEO_H264) || !vt_opus_available()) {
+    return;
+  }
+  vt_stream_source *streams = vt_stream_source_create();
+  assert(streams);
+  vt_catalog_entry entry = {
+      "multi-media",
+      &vt_uds_ops,
+      {.width = 640,
+       .height = 360,
+       .helper_path = helper_path,
+       .config_text = "multi-media-probe=1\n",
+       .streams = streams},
+  };
+  vt_session *session = vt_session_create(&entry, 1);
+  assert(session);
+  vt_wake wake = {-1, -1};
+  assert(vt_wake_open(&wake));
+  vt_session_use_app_thread(session, wake.write_fd);
+  assert(vt_session_select(session, "multi-media") == VT_SELECT_OK);
+
+  uint16_t port = pick_udp_port();
+  qlinq_context_t *hctx = qlinq_context_create(NULL);
+  assert(hctx);
+  qlinq_endpoint_config_t hcfg = {
+      .bind_addresses = {"127.0.0.1"},
+      .bind_address_count = 1,
+      .port = port,
+      .security =
+          {
+              .certificate_file = cert,
+              .private_key_file = key,
+              .allow_insecure_peer = true,
+          },
+  };
+  vt_net_host *host = vt_net_host_open(hctx, &hcfg, session);
+  assert(host);
+
+  multi_media_client_probe probes[3] = {
+      {.self_seat = 1}, {.self_seat = 2}, {.self_seat = 3}};
+  vt_client_runtime *clients[3] = {0};
+  qlinq_endpoint_config_t ccfg = {
+      .bind_addresses = {"127.0.0.1"},
+      .bind_address_count = 1,
+      .remote_addresses = {"127.0.0.1"},
+      .remote_address_count = 1,
+      .port = port,
+      .security = {.allow_insecure_peer = true},
+  };
+  char err[128] = {0};
+  for (uint32_t i = 0; i < 3; i++) {
+    vt_client_config cfg = {
+        .prefer_yuv420p = true,
+        .seat = i + 1u,
+        .callbacks = {.opaque = &probes[i],
+                      .on_stream_video = on_multi_stream_video,
+                      .on_stream_audio = on_multi_stream_audio},
+    };
+    clients[i] = vt_client_create(&cfg);
+    assert(clients[i]);
+    assert(vt_client_connect_config(clients[i], &ccfg, "multi-media", false,
+                                    i + 1u, false, err, sizeof(err)));
+    vt_client_set_focused(clients[i], true);
+  }
+
+  uint8_t yuv[3][160 * 120 * 3 / 2];
+  memset(yuv[0], 90, sizeof(yuv[0]));
+  memset(yuv[1], 140, sizeof(yuv[1]));
+  memset(yuv[2], 190, sizeof(yuv[2]));
+  vt_video frames[3];
+  int16_t mic[3][480];
+  for (size_t i = 0; i < 3; i++) {
+    frames[i] = (vt_video){.width = 160, .height = 120};
+    vt_video_bind_yuv420p(&frames[i], yuv[i]);
+    for (size_t s = 0; s < 480; s++) {
+      mic[i][s] = (int16_t)((int)(s * (i + 1) * 7) % 16000);
+    }
+  }
+
+  uint64_t deadline = vt_ipc_now() + UINT64_C(6000000000);
+  uint64_t next_send = 0;
+  uint64_t next_step = 0;
+  bool done = false;
+  while (vt_ipc_now() < deadline && !done) {
+    uint64_t now = vt_ipc_now();
+    vt_wake_drain(wake.read_fd);
+    if (now >= next_step) {
+      assert(vt_session_step(session, now, &next_step) == 0);
+    }
+    assert(qlinq_service(hctx, 1) >= QLINQ_STATUS_OK);
+    qlinq_event_t ev;
+    while (qlinq_next_event(hctx, &ev)) {
+      vt_net_host_event(host, &ev);
+      qlinq_event_release(&ev);
+    }
+    assert(vt_net_host_publish(host) >= 0);
+    for (size_t i = 0; i < 3; i++) {
+      assert(vt_client_step(clients[i], 1));
+    }
+    if (clients[0]->grant.lease && clients[1]->grant.lease &&
+        clients[2]->grant.lease && now >= next_send) {
+      for (size_t i = 0; i < 3; i++) {
+        frames[i].pts_ns = now;
+        (void)vt_client_send_camera_frame(clients[i], &frames[i], 30, 800,
+                                          false);
+        (void)vt_client_send_microphone(clients[i], mic[i], 480, 48000);
+      }
+      next_send = now + UINT64_C(20000000);
+    }
+    done = true;
+    for (size_t i = 0; i < 3; i++) {
+      for (size_t j = 0; j < 3; j++) {
+        if (i == j) {
+          continue;
+        }
+        if (probes[i].vid_by_seat[j] < 4 || probes[i].aud_by_seat[j] < 4) {
+          done = false;
+        }
+      }
+    }
+  }
+  for (size_t i = 0; i < 3; i++) {
+    assert(!probes[i].got_self_video && !probes[i].got_self_audio);
+    for (size_t j = 0; j < 3; j++) {
+      if (i == j) {
+        continue;
+      }
+      if (probes[i].vid_by_seat[j] < 4 || probes[i].aud_by_seat[j] < 4) {
+        fprintf(stderr,
+                "multi-media diag (%s): client %zu <- seat %zu vid=%u aud=%u\n",
+                helper_path, i + 1, j + 1, probes[i].vid_by_seat[j],
+                probes[i].aud_by_seat[j]);
+      }
+      assert(probes[i].vid_by_seat[j] >= 4 && probes[i].aud_by_seat[j] >= 4);
+    }
+  }
+
+  for (size_t i = 0; i < 3; i++) {
+    vt_client_destroy(clients[i]);
+  }
+  vt_net_host_close(host);
+  qlinq_context_destroy(hctx);
+  vt_session_destroy(session);
+  vt_wake_close(&wake);
+  vt_stream_source_destroy(streams);
+  puts("Three-way UDS multi-media session passed.");
+}
+
+static void test_multi_media_seat_handoff(void) {
+  vt_stream_source *streams = vt_stream_source_create();
+  assert(streams);
+  vt_catalog_entry entry = {
+      "multi-media",
+      &multi_media_probe_ops,
+      {.width = 64, .height = 64, .streams = streams},
+  };
+  vt_session *session = vt_session_create(&entry, 1);
+  assert(session);
+  vt_wake wake = {-1, -1};
+  assert(vt_wake_open(&wake));
+  vt_session_use_app_thread(session, wake.write_fd);
+  assert(vt_session_select(session, "multi-media") == VT_SELECT_OK);
+
+  vt_grant g1 = {0}, g2 = {0};
+  assert(vt_session_claim(session, 100, 1, &g1) && g1.lease != 0);
+  uint8_t fake_h264[8] = {0, 0, 0, 1, 0x65, 1, 2, 3};
+  vt_media_input cam = {
+      .endpoint = VT_MEDIA_CAMERA,
+      .seat = 1,
+      .data.video =
+          {
+              .width = 160,
+              .height = 120,
+              .pts_ns = 1000,
+              .format = VT_PIXFMT_H264,
+              .encoded = fake_h264,
+              .encoded_size = sizeof(fake_h264),
+              .keyframe = true,
+          },
+  };
+  assert(vt_session_media_seat(session, &g1, &cam));
+  /* release seat 1 and immediately try stale lease g1 */
+  assert(vt_session_release(session, 100, &g1));
+  assert(!vt_session_media_seat(session, &g1, &cam));
+
+  /* let app thread drain reset and confirm seat 1 has no active video */
+  uint64_t next = 0;
+  for (int i = 0; i < 10; i++) {
+    assert(vt_session_step(session, vt_ipc_now(), &next) == 0);
+    struct timespec ts = {0, 5000000};
+    nanosleep(&ts, NULL);
+  }
+  vt_session_view view = vt_session_status(session);
+  vt_stream_catalog cat = {0};
+  vt_stream_sample_buf bufs[VT_CATALOG_TRACKS] = {0};
+  bool changed = false;
+  size_t scount = 0;
+  (void)vt_stream_source_take(streams, view.generation, 0, &changed, &cat, bufs,
+                              &scount);
+  assert(cat.count == 0);
+
+  /* new owner claims seat 1 with a fresh lease and publishes cleanly */
+  assert(vt_session_claim(session, 200, 1, &g2) && g2.lease > g1.lease);
+  assert(!vt_session_media_seat(session, &g1, &cam));
+  assert(vt_session_media_seat(session, &g2, &cam));
+  uint64_t wait_until = vt_ipc_now() + UINT64_C(1000000000);
+  while (vt_ipc_now() < wait_until && cat.count == 0) {
+    assert(vt_session_step(session, vt_ipc_now(), &next) == 0);
+    (void)vt_stream_source_take(streams, view.generation, 0, &changed, &cat,
+                                bufs, &scount);
+    struct timespec ts = {0, 5000000};
+    nanosleep(&ts, NULL);
+  }
+  assert(cat.count == 1 && strcmp(cat.tracks[0].stream, "video/seat1") == 0);
+
+  vt_session_destroy(session);
+  vt_wake_close(&wake);
+  vt_stream_source_destroy(streams);
+  puts("Multi-media seat handoff stale-lease discard passed.");
+}
+
+static void test_multi_media_session(const char *cert, const char *key,
+                                     const char *self_exe) {
+  test_multi_media_seat_handoff();
+  run_multi_media_three_way_case(cert, key, self_exe);
+}
+
 static void test_data_contracts(const char *cert, const char *key,
                                 const char *self_exe) {
+  test_multi_media_session(cert, key, self_exe);
   test_per_binding_keyframe_request(cert, key);
   test_app_messages_over_qlinq(cert, key);
   test_symmetric_inputs_over_qlinq(cert, key);
@@ -3156,9 +3658,77 @@ static void test_data_contracts(const char *cert, const char *key,
        "and UDS parity) passed.");
 }
 
+typedef struct {
+  const vt_app_ops_v1 *ops;
+  vt_app *inner;
+} helper_dispatch_app;
+
+static int hd_open(const vt_config *c, const vt_outputs *o, vt_app **out) {
+  helper_dispatch_app *h = calloc(1, sizeof(*h));
+  if (!h) {
+    return -1;
+  }
+  h->ops =
+      (c && c->config_text && strstr(c->config_text, "multi-media-probe=1"))
+          ? &multi_media_probe_ops
+          : &contracts_ops;
+  if (h->ops->open(c, o, &h->inner) != 0) {
+    free(h);
+    return -1;
+  }
+  *out = (vt_app *)h;
+  return 0;
+}
+
+static int hd_describe(vt_app *a, vt_manifest *m) {
+  helper_dispatch_app *h = (helper_dispatch_app *)a;
+  return h->ops->describe(h->inner, m);
+}
+static bool hd_input(vt_app *a, const vt_input *i) {
+  helper_dispatch_app *h = (helper_dispatch_app *)a;
+  return h->ops->input(h->inner, i);
+}
+static int hd_reset_seat(vt_app *a, uint32_t s) {
+  helper_dispatch_app *h = (helper_dispatch_app *)a;
+  return h->ops->reset_seat(h->inner, s);
+}
+static int hd_bind_media(vt_app *a, vt_media_endpoint e, uint64_t l) {
+  helper_dispatch_app *h = (helper_dispatch_app *)a;
+  return h->ops->bind_media ? h->ops->bind_media(h->inner, e, l) : 0;
+}
+static bool hd_media(vt_app *a, uint64_t l, const vt_media_input *in) {
+  helper_dispatch_app *h = (helper_dispatch_app *)a;
+  return h->ops->media ? h->ops->media(h->inner, l, in) : true;
+}
+static int hd_step(vt_app *a, uint64_t now, uint64_t *next) {
+  helper_dispatch_app *h = (helper_dispatch_app *)a;
+  return h->ops->step(h->inner, now, next);
+}
+static void hd_close(vt_app *a) {
+  helper_dispatch_app *h = (helper_dispatch_app *)a;
+  if (h) {
+    if (h->inner) {
+      h->ops->close(h->inner);
+    }
+    free(h);
+  }
+}
+
+static const vt_app_ops_v1 helper_dispatch_ops = {
+    .version = VT_APP_VERSION,
+    .open = hd_open,
+    .describe = hd_describe,
+    .input = hd_input,
+    .reset_seat = hd_reset_seat,
+    .bind_media = hd_bind_media,
+    .media = hd_media,
+    .step = hd_step,
+    .close = hd_close,
+};
+
 int main(int argc, char **argv) {
   if (argc == 1) {
-    return vt_helper_run(&contracts_ops, 2);
+    return vt_helper_run(&helper_dispatch_ops, 2);
   }
   if (argc != 3) {
     fprintf(stderr, "usage: %s <cert> <key>\n", argv[0]);

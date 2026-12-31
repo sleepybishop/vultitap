@@ -223,6 +223,114 @@ static void check_framing(void) {
   /* reserved trailing gamepad bytes must fail decode */
   raw_input[39] = 1;
   CHECK(!vt_ipc_decode_input(raw_input, VT_IPC_INPUT_MAX, &pad_out));
+
+  /* multi_media manifest flag and VT_IPC_CAMERA_H264 round-trip */
+  vt_manifest mm_in = {
+      .width = 640,
+      .height = 360,
+      .ticks_per_second = 30,
+      .audio_rate = 48000,
+      .endpoint_count = 2,
+      .endpoints = {{1, 1, VT_DEVICE_GAMEPAD}, {2, 2, VT_DEVICE_GAMEPAD}},
+      .camera = true,
+      .microphone = true,
+      .multi_media = true,
+  };
+  uint8_t mm_wire[VT_SESSION_MANIFEST_MAX];
+  size_t mm_len = vt_encode_session_manifest(mm_wire, &mm_in);
+  vt_manifest mm_out = {0};
+  CHECK(vt_decode_session_manifest(mm_wire, mm_len, &mm_out));
+  CHECK(mm_out.multi_media && mm_out.camera && mm_out.microphone);
+
+  vt_ipc_tx cam_tx = {0};
+  uint8_t fake_h264[8] = {0, 0, 0, 1, 0x65, 0xaa, 0xbb, 0xcc};
+  vt_video cam_in = {
+      .width = 1280,
+      .height = 720,
+      .pts_ns = 987654321,
+      .format = VT_PIXFMT_H264,
+      .encoded = fake_h264,
+      .encoded_size = sizeof(fake_h264),
+      .keyframe = true,
+  };
+  CHECK(vt_ipc_encode_camera_h264(&cam_tx, 3, 2, 2, &cam_in));
+  vt_ipc_rx cam_rx = {
+      .header = {.kind = VT_IPC_CAMERA_H264,
+                 .length = (uint32_t)(cam_tx.length - VT_IPC_HEADER),
+                 .generation = 3},
+      .payload = cam_tx.bytes + VT_IPC_HEADER,
+  };
+  uint32_t cam_seat = 0;
+  vt_video cam_out = {0};
+  CHECK(vt_ipc_decode_camera_h264(&cam_rx, &cam_seat, &cam_out));
+  CHECK(cam_seat == 2 && cam_out.width == 1280 && cam_out.height == 720 &&
+        cam_out.pts_ns == 987654321 && cam_out.keyframe &&
+        cam_out.format == VT_PIXFMT_H264 &&
+        cam_out.encoded_size == sizeof(fake_h264) &&
+        memcmp(cam_out.encoded, fake_h264, sizeof(fake_h264)) == 0);
+  free(cam_tx.bytes);
+
+  /* VT_IPC_MICROPHONE_SEAT preserves full 64-bit lease and seat */
+  vt_ipc_tx mic_tx = {0};
+  int16_t mic_pcm[8] = {100, -100, 200, -200, 300, -300, 400, -400};
+  vt_audio mic_in = {
+      .samples = mic_pcm,
+      .frame_count = 4,
+      .first_sample = 960,
+      .pts_ns = 123456789,
+  };
+  uint64_t big_lease = UINT64_C(0x123456789abcdef0);
+  CHECK(vt_ipc_encode_mic_seat(&mic_tx, 7, big_lease, 3, &mic_in));
+  vt_ipc_rx mic_rx = {
+      .header = {.kind = VT_IPC_MICROPHONE_SEAT,
+                 .length = (uint32_t)(mic_tx.length - VT_IPC_HEADER),
+                 .generation = 7},
+      .payload = mic_tx.bytes + VT_IPC_HEADER,
+  };
+  uint32_t mic_seat = 0;
+  int16_t mic_dec_pcm[8] = {0};
+  vt_audio mic_out = {0};
+  CHECK(vt_get64(mic_rx.payload) == big_lease);
+  CHECK(vt_ipc_decode_mic_seat(&mic_rx, &mic_seat, mic_dec_pcm, &mic_out));
+  CHECK(mic_seat == 3 && mic_out.frame_count == 4 &&
+        mic_out.first_sample == 960 && mic_out.pts_ns == 123456789 &&
+        memcmp(mic_dec_pcm, mic_pcm, sizeof(mic_pcm)) == 0);
+  free(mic_tx.bytes);
+
+  /* optional echoes (echo_count == 0) accepted even with endpoints declared */
+  vt_ipc_tx noecho_tx = {0};
+  uint16_t tiny_px[4] = {1, 2, 3, 4};
+  vt_manifest ep_manifest = {
+      .width = 2,
+      .height = 2,
+      .ticks_per_second = 60,
+      .endpoint_count = 2,
+      .endpoints = {{1, 1, VT_DEVICE_GAMEPAD}, {2, 2, VT_DEVICE_GAMEPAD}},
+  };
+  vt_video noecho_in = {
+      .pixels = tiny_px,
+      .width = 2,
+      .height = 2,
+      .pitch_bytes = 4,
+      .index = 9,
+      .pts_ns = 42,
+      .echo_count = 0,
+      .format = VT_PIXFMT_RGB565,
+  };
+  CHECK(vt_ipc_encode_video(&noecho_tx, 1, 0, &noecho_in));
+  vt_ipc_rx noecho_rx = {
+      .header = {.kind = VT_IPC_VIDEO,
+                 .length = (uint32_t)(noecho_tx.length - VT_IPC_HEADER),
+                 .generation = 1},
+      .payload = noecho_tx.bytes + VT_IPC_HEADER,
+  };
+  uint16_t noecho_px[4] = {0};
+  vt_video noecho_out = {0};
+  CHECK(
+      vt_ipc_decode_video(&noecho_rx, &ep_manifest, noecho_px, 4, &noecho_out));
+  CHECK(noecho_out.echo_count == 0 && noecho_out.index == 9 &&
+        memcmp(noecho_px, tiny_px, sizeof(tiny_px)) == 0);
+  free(noecho_tx.bytes);
 }
 
 static void compare_manifest(const vt_manifest *native,
