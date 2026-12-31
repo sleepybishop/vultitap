@@ -404,7 +404,7 @@ typedef struct {
   EVP_MD_CTX *file_md;
   char manifest_buf[VT_VTAP_MANIFEST_MAX];
   size_t manifest_len;
-  uint8_t exec_hdr[256];
+  uint8_t exec_hdr[288];
   size_t exec_hdr_len;
   bool have_manifest;
   bool have_app;

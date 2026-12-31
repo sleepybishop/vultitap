@@ -68,8 +68,10 @@ typedef struct {
   bool out_streaming;
   bool cap_streaming;
   bool is_venus;
-  uint8_t sps_pps[VT_V4L2_HEADER_CAP];
-  size_t sps_pps_len;
+  uint8_t sps[VT_V4L2_HEADER_CAP / 2];
+  size_t sps_len;
+  uint8_t pps[VT_V4L2_HEADER_CAP / 2];
+  size_t pps_len;
 } vt_v4l2_enc;
 
 typedef enum {
@@ -106,6 +108,12 @@ static int v4l2_xioctl(int fd, unsigned long req, void *arg) {
     rc = ioctl(fd, req, arg);
   } while (rc < 0 && errno == EINTR);
   return rc;
+}
+
+static int64_t v4l2_now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 static bool v4l2_set_ctrl(int fd, uint32_t id, int32_t value) {
@@ -639,13 +647,12 @@ static size_t find_annexb_start(const uint8_t *data, size_t size, size_t from,
 }
 
 static void v4l2_inspect_h264(vt_v4l2_enc *enc, const uint8_t *data,
-                              size_t size, bool *has_sps, bool *has_idr,
-                              bool *has_vcl) {
+                              size_t size, bool *has_sps, bool *has_pps,
+                              bool *has_idr, bool *has_vcl) {
   *has_sps = false;
+  *has_pps = false;
   *has_idr = false;
   *has_vcl = false;
-  size_t header_len = 0;
-  uint8_t header_buf[VT_V4L2_HEADER_CAP];
   size_t prefix = 0;
   size_t pos = find_annexb_start(data, size, 0, &prefix);
   while (pos < size) {
@@ -654,29 +661,28 @@ static void v4l2_inspect_h264(vt_v4l2_enc *enc, const uint8_t *data,
     size_t next_pos = find_annexb_start(data, size, nal_start, &next_prefix);
     if (nal_start < next_pos) {
       uint8_t nal_type = data[nal_start] & 0x1fu;
+      size_t nal_total = next_pos - pos;
       if (nal_type == 7) {
         *has_sps = true;
-      }
-      if (nal_type == 5) {
-        *has_idr = true;
-      }
-      if (nal_type >= 1 && nal_type <= 5) {
-        *has_vcl = true;
-      }
-      if (nal_type == 7 || nal_type == 8) {
-        size_t nal_total = next_pos - pos;
-        if (header_len + nal_total <= sizeof(header_buf)) {
-          memcpy(header_buf + header_len, data + pos, nal_total);
-          header_len += nal_total;
+        if (nal_total <= sizeof(enc->sps)) {
+          memcpy(enc->sps, data + pos, nal_total);
+          enc->sps_len = nal_total;
         }
+      } else if (nal_type == 8) {
+        *has_pps = true;
+        if (nal_total <= sizeof(enc->pps)) {
+          memcpy(enc->pps, data + pos, nal_total);
+          enc->pps_len = nal_total;
+        }
+      } else if (nal_type == 5) {
+        *has_idr = true;
+        *has_vcl = true;
+      } else if (nal_type >= 1 && nal_type <= 4) {
+        *has_vcl = true;
       }
     }
     pos = next_pos;
     prefix = next_prefix;
-  }
-  if (*has_sps && header_len > 0) {
-    memcpy(enc->sps_pps, header_buf, header_len);
-    enc->sps_pps_len = header_len;
   }
 }
 
@@ -784,8 +790,8 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
   out_buf.m.planes = out_planes;
   out_buf.length = enc->out_num_planes;
   int64_t frame_num = (*pts)++;
-  int64_t ts =
-      (frame_num * INT64_C(1000000)) / (int64_t)(enc->fps ? enc->fps : 1u);
+  int64_t ts = ((frame_num + 1) * INT64_C(1000000)) /
+               (int64_t)(enc->fps ? enc->fps : 1u);
   out_buf.timestamp.tv_sec = (time_t)(ts / 1000000);
   out_buf.timestamp.tv_usec = (suseconds_t)(ts % 1000000);
   for (uint32_t pl = 0; pl < enc->out_num_planes; pl++) {
@@ -796,16 +802,21 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
   }
   enc->out_bufs[out_idx].queued = true;
 
-  /* wait for the encoded access unit; skip header-only buffers after caching */
-  for (int attempt = 0; attempt < 2; attempt++) {
+  /* wait for current encoded access unit, accumulating split headers and
+   * discarding stale capture buffers left over from earlier timeouts */
+  int64_t deadline = v4l2_now_ms() + VT_V4L2_POLL_MS;
+  for (unsigned attempt = 0; attempt < 8; attempt++) {
+    int64_t rem = deadline - v4l2_now_ms();
+    if (rem <= 0) {
+      break;
+    }
     struct pollfd pfd = {.fd = enc->fd, .events = POLLIN};
     int prc;
     do {
-      prc = poll(&pfd, 1, VT_V4L2_POLL_MS);
+      prc = poll(&pfd, 1, (int)rem);
     } while (prc < 0 && errno == EINTR);
     if (prc <= 0 || !(pfd.revents & POLLIN)) {
-      v4l2_reclaim_output(enc);
-      return 0;
+      break;
     }
 
     struct v4l2_plane cap_plane;
@@ -816,10 +827,14 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
     cap_buf.memory = V4L2_MEMORY_MMAP;
     cap_buf.m.planes = &cap_plane;
     cap_buf.length = 1;
-    if (v4l2_xioctl(enc->fd, VIDIOC_DQBUF, &cap_buf) != 0 ||
-        cap_buf.index >= enc->cap_count) {
-      v4l2_reclaim_output(enc);
-      return 0;
+    if (v4l2_xioctl(enc->fd, VIDIOC_DQBUF, &cap_buf) != 0) {
+      if (errno == EAGAIN) {
+        continue;
+      }
+      break;
+    }
+    if (cap_buf.index >= enc->cap_count) {
+      break;
     }
 
     uint32_t cap_idx = cap_buf.index;
@@ -831,21 +846,35 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
     const uint8_t *pkt_data =
         (const uint8_t *)enc->cap_bufs[cap_idx].ptr[0] + offset;
     bool has_sps = false;
+    bool has_pps = false;
     bool has_idr = false;
     bool has_vcl = false;
     if (pkt_len) {
-      v4l2_inspect_h264(enc, pkt_data, pkt_len, &has_sps, &has_idr, &has_vcl);
+      v4l2_inspect_h264(enc, pkt_data, pkt_len, &has_sps, &has_pps, &has_idr,
+                        &has_vcl);
     }
+    int64_t cap_ts = (int64_t)cap_buf.timestamp.tv_sec * 1000000 +
+                     (int64_t)cap_buf.timestamp.tv_usec;
+    bool stale_vcl = has_vcl &&
+                     (cap_buf.timestamp.tv_sec || cap_buf.timestamp.tv_usec) &&
+                     cap_ts < ts;
     bool is_key = ((cap_buf.flags & V4L2_BUF_FLAG_KEYFRAME) != 0) || has_idr;
     size_t out_len = 0;
-    if (pkt_len && has_vcl) {
-      size_t prepend = (is_key && !has_sps) ? enc->sps_pps_len : 0;
-      if (prepend + pkt_len <= capacity) {
-        if (prepend) {
-          memcpy(bytes, enc->sps_pps, prepend);
+    if (pkt_len && has_vcl && !stale_vcl) {
+      size_t pre_sps = (is_key && !has_sps) ? enc->sps_len : 0;
+      size_t pre_pps = (is_key && !has_pps) ? enc->pps_len : 0;
+      if (pre_sps + pre_pps + pkt_len <= capacity) {
+        size_t pos = 0;
+        if (pre_sps) {
+          memcpy(bytes + pos, enc->sps, pre_sps);
+          pos += pre_sps;
         }
-        memcpy(bytes + prepend, pkt_data, pkt_len);
-        out_len = prepend + pkt_len;
+        if (pre_pps) {
+          memcpy(bytes + pos, enc->pps, pre_pps);
+          pos += pre_pps;
+        }
+        memcpy(bytes + pos, pkt_data, pkt_len);
+        out_len = pos + pkt_len;
         *key = is_key;
       }
     }
@@ -860,10 +889,11 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
     (void)v4l2_xioctl(enc->fd, VIDIOC_QBUF, &cap_buf);
     v4l2_reclaim_output(enc);
 
-    if (out_len || !has_sps || has_vcl) {
+    if (has_vcl && !stale_vcl) {
       return out_len;
     }
   }
+  v4l2_reclaim_output(enc);
   return 0;
 }
 
@@ -1244,7 +1274,10 @@ static bool v4l2_decoder_setup_capture(vt_v4l2_dec *dec) {
   return true;
 }
 
-static bool v4l2_decoder_drain_events(vt_v4l2_dec *dec) {
+static bool v4l2_decoder_drain_events(vt_v4l2_dec *dec, bool *reconfigured) {
+  if (reconfigured) {
+    *reconfigured = false;
+  }
   for (;;) {
     struct v4l2_event ev;
     memset(&ev, 0, sizeof(ev));
@@ -1256,8 +1289,59 @@ static bool v4l2_decoder_drain_events(vt_v4l2_dec *dec) {
       if (!v4l2_decoder_setup_capture(dec)) {
         return false;
       }
+      if (reconfigured) {
+        *reconfigured = true;
+      }
     }
   }
+}
+
+static bool v4l2_decoder_flush(vt_v4l2_dec *dec) {
+  if (!dec || dec->fd < 0) {
+    return false;
+  }
+  enum v4l2_buf_type out_type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+  if (dec->out_streaming) {
+    if (v4l2_xioctl(dec->fd, VIDIOC_STREAMOFF, &out_type) != 0) {
+      return false;
+    }
+    dec->out_streaming = false;
+  }
+  for (uint32_t i = 0; i < dec->out_count; i++) {
+    dec->out_bufs[i].queued = false;
+  }
+  if (dec->cap_streaming) {
+    enum v4l2_buf_type cap_type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    if (v4l2_xioctl(dec->fd, VIDIOC_STREAMOFF, &cap_type) != 0) {
+      return false;
+    }
+    dec->cap_streaming = false;
+    for (uint32_t i = 0; i < dec->cap_count; i++) {
+      struct v4l2_plane cap_planes[VT_V4L2_MAX_PLANES];
+      struct v4l2_buffer buf;
+      memset(cap_planes, 0, sizeof(cap_planes));
+      memset(&buf, 0, sizeof(buf));
+      buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+      buf.memory = V4L2_MEMORY_MMAP;
+      buf.index = i;
+      buf.m.planes = cap_planes;
+      buf.length = dec->cap_num_planes;
+      if (v4l2_xioctl(dec->fd, VIDIOC_QBUF, &buf) != 0) {
+        return false;
+      }
+      dec->cap_bufs[i].queued = true;
+    }
+    if (v4l2_xioctl(dec->fd, VIDIOC_STREAMON, &cap_type) != 0) {
+      return false;
+    }
+    dec->cap_streaming = true;
+  }
+  if (v4l2_xioctl(dec->fd, VIDIOC_STREAMON, &out_type) != 0) {
+    return false;
+  }
+  dec->out_streaming = true;
+  dec->buffered_frames = 0;
+  return true;
 }
 
 static void v4l2_dec_reclaim_output(vt_v4l2_dec *dec) {
@@ -1277,12 +1361,6 @@ static void v4l2_dec_reclaim_output(vt_v4l2_dec *dec) {
       dec->out_bufs[buf.index].queued = false;
     }
   }
-}
-
-static int64_t v4l2_now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 static void nv12_to_i420(uint8_t *dst_y, uint8_t *dst_u, uint8_t *dst_v,
@@ -1338,7 +1416,8 @@ v4l2_decoder_decode(vt_v4l2_dec *dec, struct SwsContext **scale, int *sws_cs,
     do {
       prc = poll(&pfd, 1, 50);
     } while (prc < 0 && errno == EINTR);
-    if (prc > 0 && (pfd.revents & POLLPRI) && !v4l2_decoder_drain_events(dec)) {
+    if (prc > 0 && (pfd.revents & POLLPRI) &&
+        !v4l2_decoder_drain_events(dec, NULL)) {
       return VT_DECODE_ERROR;
     }
     v4l2_dec_reclaim_output(dec);
@@ -1395,11 +1474,12 @@ v4l2_decoder_decode(vt_v4l2_dec *dec, struct SwsContext **scale, int *sws_cs,
       break;
     }
     if (pfd.revents & POLLPRI) {
-      if (!v4l2_decoder_drain_events(dec)) {
+      bool reconfigured = false;
+      if (!v4l2_decoder_drain_events(dec, &reconfigured)) {
         v4l2_dec_reclaim_output(dec);
         return VT_DECODE_ERROR;
       }
-      if (!(pfd.revents & POLLIN)) {
+      if (reconfigured || !(pfd.revents & POLLIN)) {
         continue;
       }
     }
@@ -1415,8 +1495,14 @@ v4l2_decoder_decode(vt_v4l2_dec *dec, struct SwsContext **scale, int *sws_cs,
     cap_buf.memory = V4L2_MEMORY_MMAP;
     cap_buf.m.planes = cap_planes;
     cap_buf.length = dec->cap_num_planes;
-    if (v4l2_xioctl(dec->fd, VIDIOC_DQBUF, &cap_buf) != 0 ||
-        cap_buf.index >= dec->cap_count) {
+    if (v4l2_xioctl(dec->fd, VIDIOC_DQBUF, &cap_buf) != 0) {
+      if (errno == EAGAIN) {
+        continue;
+      }
+      v4l2_dec_reclaim_output(dec);
+      return VT_DECODE_ERROR;
+    }
+    if (cap_buf.index >= dec->cap_count) {
       v4l2_dec_reclaim_output(dec);
       return VT_DECODE_ERROR;
     }
@@ -1557,6 +1643,11 @@ bool vt_predictive_available(vt_video_codec mode) {
   if (!vt_predictive_can_decode(mode)) {
     return false;
   }
+#if defined(__linux__)
+  if (video_encoder_pref() == VT_HW_PREF_V4L2) {
+    return mode == VT_VIDEO_H264 && v4l2_h264_encoder_available();
+  }
+#endif
   if (video_encoder(mode)) {
     return true;
   }
@@ -1569,6 +1660,11 @@ bool vt_predictive_available(vt_video_codec mode) {
 }
 
 bool vt_predictive_can_decode(vt_video_codec mode) {
+#if defined(__linux__)
+  if (video_decoder_pref() == VT_HW_PREF_V4L2) {
+    return v4l2_decoder_available(mode);
+  }
+#endif
   if (video_decoder(mode) != NULL) {
     return true;
   }
@@ -1941,9 +2037,13 @@ vt_decode_result vt_predictive_decode_ex(vt_predictive **slot,
   vt_predictive *codec = *slot;
 #if defined(__linux__)
   if (codec->v4l2_dec) {
-    return v4l2_decoder_decode(codec->v4l2_dec, &codec->scale, &codec->sws_cs,
-                               &codec->sws_range, width, height, bytes, size,
-                               NULL, pixels);
+    vt_decode_result res = v4l2_decoder_decode(
+        codec->v4l2_dec, &codec->scale, &codec->sws_cs, &codec->sws_range,
+        width, height, bytes, size, NULL, pixels);
+    if (res == VT_DECODE_ERROR && !v4l2_decoder_flush(codec->v4l2_dec)) {
+      vt_predictive_close(slot);
+    }
+    return res;
   }
 #endif
   AVFrame *picture = NULL;
@@ -2005,9 +2105,13 @@ vt_decode_result vt_predictive_decode_yuv_ex(vt_predictive **slot,
   vt_predictive *codec = *slot;
 #if defined(__linux__)
   if (codec->v4l2_dec) {
-    return v4l2_decoder_decode(codec->v4l2_dec, &codec->scale, &codec->sws_cs,
-                               &codec->sws_range, width, height, bytes, size,
-                               yuv, NULL);
+    vt_decode_result res = v4l2_decoder_decode(
+        codec->v4l2_dec, &codec->scale, &codec->sws_cs, &codec->sws_range,
+        width, height, bytes, size, yuv, NULL);
+    if (res == VT_DECODE_ERROR && !v4l2_decoder_flush(codec->v4l2_dec)) {
+      vt_predictive_close(slot);
+    }
+    return res;
   }
 #endif
   AVFrame *picture = NULL;

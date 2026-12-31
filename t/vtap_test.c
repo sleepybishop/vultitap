@@ -823,6 +823,25 @@ static void test_macos_macho_bundles(const char *tmp) {
   CHECK(vt_vtap_pack_dir(src, out, &inv, err, sizeof(err)));
   vt_vtap_inventory_free(&inv);
 
+  /* 8-arch FAT_MAGIC_64 header (8 + 8 * 32 = 264 bytes) must fit in reader */
+  uint8_t fat64_eight[1024];
+  memset(fat64_eight, 0, sizeof(fat64_eight));
+  write_be32(fat64_eight + 0, 0xcafebabfu);
+  write_be32(fat64_eight + 4, 8u);
+  for (uint32_t i = 0; i < 8u; i++) {
+    uint8_t *e = fat64_eight + 8u + (size_t)i * 32u;
+    uint32_t cpu = i == 6u ? 0x01000007u : (i == 7u ? 0x0100000cu : 0x12u);
+    write_be32(e + 0, cpu);
+    write_be32(e + 4, i);
+    write_be64(e + 8, 288u + (uint64_t)i * 64u);
+    write_be64(e + 16, 64u);
+    write_be32(e + 24, 12u);
+  }
+  snprintf(p, sizeof(p), "%s/bin/app", src);
+  write_bytes(p, fat64_eight, sizeof(fat64_eight));
+  CHECK(vt_vtap_pack_dir(src, out, &inv, err, sizeof(err)));
+  vt_vtap_inventory_free(&inv);
+
   /* universal fat Mach-O also satisfies a single-arch manifest */
   snprintf(src, sizeof(src), "%s/mac-fat-arm", tmp);
   snprintf(p, sizeof(p), "%s/manifest.ini", src);
