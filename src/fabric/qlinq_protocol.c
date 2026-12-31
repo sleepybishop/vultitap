@@ -191,8 +191,9 @@ qlinq_send_result_t vt_net_send_camera(qlinq_stream_t *stream,
                                        uint64_t pts_ns, const uint8_t *bytes,
                                        size_t size) {
   if (!stream || !grant || !sequence || !width || !height ||
-      width > VT_VIDEO_MAX_WIDTH || height > VT_VIDEO_MAX_HEIGHT || !bytes ||
-      !size || size > VT_VIDEO_ENCODED_MAX) {
+      width > VT_VIDEO_MAX_WIDTH || height > VT_VIDEO_MAX_HEIGHT ||
+      width > VT_VIDEO_MAX_PIXELS / height || !bytes || !size ||
+      size > VT_VIDEO_ENCODED_MAX) {
     return QLINQ_SEND_INVALID;
   }
   uint8_t *buf = malloc(VT_NET_CAM_HEADER + size);

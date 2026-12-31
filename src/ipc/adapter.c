@@ -58,8 +58,19 @@ typedef struct {
   size_t shm_slot_bytes;
   uint32_t shm_slots;
   int16_t samples[VT_AUDIO_FRAMES * 2];
+  uint64_t seat_last_lease[VT_MAX_ENDPOINTS];
   char start_err[128];
 } uds_app;
+
+static size_t manifest_seat_slot(const vt_manifest *manifest, uint32_t seat) {
+  for (size_t i = 0; i < manifest->endpoint_count && i < VT_MAX_ENDPOINTS;
+       i++) {
+    if (manifest->endpoints[i].seat == seat) {
+      return i;
+    }
+  }
+  return VT_MAX_ENDPOINTS;
+}
 
 static void close_fd(int fd) {
   if (fd >= 0) {
@@ -857,9 +868,19 @@ static bool uds_input(vt_app *opaque, const vt_input *input) {
 }
 
 static int uds_reset_seat(vt_app *opaque, uint32_t seat) {
+  uds_app *app = (uds_app *)opaque;
+  if (app->manifest.multi_media) {
+    vt_ipc_drop_stream_ordered_seat(&app->media_tx, seat);
+    size_t slot = manifest_seat_slot(&app->manifest, seat);
+    uint64_t revoked = slot < VT_MAX_ENDPOINTS ? app->seat_last_lease[slot] : 0;
+    uint8_t data[12];
+    vt_put32(data, seat);
+    vt_put64(data + 4, revoked);
+    return request(app, VT_IPC_RESET_SEAT, data, sizeof(data), 4);
+  }
   uint8_t data[4];
   vt_put32(data, seat);
-  return request((uds_app *)opaque, VT_IPC_RESET_SEAT, data, sizeof(data), 4);
+  return request(app, VT_IPC_RESET_SEAT, data, sizeof(data), 4);
 }
 
 static int uds_bind_media(vt_app *opaque, vt_media_endpoint endpoint,
@@ -930,6 +951,12 @@ static bool uds_media(vt_app *opaque, uint64_t lease,
   }
   if (!encoded) {
     return false;
+  }
+  if (app->manifest.multi_media && input->seat) {
+    size_t slot = manifest_seat_slot(&app->manifest, input->seat);
+    if (slot < VT_MAX_ENDPOINTS && lease > app->seat_last_lease[slot]) {
+      app->seat_last_lease[slot] = lease;
+    }
   }
   if (!app->manual_clock && vt_ipc_flush(app->media, &app->media_tx) < 0) {
     app->failed = true;

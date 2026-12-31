@@ -1496,6 +1496,76 @@ static void check_declared_inputs(void) {
   CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
 }
 
+static void check_camera_h264_and_seat_drop(void) {
+  int fd[2];
+  CHECK(vt_socketpair_nonblock(fd));
+  vt_ipc_queue q = {0};
+  uint8_t nal[4] = {0, 0, 0, 1};
+
+  /* 4096x2160 exceeds VT_VIDEO_MAX_PIXELS and must be rejected */
+  vt_video bad_cam = {
+      .width = 4096,
+      .height = 2160,
+      .format = VT_PIXFMT_H264,
+      .encoded = nal,
+      .encoded_size = sizeof(nal),
+      .keyframe = true,
+  };
+  vt_ipc_tx tmp = {0};
+  CHECK(!vt_ipc_encode_camera_h264(&tmp, 1, 10, 1, &bad_cam));
+  free(tmp.bytes);
+
+  /* queue seat 1 and seat 2 multi-media records, then drop seat 1 */
+  vt_video good_cam = {
+      .width = 3840,
+      .height = 2160,
+      .format = VT_PIXFMT_H264,
+      .encoded = nal,
+      .encoded_size = sizeof(nal),
+      .keyframe = true,
+  };
+  int16_t pcm[2] = {12, -12};
+  vt_audio mic = {.samples = pcm, .frame_count = 1};
+  vt_ipc_tx *t1 = vt_ipc_enqueue_stream_ordered(&q, VT_IPC_HEADER + 33u);
+  CHECK(t1 && vt_ipc_encode_camera_h264(t1, 1, 10, 1, &good_cam));
+  vt_ipc_commit_stream_ordered(&q, t1->length);
+  vt_ipc_tx *t2 = vt_ipc_enqueue_stream_ordered(&q, VT_IPC_HEADER + 36u);
+  CHECK(t2 && vt_ipc_encode_mic_seat(t2, 1, 20, 2, &mic));
+  vt_ipc_commit_stream_ordered(&q, t2->length);
+  vt_ipc_tx *t3 = vt_ipc_enqueue_stream_ordered(&q, VT_IPC_HEADER + 36u);
+  CHECK(t3 && vt_ipc_encode_mic_seat(t3, 1, 10, 1, &mic));
+  vt_ipc_commit_stream_ordered(&q, t3->length);
+  size_t expect_bytes = t2->length;
+
+  vt_ipc_drop_stream_ordered_seat(&q, 1);
+  CHECK(q.stream_ordered_count == 1 && q.stream_ordered_bytes == expect_bytes);
+  CHECK(vt_ipc_flush(fd[0], &q) == 1);
+
+  vt_ipc_rx rx = {0};
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_CAMERA, VT_IPC_MICROPHONE_SEAT) == 1);
+  CHECK(rx.header.kind == VT_IPC_MICROPHONE_SEAT);
+  uint32_t seat = 0;
+  int16_t out_pcm[2] = {0};
+  vt_audio out_mic = {0};
+  CHECK(vt_ipc_decode_mic_seat(&rx, &seat, out_pcm, &out_mic) && seat == 2);
+  vt_ipc_consume(&rx);
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_CAMERA, VT_IPC_MICROPHONE_SEAT) == 0);
+
+  /* 12-byte VT_IPC_RESET_SEAT carrying revoked lease frames cleanly */
+  uint8_t reset_payload[12];
+  vt_put32(reset_payload, 1);
+  vt_put64(reset_payload + 4, 10);
+  CHECK(vt_ipc_send(fd[0], (vt_ipc_header){VT_IPC_RESET_SEAT, 12, 1, 42},
+                    reset_payload, vt_ipc_deadline()) == 0);
+  CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_OPEN, VT_IPC_INPUT_RESET) == 1);
+  CHECK(rx.header.kind == VT_IPC_RESET_SEAT && rx.header.length == 12 &&
+        vt_get32(rx.payload) == 1 && vt_get64(rx.payload + 4) == 10);
+  vt_ipc_rx_free(&rx);
+  vt_ipc_queue_free(&q);
+  close(fd[0]);
+  close(fd[1]);
+}
+
 int main(int argc, char **argv) {
   if (argc == 1) {
     fake_peer(argv[0]);
@@ -1505,6 +1575,7 @@ int main(int argc, char **argv) {
   check_framing();
   check_optional_media_manifests();
   check_codec();
+  check_camera_h264_and_seat_drop();
   check_ordered_queue();
   check_ordered_fairness();
   check_burst_replay(true);

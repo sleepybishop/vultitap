@@ -242,6 +242,109 @@ static void check_failed_message(void) {
   vt_app_runner_close(r);
 }
 
+static bool mm_entered, mm_released, mm_reset_seen, mm_media_seen, mm_closing;
+static uint64_t mm_media_lease;
+
+static int mm_open(const vt_config *c, const vt_outputs *o, vt_app **a) {
+  (void)c;
+  (void)o;
+  *a = (vt_app *)&mm_entered;
+  return 0;
+}
+
+static int mm_describe(vt_app *a, vt_manifest *m) {
+  (void)a;
+  *m = (vt_manifest){
+      .width = 16,
+      .height = 16,
+      .audio_rate = 48000,
+      .camera = true,
+      .microphone = true,
+      .multi_media = true,
+      .endpoint_count = 1,
+      .endpoints = {{1, 1, VT_DEVICE_GAMEPAD}},
+  };
+  return 0;
+}
+
+static int mm_step(vt_app *a, uint64_t now, uint64_t *next) {
+  (void)a;
+  (void)now;
+  pthread_mutex_lock(&lock);
+  mm_entered = true;
+  pthread_cond_broadcast(&wake);
+  while (!mm_released) {
+    pthread_cond_wait(&wake, &lock);
+  }
+  pthread_mutex_unlock(&lock);
+  *next = UINT64_MAX;
+  return 0;
+}
+
+static int mm_reset(vt_app *a, uint32_t seat) {
+  (void)a;
+  assert(seat == 1);
+  pthread_mutex_lock(&lock);
+  /* seat reset must run before any new-lease media queued after it */
+  if (!mm_closing) {
+    assert(!mm_media_seen);
+  }
+  mm_reset_seen = true;
+  pthread_mutex_unlock(&lock);
+  return 0;
+}
+
+static bool mm_media(vt_app *a, uint64_t lease, const vt_media_input *input) {
+  (void)a;
+  (void)input;
+  pthread_mutex_lock(&lock);
+  assert(mm_reset_seen);
+  mm_media_lease = lease;
+  mm_media_seen = true;
+  pthread_cond_broadcast(&wake);
+  pthread_mutex_unlock(&lock);
+  return true;
+}
+
+static void check_multi_media_reset_order(void) {
+  const vt_app_ops_v1 ops = {.version = VT_APP_VERSION,
+                             .open = mm_open,
+                             .describe = mm_describe,
+                             .step = mm_step,
+                             .reset_seat = mm_reset,
+                             .media = mm_media,
+                             .close = close_app};
+  const vt_catalog_entry entry = {.ops = &ops};
+  vt_manifest manifest;
+  vt_app_runner *r = vt_app_runner_open(&entry, 1, -1, NULL, &manifest);
+  assert(r);
+  pthread_mutex_lock(&lock);
+  while (!mm_entered) {
+    pthread_cond_wait(&wake, &lock);
+  }
+  pthread_mutex_unlock(&lock);
+  /* queue seat reset, then claim new lease and queue mic audio while busy */
+  vt_app_runner_set_seat_lease(r, 1, 10);
+  vt_app_runner_set_seat_lease(r, 1, 0);
+  assert(vt_app_runner_reset(r, 1));
+  vt_app_runner_set_seat_lease(r, 1, 11);
+  int16_t pcm[2] = {77, -77};
+  vt_media_input input = {.endpoint = VT_MEDIA_MICROPHONE,
+                          .seat = 1,
+                          .data.audio = {.samples = pcm, .frame_count = 1}};
+  assert(vt_app_runner_media(r, 11, &input));
+  pthread_mutex_lock(&lock);
+  mm_released = true;
+  pthread_cond_broadcast(&wake);
+  while (!mm_media_seen) {
+    pthread_cond_wait(&wake, &lock);
+  }
+  assert(mm_reset_seen && mm_media_lease == 11);
+  mm_closing = true;
+  pthread_mutex_unlock(&lock);
+  vt_app_runner_close(r);
+}
+
 int main(void) {
   alarm(10); /* bound failure if delivery ever becomes synchronous */
   const vt_app_ops_v1 ops = {.version = VT_APP_VERSION,
@@ -308,6 +411,7 @@ int main(void) {
   vt_app_runner_close(runner);
   check_failed_message();
   check_wait_fd_wakeup();
+  check_multi_media_reset_order();
   alarm(0);
   puts("Slow app microphone delivery and wait_fd wakeup work as expected.");
   return 0;

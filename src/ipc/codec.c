@@ -532,7 +532,8 @@ bool vt_ipc_encode_camera_h264(vt_ipc_tx *tx, uint64_t generation,
       !video->encoded || !video->encoded_size ||
       video->encoded_size > VT_VIDEO_ENCODED_MAX || !video->width ||
       !video->height || video->width > VT_VIDEO_MAX_WIDTH ||
-      video->height > VT_VIDEO_MAX_HEIGHT) {
+      video->height > VT_VIDEO_MAX_HEIGHT ||
+      video->width > VT_VIDEO_MAX_PIXELS / video->height) {
     return false;
   }
   uint8_t *bytes = vt_ipc_record(tx, (vt_ipc_header){
@@ -564,7 +565,7 @@ bool vt_ipc_decode_camera_h264(const vt_ipc_rx *rx, uint32_t *seat,
   uint32_t h = vt_get32(rx->payload + 16);
   size_t len = rx->header.length - 29u;
   if (!w || !h || w > VT_VIDEO_MAX_WIDTH || h > VT_VIDEO_MAX_HEIGHT ||
-      len > VT_VIDEO_ENCODED_MAX) {
+      w > VT_VIDEO_MAX_PIXELS / h || len > VT_VIDEO_ENCODED_MAX) {
     return false;
   }
   if (seat) {

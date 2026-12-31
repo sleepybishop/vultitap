@@ -43,6 +43,7 @@ void vt_ipc_commit_stream_ordered(vt_ipc_queue *, size_t record_bytes);
 void vt_ipc_abort_stream_ordered(vt_ipc_queue *);
 void vt_ipc_drop(vt_ipc_queue *, unsigned slot);
 void vt_ipc_drop_streams(vt_ipc_queue *);
+void vt_ipc_drop_stream_ordered_seat(vt_ipc_queue *, uint32_t seat);
 bool vt_ipc_pending(const vt_ipc_queue *);
 int vt_ipc_flush(int fd, vt_ipc_queue *);
 void vt_ipc_queue_free(vt_ipc_queue *);

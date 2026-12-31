@@ -1626,7 +1626,8 @@ static void handle_camera(vt_net_host *host, const qlinq_event_t *event,
   size_t payload_len = event->record.size - VT_NET_CAM_HEADER;
   if (codec != VT_VIDEO_H264 || !width || !height ||
       width > VT_VIDEO_MAX_WIDTH || height > VT_VIDEO_MAX_HEIGHT ||
-      !payload_len || payload_len > VT_VIDEO_ENCODED_MAX) {
+      width > VT_VIDEO_MAX_PIXELS / height || !payload_len ||
+      payload_len > VT_VIDEO_ENCODED_MAX) {
     return;
   }
   vt_media_input media = {

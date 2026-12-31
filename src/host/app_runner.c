@@ -407,6 +407,24 @@ static bool run_control(vt_app_runner *runner, app_call *call) {
              : ops->bind_media(runner->app, call->endpoint, call->lease) == 0;
 }
 
+static bool flush_resets_locked(vt_app_runner *runner, bool *did_reset) {
+  const vt_app_ops_v1 *ops = runner->entry->ops;
+  bool ok = true;
+  while (ok && runner->reset_count) {
+    size_t reset_count = runner->reset_count;
+    uint32_t resets[VT_MAX_ENDPOINTS];
+    memcpy(resets, runner->resets, reset_count * sizeof(*resets));
+    runner->reset_count = 0;
+    *did_reset = true;
+    pthread_mutex_unlock(&runner->lock);
+    for (size_t i = 0; ok && i < reset_count; i++) {
+      ok = ops->reset_seat(runner->app, resets[i]) == 0;
+    }
+    pthread_mutex_lock(&runner->lock);
+  }
+  return ok;
+}
+
 static void *run_app(void *opaque) {
   vt_thread_set_interactive();
   vt_app_runner *runner = opaque;
@@ -459,13 +477,9 @@ static void *run_app(void *opaque) {
     }
     bool woke_fd = fd_ready;
     fd_ready = false;
-    size_t reset_count = runner->reset_count, input_count = runner->input_count;
-    uint32_t resets[VT_MAX_ENDPOINTS];
-    vt_input inputs[INPUT_SLOTS];
-    memcpy(resets, runner->resets, reset_count * sizeof(*resets));
-    memcpy(inputs, runner->inputs, input_count * sizeof(*inputs));
-    runner->reset_count = runner->input_count = 0;
-    if (runner->mic_bind_pending) {
+    bool reset_sent = false;
+    ok = flush_resets_locked(runner, &reset_sent);
+    if (ok && runner->mic_bind_pending) {
       uint64_t lease = runner->mic_lease;
       runner->mic_bind_pending = false;
       pthread_mutex_unlock(&runner->lock);
@@ -475,7 +489,7 @@ static void *run_app(void *opaque) {
     bool media_sent = false;
     size_t queued_count = runner->media_count;
     while (ok && queued_count-- && runner->media_count &&
-           !runner->mic_bind_pending) {
+           !runner->mic_bind_pending && !runner->reset_count) {
       size_t index = runner->media_head;
       uint64_t mlease = runner->media_queue[index].lease;
       vt_media_input input = runner->media_queue[index].input;
@@ -496,6 +510,13 @@ static void *run_app(void *opaque) {
       run_control(runner, &queued);
       pthread_mutex_lock(&runner->lock);
     }
+    if (ok && runner->reset_count) {
+      ok = flush_resets_locked(runner, &reset_sent);
+    }
+    size_t input_count = runner->input_count;
+    vt_input inputs[INPUT_SLOTS];
+    memcpy(inputs, runner->inputs, input_count * sizeof(*inputs));
+    runner->input_count = 0;
     app_call *call = runner->control;
     if (runner->deferred_head && (!call || call == &runner->message_call)) {
       call = runner->deferred_head;
@@ -507,21 +528,22 @@ static void *run_app(void *opaque) {
     app_checkpoint *checkpoint = runner->checkpoint;
     pthread_mutex_unlock(&runner->lock);
 
-    for (size_t i = 0; ok && i < reset_count; i++) {
-      ok = ops->reset_seat(runner->app, resets[i]) == 0;
-    }
     for (size_t i = 0; ok && i < input_count; i++) {
       ok = ops->input(runner->app, &inputs[i]);
     }
     bool call_stale = false;
     if (call && call->is_camera_h264) {
       pthread_mutex_lock(&runner->lock);
-      call_stale = !call->lease ||
-                   call->lease != seat_lease_locked(runner, call->cam_seat);
+      call_stale =
+          runner->manifest.multi_media
+              ? (!call->lease ||
+                 call->lease != seat_lease_locked(runner, call->cam_seat))
+              : !call->lease;
       pthread_mutex_unlock(&runner->lock);
     }
     bool control_ok = ok && call && !call_stale && run_control(runner, call);
-    if (call && call->reconfig_text && runner->entry->config.streams) {
+    if (call && (call->reconfig_text || call->reconfig_resolve) &&
+        runner->entry->config.streams) {
       notify(runner);
     }
     if (checkpoint) {
@@ -548,7 +570,7 @@ static void *run_app(void *opaque) {
     now = vt_ipc_now();
     bool step = ok && (woke_fd || now >= deadline ||
                        ((app_fd >= 0 || deadline == UINT64_MAX) &&
-                        (input_count || reset_count || call || media_sent)));
+                        (input_count || reset_sent || call || media_sent)));
     uint64_t step_ns = 0, late = 0;
     if (step) {
       late = deadline && now >= deadline ? now - deadline : 0;
@@ -797,7 +819,9 @@ static bool defer_app(vt_app_runner *r, app_call call) {
   size_t limit = call.is_input_reset ? INPUT_SLOTS * 2 : INPUT_SLOTS;
   bool lease_ok =
       !call.is_camera_h264 ||
-      (call.lease && call.lease == seat_lease_locked(r, call.cam_seat));
+      (r->manifest.multi_media
+           ? (call.lease && call.lease == seat_lease_locked(r, call.cam_seat))
+           : call.lease != 0);
   bool ok = !r->failed && !r->stopping && lease_ok && r->deferred_count < limit;
   if (ok) {
     if (r->deferred_tail)
@@ -979,7 +1003,9 @@ bool vt_app_runner_media(vt_app_runner *runner, uint64_t lease,
       input->data.video.format == VT_PIXFMT_H264) {
     const vt_video *v = &input->data.video;
     if (!lease || !v->encoded || !v->encoded_size ||
-        v->encoded_size > VT_VIDEO_ENCODED_MAX || !v->width || !v->height) {
+        v->encoded_size > VT_VIDEO_ENCODED_MAX || !v->width || !v->height ||
+        v->width > VT_VIDEO_MAX_WIDTH || v->height > VT_VIDEO_MAX_HEIGHT ||
+        v->width > VT_VIDEO_MAX_PIXELS / v->height) {
       return false;
     }
     return defer_app(runner, (app_call){

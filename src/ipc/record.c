@@ -75,8 +75,9 @@ int vt_ipc_poll_ms(uint64_t deadline) {
 static bool valid_length(vt_ipc_kind kind, uint32_t length) {
   switch (kind) {
   case VT_IPC_REGISTER:
-  case VT_IPC_RESET_SEAT:
     return length == 4;
+  case VT_IPC_RESET_SEAT:
+    return length == 4 || length == 12;
   case VT_IPC_OPEN:
     return length >= 24 && length <= VT_IPC_CONTROL_MAX;
   case VT_IPC_INPUT:

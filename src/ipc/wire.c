@@ -138,6 +138,53 @@ void vt_ipc_drop_streams(vt_ipc_queue *queue) {
   }
 }
 
+static bool record_matches_seat(const vt_ipc_tx *tx, uint32_t seat) {
+  if (!tx->bytes || tx->length < VT_IPC_HEADER + 12u) {
+    return false;
+  }
+  uint16_t kind = vt_get16(tx->bytes + 6);
+  if (kind != VT_IPC_CAMERA_H264 && kind != VT_IPC_MICROPHONE_SEAT) {
+    return false;
+  }
+  return vt_get32(tx->bytes + VT_IPC_HEADER + 8) == seat;
+}
+
+void vt_ipc_drop_stream_ordered_seat(vt_ipc_queue *queue, uint32_t seat) {
+  if (!queue || !seat) {
+    return;
+  }
+  if (queue->stream_ordered && queue->stream_ordered_count) {
+    vt_ipc_tx kept[VT_IPC_STREAM_ORDERED_SLOTS];
+    size_t kept_count = 0;
+    size_t kept_bytes = 0;
+    for (size_t i = 0; i < queue->stream_ordered_count; i++) {
+      size_t idx =
+          (queue->stream_ordered_head + i) % VT_IPC_STREAM_ORDERED_SLOTS;
+      vt_ipc_tx *tx = &queue->stream_ordered[idx];
+      if (record_matches_seat(tx, seat)) {
+        free(tx->bytes);
+      } else {
+        kept[kept_count++] = *tx;
+        kept_bytes += tx->length;
+      }
+      memset(tx, 0, sizeof(*tx));
+    }
+    for (size_t i = 0; i < kept_count; i++) {
+      queue->stream_ordered[i] = kept[i];
+    }
+    queue->stream_ordered_head = 0;
+    queue->stream_ordered_count = kept_count;
+    queue->stream_ordered_bytes = kept_bytes;
+  }
+  if (queue->active_stream_ordered && queue->active.length &&
+      queue->active.sent == 0 && record_matches_seat(&queue->active, seat)) {
+    free(queue->active.bytes);
+    memset(&queue->active, 0, sizeof(queue->active));
+    queue->active_stream_ordered = false;
+    queue->active_ordered = false;
+  }
+}
+
 vt_ipc_tx *vt_ipc_latest(vt_ipc_queue *queue, unsigned slot) {
   if (slot >= VT_IPC_MEDIA_SLOTS) {
     return NULL;
