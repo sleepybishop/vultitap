@@ -647,12 +647,20 @@ static bool decode_predictive(vt_client_runtime *rt, const video_record *record,
   vt_video_decoder *dec = worker_decoder_for(p, record);
   uint64_t step_seq =
       record->assembled_seq ? record->assembled_seq : record->sequence;
+  vt_video_decode_meta in_timing = {
+      .arrival_ns = record->arrival_ns,
+      .payload_bytes = record->wire_bytes,
+      .keyframe = record->keyframe,
+  };
+  vt_video_decode_meta out_timing = in_timing;
   vt_video_decode_status st = vt_video_decoder_decode_predictive(
       dec, record->codec_mode, rt->prefer_yuv420p, record->epoch, step_seq,
       record->keyframe, record->bytes, record->length, &record->meta,
-      &decoded->planes, &decoded->frame);
+      &in_timing, &decoded->planes, &decoded->frame, &out_timing);
   if (st == VT_VIDEO_DECODE_OK) {
-    decoded->timing.keyframe = record->keyframe;
+    decoded->timing.arrival_ns = out_timing.arrival_ns;
+    decoded->timing.payload_bytes = out_timing.payload_bytes;
+    decoded->timing.keyframe = out_timing.keyframe;
     return true;
   }
   if (st == VT_VIDEO_DECODE_NEED_KEY) {

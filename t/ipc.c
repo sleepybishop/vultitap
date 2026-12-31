@@ -826,7 +826,20 @@ static void check_wake_and_descendant_cleanup(void) {
   CHECK(poll(&reader, 1, 2000) == 1 && read(reader.fd, &byte, 1) == 1 &&
         byte == 'w');
   vt_session_destroy(session);
-  CHECK(poll(&reader, 1, 2000) == 1 && (reader.revents & POLLHUP));
+  /* macos poll() on FIFOs can miss POLLHUP after writer close; verify EOF */
+  uint64_t eof_deadline = vt_ipc_now() + UINT64_C(2000000000);
+  bool saw_eof = false;
+  while (vt_ipc_poll_ms(eof_deadline) > 0) {
+    ssize_t got = read(reader.fd, &byte, 1);
+    if (got == 0) {
+      saw_eof = true;
+      break;
+    }
+    CHECK(got < 0 &&
+          (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR));
+    poll(NULL, 0, 5);
+  }
+  CHECK(saw_eof);
   CHECK(close(reader.fd) == 0 && unlink(helper) == 0 && unlink(report) == 0 &&
         rmdir(directory) == 0);
 }

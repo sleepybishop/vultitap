@@ -34,13 +34,14 @@ typedef enum {
 vt_decode_result vt_predictive_decode_ex(vt_predictive **codec,
                                          vt_video_codec mode, uint32_t width,
                                          uint32_t height, const uint8_t *bytes,
-                                         size_t size, uint16_t *pixels);
+                                         size_t size, uint64_t frame_id,
+                                         uint64_t *out_frame_id,
+                                         uint16_t *pixels);
 /* decode directly into tightly packed I420 (w*h*3/2 bytes) without sws_scale */
-vt_decode_result vt_predictive_decode_yuv_ex(vt_predictive **codec,
-                                             vt_video_codec mode,
-                                             uint32_t width, uint32_t height,
-                                             const uint8_t *bytes, size_t size,
-                                             uint8_t *yuv, size_t yuv_cap);
+vt_decode_result vt_predictive_decode_yuv_ex(
+    vt_predictive **codec, vt_video_codec mode, uint32_t width, uint32_t height,
+    const uint8_t *bytes, size_t size, uint64_t frame_id,
+    uint64_t *out_frame_id, uint8_t *yuv, size_t yuv_cap);
 
 typedef bool (*vt_opus_packet)(void *context, uint64_t first_sample,
                                uint64_t pts_ns, const uint8_t *bytes,

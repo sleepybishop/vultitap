@@ -41,6 +41,7 @@ bool vt_catalog_store_app_active(const vt_catalog_store *,
 
 /* create an empty declarative catalog store */
 vt_catalog_store *vt_catalog_store_create(void);
+void vt_catalog_store_clear(vt_catalog_store *);
 void vt_catalog_store_destroy(vt_catalog_store *);
 
 /* parse and validate a declarative INI catalog without activating it */

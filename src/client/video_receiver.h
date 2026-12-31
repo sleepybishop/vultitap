@@ -10,6 +10,20 @@
 #include <stddef.h>
 #include <stdint.h>
 
+enum { VT_VIDEO_DECODER_PENDING = 16 };
+
+typedef struct {
+  uint64_t arrival_ns;
+  size_t payload_bytes;
+  bool keyframe;
+} vt_video_decode_meta;
+
+typedef struct {
+  uint64_t id;
+  vt_video frame;
+  vt_video_decode_meta timing;
+} vt_video_pending_meta;
+
 typedef struct {
   vt_predictive *codec;
   uint64_t binding;
@@ -17,6 +31,9 @@ typedef struct {
   uint64_t last_decoded;
   uint32_t width;
   uint32_t height;
+  uint64_t next_frame_id;
+  vt_video_pending_meta pending[VT_VIDEO_DECODER_PENDING];
+  size_t pending_count;
 } vt_video_decoder;
 
 typedef struct {
@@ -48,8 +65,9 @@ bool vt_video_assemble_sample(vt_video_assembly *assembly, uint64_t group_id,
 vt_video_decode_status vt_video_decoder_decode_predictive(
     vt_video_decoder *dec, vt_video_codec mode, bool prefer_yuv420p,
     uint64_t epoch, uint64_t step_seq, bool keyframe, const uint8_t *bytes,
-    size_t length, const vt_video *meta, vt_video_planes *planes,
-    vt_video *out_frame);
+    size_t length, const vt_video *meta, const vt_video_decode_meta *in_timing,
+    vt_video_planes *planes, vt_video *out_frame,
+    vt_video_decode_meta *out_timing);
 
 bool vt_video_decoder_decode_raw(bool compact, bool raw_fallback,
                                  const uint8_t *bytes, size_t length,

@@ -330,12 +330,16 @@ static void test_pack_reproducible_and_inspect(const char *tmp) {
                            sizeof(err)));
   CHECK(cancelled_inv.entries == NULL);
 
-  /* independent tar reader check when system tar supports zstd */
-  char cmd[768];
-  snprintf(cmd, sizeof(cmd), "tar --zstd -tf '%s' >/dev/null 2>&1", out1);
+  /* independent zstd + tar reader check when both tools are installed */
   if (system("command -v tar >/dev/null 2>&1") == 0 &&
       system("command -v zstd >/dev/null 2>&1") == 0) {
+    char tar_path[620], cmd[1400];
+    snprintf(tar_path, sizeof(tar_path), "%s.tar", out1);
+    snprintf(cmd, sizeof(cmd),
+             "zstd -q -dc '%s' -o '%s' && tar -tf '%s' >/dev/null", out1,
+             tar_path, tar_path);
     CHECK(system(cmd) == 0);
+    (void)unlink(tar_path);
   }
 
   /* cross-target aarch64 bundle without optional version */

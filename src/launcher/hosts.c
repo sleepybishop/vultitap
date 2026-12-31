@@ -551,12 +551,14 @@ static bool saved_leaf_pin(const uint8_t *trust, size_t size, const char *name,
                               X509_CHECK_FLAG_NEVER_CHECK_SUBJECT, NULL)) == 1;
     if (named) {
       unsigned int digest_size = 0;
-      X509_PUBKEY *spki = X509_get_X509_PUBKEY(cert);
+      unsigned char *der = NULL;
+      int der_len = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(cert), &der);
       ++matches;
-      valid = valid && spki &&
-              ASN1_item_digest(ASN1_ITEM_rptr(X509_PUBKEY), EVP_sha256(), spki,
-                               digest, &digest_size) &&
+      valid = valid && der_len > 0 && der &&
+              EVP_Digest(der, (size_t)der_len, digest, &digest_size,
+                         EVP_sha256(), NULL) == 1 &&
               digest_size == 32;
+      OPENSSL_free(der);
     }
     X509_free(cert);
   }
@@ -938,7 +940,10 @@ bool vt_hosts_forget_return(vt_host_store *store, const char *query, char *err,
     set_err(err, err_cap, "no saved guest return for host");
     return false;
   }
-  if (!unlink_entry_file(store, "returns", h->return_file, err, err_cap)) {
+  char path[700];
+  if (!vt_hosts_return_path(store, h, path, sizeof(path)) ||
+      !vt_return_record_remove(path)) {
+    set_err(err, err_cap, "could not remove saved guest return");
     unlock_store(lock_fd);
     return false;
   }

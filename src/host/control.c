@@ -223,6 +223,7 @@ static void handle_stats(vt_net_host *network, const char *track, char *reply,
                 stats->publish_blocked_sent_cache);
   vt_mp_add_u64(r.root, "publish_expired_before_wire",
                 stats->publish_expired_before_wire);
+  vt_mp_add_u64(r.root, "video_deadline_skips", stats->video_deadline_skips);
   vt_mp_add_u64(r.root, "obsolete_repairs_dropped",
                 stats->obsolete_repairs_dropped);
   vt_mp_add_bool(r.root, "adapt_enabled", info.adapt_enabled);
@@ -728,6 +729,20 @@ static void handle_artifact_gc(vt_control_env *env, char *reply, size_t cap) {
 
 static bool read_approvals(vt_control_env *env, bool owner, char *reply,
                            size_t cap) {
+  if (!env->approved || !env->approved_path || !env->approved_path[0]) {
+    reply_error(reply, cap, "approved definitions unavailable");
+    return false;
+  }
+  struct stat st;
+  if (stat(env->approved_path, &st) != 0) {
+    if (errno == ENOENT) {
+      /* no approvals recorded yet; report an empty approved list */
+      vt_catalog_store_clear(env->approved);
+      return true;
+    }
+    reply_error(reply, cap, "approved definitions unavailable");
+    return false;
+  }
   char err[256] = {0};
   if (vt_control_load_approvals(env->approved, env->approved_path, err,
                                 sizeof err))

@@ -3675,6 +3675,10 @@ static void test_multi_media_seat_handoff(void) {
   size_t scount = 0;
   (void)vt_stream_source_take(streams, view.generation, 0, &changed, &cat, bufs,
                               &scount);
+  for (size_t i = 0; i < scount; i++) {
+    free(bufs[i].bytes);
+    bufs[i].bytes = NULL;
+  }
   assert(cat.count == 0);
 
   /* new owner claims seat 1 with a fresh lease and publishes cleanly */
@@ -3684,8 +3688,13 @@ static void test_multi_media_seat_handoff(void) {
   uint64_t wait_until = vt_ipc_now() + UINT64_C(1000000000);
   while (vt_ipc_now() < wait_until && cat.count == 0) {
     assert(vt_session_step(session, vt_ipc_now(), &next) == 0);
+    scount = 0;
     (void)vt_stream_source_take(streams, view.generation, 0, &changed, &cat,
                                 bufs, &scount);
+    for (size_t i = 0; i < scount; i++) {
+      free(bufs[i].bytes);
+      bufs[i].bytes = NULL;
+    }
     struct timespec ts = {0, 5000000};
     nanosleep(&ts, NULL);
   }
@@ -4384,6 +4393,187 @@ static void test_small_yuv420p_default_delivery(const char *cert,
 }
 
 typedef struct {
+  _Atomic uint32_t width;
+  _Atomic uint32_t height;
+} hd_resize_control;
+
+typedef struct {
+  vt_outputs out;
+  hd_resize_control *control;
+  uint64_t next_ns;
+  uint64_t frames;
+  uint16_t pixels[1280 * 720];
+} hd_resize_app;
+
+static int hd_resize_open(const vt_config *cfg, const vt_outputs *out,
+                          vt_app **out_app) {
+  hd_resize_app *a = calloc(1, sizeof(*a));
+  if (!a) {
+    return -1;
+  }
+  a->out = *out;
+  a->control = cfg ? (hd_resize_control *)cfg->options : NULL;
+  for (size_t i = 0; i < 1280u * 720u; i++) {
+    a->pixels[i] = 0x39e7;
+  }
+  *out_app = (vt_app *)a;
+  return 0;
+}
+
+static int hd_resize_describe(vt_app *app, vt_manifest *out) {
+  (void)app;
+  memset(out, 0, sizeof(*out));
+  out->width = 1280;
+  out->height = 720;
+  out->ticks_per_second = 30;
+  out->audio_rate = 48000;
+  return 0;
+}
+
+static bool hd_resize_input(vt_app *app, const vt_input *input) {
+  (void)app;
+  (void)input;
+  return true;
+}
+
+static int hd_resize_reset(vt_app *app, uint32_t seat) {
+  (void)app;
+  (void)seat;
+  return 0;
+}
+
+static int hd_resize_step(vt_app *app, uint64_t now_ns, uint64_t *next_ns) {
+  hd_resize_app *a = (hd_resize_app *)app;
+  if (a->next_ns == 0 || now_ns >= a->next_ns) {
+    uint32_t w = atomic_load(&a->control->width);
+    uint32_t h = atomic_load(&a->control->height);
+    a->frames++;
+    vt_video f = {
+        .width = w,
+        .height = h,
+        .index = a->frames,
+        .pts_ns = now_ns,
+        .captured_ns = now_ns,
+        .format = VT_PIXFMT_RGB565,
+        .pixels = a->pixels,
+        .pitch_bytes = (size_t)w * sizeof(*a->pixels),
+    };
+    if (a->out.video) {
+      a->out.video(a->out.context, a->out.generation, &f);
+    }
+    int16_t samples[1600 * 2] = {0};
+    vt_audio block = {.samples = samples, .frame_count = 1600,
+                      .first_sample = (a->frames - 1) * 1600,
+                      .pts_ns = now_ns};
+    a->out.audio(a->out.context, a->out.generation, &block);
+    a->next_ns = now_ns + UINT64_C(33333333);
+  }
+  if (next_ns) {
+    *next_ns = a->next_ns;
+  }
+  return 0;
+}
+
+static void hd_resize_close(vt_app *app) { free(app); }
+
+static const vt_app_ops_v1 hd_resize_ops = {
+    .version = VT_APP_VERSION,
+    .open = hd_resize_open,
+    .describe = hd_resize_describe,
+    .input = hd_resize_input,
+    .reset_seat = hd_resize_reset,
+    .step = hd_resize_step,
+    .close = hd_resize_close,
+};
+
+static bool on_hd_resize_frame(void *opaque, const vt_video *frame,
+                               const vt_client_video_timing *timing) {
+  (void)timing;
+  yuv_small_probe *p = opaque;
+  if (frame && frame->width && frame->height) {
+    p->frames++;
+    p->width = frame->width;
+    p->height = frame->height;
+  }
+  return true;
+}
+
+static void test_hd_odd_rgb_resize_and_return(const char *cert,
+                                              const char *key) {
+  if (!vt_predictive_available(VT_VIDEO_H264)) {
+    return;
+  }
+  hd_resize_control control = {.width = 1280, .height = 720};
+  vt_catalog_entry catalog[1] = {{
+      .id = "hd-resize",
+      .ops = &hd_resize_ops,
+      .config = {.width = 1280, .height = 720, .options = &control},
+  }};
+  vt_session *session = vt_session_create(catalog, 1);
+  assert(session && vt_session_select(session, "hd-resize") == VT_SELECT_OK);
+  uint16_t port = pick_udp_port();
+  vt_invites invites;
+  assert(vt_invites_init(&invites, "127.0.0.1", port, "127.0.0.1", cert));
+  qlinq_context_t *hctx = qlinq_context_create(NULL);
+  qlinq_endpoint_config_t hcfg = {.bind_addresses = {"127.0.0.1"},
+                                  .bind_address_count = 1,
+                                  .port = port,
+                                  .security = {.certificate_file = cert,
+                                               .private_key_file = key,
+                                               .allow_insecure_peer = true}};
+  vt_net_host *host = vt_net_host_open_invites(hctx, &hcfg, session, &invites);
+  assert(host);
+
+  char tok[VT_INVITE_TEXT_SIZE], err[160];
+  vt_invite inv;
+  assert(vt_invites_create(&invites, "hd-resize", false, 0, "viewer",
+                           UINT64_C(60000000000), vt_ipc_now(), tok, NULL));
+  assert(vt_invite_decode(tok, &inv));
+
+  yuv_small_probe probe = {0};
+  vt_client_config ccfg = {
+      .follow = true,
+      .callbacks = {.opaque = &probe, .on_video_frame = on_hd_resize_frame,
+                    .on_audio_block = cb_audio},
+  };
+  probe.client.rt = vt_client_create(&ccfg);
+  assert(probe.client.rt &&
+         vt_client_connect_invite(probe.client.rt, &inv, err, sizeof(err)));
+  test_client *clients[1] = {&probe.client};
+
+  const struct {
+    uint32_t w;
+    uint32_t h;
+  } phases[] = {{1280, 720}, {321, 240}, {1280, 720}, {322, 240},
+                 {641, 360}, {1280, 720}};
+  for (size_t i = 0; i < sizeof(phases) / sizeof(*phases); i++) {
+    atomic_store(&control.width, phases[i].w);
+    atomic_store(&control.height, phases[i].h);
+    unsigned matched = 0;
+    unsigned last = probe.frames;
+    uint64_t audio_before = probe.client.audio_blocks;
+    uint64_t deadline = vt_ipc_deadline_ms(5000);
+    while (matched < 3 || probe.client.audio_blocks < audio_before + 3) {
+      assert(vt_ipc_now() < deadline);
+      pump_all(hctx, host, session, clients, 1);
+      if (probe.frames != last) {
+        last = probe.frames;
+        if (probe.width == phases[i].w && probe.height == phases[i].h) {
+          matched++;
+        }
+      }
+    }
+  }
+
+  vt_client_destroy(probe.client.rt);
+  vt_net_host_close(host);
+  qlinq_context_destroy(hctx);
+  vt_invites_clear(&invites);
+  vt_session_destroy(session);
+  puts("HD -> even/odd RGB565 resize and return to HD passed.");
+}
+
+typedef struct {
   vt_outputs out;
   uint64_t next_ns;
   uint64_t frames;
@@ -4659,6 +4849,7 @@ static void test_pen_input_over_qlinq(const char *cert, const char *key,
   run_pen_input_case(cert, key, true, self_exe);
   test_multi_media_control_and_mic_negotiation(cert, key);
   test_small_yuv420p_default_delivery(cert, key);
+  test_hd_odd_rgb_resize_and_return(cert, key);
   test_single_owner_mic_and_return_profile(cert, key);
   puts("Pen/tilt/pressure input over QLINQ (native and UDS) passed.");
 }

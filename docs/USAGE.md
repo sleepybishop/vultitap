@@ -435,7 +435,9 @@ inputs and session state remain reliable.
   `vultitap-admin stats` to see whether frames are being dropped for
   lateness.
 - Set `VULTITAP_AUDIO_FEC=1` on the host to protect Opus audio with
-  inline FEC on lossy Wi-Fi or WAN links.
+  inline FEC on lossy Wi-Fi or WAN links. This requires a codec-enabled
+  build (`CODECS=1`, built with FFmpeg and Opus development libraries);
+  lean `CODECS=0` hosts reject the setting.
 
 ## Deploy an app over QLINQ
 

@@ -321,13 +321,25 @@ vt_catalog_store *vt_catalog_store_create(void) {
   return store;
 }
 
-void vt_catalog_store_destroy(vt_catalog_store *store) {
+void vt_catalog_store_clear(vt_catalog_store *store) {
   if (!store) {
     return;
   }
   rev_release(store->active);
   rev_release(store->previous);
   rev_release(store->staged);
+  store->active = NULL;
+  store->previous = NULL;
+  store->staged = NULL;
+  store->recovery_required = false;
+  store->durability_pending = false;
+}
+
+void vt_catalog_store_destroy(vt_catalog_store *store) {
+  if (!store) {
+    return;
+  }
+  vt_catalog_store_clear(store);
   free(store);
 }
 

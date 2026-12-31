@@ -78,7 +78,8 @@ enum { VIDEO_RECORD_MAX = QLINQ_MAX_FEC_OBJECT_BYTES };
 typedef struct {
   uint64_t generation, queued_ns, capture_floor;
   uint64_t raw_binding, compact_binding, predictive_binding;
-  uint32_t catalog_width, catalog_height;
+  uint32_t raw_catalog_width, raw_catalog_height;
+  uint32_t predictive_catalog_width, predictive_catalog_height;
   bool raw, compact, predictive;
   vt_video_codec codec_mode;
   unsigned fps, bitrate_kbps;
@@ -1170,6 +1171,7 @@ bool vt_net_host_get_delivery_stats(const vt_net_host *host,
     return false;
   }
   out->multicast_enabled = host->multicast_enabled;
+  out->video_deadline_skips = host->video_deadline_skips;
   snprintf(out->group_address, sizeof(out->group_address), "%s",
            host->multicast_group);
   out->group_port = host->multicast_port;
@@ -3457,8 +3459,8 @@ static bool encode_predictive(vt_net_host *host, const video_job *job,
   vt_stream_sample_meta meta = {
       .has_frame_index = true,
       .frame_index = video->index,
-      .has_dims = video->width != job->catalog_width ||
-                  video->height != job->catalog_height,
+      .has_dims = video->width != job->predictive_catalog_width ||
+                  video->height != job->predictive_catalog_height,
       .width = video->width,
       .height = video->height,
       .echo_count = video->echo_count,
@@ -3531,8 +3533,8 @@ static bool encode_video(void *opaque, const void *input, void *output) {
       .keyframe = true,
       .has_frame_index = true,
       .frame_index = video->index,
-      .has_dims = video->width != job->catalog_width ||
-                  video->height != job->catalog_height,
+      .has_dims = video->width != job->raw_catalog_width ||
+                  video->height != job->raw_catalog_height,
       .width = video->width,
       .height = video->height,
       .echo_count = video->echo_count,
@@ -3862,14 +3864,29 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
       ensure_predictive_h264(host)) {
     vt_stream_offer addition = {0};
     fill_media_offer(&addition, manifest, &vt_net_h264_stream, "h264");
+    addition.width = video->width;
+    addition.height = video->height;
     if (vt_outputs_net_add_media(host->outputs, view.streams, &addition))
       host->yuv_h264_gen = generation;
   }
-  if (video->width <= VT_VIDEO_PIXELS / video->height &&
-      !vt_outputs_net_media_offer(host->outputs, &vt_net_video_stream)) {
-    vt_stream_offer addition = {0};
-    fill_media_offer(&addition, manifest, &vt_net_video_stream, "rgb565");
-    (void)vt_outputs_net_add_media(host->outputs, view.streams, &addition);
+  if (video->width <= VT_VIDEO_PIXELS / video->height) {
+    if (!vt_outputs_net_media_offer(host->outputs, &vt_net_video_stream)) {
+      vt_stream_offer addition = {0};
+      fill_media_offer(&addition, manifest, &vt_net_video_stream, "rgb565");
+      addition.width = video->width;
+      addition.height = video->height;
+      (void)vt_outputs_net_add_media(host->outputs, view.streams, &addition);
+    }
+    if (host->compact_video &&
+        !vt_outputs_net_media_offer(host->outputs,
+                                    &vt_net_compact_video_stream)) {
+      vt_stream_offer addition = {0};
+      fill_media_offer(&addition, manifest, &vt_net_compact_video_stream,
+                       "zstd");
+      addition.width = video->width;
+      addition.height = video->height;
+      (void)vt_outputs_net_add_media(host->outputs, view.streams, &addition);
+    }
   }
   bool fits_raw = video->width <= VT_VIDEO_PIXELS / video->height;
   const vt_stream_offer *raw_offer =
@@ -3916,10 +3933,12 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
   job->raw_binding = raw_offer ? raw_offer->binding : 0;
   job->compact_binding = compact_offer ? compact_offer->binding : 0;
   job->predictive_binding = pred_offer ? pred_offer->binding : 0;
-  const vt_stream_offer *dim_ref =
-      raw_offer ? raw_offer : (compact_offer ? compact_offer : pred_offer);
-  job->catalog_width = dim_ref ? dim_ref->width : video->width;
-  job->catalog_height = dim_ref ? dim_ref->height : video->height;
+  const vt_stream_offer *raw_dim_ref = raw_offer ? raw_offer : compact_offer;
+  job->raw_catalog_width = raw_dim_ref ? raw_dim_ref->width : video->width;
+  job->raw_catalog_height = raw_dim_ref ? raw_dim_ref->height : video->height;
+  job->predictive_catalog_width = pred_offer ? pred_offer->width : video->width;
+  job->predictive_catalog_height =
+      pred_offer ? pred_offer->height : video->height;
   job->raw = raw;
   job->compact = compact;
   job->predictive = predictive;

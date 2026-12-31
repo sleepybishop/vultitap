@@ -29,6 +29,7 @@ void vt_video_decoder_close(vt_video_decoder *dec) {
   dec->last_decoded = 0;
   dec->width = 0;
   dec->height = 0;
+  dec->pending_count = 0;
 }
 
 void vt_video_planes_free(vt_video_planes *planes) {
@@ -110,15 +111,50 @@ static bool ensure_yuv(vt_video_planes *planes, uint32_t w, uint32_t h) {
   return true;
 }
 
+static void push_pending(vt_video_decoder *dec, uint64_t id,
+                         const vt_video *frame,
+                         const vt_video_decode_meta *timing) {
+  if (dec->pending_count == VT_VIDEO_DECODER_PENDING) {
+    memmove(&dec->pending[0], &dec->pending[1],
+            (VT_VIDEO_DECODER_PENDING - 1) * sizeof(dec->pending[0]));
+    dec->pending_count--;
+  }
+  dec->pending[dec->pending_count++] = (vt_video_pending_meta){
+      .id = id,
+      .frame = *frame,
+      .timing = timing ? *timing : (vt_video_decode_meta){0},
+  };
+}
+
+static bool take_pending(vt_video_decoder *dec, uint64_t id,
+                         vt_video *out_frame,
+                         vt_video_decode_meta *out_timing) {
+  for (size_t i = 0; i < dec->pending_count; i++) {
+    if (dec->pending[i].id == id) {
+      *out_frame = dec->pending[i].frame;
+      if (out_timing) {
+        *out_timing = dec->pending[i].timing;
+      }
+      if (i + 1 < dec->pending_count) {
+        memmove(&dec->pending[i], &dec->pending[i + 1],
+                (dec->pending_count - i - 1) * sizeof(dec->pending[0]));
+      }
+      dec->pending_count--;
+      return true;
+    }
+  }
+  return false;
+}
+
 vt_video_decode_status vt_video_decoder_decode_predictive(
     vt_video_decoder *dec, vt_video_codec mode, bool prefer_yuv420p,
     uint64_t epoch, uint64_t step_seq, bool keyframe, const uint8_t *bytes,
-    size_t length, const vt_video *meta, vt_video_planes *planes,
-    vt_video *out_frame) {
+    size_t length, const vt_video *meta, const vt_video_decode_meta *in_timing,
+    vt_video_planes *planes, vt_video *out_frame,
+    vt_video_decode_meta *out_timing) {
   if (!dec || !bytes || !length || !meta || !planes || !out_frame) {
     return VT_VIDEO_DECODE_DROP;
   }
-  *out_frame = *meta;
   uint32_t w = meta->width;
   uint32_t h = meta->height;
   if (!vt_predictive_dimensions_supported(mode, w, h)) {
@@ -135,6 +171,7 @@ vt_video_decode_status vt_video_decoder_decode_predictive(
     dec->width = w;
     dec->height = h;
     dec->last_decoded = 0;
+    dec->pending_count = 0;
   } else if (dec->last_decoded && step_seq != dec->last_decoded + 1) {
     /* keep the decoder instance open across packet loss and wait for an IDR */
     dec->last_decoded = 0;
@@ -144,22 +181,42 @@ vt_video_decode_status vt_video_decoder_decode_predictive(
   }
   bool use_yuv =
       prefer_yuv420p && (mode == VT_VIDEO_H264 || mode == VT_VIDEO_HEVC);
+  uint64_t in_id = ++dec->next_frame_id;
+  if (!in_id) {
+    in_id = ++dec->next_frame_id;
+  }
+  uint64_t out_id = in_id;
   vt_decode_result dres;
   if (use_yuv) {
     if (!ensure_yuv(planes, w, h)) {
       return VT_VIDEO_DECODE_DROP;
     }
     dres = vt_predictive_decode_yuv_ex(&dec->codec, mode, w, h, bytes, length,
-                                       planes->yuv, planes->yuv_cap);
+                                       in_id, &out_id, planes->yuv,
+                                       planes->yuv_cap);
   } else {
     if (!ensure_pixels(planes, (size_t)w * h)) {
       return VT_VIDEO_DECODE_DROP;
     }
     dres = vt_predictive_decode_ex(&dec->codec, mode, w, h, bytes, length,
-                                   planes->pixels);
+                                   in_id, &out_id, planes->pixels);
   }
   if (dres == VT_DECODE_OK) {
     dec->last_decoded = step_seq;
+    if (out_id == in_id) {
+      *out_frame = *meta;
+      if (out_timing && in_timing) {
+        *out_timing = *in_timing;
+      }
+    } else {
+      push_pending(dec, in_id, meta, in_timing);
+      if (!take_pending(dec, out_id, out_frame, out_timing)) {
+        *out_frame = *meta;
+        if (out_timing && in_timing) {
+          *out_timing = *in_timing;
+        }
+      }
+    }
     if (use_yuv) {
       vt_video_bind_yuv420p(out_frame, planes->yuv);
     } else {
@@ -170,9 +227,11 @@ vt_video_decode_status vt_video_decoder_decode_predictive(
     return VT_VIDEO_DECODE_OK;
   }
   if (dres == VT_DECODE_BUFFERED) {
+    push_pending(dec, in_id, meta, in_timing);
     dec->last_decoded = step_seq;
     return VT_VIDEO_DECODE_BUFFERED;
   }
+  dec->pending_count = 0;
   if (keyframe) {
     vt_predictive_close(&dec->codec);
     dec->width = 0;

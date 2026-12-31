@@ -139,16 +139,6 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
         host = start_host(host_bin, admin_bin, state_dir, port, env)
         sock = state_dir / "control.sock"
 
-        # Owner approves quad-pad (av-v1), dual-card (dual-screen-v1) and bad-app.
-        (state_dir / "approved.ini").write_text(
-            f"[app.quad-pad]\ntype = helper\nexecutable = {helper_bin}\n"
-            "profile = av-v1\nconfig.layout = quad-pad\n\n"
-            f"[app.dual-card]\ntype = helper\nexecutable = {helper_bin}\n"
-            "profile = dual-screen-v1\nconfig.layout = dual-pad\n\n"
-            f"[app.bad-app]\ntype = helper\nexecutable = {helper_bin}\n"
-            "config.width = 320\nconfig.height = 224\n"
-        )
-
         # 1. Pair once as operator, save private profile, survive host reboot.
         contact = run_json([admin_bin, "--socket", str(sock), "contact"], env=env)
         run_json([launcher_bin, "contact-add", contact["contact"],
@@ -169,6 +159,31 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
         assert len(paired_profiles) == 1
         assert paired_profiles[0].stat().st_mode & 0o777 == 0o600
         run_json([launcher_bin, "forget-contact", "living-room", "--json"], env=env)
+
+        # Before first approval, listing apps succeeds with an empty approved list
+        # and stats exposes video_deadline_skips.
+        pre_apps = run_json([launcher_bin, "apps", "living-room", "--json"], env=env)
+        assert pre_apps["approved"]["apps"] == [], pre_apps
+        assert pre_apps["approved"]["observers"] == [], pre_apps
+        stats = run_json([admin_bin, "--socket", str(sock), "stats"], env=env)
+        assert isinstance(stats.get("video_deadline_skips"), int), stats
+
+        # Malformed approved.ini must remain distinguishable from an absent file.
+        (state_dir / "approved.ini").write_text("[app.broken\n")
+        bad_apps = run_json(
+            [launcher_bin, "apps", "living-room", "--json"], env=env, expect_ok=False
+        )
+        assert bad_apps.get("error"), bad_apps
+
+        # Owner approves quad-pad (av-v1), dual-card (dual-screen-v1) and bad-app.
+        (state_dir / "approved.ini").write_text(
+            f"[app.quad-pad]\ntype = helper\nexecutable = {helper_bin}\n"
+            "profile = av-v1\nconfig.layout = quad-pad\n\n"
+            f"[app.dual-card]\ntype = helper\nexecutable = {helper_bin}\n"
+            "profile = dual-screen-v1\nconfig.layout = dual-pad\n\n"
+            f"[app.bad-app]\ntype = helper\nexecutable = {helper_bin}\n"
+            "config.width = 320\nconfig.height = 224\n"
+        )
 
         second_state = tmp / "second-device"
         second = start_host(host_bin, admin_bin, second_state, free_udp_port(), env)
