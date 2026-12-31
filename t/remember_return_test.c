@@ -84,6 +84,13 @@ int main(void) {
   strcpy(exported.app_id, "fourth-app");
   maybe_save_return(&viewer, false);
   check_saved(path, &other);
+  /* stale rejection cleanup must not erase the newer membership */
+  bool removed = true;
+  assert(vt_return_record_remove_if_match(path, &exported, &removed) &&
+         !removed);
+  check_saved(path, &other);
+  assert(vt_return_record_remove_if_match(path, &other, &removed) && removed);
+  assert(access(path, F_OK) < 0 && errno == ENOENT);
   on_rt_connected(&viewer, false);
   maybe_save_return(&viewer, false);
   check_saved(path, &exported);

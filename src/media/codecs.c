@@ -844,8 +844,10 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
   int64_t frame_num = (*pts)++;
   int64_t ts = ((frame_num + 1) * INT64_C(1000000)) /
                (int64_t)(enc->fps ? enc->fps : 1u);
-  out_buf.timestamp.tv_sec = (time_t)(ts / 1000000);
-  out_buf.timestamp.tv_usec = (suseconds_t)(ts % 1000000);
+  time_t expect_sec = (time_t)(ts / 1000000);
+  suseconds_t expect_usec = (suseconds_t)(ts % 1000000);
+  out_buf.timestamp.tv_sec = expect_sec;
+  out_buf.timestamp.tv_usec = expect_usec;
   for (uint32_t pl = 0; pl < enc->out_num_planes; pl++) {
     out_planes[pl].bytesused = enc->out_sizeimage[pl];
   }
@@ -912,8 +914,13 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
         enc->is_venus
             ? has_idr
             : (((cap_buf.flags & V4L2_BUF_FLAG_KEYFRAME) != 0) || has_idr);
+    bool cap_has_ts =
+        cap_buf.timestamp.tv_sec > 0 || cap_buf.timestamp.tv_usec > 0;
+    bool stale_vcl = has_vcl && cap_has_ts &&
+                     (cap_buf.timestamp.tv_sec != expect_sec ||
+                      cap_buf.timestamp.tv_usec != expect_usec);
     size_t out_len = 0;
-    if (pkt_len && has_vcl) {
+    if (pkt_len && has_vcl && !stale_vcl) {
       /* always keep SPS ahead of PPS when prepending cached parameter sets */
       size_t pre_sps = (is_key && (!has_sps || !has_pps)) ? enc->sps_len : 0;
       size_t pre_pps = (is_key && !has_pps) ? enc->pps_len : 0;
@@ -943,7 +950,7 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
     (void)v4l2_xioctl(enc->fd, VIDIOC_QBUF, &cap_buf);
     v4l2_reclaim_output(enc);
 
-    if (has_vcl) {
+    if (has_vcl && !stale_vcl) {
       return out_len;
     }
   }
@@ -1677,7 +1684,7 @@ v4l2_decoder_decode(vt_v4l2_dec *dec, struct SwsContext **scale, int *sws_cs,
 
     if (ok) {
       if (out_frame_id) {
-        *out_frame_id = decoded_id ? decoded_id : frame_id;
+        *out_frame_id = decoded_id;
       }
       dec->got_first_frame = true;
       dec->buffered_frames = 0;
@@ -1976,8 +1983,15 @@ size_t vt_predictive_encode(vt_predictive **slot, vt_video_codec mode,
   }
 #if defined(__linux__)
   if (codec->v4l2) {
-    return v4l2_encoder_encode(codec->v4l2, &codec->scale, &codec->pts, frame,
-                               bitrate_kbps, force_key, bytes, capacity, key);
+    size_t got =
+        v4l2_encoder_encode(codec->v4l2, &codec->scale, &codec->pts, frame,
+                            bitrate_kbps, force_key, bytes, capacity, key);
+    if (!got) {
+      /* reset the hardware encoder after a timeout or stale-capture failure
+       * so a late output cannot shift metadata on subsequent frames */
+      vt_predictive_close(slot);
+    }
+    return got;
   }
 #endif
   if (av_frame_make_writable(codec->frame) < 0) {
@@ -2124,7 +2138,7 @@ decode_video_frame(vt_predictive *codec, uint32_t width, uint32_t height,
   if (out_frame_id) {
     *out_frame_id = (picture->pts != AV_NOPTS_VALUE && picture->pts > 0)
                         ? (uint64_t)picture->pts
-                        : frame_id;
+                        : 0;
   }
   *frame_out = picture;
   return VT_DECODE_OK;

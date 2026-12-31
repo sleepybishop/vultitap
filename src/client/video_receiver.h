@@ -13,6 +13,7 @@
 enum { VT_VIDEO_DECODER_PENDING = 16 };
 
 typedef struct {
+  uint64_t sequence;
   uint64_t arrival_ns;
   size_t payload_bytes;
   bool keyframe;

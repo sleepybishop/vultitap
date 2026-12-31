@@ -19,7 +19,9 @@
 enum {
   SESSION_NOTICE_SLOTS = 8,
   SESSION_AUDIO_SLOTS = 4,
-  SESSION_ENCODED_SLOTS = 16
+  SESSION_ENCODED_INIT_SLOTS = 16,
+  SESSION_ENCODED_MAX_SLOTS = 256,
+  SESSION_ENCODED_MAX_BYTES = 4 * VT_VIDEO_ENCODED_MAX,
 };
 
 typedef struct {
@@ -84,8 +86,10 @@ struct vt_session {
   bool video_pending;
   size_t audio_head, audio_count;
   vt_picture video;
-  vt_picture encoded[SESSION_ENCODED_SLOTS], encoded_borrowed;
-  size_t encoded_head, encoded_count;
+  vt_picture *encoded;
+  vt_picture encoded_borrowed;
+  size_t encoded_cap, encoded_head, encoded_count, encoded_bytes;
+  size_t encoded_cur_slices;
   bool encoded_drop_until_key, encoded_input_more;
   uint64_t encoded_input_index, encoded_input_pts;
   struct {
@@ -125,6 +129,61 @@ static bool valid_manifest(const vt_manifest *manifest) {
   return true;
 }
 
+static void reset_encoded_queue(vt_session *session) {
+  session->encoded_head = 0;
+  session->encoded_count = 0;
+  session->encoded_bytes = 0;
+  session->encoded_cur_slices = 0;
+  session->encoded_drop_until_key = false;
+  session->encoded_input_more = false;
+}
+
+static void rollback_partial_encoded(vt_session *session) {
+  while (session->encoded_cur_slices > 0 && session->encoded_count > 0) {
+    size_t idx = (session->encoded_head + session->encoded_count - 1) %
+                 session->encoded_cap;
+    size_t sz = session->encoded[idx].frame.encoded_size;
+    session->encoded_bytes =
+        session->encoded_bytes >= sz ? session->encoded_bytes - sz : 0;
+    session->encoded_count--;
+    session->encoded_cur_slices--;
+  }
+  session->encoded_cur_slices = 0;
+}
+
+static bool grow_encoded_queue(vt_session *session) {
+  if (session->encoded_count < session->encoded_cap) {
+    return true;
+  }
+  if (session->encoded_cap >= SESSION_ENCODED_MAX_SLOTS) {
+    return false;
+  }
+  size_t next_cap = session->encoded_cap ? session->encoded_cap * 2
+                                         : SESSION_ENCODED_INIT_SLOTS;
+  if (next_cap > SESSION_ENCODED_MAX_SLOTS) {
+    next_cap = SESSION_ENCODED_MAX_SLOTS;
+  }
+  vt_picture *grown = calloc(next_cap, sizeof(*grown));
+  if (!grown) {
+    return false;
+  }
+  for (size_t i = 0; i < session->encoded_count; i++) {
+    grown[i] =
+        session->encoded[(session->encoded_head + i) % session->encoded_cap];
+  }
+  /* move any unused preallocated buffers so they are not leaked */
+  size_t dst = session->encoded_count;
+  for (size_t i = session->encoded_count; i < session->encoded_cap; i++) {
+    grown[dst++] =
+        session->encoded[(session->encoded_head + i) % session->encoded_cap];
+  }
+  free(session->encoded);
+  session->encoded = grown;
+  session->encoded_cap = next_cap;
+  session->encoded_head = 0;
+  return true;
+}
+
 static void queue_video(void *context, uint64_t generation,
                         const vt_video *frame) {
   vt_session *session = context;
@@ -140,23 +199,48 @@ static void queue_video(void *context, uint64_t generation,
     session->encoded_input_more = frame->slice_more;
     session->encoded_input_index = frame->index;
     session->encoded_input_pts = frame->pts_ns;
-    bool full = session->encoded_count == SESSION_ENCODED_SLOTS;
-    if ((full || session->encoded_drop_until_key) &&
-        !(first && frame->keyframe)) {
+    if (first) {
+      session->encoded_cur_slices = 0;
+    }
+    if (session->encoded_drop_until_key && !(first && frame->keyframe)) {
+      return;
+    }
+    bool over_bytes = frame->encoded_size > SESSION_ENCODED_MAX_BYTES ||
+                      session->encoded_bytes >
+                          SESSION_ENCODED_MAX_BYTES - frame->encoded_size;
+    bool need_reset =
+        over_bytes || (session->encoded_count >= SESSION_ENCODED_MAX_SLOTS);
+    if (need_reset) {
+      if (first && frame->keyframe &&
+          frame->encoded_size <= SESSION_ENCODED_MAX_BYTES) {
+        /* a fresh keyframe replaces the old chain when the ring is full */
+        session->encoded_head = 0;
+        session->encoded_count = 0;
+        session->encoded_bytes = 0;
+        session->encoded_cur_slices = 0;
+      } else {
+        rollback_partial_encoded(session);
+        session->encoded_drop_until_key = true;
+        return;
+      }
+    }
+    if (!grow_encoded_queue(session)) {
+      rollback_partial_encoded(session);
       session->encoded_drop_until_key = true;
       return;
     }
-    size_t tail = (session->encoded_head + session->encoded_count) %
-                  SESSION_ENCODED_SLOTS;
+    size_t tail =
+        (session->encoded_head + session->encoded_count) % session->encoded_cap;
     if (!vt_picture_copy(&session->encoded[tail], frame)) {
+      rollback_partial_encoded(session);
       session->encoded_drop_until_key = true;
       return;
     }
     session->encoded[tail].frame.captured_ns = vt_ipc_now();
-    /* a fresh keyframe at the head of a full ring replaces the old chain */
-    if (full)
-      session->encoded_count = 0;
     session->encoded_count++;
+    session->encoded_bytes += frame->encoded_size;
+    session->encoded_cur_slices =
+        frame->slice_more ? session->encoded_cur_slices + 1 : 0;
     session->encoded_drop_until_key = false;
     return;
   }
@@ -258,8 +342,7 @@ static void clear_app(vt_session *session, uint64_t generation) {
   session->revision++;
   session->app_failed = false;
   session->video_pending = false;
-  session->encoded_head = session->encoded_count = 0;
-  session->encoded_drop_until_key = session->encoded_input_more = false;
+  reset_encoded_queue(session);
   session->audio_head = session->audio_count = 0;
 }
 
@@ -368,9 +451,10 @@ void vt_session_destroy(vt_session *session) {
   release_ref(&session->catalog_owner, &session->catalog_release);
   free(session->video.bytes);
   free(session->encoded_borrowed.bytes);
-  for (size_t i = 0; i < SESSION_ENCODED_SLOTS; i++) {
+  for (size_t i = 0; i < session->encoded_cap; i++) {
     free(session->encoded[i].bytes);
   }
+  free(session->encoded);
   free(session);
 }
 
@@ -1399,8 +1483,14 @@ const vt_video *vt_session_take_video(vt_session *session,
     vt_picture tmp = session->encoded_borrowed;
     session->encoded_borrowed = session->encoded[session->encoded_head];
     session->encoded[session->encoded_head] = tmp;
-    session->encoded_head = (session->encoded_head + 1) % SESSION_ENCODED_SLOTS;
+    size_t sz = session->encoded_borrowed.frame.encoded_size;
+    session->encoded_bytes =
+        session->encoded_bytes >= sz ? session->encoded_bytes - sz : 0;
+    session->encoded_head = (session->encoded_head + 1) % session->encoded_cap;
     session->encoded_count--;
+    if (session->encoded_cur_slices > session->encoded_count) {
+      session->encoded_cur_slices = session->encoded_count;
+    }
     *generation = session->router.generation;
     return &session->encoded_borrowed.frame;
   }

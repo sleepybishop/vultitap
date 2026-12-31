@@ -318,3 +318,37 @@ bool vt_return_record_remove(const char *path) {
   errno = error;
   return ok;
 }
+
+bool vt_return_record_remove_if_match(const char *path,
+                                      const vt_return_record *expected,
+                                      bool *removed_out) {
+  if (removed_out) {
+    *removed_out = false;
+  }
+  if (!path || !*path || !expected) {
+    errno = EINVAL;
+    return false;
+  }
+  int lock = lock_returns(path);
+  if (lock < 0) {
+    return errno == ENOENT;
+  }
+  vt_return_record current = {0};
+  errno = 0;
+  bool ok = true;
+  if (!vt_return_record_load(path, &current)) {
+    ok = errno == ENOENT;
+  } else if (current.participant == expected->participant &&
+             CRYPTO_memcmp(current.credential, expected->credential,
+                           sizeof(current.credential)) == 0) {
+    ok = unlink(path) == 0 || errno == ENOENT;
+    if (ok && removed_out) {
+      *removed_out = true;
+    }
+  }
+  int error = errno;
+  vt_return_record_cleanse(&current);
+  close(lock);
+  errno = error;
+  return ok;
+}

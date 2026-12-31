@@ -40,7 +40,8 @@ bool vt_streams_receive(vt_client_streams *, vt_client_runtime *,
                         const qlinq_event_t *);
 bool vt_streams_present_video(vt_client_streams *, vt_client_runtime *,
                               uint64_t generation, uint64_t epoch,
-                              uint64_t binding, const vt_video *frame,
+                              uint64_t binding, uint64_t delivery_seq,
+                              const vt_video *frame,
                               const vt_client_video_timing *timing,
                               bool waiting_for_keyframe);
 bool vt_client_submit_stream_video(vt_client_runtime *, uint64_t generation,

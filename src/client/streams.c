@@ -12,7 +12,8 @@ typedef struct {
   uint64_t pending_overrun;
   bool failed;
   uint64_t track_epoch;
-  uint64_t last_received_sequence, last_sequence, last_keyframe_sequence;
+  uint64_t last_received_sequence, last_delivery_sequence, last_sequence,
+      last_keyframe_sequence;
   uint64_t assembled_seq;
   uint64_t last_arrival_ns, started_ns, max_gap_ns;
   uint64_t skew_seq, skew_ns;
@@ -964,7 +965,8 @@ static bool video(vt_client_streams *s, vt_client_runtime *rt, size_t i,
 
 bool vt_streams_present_video(vt_client_streams *s, vt_client_runtime *rt,
                               uint64_t generation, uint64_t epoch,
-                              uint64_t binding, const vt_video *frame,
+                              uint64_t binding, uint64_t delivery_seq,
+                              const vt_video *frame,
                               const vt_client_video_timing *timing,
                               bool waiting_for_keyframe) {
   if (!s || !rt || !timing || !rt->have_state || !vt_client_wants_app(rt) ||
@@ -988,13 +990,13 @@ bool vt_streams_present_video(vt_client_streams *s, vt_client_runtime *rt,
       o->type != QLINQ_CONTENT_VIDEO) {
     return true;
   }
+  uint64_t order_seq = delivery_seq ? delivery_seq : timing->sequence;
   if (waiting_for_keyframe) {
-    vt_client_note_keyframe_state(rt, o->binding, timing->sequence, false,
-                                  true);
+    vt_client_note_keyframe_state(rt, o->binding, order_seq, false, true);
     return true;
   }
-  if (!frame ||
-      (sub->last_sequence && timing->sequence <= sub->last_sequence)) {
+  if (!frame || (sub->last_delivery_sequence &&
+                 order_seq <= sub->last_delivery_sequence)) {
     return true;
   }
   uint64_t arrived = timing->arrival_ns ? timing->arrival_ns : vt_ipc_now();
@@ -1003,9 +1005,10 @@ bool vt_streams_present_video(vt_client_streams *s, vt_client_runtime *rt,
     sub->max_gap_ns = arrived - sub->last_arrival_ns;
   }
   sub->last_arrival_ns = arrived;
-  if (timing->sequence > sub->last_sequence) {
-    sub->last_sequence = timing->sequence;
+  if (order_seq > sub->last_delivery_sequence) {
+    sub->last_delivery_sequence = order_seq;
   }
+  sub->last_sequence = timing->sequence;
   if (timing->sequence) {
     for (size_t j = 0; j < s->catalog.count; j++) {
       subscription *other = &s->subscriptions[j];

@@ -926,6 +926,17 @@ bool vt_hosts_forget_profile(vt_host_store *store, const char *query, char *err,
 
 bool vt_hosts_forget_return(vt_host_store *store, const char *query, char *err,
                             size_t err_cap) {
+  return vt_hosts_forget_return_if_match(store, query, NULL, NULL, err,
+                                         err_cap);
+}
+
+bool vt_hosts_forget_return_if_match(vt_host_store *store, const char *query,
+                                     const vt_return_record *expected,
+                                     bool *removed_out, char *err,
+                                     size_t err_cap) {
+  if (removed_out) {
+    *removed_out = false;
+  }
   if (!store || !query || !*query) {
     set_err(err, err_cap, "no saved guest return for host");
     return false;
@@ -937,12 +948,31 @@ bool vt_hosts_forget_return(vt_host_store *store, const char *query, char *err,
   vt_known_host *h = vt_hosts_find(store, query);
   if (!h || !h->has_return) {
     unlock_store(lock_fd);
+    if (expected) {
+      return true;
+    }
     set_err(err, err_cap, "no saved guest return for host");
     return false;
   }
   char path[700];
-  if (!vt_hosts_return_path(store, h, path, sizeof(path)) ||
-      !vt_return_record_remove(path)) {
+  if (!vt_hosts_return_path(store, h, path, sizeof(path))) {
+    set_err(err, err_cap, "could not remove saved guest return");
+    unlock_store(lock_fd);
+    return false;
+  }
+  bool removed = true;
+  if (expected) {
+    if (!vt_return_record_remove_if_match(path, expected, &removed)) {
+      set_err(err, err_cap, "could not remove saved guest return");
+      unlock_store(lock_fd);
+      return false;
+    }
+    if (!removed) {
+      /* a newer record superseded this membership; keep launcher metadata */
+      unlock_store(lock_fd);
+      return true;
+    }
+  } else if (!vt_return_record_remove(path)) {
     set_err(err, err_cap, "could not remove saved guest return");
     unlock_store(lock_fd);
     return false;
@@ -955,6 +985,9 @@ bool vt_hosts_forget_return(vt_host_store *store, const char *query, char *err,
   compact_if_empty(store, h);
   bool saved = hosts_save_locked(store, err, err_cap);
   unlock_store(lock_fd);
+  if (saved && removed_out) {
+    *removed_out = removed;
+  }
   return saved;
 }
 

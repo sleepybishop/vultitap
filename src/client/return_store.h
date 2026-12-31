@@ -33,6 +33,10 @@ bool vt_return_record_save(const char *path, const vt_return_record *record);
  * records are left alone and count as a successful no-op. */
 bool vt_return_record_refresh(const char *path, const vt_return_record *record);
 bool vt_return_record_remove(const char *path);
+/* remove only if the saved record still matches participant and credential */
+bool vt_return_record_remove_if_match(const char *path,
+                                      const vt_return_record *expected,
+                                      bool *removed_out);
 bool vt_return_record_load(const char *path, vt_return_record *record);
 bool vt_return_record_read_fd(int fd, vt_return_record *record);
 bool vt_return_record_write_fd(int fd, const vt_return_record *record);

@@ -614,17 +614,16 @@ static int receive_media(helper_ctx *h, bool *got_any) {
                                   &input.data.audio)) {
         return -1;
       }
-      if (multi_media_lease_current(h, input.seat, lease) &&
-          !h->ops->media(h->app, lease, &input)) {
-        return -1;
+      if (multi_media_lease_current(h, input.seat, lease)) {
+        (void)h->ops->media(h->app, lease, &input);
       }
     } else if (rx->header.kind == VT_IPC_MICROPHONE && lease &&
                lease == h->microphone_lease && h->ops->media) {
       vt_media_input input = {.endpoint = VT_MEDIA_MICROPHONE};
-      if (!vt_ipc_decode_audio(rx, h->samples, &input.data.audio) ||
-          !h->ops->media(h->app, lease, &input)) {
+      if (!vt_ipc_decode_audio(rx, h->samples, &input.data.audio)) {
         return -1;
       }
+      (void)h->ops->media(h->app, lease, &input);
     }
     vt_ipc_consume(rx);
   }

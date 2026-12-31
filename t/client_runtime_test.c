@@ -4499,6 +4499,15 @@ static bool on_hd_resize_frame(void *opaque, const vt_video *frame,
   return true;
 }
 
+static bool on_hd_resize_stream_video(void *opaque,
+                                      const vt_stream_offer *offer,
+                                      const vt_video *frame,
+                                      uint64_t sequence) {
+  (void)offer;
+  (void)sequence;
+  return on_hd_resize_frame(opaque, frame, NULL);
+}
+
 static void test_hd_odd_rgb_resize_and_return(const char *cert,
                                               const char *key) {
   if (!vt_predictive_available(VT_VIDEO_H264)) {
@@ -4525,11 +4534,14 @@ static void test_hd_odd_rgb_resize_and_return(const char *cert,
   vt_net_host *host = vt_net_host_open_invites(hctx, &hcfg, session, &invites);
   assert(host);
 
-  char tok[VT_INVITE_TEXT_SIZE], err[160];
-  vt_invite inv;
+  char tok[VT_INVITE_TEXT_SIZE], tok2[VT_INVITE_TEXT_SIZE], err[160];
+  vt_invite inv, inv2;
   assert(vt_invites_create(&invites, "hd-resize", false, 0, "viewer",
                            UINT64_C(60000000000), vt_ipc_now(), tok, NULL));
   assert(vt_invite_decode(tok, &inv));
+  assert(vt_invites_create(&invites, "hd-resize", false, 0, "raw-first",
+                           UINT64_C(60000000000), vt_ipc_now(), tok2, NULL));
+  assert(vt_invite_decode(tok2, &inv2));
 
   yuv_small_probe probe = {0};
   vt_client_config ccfg = {
@@ -4541,7 +4553,26 @@ static void test_hd_odd_rgb_resize_and_return(const char *cert,
   probe.client.rt = vt_client_create(&ccfg);
   assert(probe.client.rt &&
          vt_client_connect_invite(probe.client.rt, &inv, err, sizeof(err)));
-  test_client *clients[1] = {&probe.client};
+
+  yuv_small_probe raw_probe = {0};
+  vt_stream_intent raw_first = {
+      .type = QLINQ_CONTENT_VIDEO,
+      .stream = "video/main",
+      .codecs = {"rgb565", "h264"},
+  };
+  vt_client_config ccfg2 = {
+      .follow = true,
+      .discover = true,
+      .intents = &raw_first,
+      .intent_count = 1,
+      .callbacks = {.opaque = &raw_probe,
+                    .on_stream_video = on_hd_resize_stream_video},
+  };
+  raw_probe.client.rt = vt_client_create(&ccfg2);
+  assert(
+      raw_probe.client.rt &&
+      vt_client_connect_invite(raw_probe.client.rt, &inv2, err, sizeof(err)));
+  test_client *clients[2] = {&probe.client, &raw_probe.client};
 
   const struct {
     uint32_t w;
@@ -4551,22 +4582,30 @@ static void test_hd_odd_rgb_resize_and_return(const char *cert,
   for (size_t i = 0; i < sizeof(phases) / sizeof(*phases); i++) {
     atomic_store(&control.width, phases[i].w);
     atomic_store(&control.height, phases[i].h);
-    unsigned matched = 0;
-    unsigned last = probe.frames;
+    unsigned matched = 0, raw_matched = 0;
+    unsigned last = probe.frames, raw_last = raw_probe.frames;
     uint64_t audio_before = probe.client.audio_blocks;
     uint64_t deadline = vt_ipc_deadline_ms(5000);
-    while (matched < 3 || probe.client.audio_blocks < audio_before + 3) {
+    while (matched < 3 || raw_matched < 3 ||
+           probe.client.audio_blocks < audio_before + 3) {
       assert(vt_ipc_now() < deadline);
-      pump_all(hctx, host, session, clients, 1);
+      pump_all(hctx, host, session, clients, 2);
       if (probe.frames != last) {
         last = probe.frames;
         if (probe.width == phases[i].w && probe.height == phases[i].h) {
           matched++;
         }
       }
+      if (raw_probe.frames != raw_last) {
+        raw_last = raw_probe.frames;
+        if (raw_probe.width == phases[i].w && raw_probe.height == phases[i].h) {
+          raw_matched++;
+        }
+      }
     }
   }
 
+  vt_client_destroy(raw_probe.client.rt);
   vt_client_destroy(probe.client.rt);
   vt_net_host_close(host);
   qlinq_context_destroy(hctx);

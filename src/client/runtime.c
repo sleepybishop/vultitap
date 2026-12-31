@@ -89,6 +89,7 @@ typedef struct {
   uint64_t stream_generation;
   uint64_t epoch;
   uint64_t binding;
+  uint64_t delivery_seq;
   vt_client_video_timing timing;
   bool waiting_for_keyframe;
   vt_video frame;
@@ -648,6 +649,7 @@ static bool decode_predictive(vt_client_runtime *rt, const video_record *record,
   uint64_t step_seq =
       record->assembled_seq ? record->assembled_seq : record->sequence;
   vt_video_decode_meta in_timing = {
+      .sequence = record->sequence,
       .arrival_ns = record->arrival_ns,
       .payload_bytes = record->wire_bytes,
       .keyframe = record->keyframe,
@@ -658,6 +660,7 @@ static bool decode_predictive(vt_client_runtime *rt, const video_record *record,
       record->keyframe, record->bytes, record->length, &record->meta,
       &in_timing, &decoded->planes, &decoded->frame, &out_timing);
   if (st == VT_VIDEO_DECODE_OK) {
+    decoded->timing.sequence = out_timing.sequence;
     decoded->timing.arrival_ns = out_timing.arrival_ns;
     decoded->timing.payload_bytes = out_timing.payload_bytes;
     decoded->timing.keyframe = out_timing.keyframe;
@@ -679,6 +682,7 @@ static bool decode_video(void *opaque, const void *input, void *output) {
   decoded->stream_generation = record->stream_generation;
   decoded->epoch = record->epoch;
   decoded->binding = record->binding;
+  decoded->delivery_seq = record->sequence;
   decoded->waiting_for_keyframe = false;
   decoded->timing = (vt_client_video_timing){
       .sequence = record->sequence,
@@ -2918,10 +2922,10 @@ static bool present_decoded_video(vt_client_runtime *rt) {
       continue;
     }
     if (decoded->is_stream) {
-      if (!vt_streams_present_video(p->streams, rt, decoded->stream_generation,
-                                    decoded->epoch, decoded->binding,
-                                    &decoded->frame, &decoded->timing,
-                                    decoded->waiting_for_keyframe)) {
+      if (!vt_streams_present_video(
+              p->streams, rt, decoded->stream_generation, decoded->epoch,
+              decoded->binding, decoded->delivery_seq, &decoded->frame,
+              &decoded->timing, decoded->waiting_for_keyframe)) {
         return false;
       }
       continue;
@@ -2930,13 +2934,13 @@ static bool present_decoded_video(vt_client_runtime *rt) {
       continue;
     }
     if (decoded->waiting_for_keyframe) {
-      vt_client_note_keyframe_state(rt, decoded->binding,
-                                    decoded->timing.sequence, false, true);
+      vt_client_note_keyframe_state(rt, decoded->binding, decoded->delivery_seq,
+                                    false, true);
       continue;
     }
     const vt_video *frame = &decoded->frame;
     if (p->have_main_video &&
-        (p->main_video_seq ? decoded->timing.sequence <= p->main_video_seq
+        (p->main_video_seq ? decoded->delivery_seq <= p->main_video_seq
                            : frame->index <= p->main_video_index)) {
       continue;
     }
@@ -2973,7 +2977,7 @@ static bool present_decoded_video(vt_client_runtime *rt) {
     }
     p->have_main_video = true;
     p->main_video_index = frame->index;
-    p->main_video_seq = decoded->timing.sequence;
+    p->main_video_seq = decoded->delivery_seq;
     rt->video_index = frame->index;
     rt->video_record_sequence = decoded->timing.sequence;
     rt->have_video = true;

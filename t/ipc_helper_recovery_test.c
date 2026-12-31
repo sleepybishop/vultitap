@@ -35,6 +35,47 @@ static bool app_media(vt_app *app, uint64_t lease,
   assert(input->data.video.pts_ns == (nsamples <= 2 ? nsamples : nsamples + 1));
   return nsamples != 2;
 }
+static size_t mic_calls;
+static bool mic_media(vt_app *app, uint64_t lease,
+                      const vt_media_input *input) {
+  (void)app;
+  (void)lease;
+  assert(input->endpoint == VT_MEDIA_MICROPHONE);
+  mic_calls++;
+  return mic_calls != 2;
+}
+
+static void check_mic_rejection(bool multi_media) {
+  captured = offset = mic_calls = 0;
+  vt_app_ops_v1 ops = {.media = mic_media};
+  helper_ctx h = {.generation = 1,
+                  .running = true,
+                  .manual_clock = true,
+                  .ops = &ops,
+                  .microphone_lease = 11,
+                  .manifest = {.microphone = true,
+                               .multi_media = multi_media,
+                               .endpoints = {{1, 1, VT_DEVICE_GAMEPAD}},
+                               .endpoint_count = 1}};
+  vt_ipc_tx tx = {0};
+  int16_t pcm[4] = {10, -10, 20, -20};
+  vt_audio mic = {.samples = pcm, .frame_count = 2};
+  for (int i = 0; i < 5; i++) {
+    bool ok = multi_media ? vt_ipc_encode_mic_seat(&tx, 1, 11, 1, &mic)
+                          : vt_ipc_encode_audio(&tx, 1, 11, &mic);
+    assert(ok);
+    if (!multi_media) {
+      vt_put16(tx.bytes + 6, VT_IPC_MICROPHONE);
+    }
+    memcpy(messages + captured, tx.bytes, tx.length);
+    captured += tx.length;
+  }
+  live = &h;
+  assert(run_loop(&h) == 0 && mic_calls == 5);
+  free(tx.bytes);
+  vt_ipc_rx_free(&h.media);
+}
+
 int main(void) {
   vt_app_ops_v1 ops = {.media = app_media};
   helper_ctx h = {.generation = 1,
@@ -66,4 +107,6 @@ int main(void) {
   assert(status == 0 && nsamples == 4);
   free(tx.bytes);
   vt_ipc_rx_free(&h.media);
+  check_mic_rejection(false);
+  check_mic_rejection(true);
 }

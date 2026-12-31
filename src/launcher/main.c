@@ -459,20 +459,23 @@ static int cmd_return(const char *config_dir, int argc, char *argv[]) {
   int exit_code = 0;
   bool ok = vt_dispatch_spawn_return(exec_path, &rec, extra_argc, extra_argv,
                                      !detach, &exit_code, err, sizeof(err));
-  vt_return_record_cleanse(&rec);
   if (!ok) {
+    vt_return_record_cleanse(&rec);
     fprintf(stderr, "%s\n", err);
     return EXIT_FAILURE;
   }
   /* exit code 3 means the host explicitly rejected or removed the membership */
   if (!detach && exit_code == 3) {
-    if (vt_hosts_forget_return(&store, host_query, err, sizeof(err))) {
+    bool removed = false;
+    if (!vt_hosts_forget_return_if_match(&store, host_query, &rec, &removed,
+                                         err, sizeof(err))) {
+      fprintf(stderr, "Could not clear saved return record: %s.\n", err);
+    } else if (removed) {
       fputs("Session ended or access removed; cleared saved return record.\n",
             stderr);
-    } else {
-      fprintf(stderr, "Could not clear saved return record: %s.\n", err);
     }
   }
+  vt_return_record_cleanse(&rec);
   return exit_code;
 }
 

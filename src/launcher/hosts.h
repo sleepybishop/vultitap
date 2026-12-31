@@ -2,6 +2,7 @@
 #define VULTITAP_LAUNCHER_HOSTS_H
 
 #include "admin/client.h"
+#include "client/return_store.h"
 #include "fabric/invite_token.h"
 #include "fabric/join_requests.h"
 #include "host/provision.h"
@@ -94,6 +95,11 @@ bool vt_hosts_forget_profile(vt_host_store *store, const char *query, char *err,
 /* remove a host's guest return record without affecting management profiles */
 bool vt_hosts_forget_return(vt_host_store *store, const char *query, char *err,
                             size_t err_cap);
+/* remove only if the saved return record still matches expected membership */
+bool vt_hosts_forget_return_if_match(vt_host_store *store, const char *query,
+                                     const vt_return_record *expected,
+                                     bool *removed_out, char *err,
+                                     size_t err_cap);
 
 /* public verified host contact (VTC1-) storage */
 bool vt_hosts_contact_path(const vt_host_store *store,

@@ -40,7 +40,7 @@ jobs:
       - name: Install SDL and optional codec dependencies
         run: |
           dnf install -y --setopt=install_weak_deps=False \
-            libzstd-devel SDL3-devel opus-devel \
+            zstd libzstd-devel SDL3-devel opus-devel \
             libavcodec-free-devel libavutil-free-devel \
             libswscale-free-devel libswresample-free-devel
 

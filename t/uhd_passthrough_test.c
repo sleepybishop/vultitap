@@ -623,42 +623,49 @@ static void run_resize_and_pointer_case(const char *cert, const char *key) {
 }
 
 static void test_slice_modes(void) {
-  for (vt_video_format format = VT_PIXFMT_H264; format <= VT_PIXFMT_HEVC;
-       format++) {
-    for (int thread = 0; thread <= 1; thread++) {
-      mock_encoded_opts opts = {.width = 1280,
-                                .height = 720,
-                                .format = format,
-                                .idr_slices = 3,
-                                .idr_slice_bytes = 16384};
-      vt_catalog_entry entry = {
-          .id = "uhd-app",
-          .ops = &mock_ops,
-          .config = {.width = 1280, .height = 720, .options = &opts}};
-      vt_session *s = vt_session_create(&entry, 1);
-      assert(s);
-      vt_wake wake = {-1, -1};
-      if (thread) {
-        assert(vt_wake_open(&wake));
-        vt_session_use_app_thread(s, wake.write_fd);
+  const unsigned slice_counts[] = {3, 17};
+  for (size_t sc = 0; sc < sizeof(slice_counts) / sizeof(*slice_counts); sc++) {
+    for (vt_video_format format = VT_PIXFMT_H264; format <= VT_PIXFMT_HEVC;
+         format++) {
+      for (int thread = 0; thread <= 1; thread++) {
+        /* threaded app_runner has 16 fixed slots; inline supports 17+ slices */
+        if (thread && slice_counts[sc] > 16)
+          continue;
+        mock_encoded_opts opts = {.width = 1280,
+                                  .height = 720,
+                                  .format = format,
+                                  .idr_slices = slice_counts[sc],
+                                  .idr_slice_bytes = 16384};
+        vt_catalog_entry entry = {
+            .id = "uhd-app",
+            .ops = &mock_ops,
+            .config = {.width = 1280, .height = 720, .options = &opts}};
+        vt_session *s = vt_session_create(&entry, 1);
+        assert(s);
+        vt_wake wake = {-1, -1};
+        if (thread) {
+          assert(vt_wake_open(&wake));
+          vt_session_use_app_thread(s, wake.write_fd);
+        }
+        assert(vt_session_select(s, "uhd-app") == VT_SELECT_OK);
+        uint64_t next = 0, gen = 0;
+        assert(vt_session_step(s, vt_ipc_now(), &next) == 0);
+        if (thread) {
+          for (unsigned i = 0; i < 500 && !vt_session_app_stats(s).steps; i++)
+            usleep(200);
+        }
+        for (unsigned i = 0; i < opts.idr_slices; i++) {
+          const vt_video *v = vt_session_take_video(s, &gen);
+          assert(v && v->keyframe && v->index == 0 && v->format == opts.format);
+          assert(v->slice_more == (i + 1 < opts.idr_slices));
+          assert(v->encoded_size == opts.idr_slice_bytes);
+          assert(v->encoded[5] ==
+                 pattern_byte(0, i * opts.idr_slice_bytes + 5));
+        }
+        vt_session_destroy(s);
+        if (thread)
+          vt_wake_close(&wake);
       }
-      assert(vt_session_select(s, "uhd-app") == VT_SELECT_OK);
-      uint64_t next = 0, gen = 0;
-      assert(vt_session_step(s, vt_ipc_now(), &next) == 0);
-      if (thread) {
-        for (unsigned i = 0; i < 500 && !vt_session_app_stats(s).steps; i++)
-          usleep(200);
-      }
-      for (unsigned i = 0; i < opts.idr_slices; i++) {
-        const vt_video *v = vt_session_take_video(s, &gen);
-        assert(v && v->keyframe && v->index == 0 && v->format == opts.format);
-        assert(v->slice_more == (i + 1 < opts.idr_slices));
-        assert(v->encoded_size == opts.idr_slice_bytes);
-        assert(v->encoded[5] == pattern_byte(0, i * opts.idr_slice_bytes + 5));
-      }
-      vt_session_destroy(s);
-      if (thread)
-        vt_wake_close(&wake);
     }
   }
 }

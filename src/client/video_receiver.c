@@ -146,6 +146,23 @@ static bool take_pending(vt_video_decoder *dec, uint64_t id,
   return false;
 }
 
+static bool take_pending_oldest(vt_video_decoder *dec, vt_video *out_frame,
+                                vt_video_decode_meta *out_timing) {
+  if (!dec->pending_count) {
+    return false;
+  }
+  *out_frame = dec->pending[0].frame;
+  if (out_timing) {
+    *out_timing = dec->pending[0].timing;
+  }
+  if (dec->pending_count > 1) {
+    memmove(&dec->pending[0], &dec->pending[1],
+            (dec->pending_count - 1) * sizeof(dec->pending[0]));
+  }
+  dec->pending_count--;
+  return true;
+}
+
 vt_video_decode_status vt_video_decoder_decode_predictive(
     vt_video_decoder *dec, vt_video_codec mode, bool prefer_yuv420p,
     uint64_t epoch, uint64_t step_seq, bool keyframe, const uint8_t *bytes,
@@ -185,7 +202,7 @@ vt_video_decode_status vt_video_decoder_decode_predictive(
   if (!in_id) {
     in_id = ++dec->next_frame_id;
   }
-  uint64_t out_id = in_id;
+  uint64_t out_id = 0;
   vt_decode_result dres;
   if (use_yuv) {
     if (!ensure_yuv(planes, w, h)) {
@@ -203,14 +220,18 @@ vt_video_decode_status vt_video_decoder_decode_predictive(
   }
   if (dres == VT_DECODE_OK) {
     dec->last_decoded = step_seq;
-    if (out_id == in_id) {
+    if (out_id == in_id || (!out_id && !dec->pending_count)) {
       *out_frame = *meta;
       if (out_timing && in_timing) {
         *out_timing = *in_timing;
       }
     } else {
+      /* resolve returned tag before pushing in_id so full rings never evict
+       * the entry about to be returned */
+      bool matched = out_id ? take_pending(dec, out_id, out_frame, out_timing)
+                            : take_pending_oldest(dec, out_frame, out_timing);
       push_pending(dec, in_id, meta, in_timing);
-      if (!take_pending(dec, out_id, out_frame, out_timing)) {
+      if (!matched && !take_pending_oldest(dec, out_frame, out_timing)) {
         *out_frame = *meta;
         if (out_timing && in_timing) {
           *out_timing = *in_timing;

@@ -106,7 +106,9 @@ typedef struct {
   const char *remember_path;
   const char *return_file;
   bool remember_saved;
+  bool has_opened_return;
   vt_return_record remembered_return;
+  vt_return_record opened_return;
   uint64_t sample_interval, next_sample, played_generation;
   bool discover, discovery_failed;
   bool local_observer, data_dashboard, ready_signaled;
@@ -3612,6 +3614,10 @@ int main(int argc, char **argv) {
   }
   viewer->remember_path = local_observer ? NULL : launch.remember_path;
   viewer->return_file = launch.return_file;
+  if (using_return) {
+    viewer->opened_return = launch.return_rec;
+    viewer->has_opened_return = true;
+  }
   viewer->pixel_art = pixel_art;
   viewer->abs_pointer = abs_pointer;
   viewer->want_camera = want_camera;
@@ -3739,11 +3745,16 @@ int main(int argc, char **argv) {
   }
   bool return_rejected =
       using_return && viewer->rt && viewer->rt->return_rejected;
-  if (return_rejected && viewer->return_file) {
-    (void)vt_return_record_remove(viewer->return_file);
-    fputs("Saved return record is no longer valid and has been cleared.\n",
-          stderr);
+  if (return_rejected && viewer->return_file && viewer->has_opened_return) {
+    bool removed = false;
+    if (vt_return_record_remove_if_match(viewer->return_file,
+                                         &viewer->opened_return, &removed) &&
+        removed) {
+      fputs("Saved return record is no longer valid and has been cleared.\n",
+            stderr);
+    }
   }
+  vt_return_record_cleanse(&viewer->opened_return);
   if (!ok) {
     const char *detail = observe ? "" : SDL_GetError();
     fprintf(stderr, "Vultitap client stopped%s%s\n", *detail ? ": " : "",
