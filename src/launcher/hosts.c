@@ -831,19 +831,63 @@ bool vt_hosts_prepare_return_path(vt_host_store *store, const char *label,
     set_err(err, err_cap, "could not create launcher returns directory");
     return false;
   }
+  int lock_fd = lock_and_reload(store, err, err_cap);
+  if (lock_fd < 0) {
+    return false;
+  }
   vt_known_host *existing = vt_hosts_find(store, label);
   if (existing) {
     (void)copy_str(slug_out, VT_HOST_SLUG_MAX, existing->slug);
-  } else if (store->count >= VT_LAUNCHER_MAX_HOSTS) {
+    int pn = snprintf(path_out, 640, "%s/%s.vtr", returns_dir, slug_out);
+    unlock_store(lock_fd);
+    if (pn <= 0 || (size_t)pn >= 640) {
+      set_err(err, err_cap, "return record path too long");
+      return false;
+    }
+    return true;
+  }
+  if (store->count >= VT_LAUNCHER_MAX_HOSTS) {
+    unlock_store(lock_fd);
     set_err(err, err_cap, "known host list is full");
     return false;
-  } else if (!choose_unique_slug(store, label, slug_out)) {
-    set_err(err, err_cap, "could not choose unique host slug");
-    return false;
   }
-  int pn = snprintf(path_out, 640, "%s/%s.vtr", returns_dir, slug_out);
-  if (pn <= 0 || (size_t)pn >= 640) {
-    set_err(err, err_cap, "return record path too long");
+  char base[VT_HOST_SLUG_MAX];
+  make_slug(label, base);
+  bool reserved = false;
+  for (unsigned idx = 1; idx < 100; idx++) {
+    char candidate[VT_HOST_SLUG_MAX];
+    if (idx == 1) {
+      (void)copy_str(candidate, sizeof(candidate), base);
+    } else {
+      int cn = snprintf(candidate, sizeof(candidate), "%.55s-%u", base, idx);
+      if (cn <= 0 || (size_t)cn >= sizeof(candidate)) {
+        break;
+      }
+    }
+    if (vt_hosts_find_const(store, candidate)) {
+      continue;
+    }
+    int pn = snprintf(path_out, 640, "%s/%s.vtr", returns_dir, candidate);
+    if (pn <= 0 || (size_t)pn >= 640) {
+      unlock_store(lock_fd);
+      set_err(err, err_cap, "return record path too long");
+      return false;
+    }
+    /* reserve the filename atomically so concurrent launches cannot collide */
+    int rfd = open(path_out, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (rfd >= 0) {
+      close(rfd);
+      (void)copy_str(slug_out, VT_HOST_SLUG_MAX, candidate);
+      reserved = true;
+      break;
+    }
+    if (errno != EEXIST) {
+      break;
+    }
+  }
+  unlock_store(lock_fd);
+  if (!reserved) {
+    set_err(err, err_cap, "could not choose unique host slug");
     return false;
   }
   return true;

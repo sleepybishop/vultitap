@@ -4243,6 +4243,7 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
     return true;
   }
   host->video_retry_at = 0;
+  bool fresh_frame = false;
   if (!frame || frame->generation != generation ||
       frame->captured_ns < host->capture_floor) {
     bool ok;
@@ -4261,6 +4262,7 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
       host->video_deadline_skips++;
       return true;
     }
+    fresh_frame = true;
     host->video_sending = frame;
     bool raw_valid = frame->raw_size && has_subscribers(host->video) &&
                      raw_binding_current(host, 0, frame->raw_binding);
@@ -4342,8 +4344,9 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
                           frame->raw, frame->raw_size, expires_ns))
       return false;
     host->raw_send = QLINQ_SEND_NO_SUBSCRIBERS;
-  } else if (host->raw_pending[0].size && frame->raw_size &&
-             has_subscribers(host->video) &&
+  } else if (fresh_frame && host->raw_pending[0].size &&
+             frame->video_sequence != host->raw_pending[0].sequence &&
+             frame->raw_size && has_subscribers(host->video) &&
              raw_binding_current(host, 0, frame->raw_binding)) {
     /* keep newest picture waiting behind an active raw transfer */
     if (!retain_raw_video(&host->raw_next[0], frame, frame->raw_binding,
@@ -4357,8 +4360,9 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
                           expires_ns))
       return false;
     host->compact_send = QLINQ_SEND_NO_SUBSCRIBERS;
-  } else if (host->raw_pending[1].size && frame->compressed_size &&
-             has_subscribers(host->compact_video) &&
+  } else if (fresh_frame && host->raw_pending[1].size &&
+             frame->video_sequence != host->raw_pending[1].sequence &&
+             frame->compressed_size && has_subscribers(host->compact_video) &&
              raw_binding_current(host, 1, frame->compact_binding)) {
     /* keep newest picture waiting behind an active compact transfer */
     if (!retain_raw_video(&host->raw_next[1], frame, frame->compact_binding,

@@ -124,7 +124,8 @@ bool vt_invites_create(vt_invites *invites, const char *app_id, bool player,
   }
   bool has_member_slot = false;
   for (size_t i = 0; i < VT_MEMBERSHIP_CAPACITY; i++) {
-    if (!invites->members[i].id) {
+    const vt_membership *member = &invites->members[i];
+    if (!member->id || (!member->peer_id && !member->displaced_peer)) {
       has_member_slot = true;
       break;
     }
@@ -215,10 +216,18 @@ bool vt_invites_admit(vt_invites *invites, uint32_t peer_id,
     return true;
   }
   vt_membership *slot = NULL;
+  vt_membership *oldest_offline = NULL;
   for (size_t i = 0; i < VT_MEMBERSHIP_CAPACITY; i++) {
     vt_membership *member = &invites->members[i];
     if (!member->id && !slot) {
       slot = member;
+    }
+    if (member->id && !member->peer_id && !member->displaced_peer &&
+        (!oldest_offline ||
+         member->detached_seq < oldest_offline->detached_seq ||
+         (member->detached_seq == oldest_offline->detached_seq &&
+          member->id < oldest_offline->id))) {
+      oldest_offline = member;
     }
     if (member->id && member->can_reconnect && resume &&
         !CRYPTO_memcmp(member->credential, resume, VT_INVITE_KEY_SIZE)) {
@@ -227,6 +236,7 @@ bool vt_invites_admit(vt_invites *invites, uint32_t peer_id,
       }
       member->displaced_peer = member->peer_id;
       member->peer_id = peer_id;
+      member->detached_seq = 0;
       return true;
     }
   }
@@ -234,7 +244,16 @@ bool vt_invites_admit(vt_invites *invites, uint32_t peer_id,
     return false;
   }
   vt_invite_entry *entry = find_invite(invites, credential, now_ns);
-  if (!entry || !slot || invites->next_member == UINT32_MAX) {
+  if (!entry || invites->next_member == UINT32_MAX) {
+    return false;
+  }
+  if (!slot && oldest_offline) {
+    /* reclaim the oldest offline slot so one-off visits cannot starve invites
+     */
+    OPENSSL_cleanse(oldest_offline, sizeof(*oldest_offline));
+    slot = oldest_offline;
+  }
+  if (!slot) {
     return false;
   }
   *slot = (vt_membership){
@@ -319,6 +338,8 @@ void vt_invites_detach(vt_invites *invites, uint32_t peer_id) {
       member->peer_id = 0;
       if (!member->can_reconnect) {
         OPENSSL_cleanse(member, sizeof(*member));
+      } else {
+        member->detached_seq = ++invites->next_detach;
       }
       return;
     }

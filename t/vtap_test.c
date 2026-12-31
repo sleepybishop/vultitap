@@ -333,7 +333,7 @@ static void test_pack_reproducible_and_inspect(const char *tmp) {
   /* independent zstd + tar reader check when both tools are installed */
   if (system("command -v tar >/dev/null 2>&1") == 0 &&
       system("zstd --version >/dev/null 2>&1") == 0) {
-    char tar_path[620], cmd[1400];
+    char tar_path[620], cmd[2048];
     snprintf(tar_path, sizeof(tar_path), "%s.tar", out1);
     snprintf(cmd, sizeof(cmd),
              "zstd -q -dc '%s' -o '%s' && tar -tf '%s' >/dev/null", out1,

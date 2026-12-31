@@ -1036,7 +1036,7 @@ bool vt_streams_present_video(vt_client_streams *s, vt_client_runtime *rt,
     rt->video_index = frame->index;
   }
   rt->frames++;
-  vt_client_note_stream_video(rt, timing->sequence, timing->payload_bytes);
+  vt_client_note_stream_video(rt, order_seq, timing->payload_bytes);
   return !rt->callbacks.on_stream_video ||
          rt->callbacks.on_stream_video(rt->callbacks.opaque, o, frame,
                                        timing->sequence);

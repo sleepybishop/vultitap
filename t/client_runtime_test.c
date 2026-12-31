@@ -4605,6 +4605,39 @@ static void test_hd_odd_rgb_resize_and_return(const char *cert,
     }
   }
 
+  /* offline guest memberships must be evicted LRU so 32+ visits never fail */
+  {
+    vt_invites churn;
+    assert(vt_invites_init(&churn, "127.0.0.1", 40000, "127.0.0.1", cert));
+    uint64_t now = UINT64_C(1000000000);
+    uint8_t first_auth[VT_INVITE_AUTH_SIZE] = {0};
+    uint8_t recent_auth[VT_INVITE_AUTH_SIZE] = {0};
+    for (uint32_t i = 1; i <= VT_MEMBERSHIP_CAPACITY + 4; i++) {
+      char tbuf[VT_INVITE_TEXT_SIZE];
+      vt_invite dec;
+      assert(vt_invites_create(&churn, "app", false, 0, "guest",
+                               UINT64_C(60000000000), now, tbuf, NULL));
+      assert(vt_invite_decode(tbuf, &dec));
+      uint8_t auth[VT_INVITE_AUTH_SIZE];
+      memcpy(auth, dec.credential, VT_INVITE_KEY_SIZE);
+      memset(auth + VT_INVITE_KEY_SIZE, (int)(i & 0xff) | 1,
+             VT_INVITE_KEY_SIZE);
+      auth[VT_INVITE_KEY_SIZE] = (uint8_t)i;
+      assert(vt_invites_admit(&churn, i, auth, sizeof(auth), now));
+      vt_invites_detach(&churn, i);
+      if (i == 1) {
+        memcpy(first_auth, auth, sizeof(auth));
+      } else if (i == VT_MEMBERSHIP_CAPACITY + 4) {
+        memcpy(recent_auth, auth, sizeof(auth));
+      }
+    }
+    /* oldest offline member was evicted; newest offline member can reconnect */
+    assert(!vt_invites_admit(&churn, 100, first_auth, sizeof(first_auth), now));
+    assert(
+        vt_invites_admit(&churn, 101, recent_auth, sizeof(recent_auth), now));
+    vt_invites_clear(&churn);
+  }
+
   vt_client_destroy(raw_probe.client.rt);
   vt_client_destroy(probe.client.rt);
   vt_net_host_close(host);

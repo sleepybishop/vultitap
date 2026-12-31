@@ -352,3 +352,18 @@ bool vt_return_record_remove_if_match(const char *path,
   errno = error;
   return ok;
 }
+
+void vt_return_record_release_placeholder(const char *path) {
+  if (!path || !*path) {
+    return;
+  }
+  int lock = lock_returns(path);
+  if (lock < 0) {
+    return;
+  }
+  struct stat st;
+  if (lstat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0) {
+    (void)unlink(path);
+  }
+  close(lock);
+}

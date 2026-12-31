@@ -775,6 +775,63 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
         run_json([launcher_bin, "forget-return", "concurrent-a", "--json"], env=env)
         run_json([launcher_bin, "forget-return", "concurrent-b", "--json"], env=env)
 
+        # Concurrent --remember with colliding slugs (Room A vs Room_A) must keep both.
+        s1_inv = run_json(
+            [launcher_bin, "invite", "living-room", "watch", "quad-pad", "--nick", "RoomA", "--json"],
+            env=env,
+        )
+        s2_inv = run_json(
+            [launcher_bin, "invite", "living-room", "watch", "quad-pad", "--nick", "Room_A", "--json"],
+            env=env,
+        )
+        proc_s = subprocess.Popen(
+            [
+                launcher_bin,
+                "open",
+                s1_inv["token"],
+                "--remember",
+                "Room A",
+                "--",
+                "--observe",
+                "--frames",
+                "5",
+            ],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            time.sleep(0.2)
+            run_cmd(
+                [
+                    launcher_bin,
+                    "open",
+                    s2_inv["token"],
+                    "--remember",
+                    "Room_A",
+                    "--",
+                    "--observe",
+                    "--frames",
+                    "1",
+                ],
+                env=env,
+            )
+            _, err_s = proc_s.communicate(timeout=10)
+            assert proc_s.returncode == 0, (proc_s.returncode, err_s)
+        finally:
+            if proc_s.poll() is None:
+                proc_s.terminate()
+                proc_s.wait(timeout=5)
+        col_hosts = run_json([launcher_bin, "hosts", "--offline", "--json"], env=env)["hosts"]
+        col_slugs = {h["slug"]: h for h in col_hosts}
+        assert "room-a" in col_slugs and col_slugs["room-a"]["has_return"], col_hosts
+        assert "room-a-2" in col_slugs and col_slugs["room-a-2"]["has_return"], col_hosts
+        col_names = {col_slugs["room-a"]["name"], col_slugs["room-a-2"]["name"]}
+        assert col_names == {"Room A", "Room_A"}, col_hosts
+        run_json([launcher_bin, "forget-return", "room-a", "--json"], env=env)
+        run_json([launcher_bin, "forget-return", "room-a-2", "--json"], env=env)
+
         # Malformed, tampered-TLS, revoked, and raced single-use VT1 invites.
         for bad_tok in ("VT2-abcd", "VT1-!", "VT1-" + "A" * 7000):
             bad_file = tmp / "bad.vti"

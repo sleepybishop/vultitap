@@ -21,7 +21,9 @@ enum {
   AUDIO_SLOTS = 4,
   MIC_SLOTS = 8,
   NOTICE_SLOTS = 8,
-  ENCODED_VIDEO_SLOTS = 16
+  ENCODED_VIDEO_INIT_SLOTS = 16,
+  ENCODED_VIDEO_MAX_SLOTS = 256,
+  ENCODED_VIDEO_MAX_BYTES = 16 * VT_VIDEO_ENCODED_MAX
 };
 
 typedef struct {
@@ -91,9 +93,10 @@ struct vt_app_runner {
   vt_picture video[2];
   unsigned write_picture;
   bool video_ready;
-  vt_picture encoded_video[ENCODED_VIDEO_SLOTS];
+  vt_picture *encoded_video;
   vt_picture encoded_borrowed;
-  size_t encoded_head, encoded_count;
+  size_t encoded_cap, encoded_head, encoded_count, encoded_bytes;
+  size_t encoded_cur_slices;
   bool encoded_drop_until_key, encoded_input_more;
   uint64_t encoded_input_index, encoded_input_pts;
   sound audio[AUDIO_SLOTS], borrowed_audio;
@@ -147,6 +150,61 @@ static void wake_app(vt_app_runner *runner) {
   }
 }
 
+static void reset_runner_encoded(vt_app_runner *runner, bool drop_until_key) {
+  runner->encoded_head = 0;
+  runner->encoded_count = 0;
+  runner->encoded_bytes = 0;
+  runner->encoded_cur_slices = 0;
+  runner->encoded_input_more = false;
+  runner->encoded_drop_until_key = drop_until_key;
+}
+
+static void rollback_runner_encoded(vt_app_runner *runner) {
+  while (runner->encoded_cur_slices > 0 && runner->encoded_count > 0) {
+    size_t idx = (runner->encoded_head + runner->encoded_count - 1) %
+                 runner->encoded_cap;
+    size_t sz = runner->encoded_video[idx].frame.encoded_size;
+    runner->encoded_bytes =
+        runner->encoded_bytes >= sz ? runner->encoded_bytes - sz : 0;
+    runner->encoded_count--;
+    runner->encoded_cur_slices--;
+    runner->stats.video_replaced++;
+  }
+  runner->encoded_cur_slices = 0;
+}
+
+static bool grow_runner_encoded(vt_app_runner *runner) {
+  if (runner->encoded_count < runner->encoded_cap) {
+    return true;
+  }
+  if (runner->encoded_cap >= ENCODED_VIDEO_MAX_SLOTS) {
+    return false;
+  }
+  size_t next_cap =
+      runner->encoded_cap ? runner->encoded_cap * 2 : ENCODED_VIDEO_INIT_SLOTS;
+  if (next_cap > ENCODED_VIDEO_MAX_SLOTS) {
+    next_cap = ENCODED_VIDEO_MAX_SLOTS;
+  }
+  vt_picture *grown = calloc(next_cap, sizeof(*grown));
+  if (!grown) {
+    return false;
+  }
+  for (size_t i = 0; i < runner->encoded_count; i++) {
+    grown[i] =
+        runner->encoded_video[(runner->encoded_head + i) % runner->encoded_cap];
+  }
+  size_t dst = runner->encoded_count;
+  for (size_t i = runner->encoded_count; i < runner->encoded_cap; i++) {
+    grown[dst++] =
+        runner->encoded_video[(runner->encoded_head + i) % runner->encoded_cap];
+  }
+  free(runner->encoded_video);
+  runner->encoded_video = grown;
+  runner->encoded_cap = next_cap;
+  runner->encoded_head = 0;
+  return true;
+}
+
 static void output_video(void *context, uint64_t generation,
                          const vt_video *frame) {
   vt_app_runner *runner = context;
@@ -158,43 +216,71 @@ static void output_video(void *context, uint64_t generation,
   bool encoded =
       frame->format == VT_PIXFMT_H264 || frame->format == VT_PIXFMT_HEVC;
   pthread_mutex_lock(&runner->lock);
-  bool full = runner->encoded_count == ENCODED_VIDEO_SLOTS;
-  bool first = !runner->encoded_input_more ||
-               runner->encoded_input_index != frame->index ||
-               runner->encoded_input_pts != frame->pts_ns;
   if (encoded) {
+    bool first = !runner->encoded_input_more ||
+                 runner->encoded_input_index != frame->index ||
+                 runner->encoded_input_pts != frame->pts_ns;
     runner->encoded_input_more = frame->slice_more;
     runner->encoded_input_index = frame->index;
     runner->encoded_input_pts = frame->pts_ns;
-  }
-  if (encoded && (runner->encoded_drop_until_key || full) &&
-      !(frame->keyframe && first)) {
-    runner->encoded_drop_until_key = true;
-    runner->stats.video_replaced++;
-    pthread_mutex_unlock(&runner->lock);
-    return;
-  }
-  size_t tail =
-      (runner->encoded_head + runner->encoded_count) % ENCODED_VIDEO_SLOTS;
-  vt_picture *slot = encoded ? &runner->encoded_video[tail]
-                             : &runner->video[runner->write_picture];
-  if (!vt_picture_copy(slot, frame)) {
-    if (encoded) {
+    if (first) {
+      runner->encoded_cur_slices = 0;
+    }
+    if (runner->encoded_drop_until_key && !(frame->keyframe && first)) {
+      runner->stats.video_replaced++;
+      pthread_mutex_unlock(&runner->lock);
+      return;
+    }
+    bool over_bytes =
+        frame->encoded_size > ENCODED_VIDEO_MAX_BYTES ||
+        runner->encoded_bytes > ENCODED_VIDEO_MAX_BYTES - frame->encoded_size;
+    bool need_reset =
+        over_bytes || runner->encoded_count >= ENCODED_VIDEO_MAX_SLOTS;
+    if (need_reset) {
+      if (first && frame->keyframe &&
+          frame->encoded_size <= ENCODED_VIDEO_MAX_BYTES) {
+        /* a keyframe at the head of a full ring supersedes the old chain */
+        runner->stats.video_replaced += runner->encoded_count;
+        runner->encoded_head = 0;
+        runner->encoded_count = 0;
+        runner->encoded_bytes = 0;
+        runner->encoded_cur_slices = 0;
+      } else {
+        rollback_runner_encoded(runner);
+        runner->encoded_drop_until_key = true;
+        runner->stats.video_replaced++;
+        pthread_mutex_unlock(&runner->lock);
+        return;
+      }
+    }
+    if (!grow_runner_encoded(runner)) {
+      rollback_runner_encoded(runner);
       runner->encoded_drop_until_key = true;
+      runner->stats.video_replaced++;
+      pthread_mutex_unlock(&runner->lock);
+      return;
     }
-    pthread_mutex_unlock(&runner->lock);
-    return;
-  }
-  slot->frame.captured_ns = captured;
-  if (encoded) {
-    /* A keyframe at the head of a full ring supersedes the old chain. */
-    if (full) {
-      runner->stats.video_replaced += runner->encoded_count;
-      runner->encoded_count = 0;
+    size_t tail =
+        (runner->encoded_head + runner->encoded_count) % runner->encoded_cap;
+    if (!vt_picture_copy(&runner->encoded_video[tail], frame)) {
+      rollback_runner_encoded(runner);
+      runner->encoded_drop_until_key = true;
+      pthread_mutex_unlock(&runner->lock);
+      return;
     }
+    runner->encoded_video[tail].frame.captured_ns = captured;
     runner->encoded_drop_until_key = false;
     runner->encoded_count++;
+    runner->encoded_bytes += frame->encoded_size;
+    runner->encoded_cur_slices =
+        frame->slice_more ? runner->encoded_cur_slices + 1 : 0;
   } else {
+    vt_picture *slot = &runner->video[runner->write_picture];
+    if (!vt_picture_copy(slot, frame)) {
+      pthread_mutex_unlock(&runner->lock);
+      return;
+    }
+    slot->frame.captured_ns = captured;
     if (runner->video_ready) {
       runner->stats.video_replaced++;
     }
@@ -702,9 +788,7 @@ static void *run_app(void *opaque) {
       if (checkpoint->ok && checkpoint->load) {
         checkpoint->restored_ns = vt_ipc_now();
         runner->video_ready = false;
-        runner->encoded_head = runner->encoded_count = 0;
-        runner->encoded_input_more = false;
-        runner->encoded_drop_until_key = true;
+        reset_runner_encoded(runner, true);
         runner->audio_head = runner->audio_count = 0;
       }
       runner->checkpoint = NULL;
@@ -884,9 +968,10 @@ void vt_app_runner_close_notices(vt_app_runner *runner,
   pthread_mutex_destroy(&runner->lock);
   free(runner->video[0].bytes);
   free(runner->video[1].bytes);
-  for (size_t i = 0; i < ENCODED_VIDEO_SLOTS; i++) {
+  for (size_t i = 0; i < runner->encoded_cap; i++) {
     free(runner->encoded_video[i].bytes);
   }
+  free(runner->encoded_video);
   free(runner->encoded_borrowed.bytes);
   free(runner->reconfig_async_text);
   while (runner->deferred_head) {
@@ -1343,8 +1428,14 @@ const vt_video *vt_app_runner_take_video(vt_app_runner *runner) {
     vt_picture tmp = runner->encoded_borrowed;
     runner->encoded_borrowed = runner->encoded_video[runner->encoded_head];
     runner->encoded_video[runner->encoded_head] = tmp;
-    runner->encoded_head = (runner->encoded_head + 1) % ENCODED_VIDEO_SLOTS;
+    size_t sz = runner->encoded_borrowed.frame.encoded_size;
+    runner->encoded_bytes =
+        runner->encoded_bytes >= sz ? runner->encoded_bytes - sz : 0;
+    runner->encoded_head = (runner->encoded_head + 1) % runner->encoded_cap;
     runner->encoded_count--;
+    if (runner->encoded_cur_slices > runner->encoded_count) {
+      runner->encoded_cur_slices = runner->encoded_count;
+    }
     frame = &runner->encoded_borrowed.frame;
   } else if (runner->video_ready) {
     frame = &runner->video[runner->write_picture].frame;

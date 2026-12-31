@@ -2,6 +2,7 @@
 
 #include "admin/client.h"
 #include "apps/app.h"
+#include "client/return_store.h"
 #include "fabric/invite.h"
 #include "launcher/dispatch.h"
 #include "launcher/hosts.h"
@@ -310,6 +311,9 @@ static int dispatch_invite_and_remember(vt_host_store *store,
   bool ok = vt_dispatch_spawn(exec_path, canonical, extra_argc, extra_argv,
                               !detach, &exit_code, err, sizeof(err));
   if (!ok) {
+    if (rem_path[0]) {
+      vt_return_record_release_placeholder(rem_path);
+    }
     fprintf(stderr, "%s\n", err);
     return EXIT_FAILURE;
   }
@@ -317,8 +321,11 @@ static int dispatch_invite_and_remember(vt_host_store *store,
   if (rem_slug[0] && !detach) {
     bool saved = vt_hosts_record_return(store, rem_slug, remember_label, err,
                                         sizeof(err));
-    if (!saved && exit_code == 0) {
-      fprintf(stderr, "Could not remember host: %s.\n", err);
+    if (!saved) {
+      vt_return_record_release_placeholder(rem_path);
+      if (exit_code == 0) {
+        fprintf(stderr, "Could not remember host: %s.\n", err);
+      }
     }
   }
   return exit_code;

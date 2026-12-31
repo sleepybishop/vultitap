@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "client/runtime.h"
+#include "client/video_assembly.h"
 #include "fabric/invite.h"
 #include "fabric/qlinq_session.h"
 #include "host/session.h"
@@ -623,19 +624,19 @@ static void run_resize_and_pointer_case(const char *cert, const char *key) {
 }
 
 static void test_slice_modes(void) {
-  const unsigned slice_counts[] = {3, 17};
-  for (size_t sc = 0; sc < sizeof(slice_counts) / sizeof(*slice_counts); sc++) {
+  const struct {
+    unsigned slices;
+    size_t bytes;
+  } cases[] = {{3, 16384}, {17, 16384}, {5, 900 * 1024}};
+  for (size_t sc = 0; sc < sizeof(cases) / sizeof(*cases); sc++) {
     for (vt_video_format format = VT_PIXFMT_H264; format <= VT_PIXFMT_HEVC;
          format++) {
       for (int thread = 0; thread <= 1; thread++) {
-        /* threaded app_runner has 16 fixed slots; inline supports 17+ slices */
-        if (thread && slice_counts[sc] > 16)
-          continue;
         mock_encoded_opts opts = {.width = 1280,
                                   .height = 720,
                                   .format = format,
-                                  .idr_slices = slice_counts[sc],
-                                  .idr_slice_bytes = 16384};
+                                  .idr_slices = cases[sc].slices,
+                                  .idr_slice_bytes = cases[sc].bytes};
         vt_catalog_entry entry = {
             .id = "uhd-app",
             .ops = &mock_ops,
@@ -668,6 +669,46 @@ static void test_slice_modes(void) {
       }
     }
   }
+
+  /* late keyframe repair before a newer dropped delta must reject next delta */
+  vt_video_assembly a = {0};
+  const uint8_t pkt[4] = {0, 0, 1, 0x65};
+  const uint8_t *out_p = pkt;
+  size_t out_s = sizeof(pkt);
+  bool out_k = false;
+  uint64_t out_arr = 0;
+  /* seq 1: initial keyframe */
+  assert(vt_video_assemble_framed(&a, VT_VIDEO_BOUNDARY_FIRST, 1, 1,
+                                  VT_VIDEO_H264, false, false, true, 100,
+                                  &out_p, &out_s, &out_k, &out_arr));
+  /* seq 3: delta after gap (seq 2 missing) -> dropped, need_key armed */
+  out_p = pkt;
+  out_s = sizeof(pkt);
+  assert(!vt_video_assemble_framed(&a, VT_VIDEO_BOUNDARY_FIRST, 3, 3,
+                                   VT_VIDEO_H264, true, false, false, 300,
+                                   &out_p, &out_s, &out_k, &out_arr));
+  assert(a.need_key);
+  /* seq 2: late keyframe repair -> accepted, advances sequence to 2 */
+  out_p = pkt;
+  out_s = sizeof(pkt);
+  assert(vt_video_assemble_framed(&a, VT_VIDEO_BOUNDARY_FIRST, 2, 2,
+                                  VT_VIDEO_H264, false, false, true, 200,
+                                  &out_p, &out_s, &out_k, &out_arr));
+  /* seq 4: dependent delta after dropped seq 3 -> seq jump must reject it */
+  out_p = pkt;
+  out_s = sizeof(pkt);
+  assert(!vt_video_assemble_framed(&a, VT_VIDEO_BOUNDARY_FIRST, 4, 4,
+                                   VT_VIDEO_H264, false, false, false, 400,
+                                   &out_p, &out_s, &out_k, &out_arr));
+  assert(a.need_key && a.discontinuity);
+  /* seq 5: fresh keyframe clears need_key */
+  out_p = pkt;
+  out_s = sizeof(pkt);
+  assert(vt_video_assemble_framed(&a, VT_VIDEO_BOUNDARY_FIRST, 5, 5,
+                                  VT_VIDEO_H264, false, false, true, 500,
+                                  &out_p, &out_s, &out_k, &out_arr));
+  assert(!a.need_key && a.recovered);
+  free(a.bytes);
 }
 
 int main(int argc, char **argv) {

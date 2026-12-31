@@ -18,7 +18,7 @@ typedef struct {
 
 typedef struct {
   uint32_t id, peer_id, displaced_peer;
-  uint64_t participant;
+  uint64_t participant, detached_seq;
   bool player, can_reconnect;
   char nickname[VT_INVITE_NICK_SIZE];
   uint8_t credential[VT_INVITE_KEY_SIZE];
@@ -40,6 +40,7 @@ typedef struct {
   vt_local_observer_auth local_observer;
   uint32_t next_member;
   uint32_t next_invite;
+  uint64_t next_detach;
 } vt_invites;
 
 bool vt_invite_write_file(const char *path, const char *text);

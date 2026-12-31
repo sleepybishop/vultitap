@@ -60,7 +60,10 @@ vt_video_assemble_framed(vt_video_assembly *a, vt_video_boundary boundary,
   }
   if (a->dropping)
     a->dropping = false;
-  if (gap || (a->size && (!same || sequence != a->sequence + 1))) {
+  /* a jump past a->sequence + 1 means a prediction reference was lost even if
+   * a late keyframe repair filled an earlier sequence */
+  bool seq_jump = a->sequence && sequence != a->sequence + 1;
+  if (gap || seq_jump || (a->size && !same)) {
     a->size = 0;
     a->need_key = a->discontinuity = true;
     if ((gap || same) && !first) {

@@ -21,7 +21,7 @@ enum {
   SESSION_AUDIO_SLOTS = 4,
   SESSION_ENCODED_INIT_SLOTS = 16,
   SESSION_ENCODED_MAX_SLOTS = 256,
-  SESSION_ENCODED_MAX_BYTES = 4 * VT_VIDEO_ENCODED_MAX,
+  SESSION_ENCODED_MAX_BYTES = 16 * VT_VIDEO_ENCODED_MAX,
 };
 
 typedef struct {
@@ -987,8 +987,7 @@ static vt_checkpoint_result checkpoint_result(vt_session *session, bool load,
                                               bool ok) {
   if (ok && load) {
     session->video_pending = false;
-    session->encoded_head = session->encoded_count = 0;
-    session->encoded_drop_until_key = session->encoded_input_more = false;
+    reset_encoded_queue(session);
     session->audio_head = session->audio_count = 0;
   }
   return ok ? VT_CHECKPOINT_OK : VT_CHECKPOINT_FAILED;

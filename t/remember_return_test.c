@@ -94,6 +94,28 @@ int main(void) {
   on_rt_connected(&viewer, false);
   maybe_save_return(&viewer, false);
   check_saved(path, &exported);
+  /* observer sampling re-anchors when PTS rewinds (e.g. checkpoint restore) */
+  uint16_t px[4] = {0};
+  vt_video f1 = {.width = 2,
+                 .height = 2,
+                 .pitch_bytes = 4,
+                 .format = VT_PIXFMT_RGB565,
+                 .pixels = px,
+                 .index = 1,
+                 .pts_ns = UINT64_C(5000000000)};
+  viewer.sample_interval = UINT64_C(1000000000);
+  viewer.next_sample = 0;
+  viewer.has_sample_pts = false;
+  assert(sample_frame(&viewer, &f1));
+  assert(viewer.next_sample == UINT64_C(6000000000));
+  vt_video f_rewind = f1;
+  f_rewind.index = 2;
+  f_rewind.pts_ns = UINT64_C(1000000000);
+  viewer.observe_limit = 0;
+  viewer.frame_count = 0;
+  assert(observe_frame(&viewer, &f_rewind, 2));
+  assert(viewer.frame_count == 1 && viewer.next_sample == UINT64_C(2000000000));
+
   assert(vt_return_record_remove(path));
   assert(rmdir(dir) == 0);
   return 0;

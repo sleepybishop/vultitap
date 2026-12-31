@@ -109,7 +109,8 @@ typedef struct {
   bool has_opened_return;
   vt_return_record remembered_return;
   vt_return_record opened_return;
-  uint64_t sample_interval, next_sample, played_generation;
+  uint64_t sample_interval, next_sample, last_sample_pts, played_generation;
+  bool has_sample_pts;
   bool discover, discovery_failed;
   bool local_observer, data_dashboard, ready_signaled;
   bool have_data_sample;
@@ -461,6 +462,8 @@ static void trace_presentation(const client *viewer,
 }
 
 static bool sample_frame(client *viewer, const vt_video *frame) {
+  viewer->last_sample_pts = frame->pts_ns;
+  viewer->has_sample_pts = true;
   viewer->next_sample = frame->pts_ns > UINT64_MAX - viewer->sample_interval
                             ? UINT64_MAX
                             : frame->pts_ns + viewer->sample_interval;
@@ -481,6 +484,11 @@ static bool observe_frame(client *viewer, const vt_video *frame,
     printf("{\"v\":1,\"event\":\"gap\",\"generation\":%" PRIu64
            ",\"after\":%" PRIu64 ",\"before\":%" PRIu64 "}\n",
            rt->state.generation, rt->video_index, frame->index);
+  }
+  if (viewer->has_sample_pts && frame->pts_ns < viewer->last_sample_pts) {
+    /* checkpoint restore or source reset rewound PTS; re-anchor sampling */
+    viewer->next_sample = 0;
+    viewer->has_sample_pts = false;
   }
   if (frame->pts_ns < viewer->next_sample) {
     return true;
@@ -727,6 +735,7 @@ static void on_rt_reconnecting(void *opaque) {
   if (viewer->discover) {
     clear_texture(viewer);
     viewer->next_sample = 0;
+    viewer->has_sample_pts = false;
     viewer->selected = (vt_stream_offer){0};
     viewer->selection_status = VT_DISCOVERY_PENDING;
   }
@@ -772,6 +781,7 @@ static bool on_rt_playback_refresh(void *opaque, bool wants_app,
   viewer->dirty = true;
   if (viewer->rt->observe) {
     viewer->next_sample = 0;
+    viewer->has_sample_pts = false;
     return true;
   }
   if (viewer->discover) {
@@ -848,6 +858,7 @@ static void on_rt_discovery(void *opaque, vt_discovery_status status,
         viewer->selected.binding != selected->binding) {
       clear_texture(viewer);
       viewer->next_sample = 0;
+      viewer->has_sample_pts = false;
     }
     viewer->selected_generation = catalog ? catalog->generation : 0;
     viewer->selected = selected ? *selected : (vt_stream_offer){0};
@@ -928,6 +939,10 @@ static bool on_rt_stream_video(void *opaque, const vt_stream_offer *offer,
     return true;
   }
   if (viewer->sample_interval) {
+    if (viewer->has_sample_pts && frame->pts_ns < viewer->last_sample_pts) {
+      viewer->next_sample = 0;
+      viewer->has_sample_pts = false;
+    }
     if (frame->pts_ns < viewer->next_sample) {
       return true;
     }
@@ -3742,6 +3757,9 @@ int main(int argc, char **argv) {
   if (ok) {
     ok = run(viewer, frame_limit);
     maybe_save_return(viewer, true);
+  }
+  if (viewer->remember_path && !viewer->remember_saved) {
+    vt_return_record_release_placeholder(viewer->remember_path);
   }
   bool return_rejected =
       using_return && viewer->rt && viewer->rt->return_rejected;
