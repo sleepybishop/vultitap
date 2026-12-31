@@ -12,6 +12,9 @@ FILE *vt_file_open_read(const char *path, size_t max_size, bool allow_empty,
 /* read a non-empty regular file into a caller-owned buffer */
 void *vt_file_read(const char *path, size_t max_size, size_t *length);
 
+/* open the parent directory of path with O_CLOEXEC */
+int vt_file_open_parent(const char *path);
+
 /* fsync the parent directory of path */
 bool vt_file_sync_parent(const char *path);
 

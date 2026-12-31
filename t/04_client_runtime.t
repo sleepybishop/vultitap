@@ -13,6 +13,17 @@ subtest 'input heartbeat and camera recovery' => sub {
     pass('input heartbeat and camera recovery passed');
 };
 
+subtest 'independent video retries' => sub {
+    run_prog(build_bin('net-video-retry-test'));
+    pass('raw video can progress alongside H.264');
+};
+
+subtest 'Venus keyframe recovery' => sub {
+    my (undef, $out) = run_prog(build_bin('venus-keyframe-test'));
+    plan skip_all => 'V4L2 disabled' if $out =~ /V4L2 disabled/;
+    pass('refresh request survives a deferred keyframe');
+};
+
 subtest 'client recovery' => sub {
     run_prog(build_bin('client-recovery-test'));
     pass('client-recovery-test passed');

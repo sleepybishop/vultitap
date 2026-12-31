@@ -61,10 +61,10 @@ void *vt_file_read(const char *path, size_t max_size, size_t *length) {
   return bytes;
 }
 
-bool vt_file_sync_parent(const char *path) {
+int vt_file_open_parent(const char *path) {
   if (!path || !*path) {
     errno = EINVAL;
-    return false;
+    return -1;
   }
   const char *slash = strrchr(path, '/');
   int dir_fd = -1;
@@ -82,6 +82,11 @@ bool vt_file_sync_parent(const char *path) {
       free(dir);
     }
   }
+  return dir_fd;
+}
+
+bool vt_file_sync_parent(const char *path) {
+  int dir_fd = vt_file_open_parent(path);
   if (dir_fd < 0)
     return false;
   int rc;

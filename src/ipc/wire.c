@@ -270,10 +270,20 @@ bool vt_ipc_pending(const vt_ipc_queue *queue) {
 }
 
 static unsigned next_latest(const vt_ipc_queue *queue) {
-  /* Stream samples must not overtake their catalog declaration. */
+  /* only declarations form a barrier for latest stream samples */
+  bool declaration_pending = false;
+  for (size_t i = 0; i < queue->ordered_count; i++) {
+    const vt_ipc_tx *tx =
+        &queue->ordered[(queue->ordered_head + i) % VT_IPC_ORDERED_SLOTS];
+    if (tx->length >= VT_IPC_HEADER &&
+        vt_get16(tx->bytes + 6) == VT_IPC_STREAMS_DECLARE) {
+      declaration_pending = true;
+      break;
+    }
+  }
   for (unsigned i = 0; i < VT_IPC_MEDIA_SLOTS; i++) {
     unsigned slot = (queue->next + i) % VT_IPC_MEDIA_SLOTS;
-    if (queue->latest[slot].length && (slot < 2 || !queue->ordered_count)) {
+    if (queue->latest[slot].length && (slot < 2 || !declaration_pending)) {
       return slot;
     }
   }

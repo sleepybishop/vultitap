@@ -40,6 +40,12 @@ typedef struct {
 } snapshot_delivery;
 
 typedef struct {
+  uint8_t *bytes;
+  size_t size, capacity;
+  uint64_t generation, sequence, captured_ns, expires_ns, retry_at;
+} pending_raw_video;
+
+typedef struct {
   uint32_t peer_id;
   uint64_t participant;
   size_t record_limit;
@@ -78,7 +84,6 @@ enum { VIDEO_RECORD_MAX = QLINQ_MAX_FEC_OBJECT_BYTES };
 typedef struct {
   uint64_t generation, queued_ns, capture_floor;
   uint64_t raw_binding, compact_binding, predictive_binding;
-  uint32_t raw_catalog_width, raw_catalog_height;
   uint32_t predictive_catalog_width, predictive_catalog_height;
   bool raw, compact, predictive;
   vt_video_codec codec_mode;
@@ -209,12 +214,14 @@ struct vt_net_host {
   vt_invites *invites;
   vt_frame_worker *encoder;
   const encoded_video *video_sending;
+  pending_raw_video raw_pending[2];
   qlinq_send_result_t raw_send, compact_send, predictive_send;
   vt_compact_encoder *compressor;
   uint64_t video_generation, video_interval, video_due, capped_frames;
   uint64_t video_budget_ns, video_deadline_skips, video_retry_at;
   uint64_t audio_blocks, audio_payload_bytes, audio_backpressure;
   uint64_t rate_window_start_ns, rate_frames, rate_bytes;
+  uint64_t rate_last_video_sequence;
   double measured_fps, measured_bps;
   FILE *trace;
 
@@ -623,6 +630,8 @@ void vt_net_host_close(vt_net_host *host) {
       free(host->admin_replies[i].bytes);
     }
     free(host->passthrough_buf);
+    free(host->raw_pending[0].bytes);
+    free(host->raw_pending[1].bytes);
     vt_frame_worker_close(host->encoder);
     vt_compact_close(host->compressor);
     vt_predictive_close(&host->predictive_encoder);
@@ -2950,6 +2959,10 @@ uint64_t vt_net_host_retry_at(const vt_net_host *host) {
   }
   if (host->passthrough_retry_at && host->passthrough_retry_at < next)
     next = host->passthrough_retry_at;
+  for (size_t i = 0; i < 2; i++) {
+    if (host->raw_pending[i].size && host->raw_pending[i].retry_at < next)
+      next = host->raw_pending[i].retry_at;
+  }
   if (host->video_retry_at && host->video_retry_at < next)
     next = host->video_retry_at;
   if (host->switch_heartbeat && host->switch_heartbeat < next)
@@ -3282,6 +3295,7 @@ static bool publish_control(vt_net_host *host, vt_session_view view) {
   if (host->rate_generation != view.generation) {
     host->rate_generation = view.generation;
     host->rate_window_start_ns = host->rate_frames = host->rate_bytes = 0;
+    host->rate_last_video_sequence = 0;
     host->measured_fps = host->measured_bps = 0;
     host->adapt_eval_at_ns = 0;
     host->adapt_bad_streak = host->adapt_good_streak = 0;
@@ -3485,6 +3499,11 @@ static bool encode_predictive(vt_net_host *host, const video_job *job,
     }
     return false;
   }
+  if (force && !key) {
+    /* hardware may defer a force request (notably during venus startup);
+     * a successful delta does not satisfy a subscriber waiting for an IDR */
+    atomic_store(&host->force_key, true);
+  }
   if (key) {
     host->last_predictive_key = frame->encode_start_ns;
   }
@@ -3533,8 +3552,8 @@ static bool encode_video(void *opaque, const void *input, void *output) {
       .keyframe = true,
       .has_frame_index = true,
       .frame_index = video->index,
-      .has_dims = video->width != job->raw_catalog_width ||
-                  video->height != job->raw_catalog_height,
+      /* raw and compact bindings can have different catalog dimensions */
+      .has_dims = true,
       .width = video->width,
       .height = video->height,
       .echo_count = video->echo_count,
@@ -3933,9 +3952,6 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
   job->raw_binding = raw_offer ? raw_offer->binding : 0;
   job->compact_binding = compact_offer ? compact_offer->binding : 0;
   job->predictive_binding = pred_offer ? pred_offer->binding : 0;
-  const vt_stream_offer *raw_dim_ref = raw_offer ? raw_offer : compact_offer;
-  job->raw_catalog_width = raw_dim_ref ? raw_dim_ref->width : video->width;
-  job->raw_catalog_height = raw_dim_ref ? raw_dim_ref->height : video->height;
   job->predictive_catalog_width = pred_offer ? pred_offer->width : video->width;
   job->predictive_catalog_height =
       pred_offer ? pred_offer->height : video->height;
@@ -4042,6 +4058,16 @@ static void note_media_tx(vt_net_host *host, size_t bytes, bool is_video,
   }
 }
 
+/* the same picture can finish on several tracks in different service cycles;
+ * predictive-only pictures have no raw sequence and finish just once */
+static void note_video_tx(vt_net_host *host, size_t bytes, uint64_t sequence,
+                          uint64_t now) {
+  bool fresh = !sequence || sequence > host->rate_last_video_sequence;
+  if (sequence && fresh)
+    host->rate_last_video_sequence = sequence;
+  note_media_tx(host, bytes, fresh, now);
+}
+
 static void note_abandoned_video(vt_track_send_stats *stats,
                                  qlinq_send_result_t result, bool expired) {
   if (stats && result == QLINQ_SEND_WOULD_BLOCK) {
@@ -4052,7 +4078,70 @@ static void note_abandoned_video(vt_track_send_stats *stats,
   }
 }
 
+/* worker output is recycled by take(), so independently retrying raw
+ * records own their bytes while predictive output continues to advance */
+static void flush_raw_video(vt_net_host *host, uint64_t generation) {
+  uint64_t now = vt_ipc_now();
+  for (size_t i = 0; i < 2; i++) {
+    pending_raw_video *p = &host->raw_pending[i];
+    if (!p->size)
+      continue;
+    if (p->generation != generation || p->captured_ns < host->capture_floor) {
+      p->size = 0;
+      continue;
+    }
+    vt_track_send_stats *stats = vt_outputs_net_media_stats(
+        host->outputs, i ? &vt_net_compact_video_stream : &vt_net_video_stream);
+    if (now + 1000 > p->expires_ns) {
+      host->video_deadline_skips++;
+      note_abandoned_video(stats, QLINQ_SEND_WOULD_BLOCK, true);
+      p->size = 0;
+      continue;
+    }
+    if (now < p->retry_at)
+      continue;
+    qlinq_record_t record = {.sequence = p->sequence,
+                             .group_id = generation,
+                             .data = p->bytes,
+                             .size = p->size,
+                             .priority = VT_NET_PRIO_STANDARD};
+    qlinq_send_result_t result = send_video(
+        i ? host->compact_video : host->video, record, p->expires_ns, stats);
+    if (result == QLINQ_SEND_WOULD_BLOCK) {
+      uint64_t retry = now + UINT64_C(4000000);
+      p->retry_at = retry < p->expires_ns ? retry : p->expires_ns;
+    } else {
+      if (result == QLINQ_SEND_SENT || result == QLINQ_SEND_BUFFERED ||
+          result == QLINQ_SEND_PARTIAL)
+        note_video_tx(host, p->size, p->sequence, now);
+      p->size = 0;
+    }
+  }
+}
+
+static bool retain_raw_video(pending_raw_video *p, const encoded_video *frame,
+                             const uint8_t *bytes, size_t size,
+                             uint64_t expires_ns) {
+  if (p->capacity < size) {
+    uint8_t *copy = realloc(p->bytes, size);
+    if (!copy)
+      return false;
+    p->bytes = copy;
+    p->capacity = size;
+  }
+  memcpy(p->bytes, bytes, size);
+  p->size = size;
+  p->generation = frame->generation;
+  p->sequence = frame->video_sequence;
+  p->captured_ns = frame->captured_ns;
+  p->expires_ns = expires_ns;
+  uint64_t retry = vt_ipc_now() + UINT64_C(4000000);
+  p->retry_at = retry < expires_ns ? retry : expires_ns;
+  return true;
+}
+
 static bool publish_video(vt_net_host *host, uint64_t generation) {
+  flush_raw_video(host, generation);
   const encoded_video *frame = host->video_sending;
   if (frame && frame->generation == generation &&
       frame->captured_ns >= host->capture_floor && host->video_retry_at &&
@@ -4079,13 +4168,14 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
       return true;
     }
     host->video_sending = frame;
-    host->raw_send = frame->raw_size && has_subscribers(host->video)
+    host->raw_send = !host->raw_pending[0].size && frame->raw_size &&
+                             has_subscribers(host->video)
                          ? QLINQ_SEND_WOULD_BLOCK
                          : QLINQ_SEND_NO_SUBSCRIBERS;
-    host->compact_send =
-        frame->compressed_size && has_subscribers(host->compact_video)
-            ? QLINQ_SEND_WOULD_BLOCK
-            : QLINQ_SEND_NO_SUBSCRIBERS;
+    host->compact_send = !host->raw_pending[1].size && frame->compressed_size &&
+                                 has_subscribers(host->compact_video)
+                             ? QLINQ_SEND_WOULD_BLOCK
+                             : QLINQ_SEND_NO_SUBSCRIBERS;
     host->predictive_send =
         frame->predictive_size && has_subscribers(host->predictive)
             ? QLINQ_SEND_WOULD_BLOCK
@@ -4144,6 +4234,18 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
     host->predictive_send =
         send_video(host->predictive, record, expires_ns, predictive);
   }
+  if (host->raw_send == QLINQ_SEND_WOULD_BLOCK) {
+    if (!retain_raw_video(&host->raw_pending[0], frame, frame->raw,
+                          frame->raw_size, expires_ns))
+      return false;
+    host->raw_send = QLINQ_SEND_NO_SUBSCRIBERS;
+  }
+  if (host->compact_send == QLINQ_SEND_WOULD_BLOCK) {
+    if (!retain_raw_video(&host->raw_pending[1], frame, frame->compressed,
+                          frame->compressed_size, expires_ns))
+      return false;
+    host->compact_send = QLINQ_SEND_NO_SUBSCRIBERS;
+  }
   if (!media_send_valid(host->raw_send) ||
       !media_send_valid(host->compact_send) ||
       !media_send_valid(host->predictive_send)) {
@@ -4163,19 +4265,12 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
                          host->predictive_send == QLINQ_SEND_BUFFERED ||
                          host->predictive_send == QLINQ_SEND_PARTIAL;
   bool any_sent = raw_sent || compact_sent || predictive_sent;
-  if (host->raw_send == QLINQ_SEND_WOULD_BLOCK ||
-      host->compact_send == QLINQ_SEND_WOULD_BLOCK ||
-      host->predictive_send == QLINQ_SEND_WOULD_BLOCK) {
+  if (host->predictive_send == QLINQ_SEND_WOULD_BLOCK) {
     /* let a newer picture through when blocked; back off retries so
      * sustained backpressure never spins the host loop at 100% CPU */
     uint64_t now = vt_ipc_now();
     bool fresher_ready = vt_frame_worker_output_pending(host->encoder);
-    /* a large raw fallback can take several FEC batches to finish. replacing
-     * every partial frame at 33 ms can prevent even one frame arriving */
-    bool raw_in_progress = host->raw_send == QLINQ_SEND_WOULD_BLOCK &&
-                           frame->raw_size > QLINQ_MAX_FEC_RECORD_BYTES;
-    uint64_t stale_at =
-        raw_in_progress ? expires_ns : frame->captured_ns + UINT64_C(33000000);
+    uint64_t stale_at = frame->captured_ns + UINT64_C(33000000);
     if (now + 1000 <= expires_ns &&
         (!fresher_ready || (!any_sent && now < stale_at))) {
       uint64_t retry = now + UINT64_C(4000000);
@@ -4183,13 +4278,9 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
       return true;
     }
     bool expired = now + 1000 > expires_ns;
-    note_abandoned_video(raw, host->raw_send, expired);
-    note_abandoned_video(compact, host->compact_send, expired);
     note_abandoned_video(predictive, host->predictive_send, expired);
     host->video_deadline_skips++;
-    if (host->predictive_send == QLINQ_SEND_WOULD_BLOCK) {
-      atomic_store(&host->force_key, true);
-    }
+    atomic_store(&host->force_key, true);
   }
   if (host->predictive_send == QLINQ_SEND_PARTIAL) {
     atomic_store(&host->force_key, true);
@@ -4206,7 +4297,7 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
     sent_bytes += frame->raw_size;
   }
   if (sent_bytes) {
-    note_media_tx(host, sent_bytes, true, vt_ipc_now());
+    note_video_tx(host, sent_bytes, sequence, vt_ipc_now());
   }
   trace_video(host, frame, sequence, host->raw_send, host->compact_send,
               host->predictive_send);

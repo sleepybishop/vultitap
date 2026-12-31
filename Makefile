@@ -123,8 +123,9 @@ RECORD_SOURCES = src/ipc/record.c src/ipc/codec.c src/fabric/discovery.c
 IPC_SOURCES = $(RECORD_SOURCES) src/ipc/wire.c src/fabric/stream_source.c $(PLATFORM_SOURCES)
 HELPER_SDK_SOURCES = src/ipc/helper.c src/apps/checkpoint.c $(IPC_SOURCES)
 VTAP_TEST = $(BUILD_DIR)/vtap-test
-AUDIO_SCHEDULER_TEST = $(BUILD_DIR)/ipc-audio-scheduler-test
-RECOVERY_TESTS = $(BUILD_DIR)/client-recovery-test $(BUILD_DIR)/input-heartbeat-test $(BUILD_DIR)/camera-recovery-test
+HELPER_TESTS = $(BUILD_DIR)/ipc-audio-scheduler-test $(BUILD_DIR)/ipc-helper-recovery-test
+RECOVERY_TESTS = $(BUILD_DIR)/client-recovery-test $(BUILD_DIR)/input-heartbeat-test $(BUILD_DIR)/camera-recovery-test \
+                 $(BUILD_DIR)/net-video-retry-test $(BUILD_DIR)/venus-keyframe-test
 SDL_TESTS = $(BUILD_DIR)/remember-return-test $(BUILD_DIR)/opus-stall-test
 OUTPUT_PACING_TEST = $(BUILD_DIR)/output-pacing-test
 PASSTHROUGH_PACING_TEST = $(BUILD_DIR)/passthrough-pacing-test
@@ -161,7 +162,7 @@ QLINQ_HOST_SOURCES = $(QLINQ_COMMON_SOURCES) $(TRANSFER_SOURCES) src/fabric/outp
 QLINQ_HEADERS = $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/repair_policy.h $(QLINQ_DIR)/src/common/qlinq_scheduler.h
 HOST_PROVISION_SOURCES = src/host/display.c src/host/control.c src/host/app_upload.c $(CMSGPACK_SOURCE)
 
-CODEC_SENSITIVE = src/fabric/qlinq_session.c src/media/codecs.c src/client/runtime.c t/client_recovery.c t/passthrough_pacing_test.c t/input_heartbeat_test.c t/camera_recovery_test.c
+CODEC_SENSITIVE = src/fabric/qlinq_session.c src/media/codecs.c src/client/runtime.c t/client_recovery.c t/passthrough_pacing_test.c t/input_heartbeat_test.c t/camera_recovery_test.c t/net_video_retry.c t/venus_keyframe_test.c
 SDL_SENSITIVE = src/client/sdl_common.c src/client/main.c src/client/media_capture.c t/remember_return_test.c t/opus_stall_test.c
 to_objs = $(foreach s,$(1),$(if $(filter $(s),$(SDL_SENSITIVE)),$(BUILD_DIR)/sdl/$(s:.c=.o),$(if $(filter $(s),$(CODEC_SENSITIVE)),$(BUILD_DIR)/codec/$(s:.c=.o),$(BUILD_DIR)/obj/$(s:.c=.o))))
 
@@ -218,10 +219,10 @@ $(BUILD_DIR)/sdl/%.o: %.c Makefile $(CONFIG_STAMP) $(SDL_STAMP) $(QLINQ_HEADERS)
 .PHONY: all check test clean indent
 all: $(TEST_APP_HELPER) $(SESSION_TEST) $(IPC_TEST)
 
-check: all $(APP_RUNNER_TEST) $(AV_SYNC_TEST) $(OUTPUT_PACING_TEST) $(AUDIO_SCHEDULER_TEST)
+check: all $(APP_RUNNER_TEST) $(AV_SYNC_TEST) $(OUTPUT_PACING_TEST) $(HELPER_TESTS)
 	$(PROVE_RUN) t/01_core.t
 
-test: all $(APP_RUNNER_TEST) $(AV_SYNC_TEST) $(OUTPUT_PACING_TEST) $(AUDIO_SCHEDULER_TEST) \
+test: all $(APP_RUNNER_TEST) $(AV_SYNC_TEST) $(OUTPUT_PACING_TEST) $(HELPER_TESTS) \
       qlinq $(CLI_EMIT_TEST) $(PASSTHROUGH_PACING_TEST) $(RECOVERY_TESTS) \
       $(DISCOVERY_TEST) $(CLIENT_UI_TEST) $(CLIENT_RUNTIME_TEST) \
       $(TRANSFER_TEST) $(SENDER_TEST) $(ARTIFACT_TEST) $(QLINQ_CLIENT) $(SDL_TESTS)
@@ -373,13 +374,21 @@ $(CLIENT_UI_TEST): $(call to_objs,t/client_ui_test.c $(CLIENT_UI_SOURCES) $(PLAT
 $(CLIENT_RUNTIME_TEST): $(call to_objs,src/ipc/helper.c t/client_runtime_test.c $(TEST_APP_SOURCE) $(CLIENT_RUNTIME_SOURCES) $(QLINQ_HOST_SOURCES) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
-$(AUDIO_SCHEDULER_TEST): $(call to_objs,t/ipc_audio_scheduler_test.c $(filter-out src/ipc/helper.c src/ipc/wire.c,$(HELPER_SDK_SOURCES)) $(COMPACT_SOURCE)) | $(BUILD_DIR)
+$(BUILD_DIR)/ipc-audio-scheduler-test: $(call to_objs,t/ipc_audio_scheduler_test.c)
+$(BUILD_DIR)/ipc-helper-recovery-test: $(call to_objs,t/ipc_helper_recovery_test.c)
+$(HELPER_TESTS): $(call to_objs,$(filter-out src/ipc/helper.c src/ipc/wire.c,$(HELPER_SDK_SOURCES)) $(COMPACT_SOURCE)) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(COMPACT_LIBS) $(LDLIBS)
 
 $(BUILD_DIR)/input-heartbeat-test: $(call to_objs,t/input_heartbeat_test.c $(filter-out src/client/runtime.c,$(CLIENT_SDK_SRCS))) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(BUILD_DIR)/camera-recovery-test: $(call to_objs,t/camera_recovery_test.c $(filter-out src/fabric/qlinq_session.c src/fabric/qlinq_protocol.c,$(QLINQ_HOST_SOURCES)) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+
+$(BUILD_DIR)/net-video-retry-test: $(call to_objs,t/net_video_retry.c $(filter-out src/fabric/qlinq_session.c,$(QLINQ_HOST_SOURCES)) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
+
+$(BUILD_DIR)/venus-keyframe-test: $(call to_objs,t/venus_keyframe_test.c $(filter-out src/fabric/qlinq_session.c src/media/codecs.c,$(QLINQ_HOST_SOURCES)) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
 $(BUILD_DIR)/remember-return-test: $(call to_objs,t/remember_return_test.c $(filter-out src/client/main.c,$(CLIENT_SOURCES))) $(CLIENT_SDK_LIB) $(QLINQ_LIB) | $(BUILD_DIR)

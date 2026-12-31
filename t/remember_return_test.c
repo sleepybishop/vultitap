@@ -1,16 +1,12 @@
 /* exercise viewer callbacks without opening SDL or a network */
 #define main viewer_program_main
 #define vt_client_export_return stub_vt_client_export_return
-#define vt_return_record_save stub_vt_return_record_save
 #include "../src/client/main.c"
 #undef main
 #undef vt_client_export_return
-#undef vt_return_record_save
 #include <assert.h>
 
 static vt_return_record exported;
-static unsigned saves;
-static bool record_exists;
 
 bool stub_vt_client_export_return(const vt_client_runtime *rt,
                                   vt_return_record *rec) {
@@ -18,16 +14,30 @@ bool stub_vt_client_export_return(const vt_client_runtime *rt,
   *rec = exported;
   return true;
 }
-bool stub_vt_return_record_save(const char *path, const vt_return_record *rec) {
-  (void)path;
-  (void)rec;
-  saves++;
-  record_exists = true;
-  return true;
+
+static void check_saved(const char *path, const vt_return_record *expected) {
+  vt_return_record rec;
+  assert(vt_return_record_load(path, &rec));
+  assert(rec.port == expected->port && !strcmp(rec.address, expected->address));
+  assert(!strcmp(rec.tls_name, expected->tls_name));
+  assert(rec.trust_size == expected->trust_size &&
+         !memcmp(rec.trust, expected->trust, rec.trust_size));
+  assert(!strcmp(rec.app_id, expected->app_id));
+  assert(!strcmp(rec.app_profile, expected->app_profile));
+  assert(!memcmp(rec.credential, expected->credential, sizeof(rec.credential)));
+  vt_return_record_cleanse(&rec);
 }
+
 int main(void) {
+  char dir[] = "/tmp/vt-remember-XXXXXX";
+  assert(mkdtemp(dir));
+  char path[128];
+  snprintf(path, sizeof(path), "%s/return.vtr", dir);
+  exported.participant = 1;
+  exported.credential[0] = 1;
+  exported.trust_size = 2;
   vt_client_runtime rt = {.have_welcome = true, .have_state = true};
-  client viewer = {.rt = &rt, .remember_path = "return.vtr"};
+  client viewer = {.rt = &rt, .remember_path = path};
   snprintf(exported.address, sizeof(exported.address), "127.0.0.1");
   exported.port = 1234;
   snprintf(exported.tls_name, sizeof(exported.tls_name), "first.local");
@@ -35,33 +45,49 @@ int main(void) {
   snprintf(exported.app_profile, sizeof(exported.app_profile), "same-profile");
   on_rt_connected(&viewer, false);
   maybe_save_return(&viewer, false);
-  assert(record_exists && saves == 1);
+  check_saved(path, &exported);
+  strcpy(exported.app_id, "second-app");
+  maybe_save_return(&viewer, false);
+  check_saved(path, &exported);
   /* forget-return removes a record during the live session */
-  record_exists = false;
+  assert(vt_return_record_remove(path));
   maybe_save_return(&viewer, false);
   on_rt_connected(&viewer, true);
   maybe_save_return(&viewer, false);
-  assert(!record_exists && saves == 1);
+  assert(access(path, F_OK) < 0 && errno == ENOENT);
+  strcpy(exported.app_id, "third-app");
+  maybe_save_return(&viewer, false);
+  strcpy(exported.app_profile, "third-profile");
+  maybe_save_return(&viewer, true);
+  assert(access(path, F_OK) < 0 && errno == ENOENT);
   /* a different host with identical app/profile needs its own record */
   exported.port++;
   maybe_save_return(&viewer, false);
-  assert(record_exists && saves == 2);
+  check_saved(path, &exported);
   snprintf(exported.address, sizeof(exported.address), "127.0.0.2");
   maybe_save_return(&viewer, false);
-  assert(saves == 3);
+  check_saved(path, &exported);
   snprintf(exported.tls_name, sizeof(exported.tls_name), "second.local");
   maybe_save_return(&viewer, false);
-  assert(saves == 4);
+  check_saved(path, &exported);
   exported.trust_size = 1;
   exported.trust[0] = 7;
   maybe_save_return(&viewer, false);
-  assert(saves == 5);
+  check_saved(path, &exported);
   exported.trust[0] = 8;
   maybe_save_return(&viewer, false);
-  assert(saves == 6);
-  record_exists = false;
+  check_saved(path, &exported);
+  /* a concurrent explicit save supersedes the old viewer */
+  vt_return_record other = exported;
+  other.credential[0]++;
+  assert(vt_return_record_save(path, &other));
+  strcpy(exported.app_id, "fourth-app");
+  maybe_save_return(&viewer, false);
+  check_saved(path, &other);
   on_rt_connected(&viewer, false);
   maybe_save_return(&viewer, false);
-  assert(record_exists && saves == 7);
+  check_saved(path, &exported);
+  assert(vt_return_record_remove(path));
+  assert(rmdir(dir) == 0);
   return 0;
 }

@@ -2871,20 +2871,21 @@ static void maybe_save_return(client *viewer, bool allow_without_state) {
   }
   vt_return_record rec;
   if (vt_client_export_return(viewer->rt, &rec)) {
-    bool changed =
+    bool new_session =
         !viewer->remember_saved || viewer->remembered_return.port != rec.port ||
         viewer->remembered_return.participant != rec.participant ||
-        viewer->remembered_return.player != rec.player ||
         strcmp(viewer->remembered_return.address, rec.address) != 0 ||
         strcmp(viewer->remembered_return.tls_name, rec.tls_name) != 0 ||
         viewer->remembered_return.trust_size != rec.trust_size ||
-        memcmp(viewer->remembered_return.trust, rec.trust, rec.trust_size) !=
-            0 ||
+        memcmp(viewer->remembered_return.trust, rec.trust, rec.trust_size) != 0;
+    bool changed =
+        new_session || viewer->remembered_return.player != rec.player ||
         strcmp(viewer->remembered_return.app_id, rec.app_id) != 0 ||
         strcmp(viewer->remembered_return.app_profile, rec.app_profile) != 0 ||
         strcmp(viewer->remembered_return.view, rec.view) != 0;
     if (changed) {
-      if (vt_return_record_save(viewer->remember_path, &rec)) {
+      if (new_session ? vt_return_record_save(viewer->remember_path, &rec)
+                      : vt_return_record_refresh(viewer->remember_path, &rec)) {
         viewer->remember_saved = true;
         viewer->remembered_return = rec;
         memset(viewer->remembered_return.credential, 0,
@@ -3739,7 +3740,7 @@ int main(int argc, char **argv) {
   bool return_rejected =
       using_return && viewer->rt && viewer->rt->return_rejected;
   if (return_rejected && viewer->return_file) {
-    unlink(viewer->return_file);
+    (void)vt_return_record_remove(viewer->return_file);
     fputs("Saved return record is no longer valid and has been cleared.\n",
           stderr);
   }

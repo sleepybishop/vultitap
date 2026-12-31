@@ -4462,7 +4462,8 @@ static int hd_resize_step(vt_app *app, uint64_t now_ns, uint64_t *next_ns) {
       a->out.video(a->out.context, a->out.generation, &f);
     }
     int16_t samples[1600 * 2] = {0};
-    vt_audio block = {.samples = samples, .frame_count = 1600,
+    vt_audio block = {.samples = samples,
+                      .frame_count = 1600,
                       .first_sample = (a->frames - 1) * 1600,
                       .pts_ns = now_ns};
     a->out.audio(a->out.context, a->out.generation, &block);
@@ -4533,7 +4534,8 @@ static void test_hd_odd_rgb_resize_and_return(const char *cert,
   yuv_small_probe probe = {0};
   vt_client_config ccfg = {
       .follow = true,
-      .callbacks = {.opaque = &probe, .on_video_frame = on_hd_resize_frame,
+      .callbacks = {.opaque = &probe,
+                    .on_video_frame = on_hd_resize_frame,
                     .on_audio_block = cb_audio},
   };
   probe.client.rt = vt_client_create(&ccfg);
@@ -4544,8 +4546,8 @@ static void test_hd_odd_rgb_resize_and_return(const char *cert,
   const struct {
     uint32_t w;
     uint32_t h;
-  } phases[] = {{1280, 720}, {321, 240}, {1280, 720}, {322, 240},
-                 {641, 360}, {1280, 720}};
+  } phases[] = {{1280, 720}, {321, 240}, {1280, 720},
+                {322, 240},  {641, 360}, {1280, 720}};
   for (size_t i = 0; i < sizeof(phases) / sizeof(*phases); i++) {
     atomic_store(&control.width, phases[i].w);
     atomic_store(&control.height, phases[i].h);

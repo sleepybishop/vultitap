@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -206,10 +207,7 @@ bool vt_return_record_read_fd(int fd, vt_return_record *record) {
   return decoded;
 }
 
-bool vt_return_record_save(const char *path, const vt_return_record *record) {
-  if (!path || !*path || !record || !vt_return_record_valid(record)) {
-    return false;
-  }
+static bool write_record(const char *path, const vt_return_record *record) {
   size_t plen = strlen(path);
   static const char suffix[] = ".tmp.XXXXXX";
   char *tmp = malloc(plen + sizeof(suffix));
@@ -239,6 +237,7 @@ bool vt_return_record_save(const char *path, const vt_return_record *record) {
 
 bool vt_return_record_load(const char *path, vt_return_record *record) {
   if (!record) {
+    errno = EINVAL;
     return false;
   }
   int fd = vt_file_open_regular_ro(path);
@@ -246,6 +245,76 @@ bool vt_return_record_load(const char *path, vt_return_record *record) {
     return false;
   }
   bool ok = vt_return_record_read_fd(fd, record);
+  int err = ok ? 0 : (errno ? errno : EIO);
   close(fd);
+  if (!ok) {
+    errno = err;
+  }
+  return ok;
+}
+
+/* the record itself changes inode on each atomic save. serialize refreshes,
+ * explicit saves and forget-return using the stable containing directory. */
+static int lock_returns(const char *path) {
+  int fd = vt_file_open_parent(path);
+  if (fd >= 0) {
+    while (flock(fd, LOCK_EX) < 0) {
+      if (errno != EINTR) {
+        close(fd);
+        return -1;
+      }
+    }
+  }
+  return fd;
+}
+
+static bool store_record(const char *path, const vt_return_record *record,
+                         bool refresh) {
+  if (!vt_return_record_valid(record)) {
+    return false;
+  }
+  int lock = lock_returns(path);
+  if (lock < 0) {
+    return false;
+  }
+  bool ok = true, save = true;
+  if (refresh) {
+    vt_return_record current = {0};
+    errno = 0;
+    if (!vt_return_record_load(path, &current)) {
+      ok = errno == ENOENT;
+      save = false;
+    } else {
+      save = current.participant == record->participant &&
+             CRYPTO_memcmp(current.credential, record->credential,
+                           sizeof(current.credential)) == 0;
+    }
+    vt_return_record_cleanse(&current);
+  }
+  if (save) {
+    ok = write_record(path, record);
+  }
+  close(lock);
+  return ok;
+}
+
+bool vt_return_record_save(const char *path, const vt_return_record *record) {
+  return store_record(path, record, false);
+}
+
+bool vt_return_record_refresh(const char *path,
+                              const vt_return_record *record) {
+  return store_record(path, record, true);
+}
+
+bool vt_return_record_remove(const char *path) {
+  int lock = lock_returns(path);
+  if (lock < 0) {
+    return errno == ENOENT;
+  }
+  bool ok = unlink(path) == 0 || errno == ENOENT;
+  int error = errno;
+  close(lock);
+  errno = error;
   return ok;
 }

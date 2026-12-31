@@ -43,7 +43,9 @@ typedef struct {
   bool closed;
   bool failed;
   bool used_ordered;
-  bool h264_drop_until_key;
+  bool h264_drop_until_key, encoded_input_more;
+  uint64_t encoded_input_index, encoded_input_pts;
+  uint64_t camera_ready_lease[VT_MAX_ENDPOINTS];
   bool slot_ordered[VT_CATALOG_TRACKS];
   uint8_t *shm_base;
   size_t shm_size;
@@ -294,6 +296,7 @@ static int register_helper(helper_ctx *h) {
         return -1;
       }
       h->generation = rx->header.generation;
+      memset(h->camera_ready_lease, 0, sizeof(h->camera_ready_lease));
       vt_ipc_consume(rx);
       return 0;
     }
@@ -382,8 +385,14 @@ static void on_video(void *context, uint64_t generation,
   helper_ctx *h = context;
   if (video &&
       (video->format == VT_PIXFMT_H264 || video->format == VT_PIXFMT_HEVC)) {
+    bool first = !h->encoded_input_more ||
+                 h->encoded_input_index != video->index ||
+                 h->encoded_input_pts != video->pts_ns;
+    h->encoded_input_more = video->slice_more;
+    h->encoded_input_index = video->index;
+    h->encoded_input_pts = video->pts_ns;
     if (h->h264_drop_until_key) {
-      if (!video->keyframe) {
+      if (!video->keyframe || !first) {
         return;
       }
       h->h264_drop_until_key = false;
@@ -579,20 +588,25 @@ static int receive_media(helper_ctx *h, bool *got_any) {
       if (!vt_ipc_decode_camera_h264(rx, &input.seat, &input.data.video)) {
         return -1;
       }
-      if ((!h->manifest.multi_media ||
+      size_t slot = h->manifest.multi_media
+                        ? manifest_seat_slot(&h->manifest, input.seat)
+                        : 0;
+      if (slot < VT_MAX_ENDPOINTS &&
+          (!h->manifest.multi_media ||
            multi_media_lease_current(h, input.seat, lease)) &&
-          !h->ops->media(h->app, lease, &input)) {
-        return -1;
+          (input.data.video.keyframe || h->camera_ready_lease[slot] == lease)) {
+        bool accepted = h->ops->media(h->app, lease, &input);
+        h->camera_ready_lease[slot] = accepted ? lease : 0;
       }
     } else if (rx->header.kind == VT_IPC_CAMERA && lease &&
                lease == h->camera_lease && h->ops->media) {
       vt_media_input input = {.endpoint = VT_MEDIA_CAMERA};
       if (!vt_ipc_decode_video(rx, &h->manifest, h->pixels,
                                (size_t)h->manifest.width * h->manifest.height,
-                               &input.data.video) ||
-          !h->ops->media(h->app, lease, &input)) {
+                               &input.data.video)) {
         return -1;
       }
+      (void)h->ops->media(h->app, lease, &input);
     } else if (rx->header.kind == VT_IPC_MICROPHONE_SEAT && lease &&
                h->manifest.multi_media && h->ops->media) {
       vt_media_input input = {.endpoint = VT_MEDIA_MICROPHONE};
@@ -794,6 +808,7 @@ static int handle_control(helper_ctx *h, const vt_ipc_rx *rx) {
           h->seat_revoked_lease[slot] = h->seat_active_lease[slot];
         }
         h->seat_active_lease[slot] = 0;
+        h->camera_ready_lease[slot] = 0;
       }
       status = h->ops->reset_seat(h->app, seat);
     }
@@ -805,6 +820,8 @@ static int handle_control(helper_ctx *h, const vt_ipc_rx *rx) {
       status = h->ops->bind_media(h->app, (vt_media_endpoint)endpoint, lease);
       if (status == 0) {
         if (endpoint == VT_MEDIA_CAMERA) {
+          if (!h->manifest.multi_media && h->camera_lease != lease)
+            h->camera_ready_lease[0] = 0;
           h->camera_lease = lease;
         } else {
           h->microphone_lease = lease;

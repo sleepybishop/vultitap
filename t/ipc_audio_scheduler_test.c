@@ -4,7 +4,7 @@
 #undef vt_send_nosigpipe
 #include <assert.h>
 
-static int budget, sent, audio_after, native_after;
+static int budget, sent, audio_after, native_after, declaration_after;
 ssize_t scheduler_send(int fd, const void *buf, size_t len) {
   if (!budget) {
     errno = EAGAIN;
@@ -15,6 +15,8 @@ ssize_t scheduler_send(int fd, const void *buf, size_t len) {
   sent++;
   const uint8_t *p = buf;
   unsigned kind = vt_get16(p + 6);
+  if (kind == VT_IPC_STREAMS_DECLARE)
+    declaration_after = sent;
   if (kind == VT_IPC_AUDIO && !audio_after)
     audio_after = sent;
   if (kind == VT_IPC_STREAM_SAMPLE && vt_get32(p + VT_IPC_HEADER) == 1 &&
@@ -23,6 +25,97 @@ ssize_t scheduler_send(int fd, const void *buf, size_t len) {
   return len;
 }
 int main(void) {
+  {
+    helper_ctx barrier = {0};
+    budget = 0;
+    /* a native record cannot pass its catalog, but unrelated ordered traffic
+     * after that catalog is not a barrier */
+    for (int i = 0; i < 8; i++)
+      on_notice(&barrier, 1, VT_NOTICE_INFO, "queued");
+    assert(on_stream_declare_catalog(
+        &barrier, 1, &(vt_stream_catalog){.generation = 1, .revision = 1}));
+    assert(on_stream_post_ex(&barrier, 1, 1, 1, 0, false, "b", 1) ==
+           VT_STREAM_POST_OK);
+    assert(next_latest(&barrier.output) == VT_IPC_MEDIA_SLOTS);
+    on_notice(&barrier, 1, VT_NOTICE_INFO, "queued");
+    budget = 20;
+    assert(vt_ipc_flush(VT_IPC_MEDIA_FD, &barrier.output) == 1);
+    assert(declaration_after == 9 && native_after == 10 && sent == 11);
+    vt_ipc_queue_free(&barrier.output);
+  }
+
+  for (unsigned notice = 0; notice < 2; notice++) {
+    helper_ctx h = {0};
+    sent = budget = audio_after = native_after = 0;
+    uint8_t data[] = {0, 0, 1, 0x65};
+    vt_video v = {.width = 640,
+                  .height = 360,
+                  .index = 1,
+                  .pts_ns = 1000,
+                  .keyframe = true,
+                  .format = VT_PIXFMT_H264,
+                  .encoded = data,
+                  .encoded_size = sizeof(data)};
+    for (int i = 0; i < 8; i++) {
+      if (notice)
+        on_notice(&h, 1, VT_NOTICE_INFO, "note");
+      else
+        on_video(&h, 1, &v);
+      v.index++;
+      v.pts_ns += 33333333;
+    }
+    for (int i = 0; i < 100; i++) {
+      budget = 1;
+      assert(on_stream_post_ex(&h, 1, 1, i + 1, 0, false, "b", 1) ==
+             VT_STREAM_POST_OK);
+      if (notice)
+        on_notice(&h, 1, VT_NOTICE_INFO, "note");
+      else
+        on_video(&h, 1, &v);
+      v.index++;
+      v.pts_ns += 33333333;
+    }
+    assert(native_after > 0 && native_after <= 10);
+    assert(!h.failed);
+    vt_ipc_queue_free(&h.output);
+  }
+
+  {
+    helper_ctx slices = {0};
+    budget = 0;
+    uint8_t data[] = {0, 0, 1, 0x65};
+    vt_video v = {.width = 640,
+                  .height = 360,
+                  .format = VT_PIXFMT_H264,
+                  .encoded = data,
+                  .encoded_size = sizeof(data),
+                  .keyframe = true};
+    for (unsigned i = 1; i <= VT_IPC_ORDERED_SLOTS - 2; i++) {
+      v.index = i;
+      on_video(&slices, 1, &v);
+    }
+    v.index++;
+    v.slice_more = true;
+    on_video(&slices, 1, &v);
+    assert(!slices.h264_drop_until_key);
+    on_video(&slices, 1, &v);
+    assert(slices.h264_drop_until_key);
+    budget = 100;
+    assert(vt_ipc_flush(VT_IPC_MEDIA_FD, &slices.output) == 1);
+    int before = sent;
+    v.slice_more = false;
+    on_video(&slices, 1, &v);
+    v.keyframe = false;
+    v.index++;
+    on_video(&slices, 1, &v);
+    assert(slices.h264_drop_until_key && sent == before);
+    v.keyframe = true;
+    v.index++;
+    on_video(&slices, 1, &v);
+    assert(!slices.h264_drop_until_key && sent == before + 1);
+    vt_ipc_queue_free(&slices.output);
+  }
+  sent = budget = audio_after = native_after = 0;
   helper_ctx h = {.slot_ordered = {true}};
   int16_t pcm[960] = {0};
   vt_audio a = {.samples = pcm, .frame_count = 480};

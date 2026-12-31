@@ -34,4 +34,9 @@ subtest 'audio scheduling under backpressure' => sub {
     pass('audio, latest samples and catalog updates made progress');
 };
 
+subtest 'helper camera recovery' => sub {
+    run_prog(build_bin('ipc-helper-recovery-test'));
+    pass('callback rejection waits for a new keyframe');
+};
+
 done_testing;

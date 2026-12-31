@@ -397,6 +397,22 @@ static bool v4l2_apply_bitrate(int fd, uint32_t width, uint32_t height,
   return ok;
 }
 
+static void v4l2_configure_gop(const vt_v4l2_enc *enc) {
+  size_t pixels = (size_t)enc->width * enc->height;
+  int32_t gop = (!enc->is_venus && pixels > 640u * 360u)
+                    ? (int32_t)(enc->fps * 4u)
+                    : (int32_t)enc->fps;
+  (void)v4l2_set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_B_FRAMES, 0);
+  /* some drivers (including bcm2835) alias H264_I_PERIOD to GOP_SIZE */
+  (void)v4l2_set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, gop < 1 ? 1 : gop);
+#ifdef V4L2_CID_MPEG_VIDEO_H264_I_PERIOD
+  if (enc->is_venus) {
+    /* venus defaults idr_period=0; request true IDR (NAL 5) on every GOP */
+    (void)v4l2_set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, 1);
+  }
+#endif
+}
+
 static vt_v4l2_enc *v4l2_encoder_open(unsigned width, unsigned height,
                                       unsigned fps, unsigned bitrate_kbps) {
   uint32_t out_pixfmt = 0;
@@ -513,17 +529,7 @@ static vt_v4l2_enc *v4l2_encoder_open(unsigned width, unsigned height,
   parm.parm.output.timeperframe.denominator = fps;
   (void)v4l2_xioctl(fd, VIDIOC_S_PARM, &parm);
 
-  int32_t gop = (!enc->is_venus && pixels > 640u * 360u) ? (int32_t)(fps * 4u)
-                                                         : (int32_t)fps;
-  if (gop < 1) {
-    gop = 1;
-  }
-  (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_B_FRAMES, 0);
-  (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, gop);
-#ifdef V4L2_CID_MPEG_VIDEO_H264_I_PERIOD
-  /* ask H.264 hardware encoders to emit true IDR (NAL 5) on every GOP */
-  (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, 1);
-#endif
+  v4l2_configure_gop(enc);
   (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_HEADER_MODE,
                       V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
 #ifdef V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER
@@ -2263,6 +2269,7 @@ struct vt_opus {
   uint64_t base_output, base_pts_ns;
   uint64_t input_origin;
   bool has_pts;
+  int drift_direction;
   unsigned rate;
   size_t pending;
   int16_t samples[VT_OPUS_SAMPLES * 2];
@@ -2342,9 +2349,17 @@ bool vt_opus_encode(vt_opus **slot, unsigned rate, const vt_audio *audio,
                          (elapsed % rate) * UINT64_C(1000000000) / rate;
     uint64_t delta = audio->pts_ns > predicted ? audio->pts_ns - predicted
                                                : predicted - audio->pts_ns;
-    if (!previous->has_pts || delta > UINT64_C(100000000)) {
+    int direction = delta <= UINT64_C(40000000) ? 0
+                    : audio->pts_ns > predicted ? 1
+                                                : -1;
+    /* two consecutive offsets distinguish a shifted capture timeline from
+     * ordinary jitter; 40 ms leaves room in the 120 Hz video queue */
+    if (!previous->has_pts || delta > UINT64_C(100000000) ||
+        (direction && previous->drift_direction == direction)) {
       /* partial packets and resampler delay belong to the old timeline */
       vt_opus_close(slot);
+    } else {
+      previous->drift_direction = direction;
     }
   }
   if (!*slot) {

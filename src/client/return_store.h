@@ -29,6 +29,10 @@ void vt_return_record_cleanse(vt_return_record *record);
 bool vt_return_record_valid(const vt_return_record *record);
 
 bool vt_return_record_save(const char *path, const vt_return_record *record);
+/* refresh metadata only for the same saved membership. missing or superseded
+ * records are left alone and count as a successful no-op. */
+bool vt_return_record_refresh(const char *path, const vt_return_record *record);
+bool vt_return_record_remove(const char *path);
 bool vt_return_record_load(const char *path, vt_return_record *record);
 bool vt_return_record_read_fd(int fd, vt_return_record *record);
 bool vt_return_record_write_fd(int fd, const vt_return_record *record);

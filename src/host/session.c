@@ -16,7 +16,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { SESSION_NOTICE_SLOTS = 8, SESSION_AUDIO_SLOTS = 4 };
+enum {
+  SESSION_NOTICE_SLOTS = 8,
+  SESSION_AUDIO_SLOTS = 4,
+  SESSION_ENCODED_SLOTS = 16
+};
 
 typedef struct {
   vt_notice_level level;
@@ -80,6 +84,10 @@ struct vt_session {
   bool video_pending;
   size_t audio_head, audio_count;
   vt_picture video;
+  vt_picture encoded[SESSION_ENCODED_SLOTS], encoded_borrowed;
+  size_t encoded_head, encoded_count;
+  bool encoded_drop_until_key, encoded_input_more;
+  uint64_t encoded_input_index, encoded_input_pts;
   struct {
     vt_audio block;
     int16_t samples[VT_AUDIO_FRAMES * 2];
@@ -122,12 +130,40 @@ static void queue_video(void *context, uint64_t generation,
   vt_session *session = context;
   const vt_manifest *manifest = &session->router.manifest;
   if (!session->entry || generation != session->router.generation || !frame ||
-      !manifest->width || !manifest->height ||
-      !vt_picture_copy(&session->video, frame)) {
+      !manifest->width || !manifest->height) {
     return;
   }
-  session->video.frame.captured_ns = vt_ipc_now();
-  session->video_pending = true;
+  if (frame->format == VT_PIXFMT_H264 || frame->format == VT_PIXFMT_HEVC) {
+    bool first = !session->encoded_input_more ||
+                 session->encoded_input_index != frame->index ||
+                 session->encoded_input_pts != frame->pts_ns;
+    session->encoded_input_more = frame->slice_more;
+    session->encoded_input_index = frame->index;
+    session->encoded_input_pts = frame->pts_ns;
+    bool full = session->encoded_count == SESSION_ENCODED_SLOTS;
+    if ((full || session->encoded_drop_until_key) &&
+        !(first && frame->keyframe)) {
+      session->encoded_drop_until_key = true;
+      return;
+    }
+    size_t tail = (session->encoded_head + session->encoded_count) %
+                  SESSION_ENCODED_SLOTS;
+    if (!vt_picture_copy(&session->encoded[tail], frame)) {
+      session->encoded_drop_until_key = true;
+      return;
+    }
+    session->encoded[tail].frame.captured_ns = vt_ipc_now();
+    /* a fresh keyframe at the head of a full ring replaces the old chain */
+    if (full)
+      session->encoded_count = 0;
+    session->encoded_count++;
+    session->encoded_drop_until_key = false;
+    return;
+  }
+  if (vt_picture_copy(&session->video, frame)) {
+    session->video.frame.captured_ns = vt_ipc_now();
+    session->video_pending = true;
+  }
 }
 
 static void queue_audio(void *context, uint64_t generation,
@@ -222,6 +258,8 @@ static void clear_app(vt_session *session, uint64_t generation) {
   session->revision++;
   session->app_failed = false;
   session->video_pending = false;
+  session->encoded_head = session->encoded_count = 0;
+  session->encoded_drop_until_key = session->encoded_input_more = false;
   session->audio_head = session->audio_count = 0;
 }
 
@@ -329,6 +367,10 @@ void vt_session_destroy(vt_session *session) {
   retire_app(session, session->router.generation);
   release_ref(&session->catalog_owner, &session->catalog_release);
   free(session->video.bytes);
+  free(session->encoded_borrowed.bytes);
+  for (size_t i = 0; i < SESSION_ENCODED_SLOTS; i++) {
+    free(session->encoded[i].bytes);
+  }
   free(session);
 }
 
@@ -861,6 +903,8 @@ static vt_checkpoint_result checkpoint_result(vt_session *session, bool load,
                                               bool ok) {
   if (ok && load) {
     session->video_pending = false;
+    session->encoded_head = session->encoded_count = 0;
+    session->encoded_drop_until_key = session->encoded_input_more = false;
     session->audio_head = session->audio_count = 0;
   }
   return ok ? VT_CHECKPOINT_OK : VT_CHECKPOINT_FAILED;
@@ -1350,6 +1394,15 @@ const vt_video *vt_session_take_video(vt_session *session,
   if (session->runner) {
     *generation = session->router.generation;
     return vt_app_runner_take_video(session->runner);
+  }
+  if (session->encoded_count) {
+    vt_picture tmp = session->encoded_borrowed;
+    session->encoded_borrowed = session->encoded[session->encoded_head];
+    session->encoded[session->encoded_head] = tmp;
+    session->encoded_head = (session->encoded_head + 1) % SESSION_ENCODED_SLOTS;
+    session->encoded_count--;
+    *generation = session->router.generation;
+    return &session->encoded_borrowed.frame;
   }
   if (!session->video_pending) {
     return NULL;
