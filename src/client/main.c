@@ -187,7 +187,7 @@ static bool has_remote_seat_video(const client *viewer) {
 static bool session_uses_seat_grid(const client *viewer) {
   const vt_client_runtime *rt = viewer->rt;
   if (viewer->discover || viewer->in_launch || !rt->have_state ||
-      !vt_client_wants_app(rt) || viewer->texture) {
+      !vt_client_wants_app(rt)) {
     return false;
   }
   return has_remote_seat_video(viewer) || viewer->self_tex != NULL ||
