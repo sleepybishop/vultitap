@@ -11,8 +11,9 @@ audio, video, telemetry, inputs and app-defined data. You choose what to
 see, hear and control on each device.
 
 Imagine playing a dual-screen game with the top screen on your TV and the
-touch screen on your handheld. A friend watches both screens on a laptop.
-All three devices share one game.
+touch screen on your handheld. A friend watches or plays on either or both
+screens on a laptop. Optionally, an agent watches telemetry and assists
+with commands or inputs. All of them share one game.
 
 <table>
   <tr>
