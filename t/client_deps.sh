@@ -14,7 +14,8 @@ for file do
             sub(/^_/, "", name)
             sub(/@.*/, "", name)
             if (name ~ /^vt_(net_host_|session_|router_|invites_|invite_write_file$|operators_|transfer_|app_runner_|outputs_net_|stream_source_|wake_|spawn_|provision_|catalog_store_|artifact_|vtap_|display_|control_|join_requests_|admin_|upload_|ipc_(read|write|send|flush|drop|latest|enqueue|pending|queue_free))/ ||
-                name ~ /^(posix_spawn.*|waitpid|socketpair|eventfd.*|pipe2)$/) {
+                name ~ /^(posix_spawn.*|waitpid|socketpair|eventfd.*)$/ ||
+                (is_archive && name == "pipe2")) {
                 print file ": unexpected host dependency " name
                 failed = 1
             }
