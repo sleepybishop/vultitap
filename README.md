@@ -80,3 +80,8 @@ device shares, who can control it and how people interact with it.
 - **Appliance control** - Monitor a 3D printer and pause a print from a phone.
 - **Robotics** - Drive a rover or coordinate a fleet of robotic arms while other operators monitor camera feeds and telemetry.
 - **CNC** - Load a program or jog an axis remotely, subject to the machine's local interlocks.
+
+## Getting started
+
+- **[Using Vultitap](docs/USAGE.md)** - Build the host and client, run the local test card, share over LAN and deploy apps.
+- **[Build a Vultitap app](docs/SDK.md)** - Write a host app and client with the C SDK and package `.vtap` bundles.
