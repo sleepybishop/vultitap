@@ -280,6 +280,15 @@ static void v4l2_unmap_bufs(vt_v4l2_buf *bufs, uint32_t count) {
   }
 }
 
+static void v4l2_reqbufs_release(int fd, enum v4l2_buf_type type) {
+  struct v4l2_requestbuffers req;
+  memset(&req, 0, sizeof(req));
+  req.count = 0;
+  req.type = type;
+  req.memory = V4L2_MEMORY_MMAP;
+  (void)v4l2_xioctl(fd, VIDIOC_REQBUFS, &req);
+}
+
 static void v4l2_encoder_close(vt_v4l2_enc **slot) {
   if (!slot || !*slot) {
     return;
@@ -289,15 +298,27 @@ static void v4l2_encoder_close(vt_v4l2_enc **slot) {
     if (enc->out_streaming) {
       enum v4l2_buf_type t = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
       (void)v4l2_xioctl(enc->fd, VIDIOC_STREAMOFF, &t);
+      enc->out_streaming = false;
     }
     if (enc->cap_streaming) {
       enum v4l2_buf_type t = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
       (void)v4l2_xioctl(enc->fd, VIDIOC_STREAMOFF, &t);
+      enc->cap_streaming = false;
     }
   }
-  v4l2_unmap_bufs(enc->out_bufs, enc->out_count);
-  v4l2_unmap_bufs(enc->cap_bufs, enc->cap_count);
+  uint32_t out_count = enc->out_count;
+  uint32_t cap_count = enc->cap_count;
+  v4l2_unmap_bufs(enc->out_bufs, out_count);
+  v4l2_unmap_bufs(enc->cap_bufs, cap_count);
+  enc->out_count = 0;
+  enc->cap_count = 0;
   if (enc->fd >= 0) {
+    if (out_count) {
+      v4l2_reqbufs_release(enc->fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+    }
+    if (cap_count) {
+      v4l2_reqbufs_release(enc->fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+    }
     close(enc->fd);
   }
   free(enc);
@@ -350,7 +371,8 @@ static void v4l2_apply_qp(int fd, uint32_t width, uint32_t height, unsigned fps,
 }
 
 static bool v4l2_apply_bitrate(int fd, uint32_t width, uint32_t height,
-                               unsigned fps, unsigned bitrate_kbps) {
+                               unsigned fps, unsigned bitrate_kbps,
+                               bool streaming, bool is_venus) {
   int64_t bps = (int64_t)bitrate_kbps * 1000;
   if (bps > INT32_MAX) {
     bps = INT32_MAX;
@@ -361,11 +383,17 @@ static bool v4l2_apply_bitrate(int fd, uint32_t width, uint32_t height,
   }
   bool ok = v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE, (int32_t)bps);
 #ifdef V4L2_CID_MPEG_VIDEO_BITRATE_PEAK
-  (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, (int32_t)peak);
+  if (!streaming || !is_venus) {
+    (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, (int32_t)peak);
+  }
 #else
   (void)peak;
+  (void)is_venus;
 #endif
-  v4l2_apply_qp(fd, width, height, fps, bitrate_kbps);
+  /* only update session QP parameters before STREAMON */
+  if (!streaming) {
+    v4l2_apply_qp(fd, width, height, fps, bitrate_kbps);
+  }
   return ok;
 }
 
@@ -520,7 +548,8 @@ static vt_v4l2_enc *v4l2_encoder_open(unsigned width, unsigned height,
 #ifdef V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE
   (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1);
 #endif
-  (void)v4l2_apply_bitrate(fd, width, height, fps, bitrate_kbps);
+  (void)v4l2_apply_bitrate(fd, width, height, fps, bitrate_kbps, false,
+                           enc->is_venus);
 
   int32_t min_out = 4;
   (void)v4l2_get_ctrl(fd, V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, &min_out);
@@ -722,7 +751,7 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
                                   uint8_t *bytes, size_t capacity, bool *key) {
   if (enc->bitrate_kbps != bitrate_kbps) {
     if (v4l2_apply_bitrate(enc->fd, enc->width, enc->height, enc->fps,
-                           bitrate_kbps)) {
+                           bitrate_kbps, true, enc->is_venus)) {
       enc->bitrate_kbps = bitrate_kbps;
     }
   }
@@ -1026,15 +1055,11 @@ static void v4l2_decoder_teardown_capture(vt_v4l2_dec *dec) {
     (void)v4l2_xioctl(dec->fd, VIDIOC_STREAMOFF, &t);
     dec->cap_streaming = false;
   }
-  v4l2_unmap_bufs(dec->cap_bufs, dec->cap_count);
+  uint32_t cap_count = dec->cap_count;
+  v4l2_unmap_bufs(dec->cap_bufs, cap_count);
   dec->cap_count = 0;
-  if (dec->fd >= 0) {
-    struct v4l2_requestbuffers req;
-    memset(&req, 0, sizeof(req));
-    req.count = 0;
-    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-    req.memory = V4L2_MEMORY_MMAP;
-    (void)v4l2_xioctl(dec->fd, VIDIOC_REQBUFS, &req);
+  if (dec->fd >= 0 && cap_count) {
+    v4l2_reqbufs_release(dec->fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
   }
 }
 
@@ -1043,13 +1068,20 @@ static void v4l2_decoder_close(vt_v4l2_dec **slot) {
     return;
   }
   vt_v4l2_dec *dec = *slot;
-  v4l2_decoder_teardown_capture(dec);
+  /* stop bitstream output before releasing capture buffers */
   if (dec->fd >= 0 && dec->out_streaming) {
     enum v4l2_buf_type t = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
     (void)v4l2_xioctl(dec->fd, VIDIOC_STREAMOFF, &t);
+    dec->out_streaming = false;
   }
-  v4l2_unmap_bufs(dec->out_bufs, dec->out_count);
+  v4l2_decoder_teardown_capture(dec);
+  uint32_t out_count = dec->out_count;
+  v4l2_unmap_bufs(dec->out_bufs, out_count);
+  dec->out_count = 0;
   if (dec->fd >= 0) {
+    if (out_count) {
+      v4l2_reqbufs_release(dec->fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+    }
     close(dec->fd);
   }
   free(dec);
