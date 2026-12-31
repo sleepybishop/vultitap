@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "client/runtime.h"
+#include "client/audio_receiver.h"
 #include "client/streams.h"
 #include "client/video_assembly.h"
 
@@ -15,18 +16,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-typedef struct {
-  uint64_t first_sample;
-  uint64_t pts_ns;
-  uint64_t received_at;
-  uint64_t playout_expires_ns;
-  uint32_t sample_rate;
-  bool has_deadline;
-  size_t wire_bytes;
-  size_t length;
-  uint8_t bytes[VT_OPUS_PACKET_MAX];
-} pending_audio;
 
 typedef struct {
   vt_video meta;
@@ -164,14 +153,12 @@ struct vt_client_priv {
   uint64_t video_epoch;
   uint64_t last_received_sequence;
   uint64_t video_binding, video_generation;
-  uint64_t next_audio_sample;
   uint64_t video_rx_at_ns;
   uint64_t video_recover_at_ns;
   uint64_t predictive_epoch;
   uint64_t predictive_last_decoded;
   uint64_t assembled_seq;
   vt_video_assembly assembly;
-  bool have_audio_sample;
   bool hello_dirty;
   bool occupied_notified;
   bool record_cb_failed;
@@ -230,8 +217,7 @@ struct vt_client_priv {
   vt_pad_axes pad_sent_axes;
   uint16_t pointer_buttons;
 
-  pending_audio audio_reorder[VT_CLIENT_PROTECTED_AUDIO_QUEUE];
-  size_t audio_reorder_count;
+  vt_audio_receiver audio_rx;
 
   vt_predictive *predictive_decoder;
   vt_predictive *cam_encoder;
@@ -242,8 +228,6 @@ struct vt_client_priv {
   bool cam_submitted;
   uint32_t predictive_width;
   uint32_t predictive_height;
-  vt_opus *opus_decoder;
-  size_t opus_frame_samples;
   vt_frame_worker *decoder;
   queued_predictive predictive_queue[VT_CLIENT_PREDICTIVE_QUEUE];
   size_t predictive_head;
@@ -523,10 +507,7 @@ void vt_client_on_audio_offer_changed(vt_client_runtime *rt,
     rt->protected_audio = false;
   }
   if (changed && (had_audio || !handle)) {
-    p->have_audio_sample = false;
-    p->audio_reorder_count = 0;
-    vt_opus_close(&p->opus_decoder);
-    p->opus_frame_samples = 0;
+    vt_audio_receiver_reset(&p->audio_rx);
     if (had_audio && rt->callbacks.on_audio_reset) {
       rt->callbacks.on_audio_reset(rt->callbacks.opaque);
     }
@@ -555,14 +536,11 @@ static bool refresh_playback(vt_client_runtime *rt) {
   p->assembly.size = 0;
   p->assembly.dropping = p->assembly.need_key = p->assembly.completed = false;
   p->last_received_sequence = 0;
-  p->have_audio_sample = false;
-  p->audio_reorder_count = 0;
   p->video_rx_at_ns = 0;
   p->video_recover_at_ns = 0;
   p->keyframe_slot_count = 0;
   reset_report_window(p);
-  vt_opus_close(&p->opus_decoder);
-  p->opus_frame_samples = 0;
+  vt_audio_receiver_reset(&p->audio_rx);
   memset(p->echo, 0, sizeof(p->echo));
   if (rt->callbacks.on_audio_reset) {
     rt->callbacks.on_audio_reset(rt->callbacks.opaque);
@@ -853,8 +831,7 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   p->cam_last_key_ns = 0;
   p->cam_last_occupied = 0;
   p->cam_submitted = false;
-  vt_opus_close(&p->opus_decoder);
-  p->opus_frame_samples = 0;
+  vt_audio_receiver_reset(&p->audio_rx);
   clear_grant(rt);
   rt->state = (vt_net_state){0};
   rt->roster = (vt_net_roster){0};
@@ -870,8 +847,6 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   p->disconnecting = false;
   p->have_return = false;
   vt_return_record_cleanse(&p->return_rec);
-  p->have_audio_sample = false;
-  p->audio_reorder_count = 0;
   p->last_app_id[0] = '\0';
   reset_report_window(p);
   p->video_binding = 0;
@@ -900,6 +875,7 @@ void vt_client_destroy(vt_client_runtime *rt) {
   vt_client_disconnect(rt);
   if (rt->priv) {
     vt_streams_destroy(rt->priv->streams);
+    vt_audio_receiver_close(&rt->priv->audio_rx);
     vt_frame_worker_close(rt->priv->decoder);
     vt_predictive_close(&rt->priv->predictive_decoder);
     free(rt->priv->assembly.bytes);
@@ -2597,200 +2573,36 @@ static void pump_predictive_queue(vt_client_runtime *rt) {
   }
 }
 
-static bool play_opus_packet(vt_client_runtime *rt, uint64_t first,
-                             uint64_t pts_ns, uint32_t audio_rate,
-                             const uint8_t *opus_bytes, size_t opus_len,
-                             size_t wire_bytes) {
+static bool deliver_default_audio(void *opaque, const vt_audio *block,
+                                  uint32_t audio_rate, bool opus,
+                                  bool protected_audio, bool plc,
+                                  uint64_t missing, size_t wire_bytes) {
+  vt_client_runtime *rt = opaque;
   vt_client_priv *p = rt->priv;
-  if (!opus_bytes || !opus_len || opus_len > VT_OPUS_PACKET_MAX ||
-      audio_rate < 8000 || audio_rate > 192000) {
-    return false;
-  }
-  uint64_t missing = 0;
-  if (p->have_audio_sample && first < p->next_audio_sample) {
-    if (p->next_audio_sample - first <= audio_rate) {
-      return true;
-    }
-    /* large backward jump indicates an app seek or loop; resync timeline */
-    vt_opus_close(&p->opus_decoder);
-    p->opus_frame_samples = 0;
-    p->have_audio_sample = false;
-  }
-  if (p->have_audio_sample) {
-    missing = first - p->next_audio_sample;
-  }
-  size_t step =
-      p->opus_frame_samples ? p->opus_frame_samples : (size_t)VT_OPUS_SAMPLES;
-  if (missing > 3 * step || missing % step) {
-    vt_opus_close(&p->opus_decoder);
-    p->opus_frame_samples = 0;
-  }
-  if (missing && missing <= 3 * step && missing % step == 0) {
-    for (uint64_t skipped = 0; skipped < missing; skipped += step) {
-      if (vt_opus_decode(&p->opus_decoder, NULL, 0, p->pcm, step) != step) {
-        return false;
-      }
-      uint64_t ahead_samples = missing - skipped;
-      uint64_t ahead_ns =
-          (ahead_samples / audio_rate) * UINT64_C(1000000000) +
-          (ahead_samples % audio_rate) * UINT64_C(1000000000) / audio_rate;
-      vt_audio plc = {.samples = p->pcm,
-                      .frame_count = step,
-                      .first_sample = p->next_audio_sample + skipped,
-                      .pts_ns = pts_ns >= ahead_ns ? pts_ns - ahead_ns : 0};
-      if (rt->callbacks.on_audio_block &&
-          !rt->callbacks.on_audio_block(rt->callbacks.opaque, &plc, audio_rate,
-                                        true, rt->protected_audio, true, 0,
-                                        0)) {
-        return false;
-      }
+  if (!plc) {
+    vt_client_perf_note_audio(&rt->perf, vt_ipc_now(), wire_bytes);
+    rt->blocks++;
+    if (missing) {
+      rt->audio_missing_samples += missing;
+      rt->audio_gaps++;
+      p->report_window_audio_gaps++;
     }
   }
-  size_t decoded = vt_opus_decode(&p->opus_decoder, opus_bytes, opus_len,
-                                  p->pcm, VT_OPUS_MAX_FRAMES);
-  if (!decoded) {
-    return true;
-  }
-  p->opus_frame_samples = decoded;
-  vt_audio block = {.samples = p->pcm,
-                    .frame_count = decoded,
-                    .first_sample = first,
-                    .pts_ns = pts_ns};
-  vt_client_perf_note_audio(&rt->perf, vt_ipc_now(), wire_bytes);
-  rt->blocks++;
-  if (missing) {
-    rt->audio_missing_samples += missing;
-    rt->audio_gaps++;
-    p->report_window_audio_gaps++;
-  }
-  p->have_audio_sample = true;
-  p->next_audio_sample = block.first_sample + block.frame_count;
   if (rt->callbacks.on_audio_block &&
-      !rt->callbacks.on_audio_block(rt->callbacks.opaque, &block, audio_rate,
-                                    true, rt->protected_audio, false, missing,
+      !rt->callbacks.on_audio_block(rt->callbacks.opaque, block, audio_rate,
+                                    opus, protected_audio, plc, missing,
                                     wire_bytes)) {
     return false;
   }
   return true;
 }
 
-static bool play_pcm_sample(vt_client_runtime *rt, uint32_t audio_rate,
-                            const vt_stream_sample *sample, size_t wire_bytes) {
-  vt_client_priv *p = rt->priv;
-  if (!audio_rate || audio_rate > 192000) {
-    return false;
-  }
-  vt_audio block = {0};
-  if (!vt_audio_v1_decode_pcm(sample, p->pcm, VT_AUDIO_FRAMES, &block)) {
-    return true;
-  }
-  block.pts_ns = sample->pts_ns;
-  uint64_t missing = 0;
-  if (p->have_audio_sample && block.first_sample > p->next_audio_sample) {
-    missing = block.first_sample - p->next_audio_sample;
-  }
-  vt_client_perf_note_audio(&rt->perf, vt_ipc_now(), wire_bytes);
-  rt->blocks++;
-  if (missing) {
-    rt->audio_missing_samples += missing;
-    rt->audio_gaps++;
-    p->report_window_audio_gaps++;
-  }
-  p->have_audio_sample = true;
-  p->next_audio_sample = block.first_sample + block.frame_count;
-  if (rt->callbacks.on_audio_block &&
-      !rt->callbacks.on_audio_block(rt->callbacks.opaque, &block, audio_rate,
-                                    false, false, false, missing, wire_bytes)) {
-    return false;
-  }
-  return true;
-}
-
-static bool queue_protected_audio(vt_client_runtime *rt, uint64_t first,
-                                  uint64_t pts_ns, uint32_t audio_rate,
-                                  const uint8_t *opus_bytes, size_t opus_len,
-                                  size_t wire_bytes, bool has_deadline,
-                                  uint64_t playout_expires_ns) {
-  vt_client_priv *p = rt->priv;
-  if (!opus_bytes || !opus_len ||
-      opus_len > sizeof(p->audio_reorder[0].bytes) || audio_rate < 8000 ||
-      audio_rate > 192000) {
-    return false;
-  }
-  if (p->have_audio_sample && first < p->next_audio_sample) {
-    if (p->next_audio_sample - first <= audio_rate) {
-      return true;
-    }
-    /* large backward jump indicates a checkpoint restore, seek, or loop */
-    p->audio_reorder_count = 0;
-    vt_opus_close(&p->opus_decoder);
-    p->opus_frame_samples = 0;
-    p->opus_frame_samples = 0;
-    p->have_audio_sample = false;
-  }
-  size_t count = p->audio_reorder_count;
-  size_t at = 0;
-  while (at < count && p->audio_reorder[at].first_sample < first) {
-    at++;
-  }
-  if (at < count && p->audio_reorder[at].first_sample == first) {
-    return true;
-  }
-  if (count == VT_CLIENT_PROTECTED_AUDIO_QUEUE) {
-    if (at == 0) {
-      return play_opus_packet(rt, first, pts_ns, audio_rate, opus_bytes,
-                              opus_len, wire_bytes);
-    }
-    pending_audio *oldest = &p->audio_reorder[0];
-    if (!play_opus_packet(rt, oldest->first_sample, oldest->pts_ns,
-                          oldest->sample_rate, oldest->bytes, oldest->length,
-                          oldest->wire_bytes)) {
-      return false;
-    }
-    count--;
-    memmove(oldest, oldest + 1, count * sizeof(*oldest));
-    p->audio_reorder_count = count;
-    at--;
-  }
-  memmove(&p->audio_reorder[at + 1], &p->audio_reorder[at],
-          (count - at) * sizeof(p->audio_reorder[0]));
-  pending_audio *packet = &p->audio_reorder[at];
-  packet->first_sample = first;
-  packet->pts_ns = pts_ns;
-  packet->received_at = vt_ipc_now();
-  packet->has_deadline = has_deadline;
-  packet->playout_expires_ns = playout_expires_ns;
-  packet->sample_rate = audio_rate;
-  packet->wire_bytes = wire_bytes;
-  packet->length = opus_len;
-  memcpy(packet->bytes, opus_bytes, opus_len);
-  p->audio_reorder_count = count + 1;
-  return true;
-}
-
 static bool pump_protected_audio(vt_client_runtime *rt) {
   vt_client_priv *p = rt->priv;
-  const uint64_t hold_ns =
-      VT_CLIENT_PROTECTED_AUDIO_WAIT_MS * UINT64_C(1000000);
   uint64_t now = vt_ipc_now();
-  while (p->audio_reorder_count) {
-    pending_audio *packet = &p->audio_reorder[0];
-    bool in_order =
-        p->have_audio_sample && packet->first_sample == p->next_audio_sample;
-    bool expired = packet->has_deadline && now >= packet->playout_expires_ns;
-    if (!in_order && !expired && now - packet->received_at < hold_ns &&
-        p->audio_reorder_count < VT_CLIENT_PROTECTED_AUDIO_QUEUE) {
-      break;
-    }
-    if (!play_opus_packet(rt, packet->first_sample, packet->pts_ns,
-                          packet->sample_rate, packet->bytes, packet->length,
-                          packet->wire_bytes)) {
-      return false;
-    }
-    p->audio_reorder_count--;
-    memmove(packet, packet + 1, p->audio_reorder_count * sizeof(*packet));
-  }
-  return true;
+  return vt_audio_receiver_pump(&p->audio_rx, p->pcm, VT_OPUS_MAX_FRAMES, now,
+                                deliver_default_audio, rt) &&
+         vt_streams_pump_audio(p->streams, rt, now);
 }
 
 bool vt_client_receive_audio_sample(vt_client_runtime *rt,
@@ -2801,27 +2613,11 @@ bool vt_client_receive_audio_sample(vt_client_runtime *rt,
   if (!rt || !rt->priv || !offer || !sample) {
     return true;
   }
-  bool opus = !strcmp(offer->codec, "opus");
-  uint32_t audio_rate =
-      offer->sample_rate
-          ? offer->sample_rate
-          : (opus ? VT_OPUS_RATE : rt->state.manifest.audio_rate);
-  if (opus) {
-    uint64_t first = 0;
-    const uint8_t *pkt = NULL;
-    size_t pkt_len = 0;
-    if (!vt_audio_v1_decode_opus(sample, &first, &pkt, &pkt_len)) {
-      return true;
-    }
-    if (rt->protected_audio) {
-      return queue_protected_audio(rt, first, sample->pts_ns, audio_rate, pkt,
-                                   pkt_len, wire_bytes, has_deadline,
-                                   playout_expires_ns);
-    }
-    return play_opus_packet(rt, first, sample->pts_ns, audio_rate, pkt, pkt_len,
-                            wire_bytes);
-  }
-  return play_pcm_sample(rt, audio_rate, sample, wire_bytes);
+  vt_client_priv *p = rt->priv;
+  return vt_audio_receiver_receive(
+      &p->audio_rx, p->pcm, VT_OPUS_MAX_FRAMES, offer,
+      rt->state.manifest.audio_rate, rt->protected_audio, sample, wire_bytes,
+      has_deadline, playout_expires_ns, deliver_default_audio, rt);
 }
 
 static bool deliver_raw_encoded_video(vt_client_runtime *rt,
@@ -3317,14 +3113,11 @@ static bool receive(vt_client_runtime *rt, const qlinq_event_t *event) {
       p->assembly.size = 0;
       p->assembly.dropping = p->assembly.need_key = p->assembly.completed =
           false;
-      vt_opus_close(&p->opus_decoder);
-      p->opus_frame_samples = 0;
+      vt_audio_receiver_reset(&p->audio_rx);
       clear_grant(rt);
       p->pending = (vt_net_request){0};
       p->claim_at = 0;
       p->keyframe_slot_count = 0;
-      p->audio_reorder_count = 0;
-      p->have_audio_sample = false;
       p->last_frame_present_ns = 0;
       p->video_binding = 0;
       p->video_generation = 0;
@@ -3430,7 +3223,11 @@ bool vt_client_step(vt_client_runtime *rt, int service_timeout_ms) {
     return true;
   }
   if (p->explicit_discover) {
-    if (p->allow_play && !pump_protected_audio(rt)) {
+    if (p->allow_play) {
+      if (!pump_protected_audio(rt)) {
+        return false;
+      }
+    } else if (!vt_streams_pump_audio(p->streams, rt, vt_ipc_now())) {
       return false;
     }
     now = vt_ipc_now();

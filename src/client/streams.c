@@ -1,4 +1,5 @@
 #include "client/streams.h"
+#include "client/audio_receiver.h"
 #include "client/video_assembly.h"
 #include "ipc/codec.h"
 #include "media/compact.h"
@@ -16,9 +17,7 @@ typedef struct {
   vt_video_assembly assembly;
   vt_predictive *decoder;
   uint32_t decoder_w, decoder_h;
-  vt_opus *opus_decoder;
-  bool have_audio_sample;
-  uint64_t next_audio_sample;
+  vt_audio_receiver audio_rx;
 } subscription;
 
 struct vt_client_streams {
@@ -126,7 +125,7 @@ static void release_track(vt_client_streams *s, size_t index,
     qlinq_stream_close(sub->handle);
   }
   vt_predictive_close(&sub->decoder);
-  vt_opus_close(&sub->opus_decoder);
+  vt_audio_receiver_close(&sub->audio_rx);
   free(sub->assembly.bytes);
   *sub = (subscription){0};
   s->user_selected[index] = false;
@@ -1155,63 +1154,67 @@ void vt_streams_flush_overruns(vt_client_streams *s, vt_client_runtime *rt) {
   }
 }
 
+typedef struct {
+  vt_client_runtime *rt;
+  const vt_stream_offer *offer;
+} multi_audio_ctx;
+
+static bool deliver_multi_audio(void *opaque, const vt_audio *block,
+                                uint32_t audio_rate, bool opus,
+                                bool protected_audio, bool plc,
+                                uint64_t missing, size_t wire_bytes) {
+  multi_audio_ctx *ctx = opaque;
+  vt_client_runtime *rt = ctx->rt;
+  if (!plc) {
+    vt_client_perf_note_audio(&rt->perf, vt_ipc_now(), wire_bytes);
+    rt->blocks++;
+    if (missing) {
+      rt->audio_missing_samples += missing;
+      rt->audio_gaps++;
+    }
+  }
+  if (rt->callbacks.on_stream_audio) {
+    return rt->callbacks.on_stream_audio(rt->callbacks.opaque, ctx->offer,
+                                         block, audio_rate, opus, wire_bytes);
+  }
+  if (rt->callbacks.on_audio_block) {
+    return rt->callbacks.on_audio_block(rt->callbacks.opaque, block, audio_rate,
+                                        opus, protected_audio, plc, missing,
+                                        wire_bytes);
+  }
+  return true;
+}
+
 static bool receive_multi_audio(vt_client_streams *s, vt_client_runtime *rt,
                                 size_t i, const qlinq_event_t *event,
                                 const vt_stream_sample *sample) {
   const vt_stream_offer *o = &s->catalog.tracks[i];
   subscription *sub = &s->subscriptions[i];
-  bool opus = !strcmp(o->codec, "opus");
-  uint32_t audio_rate =
-      o->sample_rate ? o->sample_rate
-                     : (opus ? VT_OPUS_RATE : rt->state.manifest.audio_rate);
-  if (!audio_rate || audio_rate > 192000u) {
+  bool protected_audio =
+      !strcmp(o->codec, "opus") && o->delivery == QLINQ_DELIVERY_FIXEDRATE;
+  multi_audio_ctx ctx = {.rt = rt, .offer = o};
+  return vt_audio_receiver_receive(
+      &sub->audio_rx, s->pcm, VT_OPUS_MAX_FRAMES, o,
+      rt->state.manifest.audio_rate, protected_audio, sample,
+      event->record.size, event->record.has_playout_deadline,
+      event->record.playout_expires_ns, deliver_multi_audio, &ctx);
+}
+
+bool vt_streams_pump_audio(vt_client_streams *s, vt_client_runtime *rt,
+                           uint64_t now_ns) {
+  if (!s || !rt) {
     return true;
   }
-  vt_audio block = {0};
-  if (opus) {
-    uint64_t first = 0;
-    const uint8_t *pkt = NULL;
-    size_t pkt_len = 0;
-    if (!vt_audio_v1_decode_opus(sample, &first, &pkt, &pkt_len)) {
-      return true;
+  for (size_t i = 0; i < s->catalog.count; i++) {
+    if (!s->multi_audio[i] || !s->subscriptions[i].handle) {
+      continue;
     }
-    size_t decoded = vt_opus_decode(&sub->opus_decoder, pkt, pkt_len, s->pcm,
-                                    VT_OPUS_MAX_FRAMES);
-    if (!decoded) {
-      return true;
+    multi_audio_ctx ctx = {.rt = rt, .offer = &s->catalog.tracks[i]};
+    if (!vt_audio_receiver_pump(&s->subscriptions[i].audio_rx, s->pcm,
+                                VT_OPUS_MAX_FRAMES, now_ns, deliver_multi_audio,
+                                &ctx)) {
+      return false;
     }
-    block = (vt_audio){
-        .samples = s->pcm,
-        .frame_count = decoded,
-        .first_sample = first,
-        .pts_ns = sample->pts_ns,
-    };
-  } else {
-    if (!vt_audio_v1_decode_pcm(sample, s->pcm, VT_AUDIO_FRAMES, &block)) {
-      return true;
-    }
-    block.pts_ns = sample->pts_ns;
-  }
-  uint64_t missing = 0;
-  if (sub->have_audio_sample && block.first_sample > sub->next_audio_sample) {
-    missing = block.first_sample - sub->next_audio_sample;
-  }
-  sub->have_audio_sample = true;
-  sub->next_audio_sample = block.first_sample + block.frame_count;
-  vt_client_perf_note_audio(&rt->perf, vt_ipc_now(), event->record.size);
-  rt->blocks++;
-  if (missing) {
-    rt->audio_missing_samples += missing;
-    rt->audio_gaps++;
-  }
-  if (rt->callbacks.on_stream_audio) {
-    return rt->callbacks.on_stream_audio(rt->callbacks.opaque, o, &block,
-                                         audio_rate, opus, event->record.size);
-  }
-  if (rt->callbacks.on_audio_block) {
-    return rt->callbacks.on_audio_block(rt->callbacks.opaque, &block,
-                                        audio_rate, opus, false, false, missing,
-                                        event->record.size);
   }
   return true;
 }

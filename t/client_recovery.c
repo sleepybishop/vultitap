@@ -103,8 +103,8 @@ static void test_checkpoint_index_rewind(void) {
 
   /* protected audio reorder queue resyncs on backward jump (> 1 s) */
   rt->protected_audio = true;
-  rt->priv->have_audio_sample = true;
-  rt->priv->next_audio_sample = VT_OPUS_RATE * 10;
+  rt->priv->audio_rx.have_sample = true;
+  rt->priv->audio_rx.next_sample = VT_OPUS_RATE * 10;
   uint8_t opus_wire[VT_SAMPLE_HEADER + VT_AUDIO_V1_HEADER + 8] = {0};
   const uint8_t pkt[8] = {1, 2, 3, 4, 5, 6, 7, 8};
   size_t wn = vt_audio_v1_encode_opus(opus_wire, sizeof(opus_wire), 1, 2, 5,
@@ -125,7 +125,8 @@ static void test_checkpoint_index_rewind(void) {
   qlinq_event_t ae = {.content_type = QLINQ_CONTENT_AUDIO,
                       .record = {.sequence = 5, .data = opus_wire, .size = wn}};
   assert(receive_av_audio(rt, &ae));
-  assert(!rt->priv->have_audio_sample && rt->priv->audio_reorder_count == 1);
+  assert(!rt->priv->audio_rx.have_sample &&
+         rt->priv->audio_rx.reorder_count == 1);
 
   vt_client_destroy(rt);
 }
@@ -505,6 +506,137 @@ static void test_pad_analog_state(void) {
   vt_client_destroy(rt);
 }
 
+#ifdef VT_WITH_CODECS
+typedef struct {
+  unsigned blocks;
+  unsigned plc_blocks;
+  uint64_t first_samples[8];
+  uint64_t missing_total;
+} audio_rx_probe;
+
+static bool on_audio_rx_probe(void *opaque, const vt_audio *block,
+                              uint32_t sample_rate, bool opus,
+                              bool protected_audio, bool plc, uint64_t missing,
+                              size_t wire_bytes) {
+  (void)sample_rate;
+  (void)opus;
+  (void)protected_audio;
+  (void)wire_bytes;
+  audio_rx_probe *probe = opaque;
+  if (probe->blocks < 8) {
+    probe->first_samples[probe->blocks] = block->first_sample;
+  }
+  probe->blocks++;
+  if (plc) {
+    probe->plc_blocks++;
+  }
+  probe->missing_total += missing;
+  return true;
+}
+
+typedef struct {
+  uint8_t data[VT_OPUS_PACKET_MAX];
+  size_t len;
+} opus_pkt_buf;
+
+static bool capture_opus_pkt(void *ctx, uint64_t first, uint64_t pts_ns,
+                             const uint8_t *bytes, size_t len) {
+  (void)first;
+  (void)pts_ns;
+  opus_pkt_buf *out = ctx;
+  if (len > sizeof(out->data)) {
+    return false;
+  }
+  memcpy(out->data, bytes, len);
+  out->len = len;
+  return true;
+}
+
+static void test_audio_receiver_reorder_and_plc(void) {
+  if (!vt_opus_available()) {
+    return;
+  }
+  vt_opus *enc = NULL;
+  int16_t src[VT_OPUS_SAMPLES * 2] = {0};
+  vt_audio in = {.samples = src, .frame_count = VT_OPUS_SAMPLES};
+  opus_pkt_buf captured = {0};
+  assert(vt_opus_encode(&enc, VT_OPUS_RATE, &in, capture_opus_pkt, &captured));
+  assert(captured.len > 0);
+  vt_opus_close(&enc);
+  const uint8_t *pkt = captured.data;
+  size_t pkt_len = captured.len;
+
+  vt_stream_offer offer = {.name = "audio/seat1",
+                           .stream = "audio/seat1",
+                           .schema = "audio-v1",
+                           .codec = "opus",
+                           .type = QLINQ_CONTENT_AUDIO,
+                           .delivery = QLINQ_DELIVERY_FIXEDRATE,
+                           .sample_rate = VT_OPUS_RATE,
+                           .channels = 2,
+                           .binding = 9};
+  int16_t pcm[VT_OPUS_MAX_FRAMES * 2];
+  vt_audio_receiver rx = {0};
+  audio_rx_probe probe = {0};
+
+  /* receive frame 0, then frame 2 out of order, then frame 1: must reorder */
+  uint8_t wire[3][VT_SAMPLE_HEADER + VT_AUDIO_V1_HEADER + VT_OPUS_PACKET_MAX];
+  vt_stream_sample samp[3] = {0};
+  for (uint64_t i = 0; i < 3; i++) {
+    size_t n = vt_audio_v1_encode_opus(
+        wire[i], sizeof(wire[i]), 1, offer.binding, i + 1, i * VT_OPUS_SAMPLES,
+        i * UINT64_C(10000000), pkt, pkt_len);
+    assert(n > 0);
+    assert(
+        vt_stream_sample_decode(&(qlinq_record_t){.data = wire[i], .size = n},
+                                1, offer.binding, &samp[i]));
+  }
+  uint64_t t0 = vt_ipc_now();
+  assert(vt_audio_receiver_receive(&rx, pcm, VT_OPUS_MAX_FRAMES, &offer,
+                                   VT_OPUS_RATE, true, &samp[0], 64, true, t0,
+                                   on_audio_rx_probe, &probe));
+  assert(vt_audio_receiver_pump(&rx, pcm, VT_OPUS_MAX_FRAMES, t0 + 1,
+                                on_audio_rx_probe, &probe));
+  assert(probe.blocks == 1 && probe.first_samples[0] == 0);
+
+  /* frame 2 held until frame 1 arrives */
+  assert(vt_audio_receiver_receive(&rx, pcm, VT_OPUS_MAX_FRAMES, &offer,
+                                   VT_OPUS_RATE, true, &samp[2], 64, false, 0,
+                                   on_audio_rx_probe, &probe));
+  assert(vt_audio_receiver_pump(&rx, pcm, VT_OPUS_MAX_FRAMES, vt_ipc_now(),
+                                on_audio_rx_probe, &probe));
+  assert(probe.blocks == 1);
+
+  assert(vt_audio_receiver_receive(&rx, pcm, VT_OPUS_MAX_FRAMES, &offer,
+                                   VT_OPUS_RATE, true, &samp[1], 64, false, 0,
+                                   on_audio_rx_probe, &probe));
+  assert(vt_audio_receiver_pump(&rx, pcm, VT_OPUS_MAX_FRAMES, vt_ipc_now(),
+                                on_audio_rx_probe, &probe));
+  assert(probe.blocks == 3 && probe.plc_blocks == 0 &&
+         probe.first_samples[1] == VT_OPUS_SAMPLES &&
+         probe.first_samples[2] == 2 * VT_OPUS_SAMPLES);
+
+  /* frame 4 arrives skipping frame 3: synthesize one PLC block */
+  uint8_t wire4[VT_SAMPLE_HEADER + VT_AUDIO_V1_HEADER + VT_OPUS_PACKET_MAX];
+  vt_stream_sample samp4 = {0};
+  size_t n4 = vt_audio_v1_encode_opus(wire4, sizeof(wire4), 1, offer.binding, 5,
+                                      4 * VT_OPUS_SAMPLES,
+                                      4 * UINT64_C(10000000), pkt, pkt_len);
+  assert(n4 > 0);
+  assert(vt_stream_sample_decode(&(qlinq_record_t){.data = wire4, .size = n4},
+                                 1, offer.binding, &samp4));
+  assert(vt_audio_receiver_receive(&rx, pcm, VT_OPUS_MAX_FRAMES, &offer,
+                                   VT_OPUS_RATE, false, &samp4, 64, false, 0,
+                                   on_audio_rx_probe, &probe));
+  assert(probe.blocks == 5 && probe.plc_blocks == 1 &&
+         probe.first_samples[3] == 3 * VT_OPUS_SAMPLES &&
+         probe.first_samples[4] == 4 * VT_OPUS_SAMPLES &&
+         probe.missing_total == VT_OPUS_SAMPLES);
+
+  vt_audio_receiver_close(&rx);
+}
+#endif
+
 int main(void) {
   test_pad_analog_state();
   test_audio_playback_contract();
@@ -515,6 +647,7 @@ int main(void) {
   test_repaired_keyframe_before_first_picture();
 #ifdef VT_WITH_CODECS
   test_opus_pts_and_duration();
+  test_audio_receiver_reorder_and_plc();
 #endif
   if (!vt_predictive_available(VT_VIDEO_H264)) {
     return 0;

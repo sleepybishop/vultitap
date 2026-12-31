@@ -34,6 +34,8 @@ typedef enum {
 vt_defer_result vt_streams_defer_data(vt_client_streams *,
                                       const qlinq_event_t *, bool full);
 void vt_streams_flush_overruns(vt_client_streams *, vt_client_runtime *);
+bool vt_streams_pump_audio(vt_client_streams *, vt_client_runtime *,
+                           uint64_t now_ns);
 bool vt_streams_receive(vt_client_streams *, vt_client_runtime *,
                         const qlinq_event_t *, uint8_t *scratch);
 void vt_client_on_video_offer_changed(vt_client_runtime *,
