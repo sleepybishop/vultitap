@@ -711,14 +711,28 @@ int main(void) {
   late->binding = 3;
   late->codec_mode = VT_VIDEO_H264;
   late->keyframe = true;
-  late->epoch = rt->priv->predictive_epoch;
-  uint64_t prior_decoded = rt->priv->predictive_last_decoded;
+  late->epoch = rt->priv->default_decoder.epoch;
+  uint64_t prior_decoded = rt->priv->default_decoder.last_decoded;
   late->assembled_seq = prior_decoded - 1;
   late->sequence = 100;
   late->bytes = (uint8_t *)sample.data;
   late->length = sample.size;
   assert(!decode_predictive(rt, late, decoded));
-  assert(rt->priv->predictive_last_decoded == prior_decoded);
+  assert(rt->priv->default_decoder.last_decoded == prior_decoded);
+
+  /* sequence gap keeps the decoder open and requests an IDR keyframe */
+  vt_predictive *codec_before = rt->priv->default_decoder.codec;
+  assert(codec_before != NULL);
+  late->keyframe = false;
+  late->assembled_seq = prior_decoded + 2;
+  late->sequence = 103;
+  decoded->waiting_for_keyframe = false;
+  assert(decode_predictive(rt, late, decoded));
+  assert(decoded->waiting_for_keyframe);
+  assert(rt->priv->default_decoder.codec == codec_before);
+  assert(rt->priv->default_decoder.last_decoded == 0);
+
+  vt_video_planes_free(&decoded->planes);
   free(late);
   free(decoded);
   vt_client_destroy(rt);

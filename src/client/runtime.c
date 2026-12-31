@@ -3,7 +3,7 @@
 #include "client/runtime.h"
 #include "client/audio_receiver.h"
 #include "client/streams.h"
-#include "client/video_assembly.h"
+#include "client/video_receiver.h"
 
 #include "fabric/stream_source.h"
 #include "ipc/codec.h"
@@ -19,6 +19,8 @@
 
 typedef struct {
   vt_video meta;
+  bool is_stream;
+  uint64_t stream_generation;
   uint64_t binding;
   vt_video_codec codec_mode;
   bool compact;
@@ -44,8 +46,12 @@ static void free_video_record(void *opaque) {
 
 typedef struct {
   vt_video meta;
+  bool is_stream;
+  uint64_t stream_generation;
   uint64_t binding;
   vt_video_codec codec_mode;
+  bool compact;
+  bool raw_fallback;
   bool keyframe;
   uint64_t epoch;
   uint64_t sequence;
@@ -79,25 +85,19 @@ typedef struct {
 } deferred_record;
 
 typedef struct {
+  bool is_stream;
+  uint64_t stream_generation;
   uint64_t epoch;
   uint64_t binding;
   vt_client_video_timing timing;
   bool waiting_for_keyframe;
   vt_video frame;
-  uint16_t *pixels;
-  size_t pixels_cap;
-  uint8_t *yuv;
-  size_t yuv_cap;
+  vt_video_planes planes;
 } decoded_video;
 
 static void free_decoded_video(void *opaque) {
   decoded_video *decoded = opaque;
-  free(decoded->pixels);
-  free(decoded->yuv);
-  decoded->pixels = NULL;
-  decoded->pixels_cap = 0;
-  decoded->yuv = NULL;
-  decoded->yuv_cap = 0;
+  vt_video_planes_free(&decoded->planes);
 }
 
 typedef struct {
@@ -155,8 +155,6 @@ struct vt_client_priv {
   uint64_t video_binding, video_generation;
   uint64_t video_rx_at_ns;
   uint64_t video_recover_at_ns;
-  uint64_t predictive_epoch;
-  uint64_t predictive_last_decoded;
   uint64_t assembled_seq;
   vt_video_assembly assembly;
   bool hello_dirty;
@@ -219,15 +217,14 @@ struct vt_client_priv {
 
   vt_audio_receiver audio_rx;
 
-  vt_predictive *predictive_decoder;
+  vt_video_decoder default_decoder;
+  vt_video_decoder stream_decoders[VT_CATALOG_TRACKS];
   vt_predictive *cam_encoder;
   vt_frame_worker *cam_worker;
   uint64_t cam_seq;
   uint64_t cam_last_key_ns;
   uint32_t cam_last_occupied;
   bool cam_submitted;
-  uint32_t predictive_width;
-  uint32_t predictive_height;
   vt_frame_worker *decoder;
   queued_predictive predictive_queue[VT_CLIENT_PREDICTIVE_QUEUE];
   size_t predictive_head;
@@ -385,6 +382,8 @@ bool vt_client_has_pending_predictive(const vt_client_runtime *rt) {
     return false;
   }
   return rt->priv->predictive_count > 0 ||
+         (rt->priv->decoder &&
+          vt_frame_worker_output_pending(rt->priv->decoder)) ||
          (rt->priv->cam_worker &&
           vt_frame_worker_output_pending(rt->priv->cam_worker));
 }
@@ -397,6 +396,36 @@ static void clear_predictive_queue(vt_client_runtime *rt) {
     p->predictive_queue[slot].bytes = NULL;
   }
   p->predictive_head = p->predictive_count = 0;
+}
+
+static void clear_predictive_queue_for(vt_client_runtime *rt, bool is_stream,
+                                       uint64_t binding) {
+  vt_client_priv *p = rt->priv;
+  queued_predictive kept[VT_CLIENT_PREDICTIVE_QUEUE];
+  size_t kept_count = 0;
+  for (size_t i = 0; i < p->predictive_count; i++) {
+    size_t slot = (p->predictive_head + i) % VT_CLIENT_PREDICTIVE_QUEUE;
+    queued_predictive *item = &p->predictive_queue[slot];
+    if (item->is_stream == is_stream &&
+        (!is_stream || item->binding == binding)) {
+      free(item->bytes);
+      item->bytes = NULL;
+    } else {
+      kept[kept_count++] = *item;
+    }
+  }
+  for (size_t i = 0; i < kept_count; i++) {
+    p->predictive_queue[i] = kept[i];
+  }
+  p->predictive_head = 0;
+  p->predictive_count = kept_count;
+}
+
+void vt_client_cancel_stream_video(vt_client_runtime *rt, uint64_t binding) {
+  if (!rt || !rt->priv) {
+    return;
+  }
+  clear_predictive_queue_for(rt, true, binding);
 }
 
 static void clear_grant(vt_client_runtime *rt) {
@@ -451,13 +480,11 @@ void vt_client_on_video_offer_changed(vt_client_runtime *rt,
     p->video_offer = *offer;
     p->have_video_offer = true;
     rt->video_stream = handle;
-    rt->codec_mode = !strcmp(offer->codec, "hevc")   ? VT_VIDEO_HEVC
-                     : !strcmp(offer->codec, "h264") ? VT_VIDEO_H264
-                                                     : VT_VIDEO_RAW;
+    rt->codec_mode = vt_video_codec_from_name(offer->codec);
     rt->compact_video = !strcmp(offer->codec, "zstd");
     if (changed) {
       p->video_epoch++;
-      clear_predictive_queue(rt);
+      clear_predictive_queue_for(rt, false, 0);
       p->assembly.size = 0;
       p->assembly.dropping = p->assembly.need_key = p->assembly.completed =
           false;
@@ -473,7 +500,7 @@ void vt_client_on_video_offer_changed(vt_client_runtime *rt,
     p->video_rx_at_ns = 0;
     if (changed) {
       p->video_epoch++;
-      clear_predictive_queue(rt);
+      clear_predictive_queue_for(rt, false, 0);
       p->assembly.size = 0;
       p->assembly.dropping = p->assembly.need_key = p->assembly.completed =
           false;
@@ -559,101 +586,49 @@ static bool refresh_playback(vt_client_runtime *rt) {
   return true;
 }
 
+static vt_video_decoder *worker_decoder_for(vt_client_priv *p,
+                                            const video_record *record) {
+  if (!record->is_stream) {
+    return &p->default_decoder;
+  }
+  size_t empty = VT_CATALOG_TRACKS;
+  size_t oldest = 0;
+  for (size_t i = 0; i < VT_CATALOG_TRACKS; i++) {
+    if (p->stream_decoders[i].binding == record->binding) {
+      return &p->stream_decoders[i];
+    }
+    if (!p->stream_decoders[i].codec && empty == VT_CATALOG_TRACKS) {
+      empty = i;
+    }
+    if (p->stream_decoders[i].epoch < p->stream_decoders[oldest].epoch) {
+      oldest = i;
+    }
+  }
+  size_t slot = empty < VT_CATALOG_TRACKS ? empty : oldest;
+  vt_video_decoder_close(&p->stream_decoders[slot]);
+  p->stream_decoders[slot].binding = record->binding;
+  return &p->stream_decoders[slot];
+}
+
 static bool decode_predictive(vt_client_runtime *rt, const video_record *record,
                               decoded_video *decoded) {
   vt_client_priv *p = rt->priv;
-  decoded->frame = record->meta;
-  const uint8_t *payload = record->bytes;
-  size_t length = record->length;
-  bool key = record->keyframe;
-  if (!payload || !length) {
-    return false;
-  }
-  /* a late repair must not rewind a decoder that already made progress */
+  vt_video_decoder *dec = worker_decoder_for(p, record);
   uint64_t step_seq =
       record->assembled_seq ? record->assembled_seq : record->sequence;
-  if (p->predictive_epoch == record->epoch && p->predictive_last_decoded &&
-      step_seq <= p->predictive_last_decoded) {
-    return false;
+  vt_video_decode_status st = vt_video_decoder_decode_predictive(
+      dec, record->codec_mode, rt->prefer_yuv420p, record->epoch, step_seq,
+      record->keyframe, record->bytes, record->length, &record->meta,
+      &decoded->planes, &decoded->frame);
+  if (st == VT_VIDEO_DECODE_OK) {
+    decoded->timing.keyframe = record->keyframe;
+    return true;
   }
-  if (p->predictive_epoch != record->epoch ||
-      p->predictive_width != decoded->frame.width ||
-      p->predictive_height != decoded->frame.height ||
-      (p->predictive_last_decoded &&
-       step_seq != p->predictive_last_decoded + 1)) {
-    vt_predictive_close(&p->predictive_decoder);
-    p->predictive_epoch = record->epoch;
-    p->predictive_width = decoded->frame.width;
-    p->predictive_height = decoded->frame.height;
-    p->predictive_last_decoded = 0;
+  if (st == VT_VIDEO_DECODE_NEED_KEY) {
+    decoded->waiting_for_keyframe = true;
+    return true;
   }
-  if (key || p->predictive_decoder) {
-    uint32_t w = decoded->frame.width;
-    uint32_t h = decoded->frame.height;
-    if (rt->prefer_yuv420p && (decoded->timing.codec_mode == VT_VIDEO_H264 ||
-                               decoded->timing.codec_mode == VT_VIDEO_HEVC)) {
-      size_t y_size = (size_t)w * h;
-      size_t uv_size = (size_t)(w / 2) * (h / 2);
-      size_t need = y_size + 2 * uv_size;
-      if (need > decoded->yuv_cap) {
-        uint8_t *grown = realloc(decoded->yuv, need);
-        if (!grown) {
-          return false;
-        }
-        decoded->yuv = grown;
-        decoded->yuv_cap = need;
-      }
-      vt_decode_result dres = vt_predictive_decode_yuv_ex(
-          &p->predictive_decoder, decoded->timing.codec_mode, w, h, payload,
-          length, decoded->yuv, decoded->yuv_cap);
-      if (dres == VT_DECODE_OK) {
-        p->predictive_last_decoded = step_seq;
-        decoded->frame.format = VT_PIXFMT_YUV420P;
-        decoded->frame.pixels = NULL;
-        decoded->frame.planes[0] = decoded->yuv;
-        decoded->frame.planes[1] = decoded->yuv + y_size;
-        decoded->frame.planes[2] = decoded->yuv + y_size + uv_size;
-        decoded->frame.plane_pitch[0] = w;
-        decoded->frame.plane_pitch[1] = w / 2;
-        decoded->frame.plane_pitch[2] = w / 2;
-        decoded->timing.keyframe = key;
-        return true;
-      }
-      if (dres == VT_DECODE_BUFFERED) {
-        p->predictive_last_decoded = step_seq;
-        return false;
-      }
-    } else {
-      size_t need = (size_t)w * h;
-      if (need > decoded->pixels_cap) {
-        uint16_t *grown = realloc(decoded->pixels, need * sizeof(*grown));
-        if (!grown) {
-          return false;
-        }
-        decoded->pixels = grown;
-        decoded->pixels_cap = need;
-      }
-      vt_decode_result dres = vt_predictive_decode_ex(
-          &p->predictive_decoder, decoded->timing.codec_mode, w, h, payload,
-          length, decoded->pixels);
-      if (dres == VT_DECODE_OK) {
-        p->predictive_last_decoded = step_seq;
-        decoded->frame.format = VT_PIXFMT_RGB565;
-        decoded->frame.pixels = decoded->pixels;
-        decoded->timing.keyframe = key;
-        return true;
-      }
-      if (dres == VT_DECODE_BUFFERED) {
-        p->predictive_last_decoded = step_seq;
-        return false;
-      }
-    }
-  }
-  vt_predictive_close(&p->predictive_decoder);
-  p->predictive_width = p->predictive_height = 0;
-  p->predictive_last_decoded = 0;
-  decoded->waiting_for_keyframe = true;
-  return true;
+  return false;
 }
 
 static bool decode_video(void *opaque, const void *input, void *output) {
@@ -661,6 +636,8 @@ static bool decode_video(void *opaque, const void *input, void *output) {
   vt_client_priv *p = rt->priv;
   const video_record *record = input;
   decoded_video *decoded = output;
+  decoded->is_stream = record->is_stream;
+  decoded->stream_generation = record->stream_generation;
   decoded->epoch = record->epoch;
   decoded->binding = record->binding;
   decoded->waiting_for_keyframe = false;
@@ -675,46 +652,26 @@ static bool decode_video(void *opaque, const void *input, void *output) {
   if (decoded->timing.codec_mode != VT_VIDEO_RAW) {
     ok = decode_predictive(rt, record, decoded);
   } else {
-    uint32_t w = record->meta.width;
-    uint32_t h = record->meta.height;
-    if (w && h && w <= VT_VIDEO_MAX_WIDTH && h <= VT_VIDEO_MAX_HEIGHT &&
-        w <= VT_VIDEO_PIXELS / h) {
-      size_t need = (size_t)w * h;
-      size_t raw_size = need * 2;
-      if (need > decoded->pixels_cap) {
-        uint16_t *grown = realloc(decoded->pixels, need * sizeof(*grown));
-        if (!grown) {
-          return false;
-        }
-        decoded->pixels = grown;
-        decoded->pixels_cap = need;
-      }
-      const uint8_t *src = NULL;
-      if (record->compact && !record->raw_fallback) {
-        if (vt_compact_decode(p->video_scratch, raw_size, record->bytes,
-                              record->length)) {
-          src = p->video_scratch;
-        }
-      } else if (record->length == raw_size) {
-        src = record->bytes;
-      }
-      if (src) {
-        for (size_t i = 0; i < need; i++) {
-          decoded->pixels[i] = vt_get16(src + 2 * i);
-        }
-        decoded->frame = record->meta;
-        decoded->frame.format = VT_PIXFMT_RGB565;
-        decoded->frame.pixels = decoded->pixels;
-        decoded->frame.pitch_bytes = (size_t)w * 2;
-        ok = true;
-      }
-    }
+    ok = vt_video_decoder_decode_raw(
+        record->compact, record->raw_fallback, record->bytes, record->length,
+        &record->meta, p->video_scratch, &decoded->planes, &decoded->frame);
   }
   decoded->timing.decode_end_ns = vt_ipc_now();
   if (ok && !decoded->waiting_for_keyframe) {
     decoded->timing.frame = decoded->frame.index;
   }
   return ok;
+}
+
+static bool ensure_video_worker(vt_client_runtime *rt) {
+  vt_client_priv *p = rt->priv;
+  if (p->decoder) {
+    return true;
+  }
+  p->decoder = vt_frame_worker_open_ex(
+      sizeof(video_record), sizeof(decoded_video), decode_video,
+      free_video_record, free_decoded_video, rt);
+  return p->decoder != NULL;
 }
 
 vt_client_runtime *vt_client_create(const vt_client_config *config) {
@@ -877,7 +834,10 @@ void vt_client_destroy(vt_client_runtime *rt) {
     vt_streams_destroy(rt->priv->streams);
     vt_audio_receiver_close(&rt->priv->audio_rx);
     vt_frame_worker_close(rt->priv->decoder);
-    vt_predictive_close(&rt->priv->predictive_decoder);
+    vt_video_decoder_close(&rt->priv->default_decoder);
+    for (size_t i = 0; i < VT_CATALOG_TRACKS; i++) {
+      vt_video_decoder_close(&rt->priv->stream_decoders[i]);
+    }
     free(rt->priv->assembly.bytes);
     free(rt->priv);
   }
@@ -2458,76 +2418,15 @@ static void request_keyframe_if_due(vt_client_runtime *rt, uint64_t now) {
   }
 }
 
-static bool present_decoded_video(vt_client_runtime *rt) {
-  vt_client_priv *p = rt->priv;
-  bool ok;
-  const decoded_video *decoded = vt_frame_worker_take(p->decoder, &ok);
-  if (!decoded || decoded->epoch != p->video_epoch) {
-    return true;
+static void
+submit_video(vt_client_runtime *rt, bool is_stream, uint64_t stream_generation,
+             const vt_video *meta, uint64_t binding, vt_video_codec codec_mode,
+             bool compact, bool raw_fallback, bool keyframe, uint64_t epoch,
+             uint64_t sequence, uint64_t assembled_seq, uint64_t arrival_ns,
+             size_t wire_bytes, const uint8_t *bytes, size_t length) {
+  if (!ensure_video_worker(rt)) {
+    return;
   }
-  if (!ok) {
-    /* drop malformed decoded video frame instead of killing the client */
-    return true;
-  }
-  if (decoded->waiting_for_keyframe) {
-    vt_client_note_keyframe_state(rt, decoded->binding,
-                                  decoded->timing.sequence, false, true);
-    return true;
-  }
-  const vt_video *frame = &decoded->frame;
-  if (rt->have_video &&
-      (rt->video_record_sequence
-           ? decoded->timing.sequence <= rt->video_record_sequence
-           : frame->index <= rt->video_index)) {
-    return true;
-  }
-  uint64_t now = vt_ipc_now();
-  if (p->last_frame_present_ns && now > p->last_frame_present_ns) {
-    uint64_t gap_ms = (now - p->last_frame_present_ns) / UINT64_C(1000000);
-    if (gap_ms > p->report_window_max_freeze_ms) {
-      p->report_window_max_freeze_ms =
-          gap_ms > UINT16_MAX ? UINT16_MAX : (uint32_t)gap_ms;
-    }
-    if (gap_ms > rt->max_freeze_ms) {
-      rt->max_freeze_ms = gap_ms > UINT32_MAX ? UINT32_MAX : (uint32_t)gap_ms;
-    }
-    if (gap_ms > 50) {
-      rt->freeze_count++;
-    }
-  }
-  p->last_frame_present_ns = now;
-  p->report_window_frames++;
-
-  double dec_ms = (double)(decoded->timing.decode_end_ns -
-                           decoded->timing.decode_start_ns) /
-                  1000000.0;
-  vt_client_perf_note_video(&rt->perf, now, decoded->timing.payload_bytes,
-                            dec_ms);
-  rt->presentation = decoded->timing;
-  bool accepted = true;
-  if (rt->callbacks.on_video_frame) {
-    accepted = rt->callbacks.on_video_frame(rt->callbacks.opaque, frame,
-                                            &decoded->timing);
-  }
-  if (!accepted) {
-    return false;
-  }
-  rt->video_index = frame->index;
-  rt->video_record_sequence = decoded->timing.sequence;
-  rt->have_video = true;
-  rt->frames++;
-  match_input_echoes(rt, frame, now);
-  notify_dirty(rt);
-  return true;
-}
-
-static void submit_video(vt_client_runtime *rt, const vt_video *meta,
-                         uint64_t binding, vt_video_codec codec_mode,
-                         bool compact, bool raw_fallback, bool keyframe,
-                         uint64_t epoch, uint64_t sequence,
-                         uint64_t assembled_seq, uint64_t arrival_ns,
-                         size_t wire_bytes, const uint8_t *bytes,
-                         size_t length) {
   video_record *record = vt_frame_worker_input(rt->priv->decoder);
   if (length > record->capacity) {
     uint8_t *grown = realloc(record->bytes, length);
@@ -2538,6 +2437,8 @@ static void submit_video(vt_client_runtime *rt, const vt_video *meta,
     record->bytes = grown;
     record->capacity = length;
   }
+  record->is_stream = is_stream;
+  record->stream_generation = stream_generation;
   record->meta = *meta;
   record->binding = binding;
   record->codec_mode = codec_mode;
@@ -2558,19 +2459,189 @@ static void submit_video(vt_client_runtime *rt, const vt_video *meta,
 
 static void pump_predictive_queue(vt_client_runtime *rt) {
   vt_client_priv *p = rt->priv;
+  if (!p->decoder) {
+    return;
+  }
   while (p->predictive_count && !vt_frame_worker_input_pending(p->decoder)) {
     queued_predictive *item = &p->predictive_queue[p->predictive_head];
     p->predictive_head = (p->predictive_head + 1) % VT_CLIENT_PREDICTIVE_QUEUE;
     p->predictive_count--;
-    if (item->epoch == p->video_epoch) {
-      submit_video(rt, &item->meta, item->binding, item->codec_mode, false,
-                   false, item->keyframe, item->epoch, item->sequence,
-                   item->assembled_seq, item->arrival_ns, item->wire_bytes,
-                   item->bytes, item->length);
+    if (item->is_stream || item->epoch == p->video_epoch) {
+      submit_video(rt, item->is_stream, item->stream_generation, &item->meta,
+                   item->binding, item->codec_mode, item->compact,
+                   item->raw_fallback, item->keyframe, item->epoch,
+                   item->sequence, item->assembled_seq, item->arrival_ns,
+                   item->wire_bytes, item->bytes, item->length);
     }
     free(item->bytes);
     item->bytes = NULL;
   }
+}
+
+static bool enqueue_video_job(vt_client_runtime *rt, bool is_stream,
+                              uint64_t stream_generation, const vt_video *meta,
+                              uint64_t binding, vt_video_codec codec_mode,
+                              bool compact, bool raw_fallback, bool keyframe,
+                              uint64_t epoch, uint64_t sequence,
+                              uint64_t assembled_seq, uint64_t arrival_ns,
+                              size_t wire_bytes, const uint8_t *bytes,
+                              size_t length) {
+  vt_client_priv *p = rt->priv;
+  if (!ensure_video_worker(rt)) {
+    return false;
+  }
+  pump_predictive_queue(rt);
+  if (!p->predictive_count && !vt_frame_worker_input_pending(p->decoder)) {
+    submit_video(rt, is_stream, stream_generation, meta, binding, codec_mode,
+                 compact, raw_fallback, keyframe, epoch, sequence,
+                 assembled_seq, arrival_ns, wire_bytes, bytes, length);
+    return true;
+  }
+  if (keyframe || codec_mode == VT_VIDEO_RAW) {
+    clear_predictive_queue_for(rt, is_stream, binding);
+    if (!p->predictive_count && !vt_frame_worker_input_pending(p->decoder)) {
+      submit_video(rt, is_stream, stream_generation, meta, binding, codec_mode,
+                   compact, raw_fallback, keyframe, epoch, sequence,
+                   assembled_seq, arrival_ns, wire_bytes, bytes, length);
+      return true;
+    }
+  }
+  if (p->predictive_count == VT_CLIENT_PREDICTIVE_QUEUE) {
+    clear_predictive_queue_for(rt, is_stream, binding);
+    if (p->predictive_count == VT_CLIENT_PREDICTIVE_QUEUE) {
+      free(p->predictive_queue[p->predictive_head].bytes);
+      p->predictive_queue[p->predictive_head].bytes = NULL;
+      p->predictive_head =
+          (p->predictive_head + 1) % VT_CLIENT_PREDICTIVE_QUEUE;
+      p->predictive_count--;
+    }
+  }
+  uint8_t *copy = malloc(length ? length : 1);
+  if (!copy) {
+    return false;
+  }
+  if (length) {
+    memcpy(copy, bytes, length);
+  }
+  size_t slot =
+      (p->predictive_head + p->predictive_count++) % VT_CLIENT_PREDICTIVE_QUEUE;
+  p->predictive_queue[slot] = (queued_predictive){
+      .meta = *meta,
+      .is_stream = is_stream,
+      .stream_generation = stream_generation,
+      .binding = binding,
+      .codec_mode = codec_mode,
+      .compact = compact,
+      .raw_fallback = raw_fallback,
+      .keyframe = keyframe,
+      .epoch = epoch,
+      .sequence = sequence,
+      .assembled_seq = assembled_seq,
+      .arrival_ns = arrival_ns,
+      .wire_bytes = wire_bytes,
+      .length = length,
+      .bytes = copy,
+  };
+  return true;
+}
+
+bool vt_client_submit_stream_video(vt_client_runtime *rt, uint64_t generation,
+                                   uint64_t epoch, uint64_t binding,
+                                   vt_video_codec codec_mode, bool compact,
+                                   bool raw_fallback, bool keyframe,
+                                   uint64_t sequence, uint64_t assembled_seq,
+                                   uint64_t arrival_ns, size_t wire_bytes,
+                                   const vt_video *meta, const uint8_t *bytes,
+                                   size_t length) {
+  if (!rt || !rt->priv || !meta || !bytes || !length) {
+    return true;
+  }
+  return enqueue_video_job(rt, true, generation, meta, binding, codec_mode,
+                           compact, raw_fallback, keyframe, epoch, sequence,
+                           assembled_seq, arrival_ns, wire_bytes, bytes,
+                           length);
+}
+
+static bool present_decoded_video(vt_client_runtime *rt) {
+  vt_client_priv *p = rt->priv;
+  if (!p->decoder) {
+    return true;
+  }
+  for (size_t drained = 0; drained < VT_CLIENT_PREDICTIVE_QUEUE + 2;
+       drained++) {
+    bool ok;
+    const decoded_video *decoded = vt_frame_worker_take(p->decoder, &ok);
+    if (!decoded) {
+      break;
+    }
+    pump_predictive_queue(rt);
+    if (!ok) {
+      /* drop malformed decoded video frame instead of killing the client */
+      continue;
+    }
+    if (decoded->is_stream) {
+      if (!vt_streams_present_video(p->streams, rt, decoded->stream_generation,
+                                    decoded->epoch, decoded->binding,
+                                    &decoded->frame, &decoded->timing,
+                                    decoded->waiting_for_keyframe)) {
+        return false;
+      }
+      continue;
+    }
+    if (decoded->epoch != p->video_epoch) {
+      continue;
+    }
+    if (decoded->waiting_for_keyframe) {
+      vt_client_note_keyframe_state(rt, decoded->binding,
+                                    decoded->timing.sequence, false, true);
+      continue;
+    }
+    const vt_video *frame = &decoded->frame;
+    if (rt->have_video &&
+        (rt->video_record_sequence
+             ? decoded->timing.sequence <= rt->video_record_sequence
+             : frame->index <= rt->video_index)) {
+      continue;
+    }
+    uint64_t now = vt_ipc_now();
+    if (p->last_frame_present_ns && now > p->last_frame_present_ns) {
+      uint64_t gap_ms = (now - p->last_frame_present_ns) / UINT64_C(1000000);
+      if (gap_ms > p->report_window_max_freeze_ms) {
+        p->report_window_max_freeze_ms =
+            gap_ms > UINT16_MAX ? UINT16_MAX : (uint32_t)gap_ms;
+      }
+      if (gap_ms > rt->max_freeze_ms) {
+        rt->max_freeze_ms = gap_ms > UINT32_MAX ? UINT32_MAX : (uint32_t)gap_ms;
+      }
+      if (gap_ms > 50) {
+        rt->freeze_count++;
+      }
+    }
+    p->last_frame_present_ns = now;
+    p->report_window_frames++;
+
+    double dec_ms = (double)(decoded->timing.decode_end_ns -
+                             decoded->timing.decode_start_ns) /
+                    1000000.0;
+    vt_client_perf_note_video(&rt->perf, now, decoded->timing.payload_bytes,
+                              dec_ms);
+    rt->presentation = decoded->timing;
+    bool accepted = true;
+    if (rt->callbacks.on_video_frame) {
+      accepted = rt->callbacks.on_video_frame(rt->callbacks.opaque, frame,
+                                              &decoded->timing);
+    }
+    if (!accepted) {
+      return false;
+    }
+    rt->video_index = frame->index;
+    rt->video_record_sequence = decoded->timing.sequence;
+    rt->have_video = true;
+    rt->frames++;
+    match_input_echoes(rt, frame, now);
+    notify_dirty(rt);
+  }
+  return true;
 }
 
 static bool deliver_default_audio(void *opaque, const vt_audio *block,
@@ -2746,25 +2817,13 @@ static bool receive_av_video(vt_client_runtime *rt,
     bool au_key = is_key;
     uint64_t au_arrival = arrival;
     bool frame_gap = seq_gap;
-    vt_video_boundary boundary =
-        (event->record.group_id & VT_NET_VIDEO_FRAMED)
-            ? ((event->record.priority & VT_NET_VIDEO_FIRST)
-                   ? VT_VIDEO_BOUNDARY_FIRST
-                   : VT_VIDEO_BOUNDARY_CONTINUATION)
-            : (!sample.slice_more && !p->assembly.size
-                   ? VT_VIDEO_BOUNDARY_FIRST
-                   : VT_VIDEO_BOUNDARY_LEGACY);
-    probe.index =
-        vt_video_assemble_index(&p->assembly, boundary, sample.has_frame_index,
-                                sample.frame_index, sample.sequence);
-    if (!rt->raw_encoded_video && !rt->have_video && !p->assembly.size &&
-        !p->predictive_count && !vt_frame_worker_input_pending(p->decoder)) {
-      p->assembly.need_key = true;
-    }
-    if (!vt_video_assemble_framed(&p->assembly, boundary, probe.index, sequence,
-                                  codec_mode, seq_gap, sample.slice_more,
-                                  is_key, arrival, &au_bytes, &au_size, &au_key,
-                                  &au_arrival)) {
+    bool need_initial_key =
+        !rt->raw_encoded_video && !rt->have_video && !p->predictive_count &&
+        !(p->decoder && vt_frame_worker_input_pending(p->decoder));
+    if (!vt_video_assemble_sample(
+            &p->assembly, event->record.group_id, event->record.priority,
+            codec_mode, seq_gap, need_initial_key, &sample, arrival,
+            &probe.index, &au_bytes, &au_size, &au_key, &au_arrival)) {
       if (p->assembly.discontinuity) {
         vt_client_note_keyframe_state(rt, offer->binding, sequence, false,
                                       true);
@@ -2786,45 +2845,10 @@ static bool receive_av_video(vt_client_runtime *rt,
     uint64_t assembled_seq = p->assembled_seq;
     size_t wire_bytes =
         au_size > event->record.size ? au_size : event->record.size;
-
-    pump_predictive_queue(rt);
-    if (!p->predictive_count && !vt_frame_worker_input_pending(p->decoder)) {
-      submit_video(rt, &probe, offer->binding, codec_mode, false, false, au_key,
-                   p->video_epoch, sequence, assembled_seq, au_arrival,
-                   wire_bytes, au_bytes, au_size);
-      return true;
-    }
-    if (au_key) {
-      clear_predictive_queue(rt);
-      submit_video(rt, &probe, offer->binding, codec_mode, false, false, au_key,
-                   p->video_epoch, sequence, assembled_seq, au_arrival,
-                   wire_bytes, au_bytes, au_size);
-      return true;
-    }
-    if (p->predictive_count == VT_CLIENT_PREDICTIVE_QUEUE) {
-      clear_predictive_queue(rt);
-    }
-    uint8_t *copy = malloc(au_size);
-    if (!copy) {
-      return false;
-    }
-    memcpy(copy, au_bytes, au_size);
-    size_t slot = (p->predictive_head + p->predictive_count++) %
-                  VT_CLIENT_PREDICTIVE_QUEUE;
-    p->predictive_queue[slot] = (queued_predictive){
-        .meta = probe,
-        .binding = offer->binding,
-        .codec_mode = codec_mode,
-        .keyframe = au_key,
-        .epoch = p->video_epoch,
-        .sequence = sequence,
-        .assembled_seq = assembled_seq,
-        .arrival_ns = au_arrival,
-        .wire_bytes = wire_bytes,
-        .length = au_size,
-        .bytes = copy,
-    };
-    return true;
+    return enqueue_video_job(rt, false, 0, &probe, offer->binding, codec_mode,
+                             false, false, au_key, p->video_epoch, sequence,
+                             assembled_seq, au_arrival, wire_bytes, au_bytes,
+                             au_size);
   }
   if (event->record.has_playout_deadline &&
       arrival > event->record.playout_expires_ns && rt->have_video) {
@@ -2836,10 +2860,10 @@ static bool receive_av_video(vt_client_runtime *rt,
       height > VT_VIDEO_MAX_HEIGHT || width > VT_VIDEO_PIXELS / height) {
     return true;
   }
-  submit_video(rt, &probe, offer->binding, VT_VIDEO_RAW, compact,
-               sample.raw_fallback, false, p->video_epoch, sequence, 0, arrival,
-               event->record.size, sample.data, sample.size);
-  return true;
+  return enqueue_video_job(rt, false, 0, &probe, offer->binding, VT_VIDEO_RAW,
+                           compact, sample.raw_fallback, false, p->video_epoch,
+                           sequence, 0, arrival, event->record.size,
+                           sample.data, sample.size);
 }
 
 static bool receive_av_audio(vt_client_runtime *rt,
@@ -3029,7 +3053,7 @@ static bool dispatch_record(vt_client_runtime *rt, const qlinq_event_t *event) {
     return !rt->have_state || !vt_client_wants_app(rt) ||
            receive_av_audio(rt, event);
   }
-  return vt_streams_receive(p->streams, rt, event, p->video_scratch);
+  return vt_streams_receive(p->streams, rt, event);
 }
 
 static bool drain_deferred_ctrl(vt_client_runtime *rt) {
@@ -3223,6 +3247,7 @@ bool vt_client_step(vt_client_runtime *rt, int service_timeout_ms) {
     return true;
   }
   if (p->explicit_discover) {
+    pump_predictive_queue(rt);
     if (p->allow_play) {
       if (!pump_protected_audio(rt)) {
         return false;
@@ -3230,6 +3255,10 @@ bool vt_client_step(vt_client_runtime *rt, int service_timeout_ms) {
     } else if (!vt_streams_pump_audio(p->streams, rt, vt_ipc_now())) {
       return false;
     }
+    if (!present_decoded_video(rt)) {
+      return false;
+    }
+    pump_predictive_queue(rt);
     now = vt_ipc_now();
     request_keyframe_if_due(rt, now);
     if (!service_requests(rt, now)) {

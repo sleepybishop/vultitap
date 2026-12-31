@@ -37,7 +37,21 @@ void vt_streams_flush_overruns(vt_client_streams *, vt_client_runtime *);
 bool vt_streams_pump_audio(vt_client_streams *, vt_client_runtime *,
                            uint64_t now_ns);
 bool vt_streams_receive(vt_client_streams *, vt_client_runtime *,
-                        const qlinq_event_t *, uint8_t *scratch);
+                        const qlinq_event_t *);
+bool vt_streams_present_video(vt_client_streams *, vt_client_runtime *,
+                              uint64_t generation, uint64_t epoch,
+                              uint64_t binding, const vt_video *frame,
+                              const vt_client_video_timing *timing,
+                              bool waiting_for_keyframe);
+bool vt_client_submit_stream_video(vt_client_runtime *, uint64_t generation,
+                                   uint64_t epoch, uint64_t binding,
+                                   vt_video_codec codec_mode, bool compact,
+                                   bool raw_fallback, bool keyframe,
+                                   uint64_t sequence, uint64_t assembled_seq,
+                                   uint64_t arrival_ns, size_t wire_bytes,
+                                   const vt_video *meta, const uint8_t *bytes,
+                                   size_t length);
+void vt_client_cancel_stream_video(vt_client_runtime *, uint64_t binding);
 void vt_client_on_video_offer_changed(vt_client_runtime *,
                                       const vt_stream_offer *,
                                       qlinq_stream_t *handle);
