@@ -203,47 +203,172 @@ void vt_client_perf_note_audio(vt_client_perf *perf, uint64_t now_ns,
   vt_client_perf_tick(perf, now_ns);
 }
 
-size_t vt_overlay_build_menu(vt_overlay_item items[VT_OVERLAY_MENU_MAX],
-                             bool can_play, bool has_seat,
-                             const bool seat_exists[VT_MAX_ENDPOINTS],
-                             const bool seat_occupied[VT_MAX_ENDPOINTS]) {
-  static const char *const take_labels[VT_MAX_ENDPOINTS] = {
+bool vt_manifest_has_gamepad(const vt_manifest *manifest) {
+  if (!manifest || manifest->multi_media) {
+    return false;
+  }
+  size_t count = manifest->endpoint_count <= VT_MAX_ENDPOINTS
+                     ? manifest->endpoint_count
+                     : VT_MAX_ENDPOINTS;
+  for (size_t i = 0; i < count; i++) {
+    if (manifest->endpoints[i].device == VT_DEVICE_GAMEPAD) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool vt_manifest_is_retro_video(const vt_manifest *manifest) {
+  return manifest && !manifest->multi_media && manifest->width > 0 &&
+         manifest->height > 0 && manifest->width <= 640 &&
+         manifest->height <= 480;
+}
+
+void vt_client_preferred_window_size(const vt_manifest *manifest,
+                                     int *width_out, int *height_out) {
+  int w = 768;
+  int h = 672;
+  if (manifest) {
+    if (manifest->multi_media) {
+      w = 1280;
+      h = 720;
+    } else if (manifest->width && manifest->height) {
+      const uint32_t max_w = 1280u;
+      const uint32_t max_h = 720u;
+      uint32_t mw = manifest->width;
+      uint32_t mh = manifest->height;
+      if (mw > max_w || mh > max_h) {
+        if ((uint64_t)mw * max_h >= (uint64_t)mh * max_w) {
+          w = (int)max_w;
+          h = (int)(((uint64_t)mh * max_w + mw / 2u) / mw);
+        } else {
+          h = (int)max_h;
+          w = (int)(((uint64_t)mw * max_h + mh / 2u) / mh);
+        }
+      } else {
+        uint32_t scale = max_w / mw;
+        uint32_t scale_h = max_h / mh;
+        if (scale_h < scale) {
+          scale = scale_h;
+        }
+        if (scale < 1u) {
+          scale = 1u;
+        }
+        w = (int)(mw * scale);
+        h = (int)(mh * scale);
+      }
+      if (w < 320) {
+        w = 320;
+      }
+      if (h < 240) {
+        h = 240;
+      }
+    }
+  }
+  if (width_out) {
+    *width_out = w;
+  }
+  if (height_out) {
+    *height_out = h;
+  }
+}
+
+size_t vt_overlay_build_menu_caps(vt_overlay_item items[VT_OVERLAY_MENU_MAX],
+                                  vt_overlay_caps caps,
+                                  const bool seat_exists[VT_MAX_ENDPOINTS],
+                                  const bool seat_occupied[VT_MAX_ENDPOINTS]) {
+  static const char *const take_player[VT_MAX_ENDPOINTS] = {
       "Take Player 1",
       "Take Player 2",
       "Take Player 3",
       "Take Player 4",
   };
-  static const char *const request_labels[VT_MAX_ENDPOINTS] = {
+  static const char *const req_player[VT_MAX_ENDPOINTS] = {
       "Request Player 1 (occupied)",
       "Request Player 2 (occupied)",
       "Request Player 3 (occupied)",
       "Request Player 4 (occupied)",
   };
+  static const char *const take_seat[VT_MAX_ENDPOINTS] = {
+      "Join Seat 1",
+      "Join Seat 2",
+      "Join Seat 3",
+      "Join Seat 4",
+  };
+  static const char *const req_seat[VT_MAX_ENDPOINTS] = {
+      "Request Seat 1 (occupied)",
+      "Request Seat 2 (occupied)",
+      "Request Seat 3 (occupied)",
+      "Request Seat 4 (occupied)",
+  };
+  const char *const *take_labels = caps.has_gamepad ? take_player : take_seat;
+  const char *const *req_labels = caps.has_gamepad ? req_player : req_seat;
   size_t count = 0;
   items[count++] = (vt_overlay_item){VT_OVERLAY_RESUME, "Resume"};
   items[count++] = (vt_overlay_item){VT_OVERLAY_PARTICIPANTS, "Participants"};
-  if (can_play) {
-    if (has_seat) {
-      items[count++] =
-          (vt_overlay_item){VT_OVERLAY_RELEASE_SEAT, "Release controller"};
+  if (caps.can_play) {
+    if (caps.has_seat) {
+      items[count++] = (vt_overlay_item){
+          VT_OVERLAY_RELEASE_SEAT,
+          caps.has_gamepad ? "Release controller" : "Leave seat",
+      };
     } else if (seat_exists && seat_occupied) {
       for (size_t i = 0; i < VT_MAX_ENDPOINTS; i++) {
         if (seat_exists[i]) {
           items[count++] = (vt_overlay_item){
               (vt_overlay_action)(VT_OVERLAY_CLAIM_SEAT_1 + i),
-              seat_occupied[i] ? request_labels[i] : take_labels[i],
+              seat_occupied[i] ? req_labels[i] : take_labels[i],
           };
         }
       }
     }
   }
-  if (can_play) {
+  if (caps.can_play && caps.has_gamepad) {
     items[count++] =
         (vt_overlay_item){VT_OVERLAY_CONTROLLER, "Controller settings"};
   }
   items[count++] = (vt_overlay_item){VT_OVERLAY_AUDIO_VIDEO, "Audio & video"};
   items[count++] = (vt_overlay_item){VT_OVERLAY_STATS, "Connection statistics"};
   items[count++] = (vt_overlay_item){VT_OVERLAY_LEAVE, "Leave session"};
+  return count;
+}
+
+size_t vt_overlay_build_menu(vt_overlay_item items[VT_OVERLAY_MENU_MAX],
+                             bool can_play, bool has_seat,
+                             const bool seat_exists[VT_MAX_ENDPOINTS],
+                             const bool seat_occupied[VT_MAX_ENDPOINTS]) {
+  vt_overlay_caps caps = {
+      .can_play = can_play,
+      .has_seat = has_seat,
+      .has_gamepad = true,
+  };
+  return vt_overlay_build_menu_caps(items, caps, seat_exists, seat_occupied);
+}
+
+size_t vt_overlay_build_av_menu(vt_av_item items[VT_AV_MENU_MAX],
+                                vt_av_caps caps) {
+  size_t count = 0;
+  if (caps.in_launch || caps.has_audio) {
+    items[count++] = VT_AV_ITEM_VOLUME;
+    items[count++] = VT_AV_ITEM_MUTE;
+  }
+  if (!caps.in_launch && caps.has_camera) {
+    items[count++] = VT_AV_ITEM_CAMERA;
+  }
+  if (!caps.in_launch && caps.has_microphone) {
+    items[count++] = VT_AV_ITEM_MICROPHONE;
+  }
+  if (!caps.in_launch && caps.multi_media) {
+    items[count++] = VT_AV_ITEM_LAYOUT;
+  }
+  items[count++] = VT_AV_ITEM_FULLSCREEN;
+  if (caps.in_launch || caps.retro_video) {
+    items[count++] = VT_AV_ITEM_INTEGER_SCALE;
+    items[count++] = VT_AV_ITEM_PIXEL_ART;
+  }
+  items[count++] = VT_AV_ITEM_PERF_HUD;
+  items[count++] = VT_AV_ITEM_NICKNAME;
+  items[count++] = VT_AV_ITEM_BACK;
   return count;
 }
 

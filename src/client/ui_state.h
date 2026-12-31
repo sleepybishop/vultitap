@@ -71,17 +71,58 @@ typedef enum {
   VT_OVERLAY_LEAVE,
 } vt_overlay_action;
 
-enum { VT_OVERLAY_MENU_MAX = 12 };
+typedef enum {
+  VT_AV_ITEM_VOLUME = 0,
+  VT_AV_ITEM_MUTE,
+  VT_AV_ITEM_CAMERA,
+  VT_AV_ITEM_MICROPHONE,
+  VT_AV_ITEM_LAYOUT,
+  VT_AV_ITEM_FULLSCREEN,
+  VT_AV_ITEM_INTEGER_SCALE,
+  VT_AV_ITEM_PIXEL_ART,
+  VT_AV_ITEM_PERF_HUD,
+  VT_AV_ITEM_NICKNAME,
+  VT_AV_ITEM_BACK,
+} vt_av_item;
+
+enum { VT_OVERLAY_MENU_MAX = 12, VT_AV_MENU_MAX = 12 };
 
 typedef struct {
   vt_overlay_action action;
   const char *label;
 } vt_overlay_item;
 
+typedef struct {
+  bool can_play;
+  bool has_seat;
+  bool has_gamepad;
+  bool multi_media;
+} vt_overlay_caps;
+
+typedef struct {
+  bool in_launch;
+  bool has_audio;
+  bool has_camera;
+  bool has_microphone;
+  bool multi_media;
+  bool retro_video;
+} vt_av_caps;
+
+bool vt_manifest_has_gamepad(const vt_manifest *manifest);
+bool vt_manifest_is_retro_video(const vt_manifest *manifest);
+void vt_client_preferred_window_size(const vt_manifest *manifest,
+                                     int *width_out, int *height_out);
+
+size_t vt_overlay_build_menu_caps(vt_overlay_item items[VT_OVERLAY_MENU_MAX],
+                                  vt_overlay_caps caps,
+                                  const bool seat_exists[VT_MAX_ENDPOINTS],
+                                  const bool seat_occupied[VT_MAX_ENDPOINTS]);
 size_t vt_overlay_build_menu(vt_overlay_item items[VT_OVERLAY_MENU_MAX],
                              bool can_play, bool has_seat,
                              const bool seat_exists[VT_MAX_ENDPOINTS],
                              const bool seat_occupied[VT_MAX_ENDPOINTS]);
+size_t vt_overlay_build_av_menu(vt_av_item items[VT_AV_MENU_MAX],
+                                vt_av_caps caps);
 /* return the first unoccupied seat in manifest order, or zero if none */
 uint32_t vt_find_open_seat(const vt_net_state *state);
 

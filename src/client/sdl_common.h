@@ -66,7 +66,8 @@ void vt_sdl_ui_message(SDL_Renderer *r, float x, float y, const char *text,
                        size_t columns);
 void vt_sdl_ui_paint_toasts(SDL_Renderer *r, const vt_toast_queue *toasts,
                             uint64_t now_ns);
-void vt_sdl_ui_paint_participants(SDL_Renderer *r, const vt_net_roster *roster);
+void vt_sdl_ui_paint_participants(SDL_Renderer *r, const vt_net_roster *roster,
+                                  bool use_player_labels);
 void vt_sdl_ui_paint_controller(SDL_Renderer *r, SDL_Gamepad *pad,
                                 const vt_client_prefs *prefs, int cursor,
                                 int rebind_slot);

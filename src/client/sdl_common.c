@@ -393,8 +393,8 @@ void vt_sdl_ui_paint_toasts(SDL_Renderer *r, const vt_toast_queue *toasts,
   }
 }
 
-void vt_sdl_ui_paint_participants(SDL_Renderer *r,
-                                  const vt_net_roster *roster) {
+void vt_sdl_ui_paint_participants(SDL_Renderer *r, const vt_net_roster *roster,
+                                  bool use_player_labels) {
   SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
   SDL_RenderDebugText(r, 50, 56, "Participants");
   if (!roster->count) {
@@ -406,7 +406,8 @@ void vt_sdl_ui_paint_participants(SDL_Renderer *r,
       float y = 80.0f + (float)i * 18.0f;
       char role[12];
       if (p->seat) {
-        snprintf(role, sizeof(role), "P%u", (unsigned)p->seat);
+        snprintf(role, sizeof(role), "%c%u", use_player_labels ? 'P' : 'S',
+                 (unsigned)p->seat);
       } else if (p->observer) {
         vt_str_copy(role, sizeof(role), "Obs");
       } else {
@@ -420,10 +421,11 @@ void vt_sdl_ui_paint_participants(SDL_Renderer *r,
       }
       SDL_SetRenderDrawColor(r, p->online ? 216 : 130, p->online ? 222 : 135,
                              p->online ? 233 : 145, 255);
-      SDL_RenderDebugTextFormat(r, 52, y, "%-5s %-16s %s", role, name,
-                                !p->online ? "Offline"
-                                : p->seat  ? "Playing"
-                                           : "Watching");
+      const char *status =
+          !p->online ? "Offline"
+                     : (p->seat ? (use_player_labels ? "Playing" : "Active")
+                                : "Watching");
+      SDL_RenderDebugTextFormat(r, 52, y, "%-5s %-16s %s", role, name, status);
     }
   }
   SDL_SetRenderDrawColor(r, 160, 170, 185, 255);

@@ -86,6 +86,8 @@ typedef struct {
   uint64_t connect_deadline, frame_deadline, last_ui_tick_ns;
   bool new_frame, dirty;
   bool pixel_art, abs_pointer;
+  int auto_win_w, auto_win_h;
+  bool user_resized;
   bool from_launch, in_launch, launch_settings, return_to_launch;
   char launch_error[160];
   int launch_cursor;
@@ -151,6 +153,62 @@ static bool is_multi_media_session(const client *viewer) {
   const vt_client_runtime *rt = viewer->rt;
   return !viewer->discover && !viewer->in_launch && rt->have_state &&
          vt_client_wants_app(rt) && rt->state.manifest.multi_media;
+}
+
+static bool session_has_gamepad(const client *viewer) {
+  const vt_client_runtime *rt = viewer->rt;
+  if (viewer->discover || viewer->in_launch || !rt->have_state ||
+      !vt_client_wants_app(rt)) {
+    return false;
+  }
+  return vt_manifest_has_gamepad(&rt->state.manifest);
+}
+
+static bool session_is_retro_video(const client *viewer) {
+  const vt_client_runtime *rt = viewer->rt;
+  if (viewer->discover || viewer->in_launch || !rt->have_state ||
+      !vt_client_wants_app(rt)) {
+    return false;
+  }
+  return vt_manifest_is_retro_video(&rt->state.manifest);
+}
+
+static void apply_preferred_window_size(client *viewer) {
+  if (!viewer || !viewer->window || viewer->local_observer ||
+      viewer->prefs.fullscreen || viewer->user_resized || viewer->in_launch ||
+      viewer->rt->observe) {
+    return;
+  }
+  const vt_client_runtime *rt = viewer->rt;
+  if (!rt->have_state || !vt_client_wants_app(rt)) {
+    return;
+  }
+  int w = VT_SDL_UI_CANVAS_W;
+  int h = VT_SDL_UI_CANVAS_H;
+  vt_client_preferred_window_size(&rt->state.manifest, &w, &h);
+  SDL_DisplayID disp = SDL_GetDisplayForWindow(viewer->window);
+  SDL_Rect usable = {0};
+  if (disp && SDL_GetDisplayUsableBounds(disp, &usable) && usable.w > 0 &&
+      usable.h > 0) {
+    int max_w = usable.w > 64 ? usable.w - 32 : usable.w;
+    int max_h = usable.h > 96 ? usable.h - 64 : usable.h;
+    if (w > max_w || h > max_h) {
+      if ((int64_t)w * max_h >= (int64_t)h * max_w) {
+        h = (int)(((int64_t)h * max_w + w / 2) / w);
+        w = max_w;
+      } else {
+        w = (int)(((int64_t)w * max_h + h / 2) / h);
+        h = max_h;
+      }
+    }
+  }
+  int cur_w = 0, cur_h = 0;
+  SDL_GetWindowSize(viewer->window, &cur_w, &cur_h);
+  if (cur_w != w || cur_h != h) {
+    viewer->auto_win_w = w;
+    viewer->auto_win_h = h;
+    SDL_SetWindowSize(viewer->window, w, h);
+  }
 }
 
 static bool mic_should_capture(const client *viewer) {
@@ -598,6 +656,7 @@ static bool on_rt_playback_refresh(void *opaque, bool wants_app,
   }
   /* Allocate the texture when the first frame supplies its pixel format. */
   clear_texture(viewer);
+  apply_preferred_window_size(viewer);
   return apply_logical_presentation(viewer, (int)manifest->width,
                                     (int)manifest->height);
 }
@@ -1073,21 +1132,49 @@ static bool build_current_menu(const client *viewer,
     exists[i] = vt_client_seat_exists(&rt->state, i + 1);
     occupied[i] = vt_client_seat_lease(&rt->state, i + 1) != 0;
   }
-  *count_out =
-      vt_overlay_build_menu(items, rt->can_play && vt_client_can_present(rt),
-                            rt->grant.lease != 0, exists, occupied);
+  vt_overlay_caps caps = {
+      .can_play = rt->can_play && vt_client_can_present(rt),
+      .has_seat = rt->grant.lease != 0,
+      .has_gamepad = session_has_gamepad(viewer),
+      .multi_media = is_multi_media_session(viewer),
+  };
+  *count_out = vt_overlay_build_menu_caps(items, caps, exists, occupied);
   return true;
+}
+
+static size_t build_current_av_menu(const client *viewer,
+                                    vt_av_item items[VT_AV_MENU_MAX]) {
+  const vt_client_runtime *rt = viewer->rt;
+  bool has_manifest =
+      !viewer->in_launch && rt->have_state && vt_client_wants_app(rt);
+  vt_av_caps caps = {
+      .in_launch = viewer->in_launch,
+      .has_audio = !viewer->discover && has_manifest &&
+                   rt->state.manifest.audio_rate > 0,
+      .has_camera =
+          has_manifest && rt->state.manifest.camera && viewer->want_camera,
+      .has_microphone =
+          has_manifest && rt->state.manifest.microphone && viewer->want_mic,
+      .multi_media = is_multi_media_session(viewer),
+      .retro_video = session_is_retro_video(viewer),
+  };
+  return vt_overlay_build_av_menu(items, caps);
 }
 
 static bool handle_av_adjust(client *viewer, int delta) {
   vt_client_runtime *rt = viewer->rt;
-  if (viewer->discover && viewer->overlay_cursor <= 1) {
-    push_toast(viewer, VT_TOAST_INFO, "Watching a video-only stream");
+  vt_av_item items[VT_AV_MENU_MAX];
+  size_t count = build_current_av_menu(viewer, items);
+  if (!count) {
     return true;
   }
+  if (viewer->overlay_cursor < 0 || viewer->overlay_cursor >= (int)count) {
+    viewer->overlay_cursor = 0;
+  }
+  vt_av_item item = items[viewer->overlay_cursor];
   bool changed = false;
-  switch (viewer->overlay_cursor) {
-  case 0: /* volume */
+  switch (item) {
+  case VT_AV_ITEM_VOLUME:
     viewer->prefs.volume += delta * 5;
     if (viewer->prefs.volume < 0) {
       viewer->prefs.volume = 0;
@@ -1102,7 +1189,7 @@ static bool handle_av_adjust(client *viewer, int delta) {
     apply_audio_gain(viewer);
     changed = true;
     break;
-  case 1: /* mute */
+  case VT_AV_ITEM_MUTE:
     viewer->prefs.mute = !rt->mute;
     vt_client_set_mute(rt, viewer->prefs.mute);
     apply_audio_gain(viewer);
@@ -1110,20 +1197,39 @@ static bool handle_av_adjust(client *viewer, int delta) {
                rt->mute ? "Audio muted" : "Audio unmuted");
     changed = true;
     break;
-  case 2: /* fullscreen */
+  case VT_AV_ITEM_CAMERA:
+    viewer->cam_muted = !viewer->cam_muted;
+    push_toast(viewer, VT_TOAST_INFO,
+               viewer->cam_muted ? "Camera off" : "Camera on");
+    break;
+  case VT_AV_ITEM_MICROPHONE:
+    viewer->mic_muted = !viewer->mic_muted;
+    sync_mic_capture(viewer);
+    push_toast(viewer, VT_TOAST_INFO,
+               viewer->mic_muted ? "Mic muted" : "Mic live");
+    break;
+  case VT_AV_ITEM_LAYOUT:
+    viewer->layout = viewer->layout == MULTI_LAYOUT_PIP ? MULTI_LAYOUT_SPLIT
+                                                        : MULTI_LAYOUT_PIP;
+    push_toast(viewer, VT_TOAST_INFO,
+               viewer->layout == MULTI_LAYOUT_SPLIT ? "View: Split"
+                                                    : "View: PiP");
+    break;
+  case VT_AV_ITEM_FULLSCREEN:
     viewer->prefs.fullscreen = !viewer->prefs.fullscreen;
     SDL_SetWindowFullscreen(viewer->window, viewer->prefs.fullscreen);
     changed = true;
     break;
-  case 3: /* integer scaling */
+  case VT_AV_ITEM_INTEGER_SCALE:
     viewer->prefs.integer_scale = !viewer->prefs.integer_scale;
-    if (viewer->texture && vt_client_wants_app(rt)) {
+    if (viewer->texture && vt_client_wants_app(rt) &&
+        !is_multi_media_session(viewer)) {
       apply_logical_presentation(viewer, (int)viewer->texture_w,
                                  (int)viewer->texture_h);
     }
     changed = true;
     break;
-  case 4: { /* pixel art */
+  case VT_AV_ITEM_PIXEL_ART: {
 #if SDL_VERSION_ATLEAST(3, 4, 0)
     if (SDL_GetVersion() >= SDL_VERSIONNUM(3, 4, 0)) {
       bool prev = viewer->pixel_art;
@@ -1144,11 +1250,11 @@ static bool handle_av_adjust(client *viewer, int delta) {
     }
     break;
   }
-  case 5: /* perf hud */
+  case VT_AV_ITEM_PERF_HUD:
     viewer->prefs.perf_hud = !viewer->prefs.perf_hud;
     changed = true;
     break;
-  case 6: /* nickname */
+  case VT_AV_ITEM_NICKNAME:
     viewer->editing_nick = !viewer->editing_nick;
     if (viewer->editing_nick) {
       SDL_StartTextInput(viewer->window);
@@ -1158,7 +1264,7 @@ static bool handle_av_adjust(client *viewer, int delta) {
       vt_client_set_nickname(rt, viewer->prefs.nickname);
     }
     break;
-  default:
+  case VT_AV_ITEM_BACK:
     break;
   }
   if (changed) {
@@ -1199,7 +1305,10 @@ static void handle_main_menu_action(client *viewer, vt_overlay_action action,
   case VT_OVERLAY_RELEASE_SEAT:
     vt_client_release_seat(rt);
     resume_from_overlay(viewer);
-    push_toast(viewer, VT_TOAST_INFO, "Controller released - now watching");
+    push_toast(viewer, VT_TOAST_INFO,
+               session_has_gamepad(viewer)
+                   ? "Controller released - now watching"
+                   : "Seat released - now watching");
     break;
   case VT_OVERLAY_CLAIM_SEAT_1:
   case VT_OVERLAY_CLAIM_SEAT_2:
@@ -1210,8 +1319,8 @@ static void handle_main_menu_action(client *viewer, vt_overlay_action action,
     resume_from_overlay(viewer);
     if (vt_client_seat_lease(&rt->state, target)) {
       char msg[96];
-      snprintf(msg, sizeof(msg), "Player %u is occupied - will claim when free",
-               target);
+      snprintf(msg, sizeof(msg), "%s %u is occupied - will claim when free",
+               session_has_gamepad(viewer) ? "Player" : "Seat", target);
       push_toast(viewer, VT_TOAST_WARN, msg);
     }
     break;
@@ -1283,18 +1392,22 @@ static bool handle_menu_nav(client *viewer, int dir, bool confirm, bool back,
   }
 
   if (viewer->overlay == OVERLAY_AV) {
-    enum { AV_ITEMS = 8 };
+    vt_av_item items[VT_AV_MENU_MAX];
+    size_t count = build_current_av_menu(viewer, items);
     if (back) {
       if (viewer->in_launch) {
         viewer->launch_settings = false;
       }
       set_overlay(viewer, viewer->in_launch ? OVERLAY_NONE : OVERLAY_MAIN);
-    } else if (dir != 0) {
+    } else if (dir != 0 && count) {
       viewer->overlay_cursor =
-          wrap_cursor(viewer->overlay_cursor, AV_ITEMS, dir);
+          wrap_cursor(viewer->overlay_cursor, (int)count, dir);
       viewer->dirty = true;
-    } else if (confirm) {
-      if (viewer->overlay_cursor == 7) {
+    } else if (confirm && count) {
+      if (viewer->overlay_cursor < 0 || viewer->overlay_cursor >= (int)count) {
+        viewer->overlay_cursor = 0;
+      }
+      if (items[viewer->overlay_cursor] == VT_AV_ITEM_BACK) {
         set_overlay(viewer,
                     viewer->in_launch ? OVERLAY_CONTROLLER : OVERLAY_MAIN);
       } else {
@@ -1371,7 +1484,13 @@ static bool local_events(client *viewer, bool *quit) {
       }
       break;
     case SDL_EVENT_WINDOW_EXPOSED:
+      viewer->dirty = true;
+      break;
     case SDL_EVENT_WINDOW_RESIZED:
+      if (event.window.data1 != viewer->auto_win_w ||
+          event.window.data2 != viewer->auto_win_h) {
+        viewer->user_resized = true;
+      }
       viewer->dirty = true;
       break;
     case SDL_EVENT_GAMEPAD_ADDED:
@@ -1588,7 +1707,7 @@ static bool local_events(client *viewer, bool *quit) {
         }
       }
 #if SDL_VERSION_ATLEAST(3, 4, 0)
-      if (sc == SDL_SCANCODE_F4 &&
+      if (sc == SDL_SCANCODE_F4 && session_is_retro_video(viewer) &&
           SDL_GetVersion() >= SDL_VERSIONNUM(3, 4, 0)) {
         if (event.key.down && !event.key.repeat) {
           bool previous = viewer->pixel_art;
@@ -1701,7 +1820,10 @@ static bool begin_ui_layer(client *viewer) {
 static void end_ui_layer(client *viewer) {
   const vt_client_runtime *rt = viewer->rt;
   SDL_SetRenderScale(viewer->renderer, 1.0f, 1.0f);
-  if (!viewer->in_launch && vt_client_wants_app(rt) && viewer->texture) {
+  if (is_multi_media_session(viewer)) {
+    SDL_SetRenderLogicalPresentation(viewer->renderer, 0, 0,
+                                     SDL_LOGICAL_PRESENTATION_DISABLED);
+  } else if (!viewer->in_launch && vt_client_wants_app(rt) && viewer->texture) {
     apply_logical_presentation(viewer, (int)viewer->texture_w,
                                (int)viewer->texture_h);
   }
@@ -1881,13 +2003,27 @@ static bool paint_reconnecting(client *viewer) {
 static bool paint_overlay(client *viewer) {
   const vt_client_runtime *rt = viewer->rt;
   SDL_Renderer *r = viewer->renderer;
+  if (!viewer->in_launch) {
+    int out_w = 0, out_h = 0;
+    SDL_SetRenderLogicalPresentation(r, 0, 0,
+                                     SDL_LOGICAL_PRESENTATION_DISABLED);
+    SDL_GetCurrentRenderOutputSize(r, &out_w, &out_h);
+    if (out_w > 0 && out_h > 0) {
+      SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+      SDL_SetRenderDrawColor(r, 18, 22, 28, 165);
+      SDL_FRect full = {0, 0, (float)out_w, (float)out_h};
+      SDL_RenderFillRect(r, &full);
+    }
+  }
   if (!begin_ui_layer(viewer)) {
     return false;
   }
-  SDL_FRect backdrop = {0, 0, VT_SDL_UI_CANVAS_W / 2.0f,
-                        VT_SDL_UI_CANVAS_H / 2.0f};
-  SDL_SetRenderDrawColor(r, 18, 22, 28, viewer->in_launch ? 255 : 165);
-  SDL_RenderFillRect(r, &backdrop);
+  if (viewer->in_launch) {
+    SDL_FRect backdrop = {0, 0, VT_SDL_UI_CANVAS_W / 2.0f,
+                          VT_SDL_UI_CANVAS_H / 2.0f};
+    SDL_SetRenderDrawColor(r, 18, 22, 28, 255);
+    SDL_RenderFillRect(r, &backdrop);
+  }
 
   SDL_FRect card = {36, 24, 312, 288};
   paint_box(r, card, 42, 48, 60, 245);
@@ -1901,6 +2037,7 @@ static bool paint_overlay(client *viewer) {
                         rt->ready ? "* Connected" : "* Reconnecting");
   }
 
+  bool use_player = session_has_gamepad(viewer);
   if (viewer->overlay == OVERLAY_MAIN) {
     SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
     SDL_RenderDebugTextFormat(r, 50, 56, "%.28s",
@@ -1908,10 +2045,13 @@ static bool paint_overlay(client *viewer) {
                                                   : "Session idle");
     SDL_SetRenderDrawColor(r, 180, 188, 200, 255);
     if (rt->grant.lease) {
-      SDL_RenderDebugTextFormat(r, 50, 70, "Playing as Player %u",
-                                rt->grant.seat);
+      SDL_RenderDebugTextFormat(
+          r, 50, 70, use_player ? "Playing as Player %u" : "Active in Seat %u",
+          rt->grant.seat);
     } else if (rt->seat) {
-      SDL_RenderDebugTextFormat(r, 50, 70, "Watching (Player %u)", rt->seat);
+      SDL_RenderDebugTextFormat(
+          r, 50, 70, use_player ? "Watching (Player %u)" : "Watching (Seat %u)",
+          rt->seat);
     } else if (rt->want_any_seat && rt->can_play) {
       SDL_RenderDebugText(r, 50, 70, "Watching (waiting for open seat)");
     } else {
@@ -1934,32 +2074,66 @@ static bool paint_overlay(client *viewer) {
       SDL_RenderDebugText(r, 56, y, items[i].label);
     }
   } else if (viewer->overlay == OVERLAY_PARTICIPANTS) {
-    vt_sdl_ui_paint_participants(r, &rt->roster);
+    vt_sdl_ui_paint_participants(r, &rt->roster, use_player);
   } else if (viewer->overlay == OVERLAY_AV) {
     SDL_SetRenderDrawColor(r, 136, 192, 208, 255);
     SDL_RenderDebugText(r, 50, 56,
                         viewer->in_launch ? "Settings" : "Audio & video");
-    char rows[8][48];
-    snprintf(rows[0], sizeof(rows[0]), "Volume          < %3d%% >",
-             viewer->prefs.volume);
-    snprintf(rows[1], sizeof(rows[1]), "Mute            %s",
-             rt->mute ? "On" : "Off");
-    snprintf(rows[2], sizeof(rows[2]), "Fullscreen      %s",
-             viewer->prefs.fullscreen ? "On" : "Off");
-    snprintf(rows[3], sizeof(rows[3]), "Integer scale   %s",
-             viewer->prefs.integer_scale ? "On" : "Off");
-    snprintf(rows[4], sizeof(rows[4]), "PixelArt scale  %s",
-             viewer->pixel_art ? "On" : "Off");
-    snprintf(rows[5], sizeof(rows[5]), "Perf overlay    %s",
-             viewer->prefs.perf_hud ? "On" : "Off");
-    snprintf(rows[6], sizeof(rows[6]), "Nickname        %.16s%s",
-             viewer->prefs.nickname[0] ? viewer->prefs.nickname : "(none)",
-             viewer->editing_nick ? "_" : "");
-    snprintf(rows[7], sizeof(rows[7]), "%s",
-             viewer->in_launch ? "Controller settings..." : "Back");
-    for (int i = 0; i < 8; i++) {
-      float y = 84.0f + (float)i * 22.0f;
-      if (i == viewer->overlay_cursor) {
+    vt_av_item items[VT_AV_MENU_MAX];
+    size_t count = build_current_av_menu(viewer, items);
+    float start_y = count > 8 ? 80.0f : 84.0f;
+    float pitch = count > 8 ? 20.0f : 22.0f;
+    for (size_t i = 0; i < count; i++) {
+      char row[48] = {0};
+      switch (items[i]) {
+      case VT_AV_ITEM_VOLUME:
+        snprintf(row, sizeof(row), "Volume          < %3d%% >",
+                 viewer->prefs.volume);
+        break;
+      case VT_AV_ITEM_MUTE:
+        snprintf(row, sizeof(row), "Mute            %s",
+                 rt->mute ? "On" : "Off");
+        break;
+      case VT_AV_ITEM_CAMERA:
+        snprintf(row, sizeof(row), "Camera          %s",
+                 viewer->cam_muted ? "Off" : "On");
+        break;
+      case VT_AV_ITEM_MICROPHONE:
+        snprintf(row, sizeof(row), "Microphone      %s",
+                 viewer->mic_muted ? "Muted" : "Live");
+        break;
+      case VT_AV_ITEM_LAYOUT:
+        snprintf(row, sizeof(row), "Layout          %s",
+                 viewer->layout == MULTI_LAYOUT_SPLIT ? "Split" : "PiP");
+        break;
+      case VT_AV_ITEM_FULLSCREEN:
+        snprintf(row, sizeof(row), "Fullscreen      %s",
+                 viewer->prefs.fullscreen ? "On" : "Off");
+        break;
+      case VT_AV_ITEM_INTEGER_SCALE:
+        snprintf(row, sizeof(row), "Integer scale   %s",
+                 viewer->prefs.integer_scale ? "On" : "Off");
+        break;
+      case VT_AV_ITEM_PIXEL_ART:
+        snprintf(row, sizeof(row), "PixelArt scale  %s",
+                 viewer->pixel_art ? "On" : "Off");
+        break;
+      case VT_AV_ITEM_PERF_HUD:
+        snprintf(row, sizeof(row), "Perf overlay    %s",
+                 viewer->prefs.perf_hud ? "On" : "Off");
+        break;
+      case VT_AV_ITEM_NICKNAME:
+        snprintf(row, sizeof(row), "Nickname        %.16s%s",
+                 viewer->prefs.nickname[0] ? viewer->prefs.nickname : "(none)",
+                 viewer->editing_nick ? "_" : "");
+        break;
+      case VT_AV_ITEM_BACK:
+        snprintf(row, sizeof(row), "%s",
+                 viewer->in_launch ? "Controller settings..." : "Back");
+        break;
+      }
+      float y = start_y + (float)i * pitch;
+      if ((int)i == viewer->overlay_cursor) {
         SDL_FRect hi = {46, y - 3, 292, 16};
         SDL_SetRenderDrawColor(r, 67, 76, 94, 255);
         SDL_RenderFillRect(r, &hi);
@@ -1967,7 +2141,7 @@ static bool paint_overlay(client *viewer) {
       } else {
         SDL_SetRenderDrawColor(r, 216, 222, 233, 255);
       }
-      SDL_RenderDebugText(r, 54, y, rows[i]);
+      SDL_RenderDebugText(r, 54, y, row);
     }
     SDL_SetRenderDrawColor(r, 160, 170, 185, 255);
     SDL_RenderDebugText(r, 50, 290,
@@ -3118,13 +3292,19 @@ int main(int argc, char **argv) {
   if (!observe) {
     SDL_SetAppMetadata("Vultitap", NULL, "vultitap-client");
   }
+  int init_w =
+      (!launch_screen && (want_camera || want_mic)) ? 1280 : VT_SDL_UI_CANVAS_W;
+  int init_h =
+      (!launch_screen && (want_camera || want_mic)) ? 720 : VT_SDL_UI_CANVAS_H;
+  viewer->auto_win_w = init_w;
+  viewer->auto_win_h = init_h;
   bool ok = viewer->rt != NULL && sigemptyset(&action.sa_mask) == 0 &&
             sigaction(SIGINT, &action, NULL) == 0 &&
             sigaction(SIGTERM, &action, NULL) == 0 &&
-            (observe || (SDL_Init(sdl_flags) &&
-                         SDL_CreateWindowAndRenderer(
-                             "Vultitap", VT_SDL_UI_CANVAS_W, VT_SDL_UI_CANVAS_H,
-                             win_flags, &viewer->window, &viewer->renderer)));
+            (observe ||
+             (SDL_Init(sdl_flags) &&
+              SDL_CreateWindowAndRenderer("Vultitap", init_w, init_h, win_flags,
+                                          &viewer->window, &viewer->renderer)));
   if (ok && !observe) {
     if (local_observer) {
       SDL_HideCursor();
