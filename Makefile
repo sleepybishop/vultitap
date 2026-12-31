@@ -106,6 +106,17 @@ endif
 SDL_CFLAGS ?= $(shell pkg-config --cflags sdl3 2>/dev/null)
 SDL_LIBS ?= $(shell pkg-config --libs sdl3 2>/dev/null)
 
+PIPEWIRE := $(shell pkg-config --exists libpipewire-0.3 && echo 1 || echo 0)
+ifeq ($(PIPEWIRE),1)
+PIPEWIRE_CPPFLAGS = -DVT_WITH_PIPEWIRE
+ifndef PIPEWIRE_CFLAGS
+PIPEWIRE_CFLAGS := $(subst -I,-isystem ,$(shell pkg-config --cflags libpipewire-0.3 2>/dev/null))
+endif
+ifndef PIPEWIRE_LDLIBS
+PIPEWIRE_LDLIBS := $(shell pkg-config --libs libpipewire-0.3 2>/dev/null)
+endif
+endif
+
 TEST_APP_SOURCE = t/test_app.c
 TEST_APP_HELPER = $(BUILD_DIR)/vultitap-test-app
 RECORD_SOURCES = src/ipc/record.c src/ipc/codec.c src/fabric/discovery.c
@@ -167,10 +178,10 @@ $(CONFIG_STAMP): FORCE | $(BUILD_DIR)
 $(BUILD_DIR):
 	mkdir -p -- $@
 
-# Keep SDL discovery and flag changes local to graphical targets.
+# Keep SDL and PipeWire discovery and flag changes local to graphical targets.
 SDL_STAMP = $(BUILD_DIR)/.sdl-config
 $(SDL_STAMP): FORCE | $(BUILD_DIR)
-	@printf '%s\n' $(call quote,SDL_CFLAGS=$(SDL_CFLAGS)) $(call quote,SDL_LIBS=$(SDL_LIBS)) > $@.tmp
+	@printf '%s\n' $(call quote,SDL_CFLAGS=$(SDL_CFLAGS)) $(call quote,SDL_LIBS=$(SDL_LIBS)) $(call quote,PIPEWIRE=$(PIPEWIRE)) $(call quote,PIPEWIRE_CFLAGS=$(PIPEWIRE_CFLAGS)) $(call quote,PIPEWIRE_LDLIBS=$(PIPEWIRE_LDLIBS)) > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@
 
 # Keep standalone VTAP Zstandard discovery and flag changes local to VTAP targets.
@@ -199,7 +210,7 @@ $(BUILD_DIR)/codec/%.o: %.c Makefile $(CONFIG_STAMP) $(QLINQ_HEADERS) | $(BUILD_
 
 $(BUILD_DIR)/sdl/%.o: %.c Makefile $(CONFIG_STAMP) $(SDL_STAMP) $(QLINQ_HEADERS) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(CMSGPACK_INC) $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(SDL_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
+	$(CC) $(CPPFLAGS) $(CRYPTO_CPPFLAGS) -Isrc -It $(QLINQ_INC) $(CMSGPACK_INC) $(QLINQ_CPPFLAGS) $(CODEC_CPPFLAGS) $(CODEC_CFLAGS) $(SDL_CFLAGS) $(PIPEWIRE_CPPFLAGS) $(PIPEWIRE_CFLAGS) $(CFLAGS) $(VULTITAP_CFLAGS) -MMD -MP -c $< -o $@
 
 .PHONY: all check test clean indent
 all: $(TEST_APP_HELPER) $(SESSION_TEST) $(IPC_TEST)
@@ -389,7 +400,7 @@ $(QLINQ_LOOPBACK): $(call to_objs,t/qlinq_loopback.c $(TEST_APP_SOURCE) $(QLINQ_
 client: $(QLINQ_CLIENT)
 
 $(QLINQ_CLIENT): $(call to_objs,$(CLIENT_SOURCES)) $(CLIENT_SDK_LIB) $(QLINQ_LIB) | $(BUILD_DIR)
-	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(SDL_LIBS) $(LDLIBS)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(CODEC_LDLIBS) $(SDL_LIBS) $(PIPEWIRE_LDLIBS) $(LDLIBS)
 
 .PHONY: check-client check-client-deps check-sdk-deps check-client-codecs
 check-sdk-deps: $(CLIENT_SDK_LIB)
