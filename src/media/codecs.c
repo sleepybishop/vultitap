@@ -520,6 +520,10 @@ static vt_v4l2_enc *v4l2_encoder_open(unsigned width, unsigned height,
   }
   (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_B_FRAMES, 0);
   (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, gop);
+#ifdef V4L2_CID_MPEG_VIDEO_H264_I_PERIOD
+  /* ask H.264 hardware encoders to emit true IDR (NAL 5) on every GOP */
+  (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, 1);
+#endif
   (void)v4l2_set_ctrl(fd, V4L2_CID_MPEG_VIDEO_HEADER_MODE,
                       V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
 #ifdef V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER
@@ -780,14 +784,16 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
              frame->planes[0] + (size_t)y * frame->plane_pitch[0],
              frame->width);
     }
+    uint8_t uv_row[VT_VIDEO_MAX_WIDTH];
     for (uint32_t y = 0; y < ch; y++) {
       uint8_t *duv = dst_uv + (size_t)y * enc->uv_stride;
       const uint8_t *su = frame->planes[1] + (size_t)y * frame->plane_pitch[1];
       const uint8_t *sv = frame->planes[2] + (size_t)y * frame->plane_pitch[2];
       for (uint32_t x = 0; x < cw; x++) {
-        duv[2u * x] = su[x];
-        duv[2u * x + 1u] = sv[x];
+        uv_row[2u * x] = su[x];
+        uv_row[2u * x + 1u] = sv[x];
       }
+      memcpy(duv, uv_row, frame->width);
     }
   } else {
     int sws_flags = SWS_BILINEAR | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND;
@@ -894,7 +900,12 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
       v4l2_inspect_h264(enc, pkt_data, pkt_len, &has_sps, &has_pps, &has_idr,
                         &has_vcl);
     }
-    bool is_key = ((cap_buf.flags & V4L2_BUF_FLAG_KEYFRAME) != 0) || has_idr;
+    /* qcom-venus sets V4L2_BUF_FLAG_KEYFRAME on non-IDR I-slices (NAL 1),
+     * which libopenh264 cannot use as a random-access entry point */
+    bool is_key =
+        enc->is_venus
+            ? has_idr
+            : (((cap_buf.flags & V4L2_BUF_FLAG_KEYFRAME) != 0) || has_idr);
     size_t out_len = 0;
     if (pkt_len && has_vcl) {
       /* always keep SPS ahead of PPS when prepending cached parameter sets */
@@ -1420,13 +1431,15 @@ static void nv12_to_i420(uint8_t *dst_y, uint8_t *dst_u, uint8_t *dst_v,
   }
   uint32_t cw = width / 2u;
   uint32_t ch = height / 2u;
+  /* burst-copy each row from uncached V4L2 DMA memory before de-interleaving */
+  uint8_t uv_row[VT_VIDEO_MAX_WIDTH];
   for (uint32_t y = 0; y < ch; y++) {
-    const uint8_t *suv = src_uv + (size_t)y * uv_stride;
+    memcpy(uv_row, src_uv + (size_t)y * uv_stride, width);
     uint8_t *du = dst_u + (size_t)y * cw;
     uint8_t *dv = dst_v + (size_t)y * cw;
     for (uint32_t x = 0; x < cw; x++) {
-      du[x] = suv[2u * x];
-      dv[x] = suv[2u * x + 1u];
+      du[x] = uv_row[2u * x];
+      dv[x] = uv_row[2u * x + 1u];
     }
   }
 }
@@ -1919,7 +1932,11 @@ size_t vt_predictive_encode(vt_predictive **slot, vt_video_codec mode,
   if (*slot) {
 #if defined(__linux__)
     if ((*slot)->v4l2) {
-      if ((*slot)->v4l2->width != frame->width ||
+      /* qcom-venus ignores mid-stream FORCE_KEY_FRAME and may emit non-IDR
+       * I-slices after frame 0; reopen cleanly when a fresh IDR is required */
+      bool venus_reopen = force_key && (*slot)->v4l2->is_venus &&
+                          (*slot)->pts >= (int64_t)(fps > 2u ? fps / 2u : 1u);
+      if (venus_reopen || (*slot)->v4l2->width != frame->width ||
           (*slot)->v4l2->height != frame->height || (*slot)->v4l2->fps != fps ||
           (*slot)->mode != mode) {
         vt_predictive_close(slot);
