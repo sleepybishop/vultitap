@@ -60,6 +60,8 @@ struct vt_media_capture {
   unsigned pw_want_fps;
   pthread_mutex_t pw_lock;
   bool pw_lock_init;
+  uint8_t *pw_work;
+  size_t pw_work_cap;
   uint8_t *pw_staging;
   size_t pw_staging_cap;
   uint32_t pw_staging_w;
@@ -354,6 +356,9 @@ static void close_pipewire_camera(vt_media_capture *cap) {
   cap->pw_is_mjpg = false;
   cap->pw_raw_fmt = SPA_VIDEO_FORMAT_UNKNOWN;
   cap->pw_w = cap->pw_h = 0;
+  free(cap->pw_work);
+  cap->pw_work = NULL;
+  cap->pw_work_cap = 0;
   free(cap->pw_staging);
   cap->pw_staging = NULL;
   cap->pw_staging_cap = 0;
@@ -496,15 +501,22 @@ static void on_pw_state_changed(void *userdata, enum pw_stream_state old,
     cap->pw_streaming = true;
     pw_thread_loop_signal(cap->pw_loop, false);
   } else if (state == PW_STREAM_STATE_ERROR) {
+    cap->pw_streaming = false;
     cap->pw_failed = true;
     pw_thread_loop_signal(cap->pw_loop, false);
+  } else if (state == PW_STREAM_STATE_UNCONNECTED) {
+    cap->pw_streaming = false;
   }
 }
 
 static void on_pw_param_changed(void *userdata, uint32_t id,
                                 const struct spa_pod *param) {
   vt_media_capture *cap = userdata;
-  if (!param || id != SPA_PARAM_Format) {
+  if (id != SPA_PARAM_Format) {
+    return;
+  }
+  if (!param) {
+    cap->pw_format_ready = false;
     return;
   }
   uint32_t media_type = 0, media_subtype = 0;
@@ -537,7 +549,7 @@ static void on_pw_param_changed(void *userdata, uint32_t id,
   } else {
     return;
   }
-  if (!w || !h) {
+  if (w < 2u || h < 2u || w > VT_VIDEO_MAX_WIDTH || h > VT_VIDEO_MAX_HEIGHT) {
     return;
   }
   cap->pw_w = w & ~1u;
@@ -564,42 +576,56 @@ static void on_pw_param_changed(void *userdata, uint32_t id,
   pw_thread_loop_signal(cap->pw_loop, false);
 }
 
+static bool spa_plane_bounds(const struct spa_data *d, const uint8_t **out_ptr,
+                             size_t *out_size) {
+  if (!d || !d->data || !d->chunk || !d->chunk->size ||
+      (d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) ||
+      d->chunk->offset > d->maxsize ||
+      d->chunk->size > d->maxsize - d->chunk->offset) {
+    return false;
+  }
+  *out_ptr = (const uint8_t *)d->data + d->chunk->offset;
+  *out_size = d->chunk->size;
+  return true;
+}
+
 static bool convert_pw_buffer(vt_media_capture *cap, struct spa_buffer *buf,
                               uint32_t *out_w, uint32_t *out_h) {
   if (!buf || !buf->n_datas) {
     return false;
   }
+  const uint8_t *p0 = NULL;
+  size_t s0 = 0;
+  if (!spa_plane_bounds(&buf->datas[0], &p0, &s0)) {
+    return false;
+  }
   struct spa_data *d0 = &buf->datas[0];
-  if (!d0->data || !d0->chunk || !d0->chunk->size ||
-      (d0->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
-    return false;
-  }
-  const uint8_t *p0 = (const uint8_t *)d0->data + d0->chunk->offset;
-  size_t s0 = d0->chunk->size;
-  if (d0->chunk->offset > d0->maxsize || s0 > d0->maxsize - d0->chunk->offset) {
-    return false;
-  }
   uint32_t w = cap->pw_w;
   uint32_t h = cap->pw_h;
-  if (!w || !h) {
+  if (w < 2u || h < 2u) {
     return false;
   }
 #ifdef VT_WITH_CODECS
   if (cap->pw_is_mjpg) {
-    return decode_mjpeg_to_i420(cap, p0, s0, &cap->pw_staging,
-                                &cap->pw_staging_cap, out_w, out_h);
+    return decode_mjpeg_to_i420(cap, p0, s0, &cap->pw_work, &cap->pw_work_cap,
+                                out_w, out_h);
   }
 #else
   if (cap->pw_is_mjpg) {
     return false;
   }
 #endif
-  if (!ensure_i420_target(&cap->pw_staging, &cap->pw_staging_cap, w, h)) {
+  if (!ensure_i420_target(&cap->pw_work, &cap->pw_work_cap, w, h)) {
     return false;
   }
   if (cap->pw_raw_fmt == SPA_VIDEO_FORMAT_I420) {
-    if (buf->n_datas >= 3 && buf->datas[1].data && buf->datas[2].data &&
-        buf->datas[1].chunk && buf->datas[2].chunk) {
+    if (buf->n_datas >= 3) {
+      const uint8_t *p1 = NULL, *p2 = NULL;
+      size_t s1 = 0, s2 = 0;
+      if (!spa_plane_bounds(&buf->datas[1], &p1, &s1) ||
+          !spa_plane_bounds(&buf->datas[2], &p2, &s2)) {
+        return false;
+      }
       size_t st0 =
           d0->chunk->stride > 0 ? (size_t)d0->chunk->stride : (size_t)w;
       size_t st1 = buf->datas[1].chunk->stride > 0
@@ -608,17 +634,11 @@ static bool convert_pw_buffer(vt_media_capture *cap, struct spa_buffer *buf,
       size_t st2 = buf->datas[2].chunk->stride > 0
                        ? (size_t)buf->datas[2].chunk->stride
                        : (size_t)(w / 2u);
-      if (st0 < w || st1 < w / 2u || st2 < w / 2u ||
-          st0 * h > d0->chunk->size ||
-          st1 * (h / 2u) > buf->datas[1].chunk->size ||
-          st2 * (h / 2u) > buf->datas[2].chunk->size) {
+      if (st0 < w || st1 < w / 2u || st2 < w / 2u || st0 * h > s0 ||
+          st1 * (h / 2u) > s1 || st2 * (h / 2u) > s2) {
         return false;
       }
-      const uint8_t *p1 =
-          (const uint8_t *)buf->datas[1].data + buf->datas[1].chunk->offset;
-      const uint8_t *p2 =
-          (const uint8_t *)buf->datas[2].data + buf->datas[2].chunk->offset;
-      copy_i420_planes(cap->pw_staging, w, h, p0, st0, p1, st1, p2, st2);
+      copy_i420_planes(cap->pw_work, w, h, p0, st0, p1, st1, p2, st2);
     } else {
       size_t st0 =
           d0->chunk->stride > 0 ? (size_t)d0->chunk->stride : (size_t)w;
@@ -628,7 +648,7 @@ static bool convert_pw_buffer(vt_media_capture *cap, struct spa_buffer *buf,
       }
       const uint8_t *su = p0 + st0 * h;
       const uint8_t *sv = su + st1 * (h / 2u);
-      copy_i420_planes(cap->pw_staging, w, h, p0, st0, su, st1, sv, st1);
+      copy_i420_planes(cap->pw_work, w, h, p0, st0, su, st1, sv, st1);
     }
     *out_w = w;
     *out_h = h;
@@ -637,26 +657,28 @@ static bool convert_pw_buffer(vt_media_capture *cap, struct spa_buffer *buf,
   if (cap->pw_raw_fmt == SPA_VIDEO_FORMAT_NV12 ||
       cap->pw_raw_fmt == SPA_VIDEO_FORMAT_NV21) {
     bool swap_uv = cap->pw_raw_fmt == SPA_VIDEO_FORMAT_NV21;
-    if (buf->n_datas >= 2 && buf->datas[1].data && buf->datas[1].chunk) {
+    if (buf->n_datas >= 2) {
+      const uint8_t *p1 = NULL;
+      size_t s1 = 0;
+      if (!spa_plane_bounds(&buf->datas[1], &p1, &s1)) {
+        return false;
+      }
       size_t st0 =
           d0->chunk->stride > 0 ? (size_t)d0->chunk->stride : (size_t)w;
       size_t st1 = buf->datas[1].chunk->stride > 0
                        ? (size_t)buf->datas[1].chunk->stride
                        : (size_t)w;
-      if (st0 < w || st1 < w || st0 * h > d0->chunk->size ||
-          st1 * (h / 2u) > buf->datas[1].chunk->size) {
+      if (st0 < w || st1 < w || st0 * h > s0 || st1 * (h / 2u) > s1) {
         return false;
       }
-      const uint8_t *p1 =
-          (const uint8_t *)buf->datas[1].data + buf->datas[1].chunk->offset;
-      copy_semiplanar_to_i420(cap->pw_staging, w, h, p0, st0, p1, st1, swap_uv);
+      copy_semiplanar_to_i420(cap->pw_work, w, h, p0, st0, p1, st1, swap_uv);
     } else {
       size_t st0 =
           d0->chunk->stride > 0 ? (size_t)d0->chunk->stride : (size_t)w;
       if (st0 < w || st0 * h + st0 * (h / 2u) > s0) {
         return false;
       }
-      copy_semiplanar_to_i420(cap->pw_staging, w, h, p0, st0, p0 + st0 * h, st0,
+      copy_semiplanar_to_i420(cap->pw_work, w, h, p0, st0, p0 + st0 * h, st0,
                               swap_uv);
     }
     *out_w = w;
@@ -674,8 +696,7 @@ static bool convert_pw_buffer(vt_media_capture *cap, struct spa_buffer *buf,
   if (stride < (size_t)w * bpp || stride * h > s0) {
     return false;
   }
-  if (!sws_packed_to_i420(cap, av_fmt, p0, (int)stride, w, h,
-                          cap->pw_staging)) {
+  if (!sws_packed_to_i420(cap, av_fmt, p0, (int)stride, w, h, cap->pw_work)) {
     return false;
   }
   *out_w = w;
@@ -706,16 +727,25 @@ static void on_pw_process(void *userdata) {
   if (!latest) {
     return;
   }
-  pthread_mutex_lock(&cap->pw_lock);
   uint32_t out_w = 0, out_h = 0;
-  if (convert_pw_buffer(cap, latest->buffer, &out_w, &out_h)) {
-    cap->pw_staging_w = out_w;
-    cap->pw_staging_h = out_h;
-    cap->pw_staging_pts_ns = (uint64_t)SDL_GetTicksNS();
-    cap->pw_frame_ready = true;
-  }
-  pthread_mutex_unlock(&cap->pw_lock);
+  bool ok = convert_pw_buffer(cap, latest->buffer, &out_w, &out_h);
   pw_stream_queue_buffer(cap->pw_stream, latest);
+  if (!ok) {
+    return;
+  }
+  uint64_t pts_ns = (uint64_t)SDL_GetTicksNS();
+  pthread_mutex_lock(&cap->pw_lock);
+  uint8_t *tmp_buf = cap->pw_staging;
+  size_t tmp_cap = cap->pw_staging_cap;
+  cap->pw_staging = cap->pw_work;
+  cap->pw_staging_cap = cap->pw_work_cap;
+  cap->pw_work = tmp_buf;
+  cap->pw_work_cap = tmp_cap;
+  cap->pw_staging_w = out_w;
+  cap->pw_staging_h = out_h;
+  cap->pw_staging_pts_ns = pts_ns;
+  cap->pw_frame_ready = true;
+  pthread_mutex_unlock(&cap->pw_lock);
 }
 
 static const struct pw_stream_events pw_cam_stream_events = {

@@ -227,6 +227,8 @@ struct vt_client_priv {
   uint32_t cam_last_occupied;
   bool cam_submitted;
   vt_frame_worker *decoder;
+  bool worker_track_is_stream;
+  uint64_t worker_track_binding;
   queued_predictive predictive_queue[VT_CLIENT_PREDICTIVE_QUEUE];
   size_t predictive_head;
   size_t predictive_count;
@@ -786,6 +788,14 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   vt_frame_worker_close(p->cam_worker);
   p->cam_worker = NULL;
   vt_predictive_close(&p->cam_encoder);
+  vt_frame_worker_close(p->decoder);
+  p->decoder = NULL;
+  vt_video_decoder_close(&p->default_decoder);
+  for (size_t i = 0; i < VT_CATALOG_TRACKS; i++) {
+    vt_video_decoder_close(&p->stream_decoders[i]);
+  }
+  p->worker_track_is_stream = false;
+  p->worker_track_binding = 0;
   p->cam_seq = 0;
   p->cam_last_key_ns = 0;
   p->cam_last_occupied = 0;
@@ -1351,7 +1361,7 @@ void vt_client_set_touch(vt_client_runtime *rt, int16_t x, int16_t y,
 typedef struct {
   vt_client_runtime *rt;
   qlinq_send_result_t result;
-  bool sent;
+  bool blocked;
 } mic_opus_tx;
 
 static bool send_mic_opus_packet(void *context, uint64_t first_sample,
@@ -1363,7 +1373,12 @@ static bool send_mic_opus_packet(void *context, uint64_t first_sample,
                                            VT_OPUS_RATE, first_sample,
                                            VT_OPUS_SAMPLES, bytes, length);
   if (tx->result == QLINQ_SEND_SENT || tx->result == QLINQ_SEND_BUFFERED) {
-    tx->sent = true;
+    return true;
+  }
+  if (tx->result == QLINQ_SEND_WOULD_BLOCK ||
+      tx->result == QLINQ_SEND_NO_SUBSCRIBERS) {
+    /* keep encoder timeline intact on network drop instead of resetting */
+    tx->blocked = true;
     return true;
   }
   return false;
@@ -1394,13 +1409,12 @@ bool vt_client_send_microphone(vt_client_runtime *rt, const int16_t *mono,
       mic_opus_tx tx = {.rt = rt, .result = QLINQ_SEND_FAILED};
       if (!vt_opus_encode(&p->mic_encoder, VT_OPUS_RATE, &audio,
                           send_mic_opus_packet, &tx)) {
-        if (tx.result == QLINQ_SEND_WOULD_BLOCK ||
-            tx.result == QLINQ_SEND_NO_SUBSCRIBERS) {
-          break;
-        }
         return false;
       }
       p->mic_sample += VT_OPUS_SAMPLES;
+      if (tx.blocked) {
+        break;
+      }
       offset += VT_OPUS_SAMPLES;
     }
     return offset > 0;
@@ -2506,7 +2520,23 @@ submit_video(vt_client_runtime *rt, bool is_stream, uint64_t stream_generation,
   if (length) {
     memcpy(record->bytes, bytes, length);
   }
+  rt->priv->worker_track_is_stream = is_stream;
+  rt->priv->worker_track_binding = binding;
   vt_frame_worker_submit(rt->priv->decoder);
+}
+
+static bool can_submit_video(const vt_client_priv *p, bool is_stream,
+                             uint64_t binding) {
+  if (!p->decoder || !vt_frame_worker_busy(p->decoder)) {
+    return true;
+  }
+  if (vt_frame_worker_input_pending(p->decoder) ||
+      vt_frame_worker_output_pending(p->decoder)) {
+    return false;
+  }
+  /* allow single-track pipelining without overwriting another track's output */
+  return p->worker_track_is_stream == is_stream &&
+         (!is_stream || p->worker_track_binding == binding);
 }
 
 static void pump_predictive_queue(vt_client_runtime *rt) {
@@ -2514,8 +2544,11 @@ static void pump_predictive_queue(vt_client_runtime *rt) {
   if (!p->decoder) {
     return;
   }
-  while (p->predictive_count && !vt_frame_worker_input_pending(p->decoder)) {
+  while (p->predictive_count) {
     queued_predictive *item = &p->predictive_queue[p->predictive_head];
+    if (!can_submit_video(p, item->is_stream, item->binding)) {
+      break;
+    }
     p->predictive_head = (p->predictive_head + 1) % VT_CLIENT_PREDICTIVE_QUEUE;
     p->predictive_count--;
     if (item->is_stream || item->epoch == p->video_epoch) {
@@ -2543,7 +2576,7 @@ static bool enqueue_video_job(vt_client_runtime *rt, bool is_stream,
     return false;
   }
   pump_predictive_queue(rt);
-  if (!p->predictive_count && !vt_frame_worker_input_pending(p->decoder)) {
+  if (!p->predictive_count && can_submit_video(p, is_stream, binding)) {
     submit_video(rt, is_stream, stream_generation, meta, binding, codec_mode,
                  compact, raw_fallback, keyframe, epoch, sequence,
                  assembled_seq, arrival_ns, wire_bytes, bytes, length);
@@ -2551,7 +2584,7 @@ static bool enqueue_video_job(vt_client_runtime *rt, bool is_stream,
   }
   if (keyframe || codec_mode == VT_VIDEO_RAW) {
     clear_predictive_queue_for(rt, is_stream, binding);
-    if (!p->predictive_count && !vt_frame_worker_input_pending(p->decoder)) {
+    if (!p->predictive_count && can_submit_video(p, is_stream, binding)) {
       submit_video(rt, is_stream, stream_generation, meta, binding, codec_mode,
                    compact, raw_fallback, keyframe, epoch, sequence,
                    assembled_seq, arrival_ns, wire_bytes, bytes, length);
