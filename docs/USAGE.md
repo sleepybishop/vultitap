@@ -377,7 +377,14 @@ guest joins. Substitute the correct ID for the example number.
 Start with a working LAN session. Unicast is the default. When several
 viewers want the same media, source-specific multicast (SSM) lets the
 host send a single copy on networks that support it. Each viewer still
-needs a separate invite. Unicast and multicast viewers can join together.
+needs a separate invite and keeps its own unicast connection for input,
+control and feedback. Unicast and multicast viewers can join together.
+
+QLINQ pairs multicast with inline forward error correction (FEC) so
+viewers recover lost packets locally without sending retransmit storms
+back to the host. If a viewer's network path drops SSM, QLINQ falls back
+to unicast for that client automatically without interrupting the rest
+of the session.
 
 1. **Host.** Wait until everyone's finished, then shut down the LAN host.
    Restart with the saved state and an unused multicast port. Replace
@@ -407,7 +414,7 @@ needs a separate invite. Unicast and multicast viewers can join together.
 
    ```sh
    build/vultitap-admin --socket "$HOME/.vultitap-lan/control.sock" stats |
-     jq '{multicast, group_native_packets_sent, group_fallbacks}'
+     jq '{multicast, group_native_packets_sent, group_fallbacks, video_deadline_skips}'
    ```
 
 An increasing `group_native_packets_sent` means the host is sending
@@ -415,6 +422,20 @@ multicast. Check playback on each viewer. A fallback means a receiver
 switched to unicast. If needed, check the selected network interfaces
 and whether the network carries SSM. To return to the original setup,
 restart the host without the multicast flags.
+
+### Loss recovery and deadlines
+
+Live video streams use inline FEC and a finite delivery deadline (`100 ms`
+by default) so lost packets are repaired without waiting a round-trip and
+late frames are dropped instead of piling up behind congestion. Control,
+inputs and session state remain reliable.
+
+- Set `VULTITAP_VIDEO_DEADLINE_MS` (`1` to `1000`) on the host to tighten
+  or relax the per-frame video deadline. Watch `video_deadline_skips` in
+  `vultitap-admin stats` to see whether frames are being dropped for
+  lateness.
+- Set `VULTITAP_AUDIO_FEC=1` on the host to protect Opus audio with
+  inline FEC on lossy Wi-Fi or WAN links.
 
 ## Deploy an app over QLINQ
 

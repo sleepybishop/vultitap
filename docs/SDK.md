@@ -369,12 +369,34 @@ labels readable and use `purpose`, `facing` and `aggregation` for selection.
 When changing an incompatible byte layout, change the schema version
 and update both ends. Define byte order and units explicitly.
 
-### Choose how to handle slow readers
+### Choose delivery policies, FEC and deadlines
+
+Each declared track picks a QLINQ delivery mode and an app-side queue
+mode based on whether losing an old sample or delaying a fresh one hurts
+more.
 
 | Data | Delivery | App queue |
 | --- | --- | --- |
 | Current battery, pose or controller display | `QLINQ_DELIVERY_DATAGRAM` | `VT_STREAM_QUEUE_LATEST` |
+| Live video or loss-tolerant media | `QLINQ_DELIVERY_FIXEDRATE` (or `QLINQ_DELIVERY_RATELESS`) | `VT_STREAM_QUEUE_LATEST` |
 | Ordered events such as score changes | `QLINQ_DELIVERY_RELIABLE` | `VT_STREAM_QUEUE_ORDERED` |
+
+- **Forward error correction (FEC).** `QLINQ_DELIVERY_FIXEDRATE` and
+  `QLINQ_DELIVERY_RATELESS` add erasure-coding repair packets so
+  receivers recover packet loss inline without waiting a round-trip for
+  retransmission. When multicast is enabled on the host, FEC also lets
+  multicast viewers repair loss locally without flooding the host with
+  retransmit requests.
+- **Deadline-aware delivery.** Non-reliable `QLINQ_CONTENT_VIDEO` tracks
+  and the host's main video stream attach a finite delivery deadline
+  (`100 ms` by default, configurable with `VULTITAP_VIDEO_DEADLINE_MS`).
+  Frames that miss their deadline are dropped instead of queuing up and
+  stalling newer frames, while `QLINQ_DELIVERY_RELIABLE` tracks stay
+  lossless and ordered.
+- **Multicast sharing.** When a host runs with source-specific multicast
+  (SSM), shared media is sent once to multicast subscribers while each
+  client keeps its own unicast connection for control, inputs and
+  automatic unicast fallback.
 
 Latest-value slots can replace a pending sample before it leaves the app.
 Use a self-contained payload. Ordered queues require reliable DATA and
