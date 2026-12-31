@@ -866,7 +866,9 @@ static void check_burst_replay(bool manual) {
   }
   size_t received = 0;
   uint64_t generation = vt_session_status(session).generation;
-  for (unsigned i = 0; i < 1000 && received < 256; i++) {
+  uint64_t drain_deadline = vt_ipc_now() + UINT64_C(10000000000);
+  uint64_t manual_step = 0;
+  while (received < 256 && vt_ipc_poll_ms(drain_deadline) > 0) {
     vt_stream_sample_buf batch[VT_STREAM_ORDERED_QUEUE] = {0};
     size_t count = vt_stream_source_take_ordered(streams, generation, 0, batch,
                                                  VT_STREAM_ORDERED_QUEUE);
@@ -876,9 +878,20 @@ static void check_burst_replay(bool manual) {
       received++;
       free(batch[j].bytes);
     }
-    uint64_t tick = manual ? (i + 3) * 1000000 : vt_ipc_now();
+    if (received >= 256) {
+      break;
+    }
+    uint64_t tick = manual ? (manual_step++ + 3) * 1000000 : vt_ipc_now();
     CHECK(vt_session_step(session, tick, &next) == 0);
-    poll(NULL, 0, 1);
+    if (!count) {
+      int fd = vt_session_wait_fd(session);
+      if (fd >= 0) {
+        struct pollfd event = {fd, POLLIN, 0};
+        (void)poll(&event, 1, 2);
+      } else {
+        poll(NULL, 0, 1);
+      }
+    }
   }
   CHECK(received == 256 && (manual || vt_session_wait_fd(session) >= 0));
   vt_session_destroy(session);

@@ -218,6 +218,14 @@ static pid_t launch(const char *path, int fd[2], int *err_fd) {
       !vt_pipe_cloexec(err_pipe)) {
     goto done;
   }
+  /* macos defaults AF_UNIX buffers to 8 KiB; grow media buffers best-effort */
+  int media_buf = 256 * 1024;
+  for (int i = 0; i < 2; i++) {
+    (void)setsockopt(media[i], SOL_SOCKET, SO_SNDBUF, &media_buf,
+                     sizeof(media_buf));
+    (void)setsockopt(media[i], SOL_SOCKET, SO_RCVBUF, &media_buf,
+                     sizeof(media_buf));
+  }
   int fl = fcntl(err_pipe[0], F_GETFL);
   if (fl < 0 || fcntl(err_pipe[0], F_SETFL, fl | O_NONBLOCK) != 0) {
     goto done;
