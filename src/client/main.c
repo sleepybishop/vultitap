@@ -2655,6 +2655,7 @@ static int run_waiting_screen(void) {
   SDL_Texture *logo = load_waiting_logo(renderer);
   bool first_paint = true;
   bool dirty = true;
+  int last_w = 0, last_h = 0;
   while (!stop_requested) {
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
@@ -2663,12 +2664,23 @@ static int run_waiting_screen(void) {
       } else if (ev.type == SDL_EVENT_WINDOW_EXPOSED ||
                  ev.type == SDL_EVENT_WINDOW_RESIZED ||
                  ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+                 ev.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN ||
                  ev.type == SDL_EVENT_WINDOW_SHOWN ||
                  ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
         dirty = true;
       }
     }
+    int cur_w = 0, cur_h = 0;
+    SDL_GetCurrentRenderOutputSize(renderer, &cur_w, &cur_h);
+    if (cur_w <= 0 || cur_h <= 0) {
+      SDL_GetWindowSizeInPixels(window, &cur_w, &cur_h);
+    }
+    if (cur_w > 0 && cur_h > 0 && (cur_w != last_w || cur_h != last_h)) {
+      dirty = true;
+    }
     if (dirty) {
+      last_w = cur_w;
+      last_h = cur_h;
       if (logo) {
         int out_w = 0, out_h = 0;
         float tex_w = 0.0f, tex_h = 0.0f;
