@@ -1487,7 +1487,7 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
         if (restore_desktop(host->session, &view, lease, bytes, sequence)) {
           lease->desktop_resume_after = 0;
           lease->desktop_floor = sequence;
-        } else {
+        } else if (!view.manifest->multi_media) {
           vt_session_neutralize(host->session, lease->owner, &lease->grant);
         }
       }

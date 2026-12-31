@@ -26,6 +26,7 @@ bool vt_predictive_dimensions_supported(vt_video_codec mode, uint32_t width,
 #include <fcntl.h>
 #include <linux/videodev2.h>
 #include <poll.h>
+#include <stdatomic.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -236,12 +237,18 @@ static bool v4l2_h264_encoder_available(void) {
   if (video_encoder_pref() == VT_HW_PREF_SOFTWARE) {
     return false;
   }
+  static _Atomic int cached = -1;
+  int v = atomic_load_explicit(&cached, memory_order_relaxed);
+  if (v >= 0) {
+    return v != 0;
+  }
   int fd = v4l2_open_h264_device(0, 0, NULL, NULL, 0, NULL, 0);
+  v = fd >= 0 ? 1 : 0;
   if (fd >= 0) {
     close(fd);
-    return true;
   }
-  return false;
+  atomic_store_explicit(&cached, v, memory_order_relaxed);
+  return v != 0;
 }
 
 static int32_t v4l2_pick_h264_level(uint32_t width, uint32_t height,
@@ -667,12 +674,16 @@ static void v4l2_inspect_h264(vt_v4l2_enc *enc, const uint8_t *data,
         if (nal_total <= sizeof(enc->sps)) {
           memcpy(enc->sps, data + pos, nal_total);
           enc->sps_len = nal_total;
+        } else {
+          enc->sps_len = 0;
         }
       } else if (nal_type == 8) {
         *has_pps = true;
         if (nal_total <= sizeof(enc->pps)) {
           memcpy(enc->pps, data + pos, nal_total);
           enc->pps_len = nal_total;
+        } else {
+          enc->pps_len = 0;
         }
       } else if (nal_type == 5) {
         *has_idr = true;
@@ -802,8 +813,8 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
   }
   enc->out_bufs[out_idx].queued = true;
 
-  /* wait for current encoded access unit, accumulating split headers and
-   * discarding stale capture buffers left over from earlier timeouts */
+  /* wait for the next encoded access unit, accumulating split SPS/PPS
+   * buffers without dropping completed VCL frames from the DPB chain */
   int64_t deadline = v4l2_now_ms() + VT_V4L2_POLL_MS;
   for (unsigned attempt = 0; attempt < 8; attempt++) {
     int64_t rem = deadline - v4l2_now_ms();
@@ -815,7 +826,8 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
     do {
       prc = poll(&pfd, 1, (int)rem);
     } while (prc < 0 && errno == EINTR);
-    if (prc <= 0 || !(pfd.revents & POLLIN)) {
+    if (prc <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) ||
+        !(pfd.revents & POLLIN)) {
       break;
     }
 
@@ -853,15 +865,11 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
       v4l2_inspect_h264(enc, pkt_data, pkt_len, &has_sps, &has_pps, &has_idr,
                         &has_vcl);
     }
-    int64_t cap_ts = (int64_t)cap_buf.timestamp.tv_sec * 1000000 +
-                     (int64_t)cap_buf.timestamp.tv_usec;
-    bool stale_vcl = has_vcl &&
-                     (cap_buf.timestamp.tv_sec || cap_buf.timestamp.tv_usec) &&
-                     cap_ts < ts;
     bool is_key = ((cap_buf.flags & V4L2_BUF_FLAG_KEYFRAME) != 0) || has_idr;
     size_t out_len = 0;
-    if (pkt_len && has_vcl && !stale_vcl) {
-      size_t pre_sps = (is_key && !has_sps) ? enc->sps_len : 0;
+    if (pkt_len && has_vcl) {
+      /* always keep SPS ahead of PPS when prepending cached parameter sets */
+      size_t pre_sps = (is_key && (!has_sps || !has_pps)) ? enc->sps_len : 0;
       size_t pre_pps = (is_key && !has_pps) ? enc->pps_len : 0;
       if (pre_sps + pre_pps + pkt_len <= capacity) {
         size_t pos = 0;
@@ -889,7 +897,7 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
     (void)v4l2_xioctl(enc->fd, VIDIOC_QBUF, &cap_buf);
     v4l2_reclaim_output(enc);
 
-    if (has_vcl && !stale_vcl) {
+    if (has_vcl) {
       return out_len;
     }
   }
@@ -996,12 +1004,20 @@ static bool v4l2_decoder_available(vt_video_codec mode) {
   if (!fourcc) {
     return false;
   }
+  static _Atomic int cached_h264 = -1;
+  static _Atomic int cached_hevc = -1;
+  _Atomic int *slot = mode == VT_VIDEO_HEVC ? &cached_hevc : &cached_h264;
+  int v = atomic_load_explicit(slot, memory_order_relaxed);
+  if (v >= 0) {
+    return v != 0;
+  }
   int fd = v4l2_open_decoder_device(fourcc, 0, 0, NULL, NULL, 0, NULL, 0);
+  v = fd >= 0 ? 1 : 0;
   if (fd >= 0) {
     close(fd);
-    return true;
   }
-  return false;
+  atomic_store_explicit(slot, v, memory_order_relaxed);
+  return v != 0;
 }
 
 static void v4l2_decoder_teardown_capture(vt_v4l2_dec *dec) {
@@ -1483,6 +1499,10 @@ v4l2_decoder_decode(vt_v4l2_dec *dec, struct SwsContext **scale, int *sws_cs,
         continue;
       }
     }
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+      v4l2_dec_reclaim_output(dec);
+      return VT_DECODE_ERROR;
+    }
     if (!dec->cap_streaming || !(pfd.revents & POLLIN)) {
       continue;
     }
@@ -1499,6 +1519,18 @@ v4l2_decoder_decode(vt_v4l2_dec *dec, struct SwsContext **scale, int *sws_cs,
       if (errno == EAGAIN) {
         continue;
       }
+      if (errno == EPIPE) {
+        bool reconfigured = false;
+        if (!v4l2_decoder_drain_events(dec, &reconfigured)) {
+          v4l2_dec_reclaim_output(dec);
+          return VT_DECODE_ERROR;
+        }
+        if (!reconfigured) {
+          /* capture drained before SOURCE_CHANGE; wait on POLLPRI only */
+          v4l2_decoder_teardown_capture(dec);
+        }
+        continue;
+      }
       v4l2_dec_reclaim_output(dec);
       return VT_DECODE_ERROR;
     }
@@ -1509,6 +1541,18 @@ v4l2_decoder_decode(vt_v4l2_dec *dec, struct SwsContext **scale, int *sws_cs,
     uint32_t cap_idx = cap_buf.index;
     bool empty_last =
         (cap_buf.flags & V4L2_BUF_FLAG_LAST) && cap_planes[0].bytesused == 0;
+    if (empty_last) {
+      bool reconfigured = false;
+      if (!v4l2_decoder_drain_events(dec, &reconfigured)) {
+        v4l2_dec_reclaim_output(dec);
+        return VT_DECODE_ERROR;
+      }
+      if (!reconfigured) {
+        v4l2_decoder_teardown_capture(dec);
+      }
+      v4l2_dec_reclaim_output(dec);
+      continue;
+    }
     bool ok = false;
     bool size_ok = dec->vis_width >= width && dec->vis_height >= height &&
                    dec->vis_width <= ((width + 15u) & ~15u) &&
@@ -1574,9 +1618,6 @@ v4l2_decoder_decode(vt_v4l2_dec *dec, struct SwsContext **scale, int *sws_cs,
     (void)v4l2_xioctl(dec->fd, VIDIOC_QBUF, &cap_buf);
     v4l2_dec_reclaim_output(dec);
 
-    if (empty_last) {
-      continue;
-    }
     if (ok) {
       dec->got_first_frame = true;
       dec->buffered_frames = 0;

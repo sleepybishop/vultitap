@@ -740,7 +740,9 @@ bool vt_app_runner_inputs(vt_app_runner *runner, const vt_input *inputs,
     runner->input_count += count;
   } else if (!runner->failed) {
     runner->stats.input_dropped += count;
-    add_reset(runner, inputs[0].seat);
+    if (!runner->manifest.multi_media) {
+      add_reset(runner, inputs[0].seat);
+    }
   }
   wake_app(runner);
   pthread_mutex_unlock(&runner->lock);
