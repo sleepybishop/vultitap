@@ -1131,8 +1131,8 @@ void vt_client_set_focused(vt_client_runtime *rt, bool focused) {
   if (rt->focused && !focused && rt->media_active) {
     vt_client_neutralize_input(rt);
   }
-  /* Let a pending release finish even if focus returns before the next step.
-   * The reclaimed seat then starts with neutral input. */
+  /* let a pending release finish even if focus returns before the next step;
+   * the reclaimed seat then starts with neutral input */
   rt->focused = focused;
 }
 
@@ -1542,8 +1542,8 @@ static bool encode_camera_job(void *opaque, const void *input, void *output) {
   const cam_encode_job *job = input;
   cam_encode_result *res = output;
   vt_client_priv *p = rt->priv;
-  /* Only jobs that reach the encoder can affect prediction. Count them here
-   * so replacing a pending input does not look like a lost reference. */
+  /* only jobs that reach the encoder can affect prediction; count them here
+   * so replacing a pending input does not look like a lost reference */
   res->encode_index = ++p->cam_encode_index;
   res->size = 0;
   res->keyframe = false;
@@ -1810,8 +1810,8 @@ void vt_client_neutralize_input(vt_client_runtime *rt) {
     return;
   }
   vt_client_priv *p = rt->priv;
-  /* Queued state presses are obsolete after suspension. Keep desktop
-   * transitions so their reliable releases remain ordered. */
+  /* queued state presses are obsolete after suspension; keep desktop
+   * transitions so their reliable releases remain ordered */
   size_t kept = 0;
   for (size_t i = 0; i < p->input_count; i++) {
     vt_input input = p->inputs[(p->input_head + i) % VT_CLIENT_INPUT_QUEUE];

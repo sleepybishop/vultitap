@@ -488,7 +488,7 @@ static void test_focus_input_neutralization(void) {
     assert(ev->device != VT_DEVICE_KEYBOARD || !ev->state.key.pressed);
     assert(ev->device != VT_DEVICE_POINTER || !ev->state.pointer.buttons);
   }
-  /* Repeated neutralization during backpressure must retain releases. */
+  /* repeated neutralization during backpressure must retain releases */
   vt_client_neutralize_input(rt);
   assert(rt->priv->input_count == 2);
   vt_client_destroy(rt);
@@ -836,7 +836,7 @@ static void test_camera_reference_loss(void) {
                            .pts_ns = 1,
                            .bytes = &data,
                            .size = 1};
-  /* The initial keyframe was replaced before the consumer polled. */
+  /* initial keyframe was replaced before the consumer polled */
   camera_status = QLINQ_SEND_SENT;
   res.encode_index = 2;
   send_camera_result(rt, &res);
@@ -849,7 +849,7 @@ static void test_camera_reference_loss(void) {
   res.keyframe = false;
   send_camera_result(rt, &res);
   assert(camera_sends == 2);
-  /* A missing encoded delta breaks the prediction chain too. */
+  /* missing encoded delta breaks the prediction chain too */
   res.encode_index += 2;
   send_camera_result(rt, &res);
   assert(camera_sends == 2 && !rt->priv->cam_last_sent);

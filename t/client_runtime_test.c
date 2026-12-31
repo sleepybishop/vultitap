@@ -4288,7 +4288,7 @@ static void test_small_yuv420p_default_delivery(const char *cert,
   vt_session *session = vt_session_create(catalog, 1);
   assert(session);
   assert(vt_session_select(session, "yuv-small") == VT_SELECT_OK);
-  /* Native bindings begin above the reserved main-media binding range. */
+  /* native bindings begin above the reserved main-media binding range */
   vt_stream_offer sensor = {.type = QLINQ_CONTENT_DATA,
                             .delivery = QLINQ_DELIVERY_FIXEDRATE,
                             .name = "data/test",
@@ -4344,7 +4344,7 @@ static void test_small_yuv420p_default_delivery(const char *cert,
     pump_all(hctx, host, session, clients, 1);
   }
   assert(probe.width == 640 && probe.height == 360);
-  /* The late H.264 offer must not rebind or interrupt existing PCM audio. */
+  /* late H.264 offer must not rebind or interrupt existing PCM audio */
   uint64_t target = probe.client.audio_blocks + 3;
   while (probe.client.audio_blocks < target) {
     assert(vt_ipc_now() < end);

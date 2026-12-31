@@ -1498,7 +1498,7 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
         lease->refresh_sequence = sequence;
         lease->refreshed_at = now_ns;
         lease->control_refreshed_at = now_ns;
-        /* Other devices may already have resumed without restoring desktop. */
+        /* other devices may already have resumed without restoring desktop */
         if ((lease->neutralized || lease->desktop_recovery) &&
             !lease->desktop_resume_after && lease->desktop_state) {
           lease->desktop_resume_after = sequence;

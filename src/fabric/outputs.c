@@ -471,8 +471,8 @@ bool vt_outputs_net_reset(vt_outputs_net *n, const vt_stream_catalog *base) {
   return true;
 }
 
-/* Preserve publisher handles and native queues while adding a reserved media
- * ID. */
+/* preserve publisher handles and native queues while adding a reserved media
+ * ID */
 bool vt_outputs_net_add_media(vt_outputs_net *n, const vt_stream_offer *offer) {
   if (!n || !offer || n->catalog.count >= VT_CATALOG_TRACKS ||
       n->catalog.revision == UINT64_MAX) {

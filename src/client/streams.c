@@ -754,8 +754,8 @@ static bool snapshot(vt_client_streams *s, vt_client_runtime *rt,
   bool keep_multi_audio[VT_CATALOG_TRACKS] = {0};
   bool retained[VT_CATALOG_TRACKS] = {0};
   int next_video = -1, next_audio = -1;
-  /* Main media uses reserved low IDs and can gain an H.264 offer after native
-   * tracks have appeared. Detect reuse after withdrawal in each range. */
+  /* main media uses reserved low IDs and can gain an H.264 offer after native
+   * tracks have appeared; detect reuse after withdrawal in each range */
   uint64_t previous = next->generation == old->generation ? s->max_binding : 0;
   uint64_t highest = previous;
   uint64_t media_previous =

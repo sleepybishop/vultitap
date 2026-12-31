@@ -429,13 +429,13 @@ static void on_video(void *context, uint64_t generation,
 static void on_audio(void *context, uint64_t generation,
                      const vt_audio *audio) {
   helper_ctx *h = context;
-  /* Keep contiguous blocks ordered. Drain promptly, and drop the incoming
-   * block only when the bounded FIFO remains full under real backpressure. */
+  /* keep contiguous blocks ordered; drain promptly and drop the incoming
+   * block only when the bounded FIFO remains full under real backpressure */
   if (vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) < 0) {
     h->failed = true;
     return;
   }
-  /* Reserve control/catalog capacity even while audio is backpressured. */
+  /* reserve control/catalog capacity even while audio is backpressured */
   if (h->output.ordered_count >= VT_IPC_ORDERED_SLOTS - 2) {
     h->output.dropped[1]++;
     return;
