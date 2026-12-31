@@ -7,6 +7,10 @@
 
 #if defined(__linux__) && defined(__GLIBC__)
 #include <gnu/libc-version.h>
+#elif defined(__linux__)
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #elif defined(__APPLE__)
 #include <sys/sysctl.h>
 #endif
@@ -291,6 +295,164 @@ bool vt_vtap_target_check_executable(const vt_vtap_target *target,
   return true;
 }
 
+bool vt_vtap_parse_musl_version(const char *output, char *ver, size_t ver_cap) {
+  if (!output || !ver || ver_cap < 4) {
+    return false;
+  }
+  const char *p = strstr(output, "Version ");
+  if (!p) {
+    return false;
+  }
+  p += 8;
+  size_t n = 0;
+  while (p[n] && ((p[n] >= '0' && p[n] <= '9') || p[n] == '.')) {
+    if (n + 1 >= ver_cap) {
+      return false;
+    }
+    ver[n] = p[n];
+    n++;
+  }
+  ver[n] = '\0';
+  unsigned maj = 0, min = 0, patch = 0;
+  return parse_version(ver, &maj, &min, &patch);
+}
+
+#if defined(__linux__) && !defined(__GLIBC__)
+static bool detect_musl_version(const char *arch, char *ver, size_t ver_cap) {
+  static bool probed = false;
+  static bool have_ver = false;
+  static char cached[32];
+  if (!probed) {
+    probed = true;
+    char loader[64];
+    snprintf(loader, sizeof(loader), "/lib/ld-musl-%s.so.1", arch);
+    int pipefd[2];
+    if (pipe(pipefd) == 0) {
+      pid_t pid = fork();
+      if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDERR_FILENO);
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[1]);
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+          dup2(devnull, STDIN_FILENO);
+          close(devnull);
+        }
+        char *argv[] = {loader, NULL};
+        execv(loader, argv);
+        _exit(127);
+      }
+      close(pipefd[1]);
+      if (pid > 0) {
+        char buf[512];
+        size_t total = 0;
+        ssize_t n;
+        while (total + 1 < sizeof(buf) &&
+               (n = read(pipefd[0], buf + total, sizeof(buf) - 1 - total)) >
+                   0) {
+          total += (size_t)n;
+        }
+        buf[total] = '\0';
+        int status = 0;
+        (void)waitpid(pid, &status, 0);
+        have_ver = vt_vtap_parse_musl_version(buf, cached, sizeof(cached));
+      }
+      close(pipefd[0]);
+    }
+  }
+  if (!have_ver) {
+    return false;
+  }
+  snprintf(ver, ver_cap, "%s", cached);
+  return true;
+}
+#endif
+
+static bool version_at_least(const char *host_ver, const vt_vtap_target *target,
+                             const char *parse_err, const char *older_err,
+                             char *err, size_t err_cap) {
+  unsigned hm = 0, hn = 0, hp = 0;
+  if (!host_ver || !*host_ver || !parse_version(host_ver, &hm, &hn, &hp)) {
+    return fail(err, err_cap, parse_err);
+  }
+  if (hm < target->abi_major ||
+      (hm == target->abi_major && hn < target->abi_minor) ||
+      (hm == target->abi_major && hn == target->abi_minor &&
+       hp < target->abi_patch)) {
+    return fail(err, err_cap, older_err);
+  }
+  return true;
+}
+
+bool vt_vtap_target_matches_host(const vt_vtap_target *target,
+                                 const char *host_os, const char *host_arch,
+                                 const char *host_abi,
+                                 const char *host_abi_version, char *err,
+                                 size_t err_cap) {
+  if (!target) {
+    return fail(err, err_cap, "missing target");
+  }
+  if (strcmp(target->abi, "ape") == 0) {
+    if (!host_os || !*host_os) {
+      return fail(err, err_cap, "host OS does not support APE bundles");
+    }
+    if (strcmp(target->os, "any") != 0 && strcmp(target->os, host_os) != 0) {
+      return fail(err, err_cap, "bundle target os does not match host");
+    }
+    if (!host_arch || !*host_arch) {
+      return fail(err, err_cap, "host architecture does not support APE");
+    }
+    if (strcmp(target->arch, "any") != 0 &&
+        strcmp(target->arch, host_arch) != 0) {
+      return fail(err, err_cap, "bundle architecture does not match host");
+    }
+    return true;
+  }
+  if (!host_os || !*host_os) {
+    return fail(err, err_cap, "host OS does not support native bundles");
+  }
+  if (strcmp(host_os, "macos") == 0) {
+    if (strcmp(target->os, "macos") != 0) {
+      return fail(err, err_cap, "bundle target os does not match host");
+    }
+    if (strcmp(target->abi, "darwin") != 0) {
+      return fail(err, err_cap, "bundle ABI does not match host");
+    }
+    if (!host_arch || !*host_arch ||
+        (strcmp(target->arch, "any") != 0 &&
+         strcmp(target->arch, host_arch) != 0)) {
+      return fail(err, err_cap, "bundle architecture does not match host");
+    }
+    return version_at_least(
+        host_abi_version, target, "could not parse host macos version",
+        "host macos version is older than abi_min", err, err_cap);
+  }
+  if (strcmp(host_os, "linux") != 0) {
+    return fail(err, err_cap, "host OS does not support native bundles");
+  }
+  if (strcmp(target->os, "linux") != 0) {
+    return fail(err, err_cap, "bundle target os does not match host");
+  }
+  if (!host_arch || !*host_arch || strcmp(target->arch, host_arch) != 0) {
+    return fail(err, err_cap, "bundle architecture does not match host");
+  }
+  if (!host_abi || strcmp(target->abi, host_abi) != 0) {
+    return fail(err, err_cap,
+                host_abi && strcmp(host_abi, "musl") == 0
+                    ? "bundle ABI does not match host musl libc"
+                    : "bundle ABI does not match host");
+  }
+  if (strcmp(host_abi, "musl") == 0) {
+    return version_at_least(
+        host_abi_version, target, "could not determine host musl version",
+        "host musl version is older than abi_min", err, err_cap);
+  }
+  return version_at_least(
+      host_abi_version, target, "could not parse host glibc version",
+      "host glibc version is older than abi_min", err, err_cap);
+}
+
 bool vt_vtap_target_host_supports(const vt_vtap_target *target, char *err,
                                   size_t err_cap) {
   if (!target) {
@@ -316,80 +478,30 @@ bool vt_vtap_target_host_supports(const vt_vtap_target *target, char *err,
 #else
   const char *host_arch = "";
 #endif
-  if (strcmp(target->abi, "ape") == 0) {
-    if (!*host_os) {
-      return fail(err, err_cap, "host OS does not support APE bundles");
-    }
-    if (strcmp(target->os, "any") != 0 && strcmp(target->os, host_os) != 0) {
-      return fail(err, err_cap, "bundle target os does not match host");
-    }
-    if (!*host_arch) {
-      return fail(err, err_cap, "host architecture does not support APE");
-    }
-    if (strcmp(target->arch, "any") != 0 &&
-        strcmp(target->arch, host_arch) != 0) {
-      return fail(err, err_cap, "bundle architecture does not match host");
-    }
-    return true;
-  }
 #if defined(__APPLE__)
-  if (strcmp(target->os, "macos") != 0) {
-    return fail(err, err_cap, "bundle target os does not match host");
-  }
-  if (strcmp(target->abi, "darwin") != 0) {
-    return fail(err, err_cap, "bundle ABI does not match host");
-  }
-  if (!*host_arch || (strcmp(target->arch, "any") != 0 &&
-                      strcmp(target->arch, host_arch) != 0)) {
-    return fail(err, err_cap, "bundle architecture does not match host");
-  }
   char ver[64] = {0};
   size_t ver_len = sizeof(ver) - 1u;
-  if (sysctlbyname("kern.osproductversion", ver, &ver_len, NULL, 0) != 0 ||
-      !ver[0]) {
+  if (strcmp(target->abi, "ape") != 0 &&
+      (sysctlbyname("kern.osproductversion", ver, &ver_len, NULL, 0) != 0 ||
+       !ver[0])) {
     return fail(err, err_cap, "could not query host macos version");
   }
-  unsigned hm = 0, hn = 0, hp = 0;
-  if (!parse_version(ver, &hm, &hn, &hp)) {
-    return fail(err, err_cap, "could not parse host macos version");
-  }
-  if (hm < target->abi_major ||
-      (hm == target->abi_major && hn < target->abi_minor) ||
-      (hm == target->abi_major && hn == target->abi_minor &&
-       hp < target->abi_patch)) {
-    return fail(err, err_cap, "host macos version is older than abi_min");
-  }
-  return true;
-#elif !defined(__linux__)
-  return fail(err, err_cap, "host OS does not support native bundles");
+  return vt_vtap_target_matches_host(target, host_os, host_arch, "darwin", ver,
+                                     err, err_cap);
+#elif defined(__linux__)
+#if defined(__GLIBC__)
+  return vt_vtap_target_matches_host(target, host_os, host_arch, "glibc",
+                                     gnu_get_libc_version(), err, err_cap);
 #else
-  if (strcmp(target->os, "linux") != 0) {
-    return fail(err, err_cap, "bundle target os does not match host");
+  char ver[32] = "";
+  if (strcmp(target->abi, "musl") == 0) {
+    (void)detect_musl_version(host_arch, ver, sizeof(ver));
   }
-  if (!*host_arch || strcmp(target->arch, host_arch) != 0) {
-    return fail(err, err_cap, "bundle architecture does not match host");
-  }
-#if !defined(__GLIBC__)
-  if (strcmp(target->abi, "musl") != 0) {
-    return fail(err, err_cap, "bundle ABI does not match host musl libc");
-  }
-  return true;
-#else
-  if (strcmp(target->abi, "glibc") != 0) {
-    return fail(err, err_cap, "bundle ABI does not match host");
-  }
-  unsigned hm = 0, hn = 0, hp = 0;
-  const char *ver = gnu_get_libc_version();
-  if (!parse_version(ver, &hm, &hn, &hp)) {
-    return fail(err, err_cap, "could not parse host glibc version");
-  }
-  if (hm < target->abi_major ||
-      (hm == target->abi_major && hn < target->abi_minor) ||
-      (hm == target->abi_major && hn == target->abi_minor &&
-       hp < target->abi_patch)) {
-    return fail(err, err_cap, "host glibc version is older than abi_min");
-  }
-  return true;
+  return vt_vtap_target_matches_host(target, host_os, host_arch, "musl", ver,
+                                     err, err_cap);
 #endif
+#else
+  return vt_vtap_target_matches_host(target, host_os, host_arch, "", "", err,
+                                     err_cap);
 #endif
 }

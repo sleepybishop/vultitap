@@ -16,6 +16,8 @@
 
 enum {
   INPUT_SLOTS = 512,
+  INPUT_RELEASE_RESERVE = 256,
+  INPUT_TOTAL_SLOTS = INPUT_SLOTS + INPUT_RELEASE_RESERVE,
   AUDIO_SLOTS = 4,
   MIC_SLOTS = 8,
   NOTICE_SLOTS = 8,
@@ -96,10 +98,13 @@ struct vt_app_runner {
   uint64_t encoded_input_index, encoded_input_pts;
   sound audio[AUDIO_SLOTS], borrowed_audio;
   size_t audio_head, audio_count;
-  vt_input inputs[INPUT_SLOTS];
+  vt_input inputs[INPUT_TOTAL_SLOTS];
   size_t input_count;
   uint32_t resets[VT_MAX_ENDPOINTS];
   size_t reset_count;
+  uint32_t control_resets[VT_MAX_ENDPOINTS];
+  size_t control_reset_count;
+  uint8_t seat_held_keys[VT_MAX_ENDPOINTS][32];
   uint64_t seat_leases[VT_MAX_ENDPOINTS];
   struct {
     uint64_t lease;
@@ -125,6 +130,9 @@ struct vt_app_runner {
   uint8_t message_request[VT_APP_MSG_MAX], message_reply[VT_APP_MSG_MAX];
   size_t message_length;
   bool message_pending, message_done;
+  app_call reconfig_call;
+  char *reconfig_async_text;
+  bool reconfig_pending, reconfig_done;
   app_checkpoint *checkpoint;
   vt_app_thread_stats stats;
 };
@@ -322,6 +330,41 @@ static void purge_seat_media_locked(vt_app_runner *runner, uint32_t seat,
   }
 }
 
+static void add_control_reset(vt_app_runner *runner, uint32_t seat) {
+  remove_seat_inputs(runner, seat);
+  for (size_t i = 0; i < runner->control_reset_count; i++) {
+    if (runner->control_resets[i] == seat) {
+      return;
+    }
+  }
+  if (runner->control_reset_count < VT_MAX_ENDPOINTS) {
+    runner->control_resets[runner->control_reset_count++] = seat;
+  }
+}
+
+static bool is_release_input(const vt_input *in) {
+  switch (in->device) {
+  case VT_DEVICE_KEYBOARD:
+    return !in->state.key.pressed;
+  case VT_DEVICE_POINTER:
+    return in->state.pointer.buttons == 0 && in->state.pointer.dx == 0 &&
+           in->state.pointer.dy == 0 && in->state.pointer.wheel_x == 0 &&
+           in->state.pointer.wheel_y == 0;
+  case VT_DEVICE_TOUCH:
+    return !in->state.touch.pressed;
+  case VT_DEVICE_PEN:
+    return (in->state.pen.flags & VT_PEN_DOWN) == 0 &&
+           in->state.pen.pressure == 0;
+  case VT_DEVICE_GAMEPAD:
+    return in->state.pad_buttons == 0 && in->state.pad_axes.left_x == 0 &&
+           in->state.pad_axes.left_y == 0 && in->state.pad_axes.right_x == 0 &&
+           in->state.pad_axes.right_y == 0 &&
+           in->state.pad_axes.left_trigger == 0 &&
+           in->state.pad_axes.right_trigger == 0;
+  }
+  return false;
+}
+
 static void add_reset(vt_app_runner *runner, uint32_t seat) {
   remove_seat_inputs(runner, seat);
   purge_seat_media_locked(runner, seat, 0);
@@ -425,10 +468,71 @@ static bool flush_resets_locked(vt_app_runner *runner, bool *did_reset) {
     uint32_t resets[VT_MAX_ENDPOINTS];
     memcpy(resets, runner->resets, reset_count * sizeof(*resets));
     runner->reset_count = 0;
+    for (size_t i = 0; i < reset_count; i++) {
+      size_t slot = seat_slot_locked(runner, resets[i]);
+      if (slot < VT_MAX_ENDPOINTS) {
+        memset(runner->seat_held_keys[slot], 0,
+               sizeof(runner->seat_held_keys[slot]));
+      }
+    }
     *did_reset = true;
     pthread_mutex_unlock(&runner->lock);
     for (size_t i = 0; ok && i < reset_count; i++) {
       ok = ops->reset_seat(runner->app, resets[i]) == 0;
+    }
+    pthread_mutex_lock(&runner->lock);
+  }
+  return ok;
+}
+
+static bool flush_control_resets_locked(vt_app_runner *runner,
+                                        bool *did_reset) {
+  const vt_app_ops_v1 *ops = runner->entry->ops;
+  bool ok = true;
+  while (ok && runner->control_reset_count) {
+    size_t count = runner->control_reset_count;
+    uint32_t seats[VT_MAX_ENDPOINTS];
+    uint8_t held[VT_MAX_ENDPOINTS][32];
+    memcpy(seats, runner->control_resets, count * sizeof(*seats));
+    runner->control_reset_count = 0;
+    for (size_t i = 0; i < count; i++) {
+      size_t slot = seat_slot_locked(runner, seats[i]);
+      if (slot < VT_MAX_ENDPOINTS) {
+        memcpy(held[i], runner->seat_held_keys[slot], sizeof(held[i]));
+        memset(runner->seat_held_keys[slot], 0, sizeof(held[i]));
+      } else {
+        memset(held[i], 0, sizeof(held[i]));
+      }
+    }
+    *did_reset = true;
+    pthread_mutex_unlock(&runner->lock);
+    for (size_t s = 0; ok && s < count; s++) {
+      for (size_t i = 0; ok && i < runner->manifest.endpoint_count; i++) {
+        const vt_endpoint *ep = &runner->manifest.endpoints[i];
+        if (ep->seat != seats[s]) {
+          continue;
+        }
+        if (ep->device == VT_DEVICE_KEYBOARD) {
+          for (size_t code = 0; ok && code < 256u; code++) {
+            if (held[s][code / 8u] & (1u << (code % 8u))) {
+              vt_input up = {
+                  .seat = ep->seat,
+                  .endpoint = ep->endpoint,
+                  .device = VT_DEVICE_KEYBOARD,
+                  .state.key = {.code = (uint8_t)code, .pressed = false},
+              };
+              ok = ops->input(runner->app, &up);
+            }
+          }
+        } else {
+          vt_input neutral = {
+              .seat = ep->seat,
+              .endpoint = ep->endpoint,
+              .device = ep->device,
+          };
+          ok = ops->input(runner->app, &neutral);
+        }
+      }
     }
     pthread_mutex_lock(&runner->lock);
   }
@@ -456,9 +560,10 @@ static void *run_app(void *opaque) {
   while (ok && !runner->stopping) {
     uint64_t now = vt_ipc_now();
     int app_fd = ops->wait_fd ? ops->wait_fd(runner->app) : -1;
-    if (!fd_ready && !runner->reset_count && !runner->input_count &&
-        !runner->control && !runner->deferred_head && !runner->checkpoint &&
-        !runner->media_count && !runner->mic_bind_pending && now < deadline) {
+    if (!fd_ready && !runner->reset_count && !runner->control_reset_count &&
+        !runner->input_count && !runner->control && !runner->deferred_head &&
+        !runner->checkpoint && !runner->media_count &&
+        !runner->mic_bind_pending && now < deadline) {
       if (app_fd >= 0 && runner->thread_wake.read_fd >= 0) {
         vt_wake_drain(runner->thread_wake.read_fd);
         pthread_mutex_unlock(&runner->lock);
@@ -523,8 +628,11 @@ static void *run_app(void *opaque) {
     if (ok && runner->reset_count) {
       ok = flush_resets_locked(runner, &reset_sent);
     }
+    if (ok && runner->control_reset_count) {
+      ok = flush_control_resets_locked(runner, &reset_sent);
+    }
     size_t input_count = runner->input_count;
-    vt_input inputs[INPUT_SLOTS];
+    vt_input inputs[INPUT_TOTAL_SLOTS];
     memcpy(inputs, runner->inputs, input_count * sizeof(*inputs));
     runner->input_count = 0;
     app_call *call = runner->control;
@@ -540,6 +648,19 @@ static void *run_app(void *opaque) {
 
     for (size_t i = 0; ok && i < input_count; i++) {
       ok = ops->input(runner->app, &inputs[i]);
+      if (ok && inputs[i].device == VT_DEVICE_KEYBOARD) {
+        size_t slot = seat_slot_locked(runner, inputs[i].seat);
+        if (slot < VT_MAX_ENDPOINTS) {
+          uint8_t code = inputs[i].state.key.code;
+          if (inputs[i].state.key.pressed) {
+            runner->seat_held_keys[slot][code / 8u] |=
+                (uint8_t)(1u << (code % 8u));
+          } else {
+            runner->seat_held_keys[slot][code / 8u] &=
+                (uint8_t)~(1u << (code % 8u));
+          }
+        }
+      }
     }
     bool call_stale = false;
     if (call && call->is_camera_h264) {
@@ -621,6 +742,10 @@ static void *run_app(void *opaque) {
       }
       if (call == &runner->message_call) {
         runner->message_done = true;
+        notify(runner);
+      }
+      if (call == &runner->reconfig_call) {
+        runner->reconfig_done = true;
         notify(runner);
       }
       if (runner->control == call)
@@ -750,6 +875,7 @@ void vt_app_runner_close_notices(vt_app_runner *runner,
     free(runner->encoded_video[i].bytes);
   }
   free(runner->encoded_borrowed.bytes);
+  free(runner->reconfig_async_text);
   while (runner->deferred_head) {
     app_call *next = runner->deferred_head->next;
     free(runner->deferred_head);
@@ -767,8 +893,14 @@ bool vt_app_runner_failed(vt_app_runner *runner) {
 
 bool vt_app_runner_inputs(vt_app_runner *runner, const vt_input *inputs,
                           size_t count) {
+  bool release_only = count > 0;
+  for (size_t i = 0; i < count && release_only; i++) {
+    release_only = is_release_input(&inputs[i]);
+  }
+  size_t limit = release_only ? INPUT_TOTAL_SLOTS : INPUT_SLOTS;
   pthread_mutex_lock(&runner->lock);
-  bool accepted = !runner->failed && count <= INPUT_SLOTS - runner->input_count;
+  bool accepted = !runner->failed && runner->input_count < limit &&
+                  count <= limit - runner->input_count;
   if (accepted) {
     memcpy(runner->inputs + runner->input_count, inputs,
            count * sizeof(*inputs));
@@ -777,6 +909,8 @@ bool vt_app_runner_inputs(vt_app_runner *runner, const vt_input *inputs,
     runner->stats.input_dropped += count;
     if (!runner->manifest.multi_media) {
       add_reset(runner, inputs[0].seat);
+    } else {
+      add_control_reset(runner, inputs[0].seat);
     }
   }
   wake_app(runner);
@@ -883,6 +1017,52 @@ bool vt_app_runner_reconfigure(vt_app_runner *runner, const char *config_text) {
   return call_app(runner, &call);
 }
 
+bool vt_app_runner_reconfigure_start(vt_app_runner *r,
+                                     const char *config_text) {
+  if (!r || !config_text) {
+    return false;
+  }
+  size_t len = strlen(config_text);
+  char *copy = malloc(len + 1);
+  if (!copy) {
+    return false;
+  }
+  memcpy(copy, config_text, len + 1);
+  pthread_mutex_lock(&r->lock);
+  bool ready = !r->failed && !r->stopping && !r->control &&
+               !r->message_pending && !r->reconfig_pending;
+  if (ready) {
+    free(r->reconfig_async_text);
+    r->reconfig_async_text = copy;
+    r->reconfig_call = (app_call){.reconfig_text = r->reconfig_async_text};
+    r->reconfig_pending = true;
+    r->reconfig_done = false;
+    r->control = &r->reconfig_call;
+    wake_app(r);
+  }
+  pthread_mutex_unlock(&r->lock);
+  if (!ready) {
+    free(copy);
+  }
+  return ready;
+}
+
+bool vt_app_runner_reconfigure_take(vt_app_runner *r, bool *ok) {
+  if (!r || !ok) {
+    return false;
+  }
+  pthread_mutex_lock(&r->lock);
+  bool done = r->reconfig_pending && (r->reconfig_done || r->failed);
+  if (done) {
+    *ok = r->reconfig_call.ok && !r->failed;
+    r->reconfig_pending = r->reconfig_done = false;
+    free(r->reconfig_async_text);
+    r->reconfig_async_text = NULL;
+  }
+  pthread_mutex_unlock(&r->lock);
+  return done;
+}
+
 bool vt_app_runner_reconfigure_defer(vt_app_runner *runner, const char *text) {
   if (!runner || !text)
     return false;
@@ -930,7 +1110,7 @@ bool vt_app_runner_message_start(vt_app_runner *r, const uint8_t *req,
     return false;
   pthread_mutex_lock(&r->lock);
   bool ready = !r->failed && !r->stopping && !r->control &&
-               !r->message_pending && !r->deferred_head;
+               !r->message_pending && !r->reconfig_pending;
   if (ready) {
     if (len)
       memcpy(r->message_request, req, len);

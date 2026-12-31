@@ -974,6 +974,152 @@ static bool parse_app_common_opt(const char *arg, vt_app_def *def, char *reply,
   return true;
 }
 
+enum { CTL_ASYNC_MAX = 8 };
+
+typedef enum {
+  CTL_ASYNC_MESSAGE = 1,
+  CTL_ASYNC_RECONFIGURE = 2,
+} ctl_async_kind;
+
+typedef struct {
+  bool active;
+  bool started;
+  bool is_remote;
+  bool binary_mode;
+  ctl_async_kind kind;
+  uint32_t remote_peer;
+  uint64_t remote_req_id;
+  uint64_t local_client_id;
+  uint64_t generation;
+  uint64_t order;
+  char *payload;
+  size_t payload_len;
+} ctl_async_op;
+
+struct vt_control_async {
+  ctl_async_op ops[CTL_ASYNC_MAX];
+  uint64_t next_order;
+  uint64_t current_local_client_id;
+  bool deferred;
+};
+
+static bool enqueue_async_op(vt_control_env *env, ctl_async_kind kind,
+                             const char *payload, size_t payload_len,
+                             char *reply, size_t reply_cap) {
+  vt_control_async *q = env ? env->async : NULL;
+  if (!q || !vt_session_message_threaded(env->session)) {
+    return false;
+  }
+  uint32_t remote_peer = 0;
+  uint64_t remote_req_id = 0;
+  bool is_remote = !q->current_local_client_id && env->network &&
+                   vt_net_host_current_admin_request(env->network, &remote_peer,
+                                                     &remote_req_id);
+  if (!is_remote && !q->current_local_client_id) {
+    return false;
+  }
+  vt_session_view view = vt_session_status(env->session);
+  if (!view.app_id || view.switching) {
+    reply_error(reply, reply_cap,
+                kind == CTL_ASYNC_MESSAGE
+                    ? "active app rejected or does not support app-message"
+                    : "active app rejected or does not support reconfigure");
+    return true;
+  }
+  if (kind == CTL_ASYNC_MESSAGE &&
+      !vt_session_message_available(env->session)) {
+    reply_error(reply, reply_cap,
+                "active app rejected or does not support app-message");
+    return true;
+  }
+  if (kind == CTL_ASYNC_RECONFIGURE &&
+      !vt_session_reconfigure_available(env->session)) {
+    reply_error(reply, reply_cap,
+                "active app rejected or does not support reconfigure");
+    return true;
+  }
+  ctl_async_op *slot = NULL;
+  for (size_t i = 0; i < CTL_ASYNC_MAX; i++) {
+    if (!q->ops[i].active) {
+      slot = &q->ops[i];
+      break;
+    }
+  }
+  if (!slot) {
+    reply_error(reply, reply_cap, "too many pending async admin operations");
+    return true;
+  }
+  char *copy = malloc(payload_len + 1);
+  if (!copy) {
+    reply_error(reply, reply_cap, "out of memory");
+    return true;
+  }
+  if (payload_len) {
+    memcpy(copy, payload, payload_len);
+  }
+  copy[payload_len] = '\0';
+  *slot = (ctl_async_op){
+      .active = true,
+      .started = false,
+      .is_remote = is_remote,
+      .binary_mode = reply_binary_mode,
+      .kind = kind,
+      .remote_peer = remote_peer,
+      .remote_req_id = remote_req_id,
+      .local_client_id = q->current_local_client_id,
+      .generation = view.generation,
+      .order = ++q->next_order,
+      .payload = copy,
+      .payload_len = payload_len,
+  };
+  bool any_started = false;
+  for (size_t i = 0; i < CTL_ASYNC_MAX; i++) {
+    if (q->ops[i].active && q->ops[i].started) {
+      any_started = true;
+      break;
+    }
+  }
+  if (!any_started) {
+    if (kind == CTL_ASYNC_MESSAGE) {
+      slot->started = vt_session_message_start(
+          env->session, (const uint8_t *)slot->payload, slot->payload_len);
+    } else {
+      slot->started = vt_session_reconfigure_start(env->session, slot->payload);
+    }
+  }
+  q->deferred = true;
+  return true;
+}
+
+static void format_app_message_reply(bool ok, const uint8_t *resp,
+                                     size_t resp_len, char *reply,
+                                     size_t reply_cap) {
+  char buf[VT_APP_MSG_MAX + 1];
+  if (resp_len > VT_APP_MSG_MAX) {
+    resp_len = 0;
+  }
+  if (resp_len && resp) {
+    memcpy(buf, resp, resp_len);
+  }
+  buf[resp_len] = '\0';
+  reply_mp r;
+  if (!reply_begin(&r, reply, reply_cap, ok)) {
+    return;
+  }
+  if (ok) {
+    vt_mp_add_str(r.root, "reply", buf);
+  } else {
+    vt_mp_add_str(r.root, "error",
+                  resp_len ? buf
+                           : "active app rejected or does not support "
+                             "app-message");
+    if (resp_len) {
+      vt_mp_add_str(r.root, "reply", buf);
+    }
+  }
+  reply_end(&r);
+}
+
 static void handle_app_message_cmd(vt_control_env *env, size_t argc,
                                    char *argv[], char *reply,
                                    size_t reply_cap) {
@@ -995,30 +1141,15 @@ static void handle_app_message_cmd(vt_control_env *env, size_t argc,
     memcpy(req + req_len, argv[i], n);
     req_len += n;
   }
+  if (enqueue_async_op(env, CTL_ASYNC_MESSAGE, req, req_len, reply,
+                       reply_cap)) {
+    return;
+  }
   uint8_t resp[VT_APP_MSG_MAX + 1];
   size_t resp_len = VT_APP_MSG_MAX;
   bool ok = vt_session_message(env->session, (const uint8_t *)req, req_len,
                                resp, &resp_len);
-  if (resp_len > VT_APP_MSG_MAX) {
-    resp_len = 0;
-  }
-  resp[resp_len] = '\0';
-  reply_mp r;
-  if (!reply_begin(&r, reply, reply_cap, ok)) {
-    return;
-  }
-  if (ok) {
-    vt_mp_add_str(r.root, "reply", (const char *)resp);
-  } else {
-    vt_mp_add_str(r.root, "error",
-                  resp_len ? (const char *)resp
-                           : "active app rejected or does not support "
-                             "app-message");
-    if (resp_len) {
-      vt_mp_add_str(r.root, "reply", (const char *)resp);
-    }
-  }
-  reply_end(&r);
+  format_app_message_reply(ok, resp, resp_len, reply, reply_cap);
 }
 
 static void handle_deploy_observer_cmd(vt_control_env *env, size_t argc,
@@ -1662,6 +1793,10 @@ static void execute(vt_control_env *env, const char *command, char *reply,
       memmove(end, argv[i], len + 1);
       end += len;
     }
+    if (enqueue_async_op(env, CTL_ASYNC_RECONFIGURE, cfg, strlen(cfg), reply,
+                         reply_cap)) {
+      return;
+    }
     if (!vt_session_reconfigure(env->session, cfg)) {
       reply_error(reply, reply_cap,
                   "active app rejected or does not support reconfigure");
@@ -1927,6 +2062,9 @@ static void execute(vt_control_env *env, const char *command, char *reply,
 
 static size_t execute_mp(vt_control_env *env, bool owner, const char *command,
                          uint8_t *reply, size_t reply_cap) {
+  if (env && env->async) {
+    env->async->deferred = false;
+  }
   reply_binary_mode = true;
   reply_binary_len = 0;
   if (command)
@@ -1936,6 +2074,9 @@ static size_t execute_mp(vt_control_env *env, bool owner, const char *command,
   size_t len = reply_binary_len;
   reply_binary_mode = false;
   reply_binary_len = 0;
+  if (env && env->async && env->async->deferred) {
+    return VT_NET_ADMIN_DEFERRED;
+  }
   return len;
 }
 
@@ -1945,8 +2086,14 @@ size_t vt_control_execute_remote(vt_control_env *env, bool owner,
   if ((uint8_t)command[0] == VT_ADMIN_MSGPACK_PREFIX)
     return execute_mp(env, owner, command[1] ? command + 1 : NULL, reply,
                       reply_cap);
+  if (env && env->async) {
+    env->async->deferred = false;
+  }
   reply_binary_mode = false;
   execute(env, command, (char *)reply, reply_cap, owner);
+  if (env && env->async && env->async->deferred) {
+    return VT_NET_ADMIN_DEFERRED;
+  }
   return strnlen((const char *)reply, reply_cap);
 }
 
@@ -1957,12 +2104,17 @@ size_t vt_control_execute_owner_mp(vt_control_env *env, const char *command,
 
 void vt_control_execute_owner(vt_control_env *env, const char *command,
                               char *reply, size_t reply_cap) {
+  if (env && env->async) {
+    env->async->deferred = false;
+  }
   reply_binary_mode = false;
   execute(env, command, reply, reply_cap, true);
 }
 
 typedef struct {
   int fd;
+  uint64_t id;
+  bool awaiting_async;
   char in_buf[CTL_LINE_MAX];
   size_t in_len;
   char out_buf[CTL_REPLY_MAX + 4];
@@ -1972,6 +2124,7 @@ typedef struct {
 
 struct vt_control_server {
   int listen_fd;
+  uint64_t next_client_id;
   char path[512];
   ctl_client clients[CTL_MAX_CLIENTS];
 };
@@ -2112,7 +2265,10 @@ size_t vt_control_server_fill_poll(const vt_control_server *srv,
   for (size_t i = 0; i < CTL_MAX_CLIENTS && n < cap; i++) {
     if (srv->clients[i].fd >= 0) {
       short ev =
-          srv->clients[i].out_sent < srv->clients[i].out_len ? POLLOUT : POLLIN;
+          srv->clients[i].awaiting_async
+              ? 0
+              : (srv->clients[i].out_sent < srv->clients[i].out_len ? POLLOUT
+                                                                    : POLLIN);
       fds[n++] = (struct pollfd){.fd = srv->clients[i].fd, .events = ev};
     }
   }
@@ -2127,7 +2283,7 @@ static void close_client(ctl_client *c) {
 }
 
 static bool dispatch_pending_line(ctl_client *c, vt_control_env *env) {
-  if (c->out_sent < c->out_len || !c->in_len) {
+  if (c->awaiting_async || c->out_sent < c->out_len || !c->in_len) {
     return true;
   }
   char *nl = memchr(c->in_buf, '\n', c->in_len);
@@ -2139,25 +2295,48 @@ static bool dispatch_pending_line(ctl_client *c, vt_control_env *env) {
     return false;
   }
   *nl = '\0';
+  bool deferred = false;
+  if (env && env->async) {
+    env->async->current_local_client_id = c->id;
+    env->async->deferred = false;
+  }
   if (line_len > 0 && (uint8_t)c->in_buf[0] == VT_ADMIN_MSGPACK_PREFIX) {
     size_t mp_len = vt_control_execute_owner_mp(
         env, c->in_buf + 1, (uint8_t *)c->out_buf + 4, CTL_REPLY_MAX);
-    if (!mp_len) {
+    if (mp_len == VT_NET_ADMIN_DEFERRED) {
+      deferred = true;
+    } else if (!mp_len) {
+      if (env && env->async) {
+        env->async->current_local_client_id = 0;
+      }
       return false;
+    } else {
+      vt_put32((uint8_t *)c->out_buf, (uint32_t)mp_len);
+      c->out_len = 4 + mp_len;
     }
-    vt_put32((uint8_t *)c->out_buf, (uint32_t)mp_len);
-    c->out_len = 4 + mp_len;
   } else {
     char reply[CTL_REPLY_MAX];
     vt_control_execute_owner(env, c->in_buf, reply, sizeof(reply));
-    int out_n = snprintf(c->out_buf, sizeof(c->out_buf), "%s\n", reply);
-    if (out_n <= 0 || (size_t)out_n >= sizeof(c->out_buf)) {
-      out_n = snprintf(c->out_buf, sizeof(c->out_buf),
-                       "{\"ok\":false,\"error\":\"reply too large\"}\n");
+    if (env && env->async && env->async->deferred) {
+      deferred = true;
+    } else {
+      int out_n = snprintf(c->out_buf, sizeof(c->out_buf), "%s\n", reply);
+      if (out_n <= 0 || (size_t)out_n >= sizeof(c->out_buf)) {
+        out_n = snprintf(c->out_buf, sizeof(c->out_buf),
+                         "{\"ok\":false,\"error\":\"reply too large\"}\n");
+      }
+      c->out_len = (size_t)out_n;
     }
-    c->out_len = (size_t)out_n;
   }
-  c->out_sent = 0;
+  if (env && env->async) {
+    env->async->current_local_client_id = 0;
+    env->async->deferred = false;
+  }
+  if (deferred) {
+    c->awaiting_async = true;
+  } else {
+    c->out_sent = 0;
+  }
   size_t rest = c->in_len - (line_len + 1);
   if (rest) {
     memmove(c->in_buf, nl + 1, rest);
@@ -2165,6 +2344,215 @@ static bool dispatch_pending_line(ctl_client *c, vt_control_env *env) {
   c->in_len = rest;
   c->in_buf[c->in_len] = '\0';
   return true;
+}
+
+static bool flush_client_output(ctl_client *c, vt_control_env *env) {
+  while (c->out_sent < c->out_len) {
+    ssize_t n = vt_send_nosigpipe(c->fd, c->out_buf + c->out_sent,
+                                  c->out_len - c->out_sent);
+    if (n > 0) {
+      c->out_sent += (size_t)n;
+      if (c->out_sent == c->out_len) {
+        c->out_len = c->out_sent = 0;
+        if (!dispatch_pending_line(c, env)) {
+          return false;
+        }
+      }
+    } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      break;
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+vt_control_async *vt_control_async_create(void) {
+  return calloc(1, sizeof(vt_control_async));
+}
+
+void vt_control_async_destroy(vt_control_async *q) {
+  if (!q) {
+    return;
+  }
+  for (size_t i = 0; i < CTL_ASYNC_MAX; i++) {
+    free(q->ops[i].payload);
+  }
+  free(q);
+}
+
+bool vt_control_async_has_waiting(const vt_control_async *q) {
+  if (!q) {
+    return false;
+  }
+  for (size_t i = 0; i < CTL_ASYNC_MAX; i++) {
+    if (q->ops[i].active && !q->ops[i].started) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void deliver_async_reply(vt_control_server *srv, vt_control_env *env,
+                                const ctl_async_op *op, const uint8_t *bytes,
+                                size_t len) {
+  if (op->is_remote) {
+    if (env && env->network) {
+      vt_net_host_send_admin_reply(env->network, op->remote_peer,
+                                   op->remote_req_id, bytes, len);
+    }
+    return;
+  }
+  if (!srv || !op->local_client_id) {
+    return;
+  }
+  for (size_t i = 0; i < CTL_MAX_CLIENTS; i++) {
+    ctl_client *c = &srv->clients[i];
+    if (c->fd < 0 || c->id != op->local_client_id) {
+      continue;
+    }
+    c->awaiting_async = false;
+    if (op->binary_mode) {
+      if (!len || len > CTL_REPLY_MAX) {
+        close_client(c);
+        return;
+      }
+      vt_put32((uint8_t *)c->out_buf, (uint32_t)len);
+      memcpy(c->out_buf + 4, bytes, len);
+      c->out_len = 4 + len;
+    } else {
+      int out_n =
+          snprintf(c->out_buf, sizeof(c->out_buf), "%.*s\n", (int)len, bytes);
+      if (out_n <= 0 || (size_t)out_n >= sizeof(c->out_buf)) {
+        out_n = snprintf(c->out_buf, sizeof(c->out_buf),
+                         "{\"ok\":false,\"error\":\"reply too large\"}\n");
+      }
+      c->out_len = (size_t)out_n;
+    }
+    c->out_sent = 0;
+    if (!flush_client_output(c, env)) {
+      close_client(c);
+    }
+    return;
+  }
+}
+
+static void finish_async_error(vt_control_server *srv, vt_control_env *env,
+                               ctl_async_op *op, const char *msg) {
+  uint8_t buf[CTL_REPLY_MAX];
+  reply_binary_mode = op->binary_mode;
+  reply_binary_len = 0;
+  reply_error((char *)buf, sizeof(buf), msg);
+  size_t len = op->binary_mode ? reply_binary_len
+                               : strnlen((const char *)buf, sizeof(buf));
+  reply_binary_mode = false;
+  reply_binary_len = 0;
+  deliver_async_reply(srv, env, op, buf, len);
+  free(op->payload);
+  *op = (ctl_async_op){0};
+}
+
+void vt_control_async_poll(vt_control_async *q, vt_control_server *srv,
+                           vt_control_env *env) {
+  if (!q || !env || !env->session) {
+    return;
+  }
+  vt_session_view view = vt_session_status(env->session);
+  bool any_started = false;
+  for (size_t i = 0; i < CTL_ASYNC_MAX; i++) {
+    ctl_async_op *op = &q->ops[i];
+    if (!op->active || !op->started) {
+      continue;
+    }
+    if (view.generation != op->generation) {
+      finish_async_error(srv, env, op,
+                         "app changed; operation outcome unknown");
+      continue;
+    }
+    if (op->kind == CTL_ASYNC_MESSAGE) {
+      uint8_t resp[VT_APP_MSG_MAX];
+      size_t resp_len = sizeof(resp);
+      bool ok = false;
+      if (vt_session_message_take(env->session, resp, &resp_len, &ok)) {
+        uint8_t buf[CTL_REPLY_MAX];
+        reply_binary_mode = op->binary_mode;
+        reply_binary_len = 0;
+        format_app_message_reply(ok, resp, resp_len, (char *)buf, sizeof(buf));
+        size_t len = op->binary_mode ? reply_binary_len
+                                     : strnlen((const char *)buf, sizeof(buf));
+        reply_binary_mode = false;
+        reply_binary_len = 0;
+        deliver_async_reply(srv, env, op, buf, len);
+        free(op->payload);
+        *op = (ctl_async_op){0};
+      } else {
+        any_started = true;
+      }
+    } else {
+      bool ok = false;
+      if (vt_session_reconfigure_take(env->session, &ok)) {
+        uint8_t buf[CTL_REPLY_MAX];
+        reply_binary_mode = op->binary_mode;
+        reply_binary_len = 0;
+        if (ok) {
+          reply_ok_msg((char *)buf, sizeof(buf), "reconfigured");
+        } else {
+          reply_error((char *)buf, sizeof(buf),
+                      "active app rejected or does not support reconfigure");
+        }
+        size_t len = op->binary_mode ? reply_binary_len
+                                     : strnlen((const char *)buf, sizeof(buf));
+        reply_binary_mode = false;
+        reply_binary_len = 0;
+        deliver_async_reply(srv, env, op, buf, len);
+        free(op->payload);
+        *op = (ctl_async_op){0};
+      } else {
+        any_started = true;
+      }
+    }
+  }
+  while (!any_started) {
+    ctl_async_op *next = NULL;
+    for (size_t i = 0; i < CTL_ASYNC_MAX; i++) {
+      if (q->ops[i].active && !q->ops[i].started &&
+          (!next || q->ops[i].order < next->order)) {
+        next = &q->ops[i];
+      }
+    }
+    if (!next) {
+      break;
+    }
+    if (view.generation != next->generation) {
+      finish_async_error(srv, env, next,
+                         "app changed; request cancelled before dispatch");
+      continue;
+    }
+    if (next->kind == CTL_ASYNC_MESSAGE) {
+      if (!vt_session_message_available(env->session)) {
+        finish_async_error(
+            srv, env, next,
+            "active app rejected or does not support app-message");
+        continue;
+      }
+      next->started = vt_session_message_start(
+          env->session, (const uint8_t *)next->payload, next->payload_len);
+    } else {
+      if (!vt_session_reconfigure_available(env->session)) {
+        finish_async_error(
+            srv, env, next,
+            "active app rejected or does not support reconfigure");
+        continue;
+      }
+      next->started = vt_session_reconfigure_start(env->session, next->payload);
+    }
+    if (!next->started) {
+      break;
+    }
+    any_started = true;
+  }
 }
 
 void vt_control_server_service(vt_control_server *srv, vt_control_env *env,
@@ -2184,7 +2572,8 @@ void vt_control_server_service(vt_control_server *srv, vt_control_env *env,
         bool placed = false;
         for (size_t i = 0; i < CTL_MAX_CLIENTS; i++) {
           if (srv->clients[i].fd < 0) {
-            srv->clients[i] = (ctl_client){.fd = cfd};
+            srv->clients[i] =
+                (ctl_client){.fd = cfd, .id = ++srv->next_client_id};
             placed = true;
             break;
           }
@@ -2209,7 +2598,8 @@ void vt_control_server_service(vt_control_server *srv, vt_control_env *env,
         close_client(c);
         break;
       }
-      if ((fds[f].revents & POLLIN) && c->out_sent == c->out_len) {
+      if ((fds[f].revents & POLLIN) && !c->awaiting_async &&
+          c->out_sent == c->out_len) {
         ssize_t n = read(c->fd, c->in_buf + c->in_len,
                          sizeof(c->in_buf) - 1 - c->in_len);
         if (n > 0) {
@@ -2224,26 +2614,9 @@ void vt_control_server_service(vt_control_server *srv, vt_control_env *env,
           break;
         }
       }
-      while (c->out_sent < c->out_len) {
-        ssize_t n = vt_send_nosigpipe(c->fd, c->out_buf + c->out_sent,
-                                      c->out_len - c->out_sent);
-        if (n > 0) {
-          c->out_sent += (size_t)n;
-          if (c->out_sent == c->out_len) {
-            c->out_len = c->out_sent = 0;
-            if (!dispatch_pending_line(c, env)) {
-              close_client(c);
-              break;
-            }
-          }
-        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-          break;
-        } else if (n < 0 && errno == EINTR) {
-          continue;
-        } else {
-          close_client(c);
-          break;
-        }
+      if (!flush_client_output(c, env)) {
+        close_client(c);
+        break;
       }
       break;
     }

@@ -412,6 +412,30 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
                     break
                 time.sleep(0.1)
             assert alex is not None, "guest did not claim seat 1"
+            # Slow local and remote app-message callbacks (>2s seat lease) must
+            # complete asynchronously without expiring the active seated client.
+            slow_local = subprocess.Popen(
+                [admin_bin, "--socket", str(sock), "app-message", "sleep:2300"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            slow_remote = run_cmd(
+                [launcher_bin, "message", "living-room", "sleep:2300"],
+                env=env,
+            )
+            assert slow_remote.stdout.strip() == "slept", slow_remote.stdout
+            loc_out, loc_err = slow_local.communicate(timeout=10)
+            assert slow_local.returncode == 0, (loc_out, loc_err)
+            assert json.loads(loc_out)["reply"] == "slept", loc_out
+            members_after_slow = run_json(
+                [launcher_bin, "members", "living-room", "--json"], env=env
+            )["members"]
+            assert any(
+                m["id"] == alex["id"] and m["online"] and m["seat"] == 1
+                for m in members_after_slow
+            ), members_after_slow
             run_json(
                 [launcher_bin, "release-seat", "living-room", str(alex["id"]), "--json"],
                 env=env,

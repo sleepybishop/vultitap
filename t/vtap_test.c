@@ -353,31 +353,75 @@ static void test_pack_reproducible_and_inspect(const char *tmp) {
   CHECK(strcmp(arm_inv.manifest.target.arch, "aarch64") == 0);
   vt_vtap_inventory_free(&arm_inv);
 
-  /* host target support checks */
+  /* host target support checks: exercise architecture and libc independently */
   vt_vtap_target bad_t = inv1.manifest.target;
   bad_t.abi_major = 99;
   CHECK(!vt_vtap_target_host_supports(&bad_t, err, sizeof(err)));
-#if defined(__linux__) && defined(__x86_64__) && defined(__GLIBC__)
-  vt_vtap_target ok_t = inv1.manifest.target;
-  ok_t.abi_major = 2;
-  ok_t.abi_minor = 17;
-  CHECK(vt_vtap_target_host_supports(&ok_t, err, sizeof(err)));
-  vt_vtap_target wrong_arch = ok_t;
-  snprintf(wrong_arch.arch, sizeof(wrong_arch.arch), "aarch64");
-  CHECK(!vt_vtap_target_host_supports(&wrong_arch, err, sizeof(err)));
-  vt_vtap_target musl_t = ok_t;
-  snprintf(musl_t.abi, sizeof(musl_t.abi), "musl");
-  snprintf(musl_t.abi_min, sizeof(musl_t.abi_min), "1.2");
-  CHECK(vt_vtap_target_validate(&musl_t, err, sizeof(err)));
-  CHECK(!vt_vtap_target_host_supports(&musl_t, err, sizeof(err)));
-#elif defined(__linux__) && defined(__aarch64__)
-  vt_vtap_target musl_ok = inv1.manifest.target;
-  snprintf(musl_ok.arch, sizeof(musl_ok.arch), "aarch64");
-  snprintf(musl_ok.abi, sizeof(musl_ok.abi), "musl");
-  snprintf(musl_ok.abi_min, sizeof(musl_ok.abi_min), "1.2");
-  CHECK(vt_vtap_target_validate(&musl_ok, err, sizeof(err)));
-  CHECK(vt_vtap_target_host_supports(&musl_ok, err, sizeof(err)));
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+  const char *host_arch =
+#if defined(__x86_64__)
+      "x86_64";
+  const char *other_arch = "aarch64";
+#else
+      "aarch64";
+  const char *other_arch = "x86_64";
 #endif
+  vt_vtap_target ok_t = inv1.manifest.target;
+  snprintf(ok_t.arch, sizeof(ok_t.arch), "%s", host_arch);
+#if defined(__GLIBC__)
+  snprintf(ok_t.abi, sizeof(ok_t.abi), "glibc");
+  snprintf(ok_t.abi_min, sizeof(ok_t.abi_min), "2.17");
+  CHECK(vt_vtap_target_validate(&ok_t, err, sizeof(err)));
+  CHECK(vt_vtap_target_host_supports(&ok_t, err, sizeof(err)));
+  vt_vtap_target other_libc = ok_t;
+  snprintf(other_libc.abi, sizeof(other_libc.abi), "musl");
+  snprintf(other_libc.abi_min, sizeof(other_libc.abi_min), "1.2");
+  CHECK(vt_vtap_target_validate(&other_libc, err, sizeof(err)));
+  CHECK(!vt_vtap_target_host_supports(&other_libc, err, sizeof(err)));
+#else
+  snprintf(ok_t.abi, sizeof(ok_t.abi), "musl");
+  snprintf(ok_t.abi_min, sizeof(ok_t.abi_min), "1.1");
+  CHECK(vt_vtap_target_validate(&ok_t, err, sizeof(err)));
+  CHECK(vt_vtap_target_host_supports(&ok_t, err, sizeof(err)));
+  vt_vtap_target too_new_musl = ok_t;
+  snprintf(too_new_musl.abi_min, sizeof(too_new_musl.abi_min), "9.9");
+  CHECK(vt_vtap_target_validate(&too_new_musl, err, sizeof(err)));
+  CHECK(!vt_vtap_target_host_supports(&too_new_musl, err, sizeof(err)));
+  vt_vtap_target other_libc = ok_t;
+  snprintf(other_libc.abi, sizeof(other_libc.abi), "glibc");
+  snprintf(other_libc.abi_min, sizeof(other_libc.abi_min), "2.17");
+  CHECK(vt_vtap_target_validate(&other_libc, err, sizeof(err)));
+  CHECK(!vt_vtap_target_host_supports(&other_libc, err, sizeof(err)));
+#endif
+  vt_vtap_target wrong_arch = ok_t;
+  snprintf(wrong_arch.arch, sizeof(wrong_arch.arch), "%s", other_arch);
+  CHECK(!vt_vtap_target_host_supports(&wrong_arch, err, sizeof(err)));
+#endif
+
+  /* explicit musl version parsing and abi_min enforcement across arches */
+  char parsed_musl[32] = "";
+  CHECK(vt_vtap_parse_musl_version(
+      "musl libc (aarch64)\nVersion 1.2.5\nDynamic Program Loader\n",
+      parsed_musl, sizeof(parsed_musl)));
+  CHECK(strcmp(parsed_musl, "1.2.5") == 0);
+  CHECK(!vt_vtap_parse_musl_version("no version here\n", parsed_musl,
+                                    sizeof(parsed_musl)));
+
+  vt_vtap_target musl_req = {.os = "linux", .arch = "aarch64", .abi = "musl"};
+  snprintf(musl_req.abi_min, sizeof(musl_req.abi_min), "1.2.4");
+  CHECK(vt_vtap_target_validate(&musl_req, err, sizeof(err)));
+  CHECK(vt_vtap_target_matches_host(&musl_req, "linux", "aarch64", "musl",
+                                    "1.2.5", err, sizeof(err)));
+  CHECK(vt_vtap_target_matches_host(&musl_req, "linux", "aarch64", "musl",
+                                    "1.2.4", err, sizeof(err)));
+  CHECK(!vt_vtap_target_matches_host(&musl_req, "linux", "aarch64", "musl",
+                                     "1.2.3", err, sizeof(err)));
+  CHECK(!vt_vtap_target_matches_host(&musl_req, "linux", "aarch64", "musl", "",
+                                     err, sizeof(err)));
+  CHECK(!vt_vtap_target_matches_host(&musl_req, "linux", "aarch64", "glibc",
+                                     "2.39", err, sizeof(err)));
+  CHECK(!vt_vtap_target_matches_host(&musl_req, "linux", "x86_64", "musl",
+                                     "1.2.5", err, sizeof(err)));
 
   vt_vtap_inventory_free(&inv1);
   vt_vtap_inventory_free(&inv2);

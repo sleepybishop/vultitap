@@ -31,4 +31,14 @@ bool vt_vtap_target_check_executable(const vt_vtap_target *target,
 bool vt_vtap_target_host_supports(const vt_vtap_target *target, char *err,
                                   size_t err_cap);
 
+/* check whether explicit host metadata satisfies target */
+bool vt_vtap_target_matches_host(const vt_vtap_target *target,
+                                 const char *host_os, const char *host_arch,
+                                 const char *host_abi,
+                                 const char *host_abi_version, char *err,
+                                 size_t err_cap);
+
+/* extract version string from ld-musl diagnostic output */
+bool vt_vtap_parse_musl_version(const char *output, char *ver, size_t ver_cap);
+
 #endif

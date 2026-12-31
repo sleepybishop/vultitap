@@ -345,6 +345,187 @@ static void check_multi_media_reset_order(void) {
   vt_app_runner_close(r);
 }
 
+static bool ov_entered, ov_released, ov_closing;
+static bool ov_key_held;
+static unsigned ov_reset_calls;
+static unsigned ov_reconfig_calls;
+
+static int ov_open(const vt_config *c, const vt_outputs *o, vt_app **app) {
+  (void)c;
+  (void)o;
+  *app = (vt_app *)&ov_entered;
+  return 0;
+}
+
+static int ov_describe(vt_app *a, vt_manifest *m) {
+  (void)a;
+  *m = (vt_manifest){
+      .width = 16,
+      .height = 16,
+      .ticks_per_second = 60,
+      .multi_media = true,
+      .reconfigure = true,
+      .endpoint_count = 1,
+      .endpoints = {{.seat = 1, .endpoint = 1, .device = VT_DEVICE_KEYBOARD}},
+  };
+  return 0;
+}
+
+static bool ov_input(vt_app *a, const vt_input *in) {
+  (void)a;
+  if (in->device == VT_DEVICE_KEYBOARD && in->state.key.code == 4) {
+    pthread_mutex_lock(&lock);
+    ov_key_held = in->state.key.pressed;
+    pthread_cond_broadcast(&wake);
+    pthread_mutex_unlock(&lock);
+  }
+  return true;
+}
+
+static int ov_reset(vt_app *a, uint32_t seat) {
+  (void)a;
+  (void)seat;
+  pthread_mutex_lock(&lock);
+  if (!ov_closing) {
+    ov_reset_calls++;
+  }
+  ov_key_held = false;
+  pthread_mutex_unlock(&lock);
+  return 0;
+}
+
+static bool ov_reconfigure(vt_app *a, const char *text) {
+  (void)a;
+  pthread_mutex_lock(&lock);
+  ov_reconfig_calls++;
+  bool ok = text && strcmp(text, "ok=1") == 0;
+  pthread_cond_broadcast(&wake);
+  pthread_mutex_unlock(&lock);
+  return ok;
+}
+
+static int ov_step(vt_app *a, uint64_t now, uint64_t *next) {
+  (void)a;
+  (void)now;
+  pthread_mutex_lock(&lock);
+  if (!ov_entered) {
+    ov_entered = true;
+    pthread_cond_broadcast(&wake);
+  }
+  while (!ov_released) {
+    pthread_cond_wait(&wake, &lock);
+  }
+  pthread_mutex_unlock(&lock);
+  *next = UINT64_MAX;
+  return 0;
+}
+
+static void check_multi_media_overflow_and_async_reconfigure(void) {
+  ov_entered = ov_released = ov_closing = ov_key_held = false;
+  ov_reset_calls = ov_reconfig_calls = 0;
+  const vt_app_ops_v1 ops = {.version = VT_APP_VERSION,
+                             .open = ov_open,
+                             .describe = ov_describe,
+                             .input = ov_input,
+                             .reset_seat = ov_reset,
+                             .reconfigure = ov_reconfigure,
+                             .step = ov_step,
+                             .close = close_app};
+  const vt_catalog_entry entry = {.ops = &ops};
+  vt_manifest manifest;
+  vt_app_runner *r = vt_app_runner_open(&entry, 1, -1, NULL, &manifest);
+  assert(r);
+  pthread_mutex_lock(&lock);
+  while (!ov_entered) {
+    pthread_cond_wait(&wake, &lock);
+  }
+  pthread_mutex_unlock(&lock);
+
+  /* fill all 512 normal slots while holding key 4 down */
+  vt_input down = {.seat = 1,
+                   .endpoint = 1,
+                   .device = VT_DEVICE_KEYBOARD,
+                   .sequence = 1,
+                   .state.key = {.code = 4, .pressed = true}};
+  assert(vt_app_runner_inputs(r, &down, 1));
+  for (uint64_t seq = 2; seq <= 512; seq++) {
+    vt_input press = {.seat = 1,
+                      .endpoint = 1,
+                      .device = VT_DEVICE_KEYBOARD,
+                      .sequence = seq,
+                      .state.key = {.code = 5, .pressed = true}};
+    assert(vt_app_runner_inputs(r, &press, 1));
+  }
+  /* key-up for key 4 must still be admitted via release reserve */
+  vt_input up = {.seat = 1,
+                 .endpoint = 1,
+                 .device = VT_DEVICE_KEYBOARD,
+                 .sequence = 513,
+                 .state.key = {.code = 4, .pressed = false}};
+  assert(vt_app_runner_inputs(r, &up, 1));
+
+  /* let worker drain and confirm key 4 ended released without reset_seat */
+  pthread_mutex_lock(&lock);
+  ov_released = true;
+  pthread_cond_broadcast(&wake);
+  pthread_mutex_unlock(&lock);
+  /* queue async reconfigure while checking runner completion */
+  bool reconfig_ok = false;
+  assert(vt_app_runner_reconfigure_start(r, "ok=1"));
+  while (!vt_app_runner_reconfigure_take(r, &reconfig_ok)) {
+    poll(NULL, 0, 1);
+  }
+  assert(reconfig_ok && ov_reconfig_calls == 1);
+  assert(!ov_key_held && ov_reset_calls == 0);
+
+  /* now hold key 4 down, apply it, then pause worker inside ov_step and
+   * overflow normal slots to trigger control-only reset without reset_seat */
+  assert(vt_app_runner_inputs(r, &down, 1));
+  pthread_mutex_lock(&lock);
+  while (!ov_key_held) {
+    pthread_cond_wait(&wake, &lock);
+  }
+  ov_entered = false;
+  ov_released = false;
+  pthread_mutex_unlock(&lock);
+  assert(vt_app_runner_reconfigure_start(r, "bad=0"));
+  pthread_mutex_lock(&lock);
+  while (!ov_entered) {
+    pthread_cond_wait(&wake, &lock);
+  }
+  pthread_mutex_unlock(&lock);
+  /* worker is now blocked inside ov_step with key 4 held */
+  for (uint64_t seq = 600; seq < 600 + 512; seq++) {
+    vt_input press = {.seat = 1,
+                      .endpoint = 1,
+                      .device = VT_DEVICE_KEYBOARD,
+                      .sequence = seq,
+                      .state.key = {.code = 5, .pressed = true}};
+    assert(vt_app_runner_inputs(r, &press, 1));
+  }
+  /* 513th normal press overflows and triggers multi_media control_reset */
+  vt_input overflow_press = {.seat = 1,
+                             .endpoint = 1,
+                             .device = VT_DEVICE_KEYBOARD,
+                             .sequence = 1200,
+                             .state.key = {.code = 5, .pressed = true}};
+  assert(!vt_app_runner_inputs(r, &overflow_press, 1));
+  pthread_mutex_lock(&lock);
+  ov_released = true;
+  pthread_cond_broadcast(&wake);
+  while (ov_key_held) {
+    pthread_cond_wait(&wake, &lock);
+  }
+  assert(!ov_key_held && ov_reset_calls == 0);
+  ov_closing = true;
+  pthread_mutex_unlock(&lock);
+  while (!vt_app_runner_reconfigure_take(r, &reconfig_ok)) {
+    poll(NULL, 0, 1);
+  }
+  assert(!reconfig_ok);
+  vt_app_runner_close(r);
+}
+
 int main(void) {
   alarm(10); /* bound failure if delivery ever becomes synchronous */
   const vt_app_ops_v1 ops = {.version = VT_APP_VERSION,
@@ -414,6 +595,7 @@ int main(void) {
   check_failed_message();
   check_wait_fd_wakeup();
   check_multi_media_reset_order();
+  check_multi_media_overflow_and_async_reconfigure();
   alarm(0);
   puts("Slow app microphone delivery and wait_fd wakeup work as expected.");
   return 0;

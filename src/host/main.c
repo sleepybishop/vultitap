@@ -301,6 +301,8 @@ static int run(vt_host_runtime *host) {
                         result);
       host->checkpoint_path[0] = '\0';
     }
+    vt_control_async_poll(host->control_env.async, host->control_server,
+                          &host->control_env);
     uint64_t cur_gen = vt_session_status(session).generation;
     if (cur_gen != host->notice_generation) {
       host->notice_generation = cur_gen;
@@ -331,6 +333,12 @@ static int run(vt_host_runtime *host) {
     }
     if (disp_wake < wake_ns) {
       wake_ns = disp_wake;
+    }
+    if (vt_control_async_has_waiting(host->control_env.async)) {
+      uint64_t async_wake = now_ns + UINT64_C(5000000);
+      if (async_wake < wake_ns) {
+        wake_ns = async_wake;
+      }
     }
     if (!service_host(host, wake_ns)) {
       return EXIT_FAILURE;
@@ -583,6 +591,7 @@ int main(int argc, char *argv[]) {
   }
   host.control_env = (vt_control_env){
       .session = session,
+      .async = vt_control_async_create(),
       .catalog = host.catalog,
       .approved = host.approved,
       .artifacts = host.artifacts.root[0] ? &host.artifacts : NULL,
@@ -634,6 +643,7 @@ int main(int argc, char *argv[]) {
     }
   }
 done:
+  vt_control_async_destroy(host.control_env.async);
   vt_control_server_close(host.control_server);
   vt_display_destroy(host.display, host.network);
   if (host.fatal_error[0]) {

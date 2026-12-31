@@ -1220,6 +1220,26 @@ static bool test_app_message(vt_app *app, const uint8_t *req, size_t req_len,
     }
     return true;
   }
+  if (req_len > 6 && memcmp(req, "sleep:", 6) == 0) {
+    char num[16];
+    size_t nlen = req_len - 6;
+    if (nlen < sizeof(num)) {
+      memcpy(num, req + 6, nlen);
+      num[nlen] = '\0';
+      char *end = NULL;
+      unsigned long ms = strtoul(num, &end, 10);
+      if (end && *end == '\0' && ms <= 3000u) {
+        struct timespec ts = {.tv_sec = (time_t)(ms / 1000u),
+                              .tv_nsec = (long)((ms % 1000u) * 1000000u)};
+        nanosleep(&ts, NULL);
+        if (cap >= 5) {
+          memcpy(reply, "slept", 5);
+          *reply_len = 5;
+        }
+        return true;
+      }
+    }
+  }
   if (req_len >= 5 && memcmp(req, "echo ", 5) == 0) {
     size_t n = req_len - 5;
     if (n > cap) {

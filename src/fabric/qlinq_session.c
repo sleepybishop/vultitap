@@ -130,6 +130,7 @@ struct vt_net_host {
   void *admin_context;
   uint64_t admin_sequence;
   uint32_t admin_request_peer, shutdown_peer;
+  uint64_t admin_request_id;
   uint64_t shutdown_deadline;
   admin_pending_reply admin_replies[ADMIN_REPLY_SLOTS];
   vt_outputs_net *outputs;
@@ -137,6 +138,7 @@ struct vt_net_host {
       *compact_video, *audio;
   vt_media_grant mic_grant;
   uint32_t mic_owner;
+  uint64_t mic_refreshed_at;
   qlinq_stream_t *predictive, *passthrough_h264, *passthrough_hevc, *opus;
   qlinq_repair_policy_t video_repair_policy;
   uint8_t *passthrough_buf;
@@ -757,11 +759,14 @@ static void remove_peer(vt_net_host *host, participant *peer) {
   host->peers[last] = (participant){0};
 }
 
+static const uint64_t mic_idle_after_ns = UINT64_C(500000000);
+
 static void release_mic_grant(vt_net_host *host) {
   if (host->mic_owner && host->mic_grant.lease) {
     vt_session_release_media(host->session, host->mic_owner, &host->mic_grant);
   }
   host->mic_owner = 0;
+  host->mic_refreshed_at = 0;
   host->mic_grant = (vt_media_grant){0};
 }
 
@@ -1387,6 +1392,14 @@ uint64_t vt_net_host_expire_inputs(vt_net_host *host, uint64_t now_ns) {
       }
     }
   }
+  if (host->mic_owner && host->mic_grant.lease && host->mic_refreshed_at) {
+    uint64_t mic_idle_at = host->mic_refreshed_at + mic_idle_after_ns;
+    if (now_ns >= mic_idle_at) {
+      release_mic_grant(host);
+    } else if (mic_idle_at < wake) {
+      wake = mic_idle_at;
+    }
+  }
   uint64_t input_wake = vt_session_expire_input_grants(
       host->session, now_ns, on_input_grant_revoked, host);
   if (input_wake < wake) {
@@ -1506,8 +1519,16 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
           lease->control_active = true;
           lease->desktop_resume_after = 0;
           lease->desktop_floor = sequence;
-        } else if (!view.manifest->multi_media) {
+        } else if (view.manifest->multi_media) {
+          (void)vt_session_neutralize_inputs(host->session, lease->owner,
+                                             &lease->grant, lease->held_keys,
+                                             sizeof(lease->held_keys));
+          memset(lease->held_keys, 0, sizeof(lease->held_keys));
+          lease->control_active = false;
+        } else {
           vt_session_neutralize(host->session, lease->owner, &lease->grant);
+          memset(lease->held_keys, 0, sizeof(lease->held_keys));
+          lease->control_active = false;
         }
       }
     }
@@ -1554,6 +1575,11 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
       lease->refreshed_at = now_ns;
       lease->neutralized = false;
     }
+  } else if (!state_input && lease->desktop_state) {
+    /* queue overflow dropped a desktop event; resync on the next snapshot */
+    lease->desktop_resume_after = input.sequence;
+    memset(lease->held_keys, 0, sizeof(lease->held_keys));
+    lease->control_active = false;
   }
 }
 
@@ -1631,17 +1657,26 @@ static void handle_microphone(vt_net_host *host, const qlinq_event_t *event,
     (void)vt_session_media_seat(host->session, &grant, &media);
     return;
   }
-  if (host->mic_owner != event->peer_id ||
-      host->mic_grant.generation != view.generation || !host->mic_grant.lease) {
+  bool mic_active = host->mic_owner &&
+                    host->mic_grant.generation == view.generation &&
+                    host->mic_grant.lease;
+  if (mic_active && host->mic_owner != event->peer_id &&
+      host->mic_refreshed_at &&
+      now_ns < host->mic_refreshed_at + mic_idle_after_ns) {
+    return;
+  }
+  if (host->mic_owner != event->peer_id || !mic_active) {
     release_mic_grant(host);
     if (!vt_session_claim_media(host->session, event->peer_id,
                                 VT_MEDIA_MICROPHONE, &host->mic_grant)) {
       return;
     }
     host->mic_owner = event->peer_id;
+    host->mic_refreshed_at = now_ns;
   }
   if (vt_session_media(host->session, event->peer_id, &host->mic_grant,
                        &media)) {
+    host->mic_refreshed_at = now_ns;
     host->input_leases[index].refreshed_at = now_ns;
   }
 }
@@ -2323,6 +2358,61 @@ bool vt_net_host_shutdown_pending(vt_net_host *host) {
   return info.track_retained_bytes != 0;
 }
 
+bool vt_net_host_current_admin_request(const vt_net_host *host,
+                                       uint32_t *peer_id, uint64_t *req_id) {
+  if (!host || !host->admin_request_peer) {
+    return false;
+  }
+  if (peer_id) {
+    *peer_id = host->admin_request_peer;
+  }
+  if (req_id) {
+    *req_id = host->admin_request_id;
+  }
+  return true;
+}
+
+void vt_net_host_send_admin_reply(vt_net_host *host, uint32_t peer_id,
+                                  uint64_t req_id, const uint8_t *reply,
+                                  size_t rlen) {
+  if (!host || !peer_id || !host->admin_response) {
+    return;
+  }
+  if (rlen > 16384) {
+    rlen = 0;
+  }
+  uint8_t *out = malloc(8 + rlen);
+  if (!out) {
+    return;
+  }
+  vt_put64(out, req_id);
+  if (rlen && reply) {
+    memcpy(out + 8, reply, rlen);
+  }
+  admin_pending_reply *slot = NULL;
+  for (size_t i = 0; i < ADMIN_REPLY_SLOTS; i++) {
+    if (host->admin_replies[i].peer_id == peer_id) {
+      slot = &host->admin_replies[i];
+      break;
+    }
+    if (!host->admin_replies[i].bytes && !slot) {
+      slot = &host->admin_replies[i];
+    }
+  }
+  if (!slot) {
+    free(out);
+    return;
+  }
+  free(slot->bytes);
+  slot->peer_id = peer_id;
+  slot->sequence = ++host->admin_sequence;
+  slot->bytes = out;
+  slot->size = 8 + rlen;
+  slot->retry_at = 0;
+  slot->deadline_ns = vt_ipc_now() + UINT64_C(3000000000);
+  flush_admin_replies(host, vt_ipc_now());
+}
+
 static void handle_admin_request(vt_net_host *host,
                                  const qlinq_event_t *event) {
   if (!host->operators || !host->admin_handler || !host->admin_response) {
@@ -2349,43 +2439,16 @@ static void handle_admin_request(vt_net_host *host,
   cmd[cmd_len] = '\0';
   uint8_t reply[16384];
   host->admin_request_peer = event->peer_id;
+  host->admin_request_id = req_id;
   size_t rlen = host->admin_handler(host->admin_context, op->id, op->name, cmd,
                                     reply, sizeof(reply));
   host->admin_request_peer = 0;
+  host->admin_request_id = 0;
   free(cmd);
-  if (rlen > sizeof(reply)) {
-    rlen = 0;
-  }
-  uint8_t *out = malloc(8 + rlen);
-  if (!out) {
+  if (rlen == VT_NET_ADMIN_DEFERRED) {
     return;
   }
-  vt_put64(out, req_id);
-  if (rlen) {
-    memcpy(out + 8, reply, rlen);
-  }
-  admin_pending_reply *slot = NULL;
-  for (size_t i = 0; i < ADMIN_REPLY_SLOTS; i++) {
-    if (host->admin_replies[i].peer_id == event->peer_id) {
-      slot = &host->admin_replies[i];
-      break;
-    }
-    if (!host->admin_replies[i].bytes && !slot) {
-      slot = &host->admin_replies[i];
-    }
-  }
-  if (!slot) {
-    free(out);
-    return;
-  }
-  free(slot->bytes);
-  slot->peer_id = event->peer_id;
-  slot->sequence = ++host->admin_sequence;
-  slot->bytes = out;
-  slot->size = 8 + rlen;
-  slot->retry_at = 0;
-  slot->deadline_ns = vt_ipc_now() + UINT64_C(3000000000);
-  flush_admin_replies(host, vt_ipc_now());
+  vt_net_host_send_admin_reply(host, event->peer_id, req_id, reply, rlen);
 }
 
 static bool admit_join_requester(void *context, uint32_t peer_id,
@@ -2939,7 +3002,8 @@ static bool send_snapshot(participant *peer, snapshot_delivery *delivery,
   return true;
 }
 
-static size_t encode_state(vt_session_view view, uint8_t *bytes) {
+static size_t encode_state(const vt_net_host *host, vt_session_view view,
+                           uint8_t *bytes) {
   size_t length = view.app_id ? strlen(view.app_id) : 0;
   if (length > VT_NET_APP_ID_MAX) {
     return 0;
@@ -2956,6 +3020,18 @@ static size_t encode_state(vt_session_view view, uint8_t *bytes) {
   if (length) {
     memcpy(bytes + STATE_PREFIX, view.app_id, length);
     size += vt_encode_session_manifest(bytes + size, view.manifest);
+    const char *profile = view.manifest->profile;
+    if ((!profile || !*profile) && host && host->invites &&
+        host->invites->app_profile) {
+      profile = host->invites->app_profile(host->invites->profile_context,
+                                           view.app_id);
+    }
+    size_t plen = profile ? strlen(profile) : 0;
+    if (plen && plen < VT_PROFILE_MAX) {
+      bytes[size++] = (uint8_t)plen;
+      memcpy(bytes + size, profile, plen);
+      size += plen;
+    }
   }
   return size;
 }
@@ -3213,7 +3289,8 @@ static bool publish_control(vt_net_host *host, vt_session_view view) {
     note_media_tx(host, native_bytes, false, vt_ipc_now());
   /* encode each shared snapshot at most once; retries pick up newer revisions
    */
-  uint8_t state[STATE_PREFIX + VT_NET_APP_ID_MAX + VT_SESSION_MANIFEST_MAX];
+  uint8_t state[STATE_PREFIX + VT_NET_APP_ID_MAX + VT_SESSION_MANIFEST_MAX + 1 +
+                VT_PROFILE_MAX];
   uint8_t roster[5 + VT_NET_ROSTER_MAX * (9 + VT_NET_NICK_MAX)];
   size_t state_size = 0, roster_size = 0;
   uint64_t now = vt_ipc_now();
@@ -3244,7 +3321,7 @@ static bool publish_control(vt_net_host *host, vt_session_view view) {
     }
     if (needs_snapshot(&peer->state, view.generation, view.revision)) {
       if (!state_size) {
-        state_size = encode_state(view, state);
+        state_size = encode_state(host, view, state);
         if (!state_size) {
           return false;
         }

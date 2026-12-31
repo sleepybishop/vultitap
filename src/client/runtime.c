@@ -1097,11 +1097,14 @@ bool vt_client_export_return(const vt_client_runtime *rt,
   out->participant = rt->id;
   out->player = rt->can_play;
   if (rt->have_state && rt->state.app_id[0]) {
+    bool app_changed = strcmp(out->app_id, rt->state.app_id) != 0;
     snprintf(out->app_id, sizeof(out->app_id), "%s", rt->state.app_id);
-  }
-  if (rt->have_state && rt->state.manifest.profile[0]) {
-    snprintf(out->app_profile, sizeof(out->app_profile), "%s",
-             rt->state.manifest.profile);
+    if (rt->state.manifest.profile[0]) {
+      snprintf(out->app_profile, sizeof(out->app_profile), "%s",
+               rt->state.manifest.profile);
+    } else if (app_changed) {
+      out->app_profile[0] = '\0';
+    }
   }
   return vt_return_record_valid(out);
 }

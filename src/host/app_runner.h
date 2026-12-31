@@ -35,6 +35,8 @@ bool vt_app_runner_checkpoint(vt_app_runner *, void **data, size_t *length,
 typedef bool (*vt_reconfig_resolve)(void *context, uint64_t generation,
                                     uint64_t binding, char *buf, size_t cap);
 bool vt_app_runner_reconfigure(vt_app_runner *, const char *config_text);
+bool vt_app_runner_reconfigure_start(vt_app_runner *, const char *config_text);
+bool vt_app_runner_reconfigure_take(vt_app_runner *, bool *ok);
 bool vt_app_runner_reconfigure_defer(vt_app_runner *, const char *config_text);
 bool vt_app_runner_reconfigure_defer_resolved(vt_app_runner *, uint64_t binding,
                                               vt_reconfig_resolve,

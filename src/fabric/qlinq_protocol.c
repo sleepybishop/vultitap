@@ -810,9 +810,38 @@ bool vt_net_decode_state(const qlinq_record_t *record, vt_net_state *state) {
   };
   memcpy(decoded.app_id, bytes + STATE_PREFIX, length);
   size_t offset = STATE_PREFIX + length;
-  if (length ? !vt_decode_session_manifest(
-                   bytes + offset, record->size - offset, &decoded.manifest)
-             : record->size != offset) {
+  if (length) {
+    if (record->size - offset < 24) {
+      return false;
+    }
+    uint32_t count = vt_get32(bytes + offset + 16);
+    if (count > VT_MAX_ENDPOINTS) {
+      return false;
+    }
+    size_t manifest_len = 24 + 12 * (size_t)count;
+    if (manifest_len > record->size - offset ||
+        !vt_decode_session_manifest(bytes + offset, manifest_len,
+                                    &decoded.manifest)) {
+      return false;
+    }
+    size_t tail = record->size - (offset + manifest_len);
+    if (tail) {
+      const uint8_t *extra = bytes + offset + manifest_len;
+      size_t plen = extra[0];
+      if (!plen || plen >= sizeof(decoded.manifest.profile) ||
+          tail != 1 + plen || memchr(extra + 1, '\0', plen)) {
+        return false;
+      }
+      for (size_t i = 0; i < plen; i++) {
+        unsigned char c = extra[1 + i];
+        if (c < 32 || c > 126) {
+          return false;
+        }
+      }
+      memcpy(decoded.manifest.profile, extra + 1, plen);
+      decoded.manifest.profile[plen] = '\0';
+    }
+  } else if (record->size != offset) {
     return false;
   }
   for (size_t i = 0; i < decoded.manifest.endpoint_count; i++) {

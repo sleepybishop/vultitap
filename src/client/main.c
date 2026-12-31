@@ -106,6 +106,8 @@ typedef struct {
   const char *remember_path;
   const char *return_file;
   bool remember_saved;
+  char remember_app[VT_NET_APP_ID_MAX + 1];
+  char remember_profile[VT_PROFILE_MAX];
   uint64_t sample_interval, next_sample, played_generation;
   bool discover, discovery_failed;
   bool local_observer, data_dashboard, ready_signaled;
@@ -2862,18 +2864,26 @@ static bool present(client *viewer) {
 }
 
 static void maybe_save_return(client *viewer, bool allow_without_state) {
-  if (!viewer->remember_path || viewer->remember_saved ||
-      !viewer->rt->have_welcome ||
+  if (!viewer->remember_path || !viewer->rt->have_welcome ||
       (!allow_without_state && !viewer->rt->have_state)) {
     return;
   }
   vt_return_record rec;
   if (vt_client_export_return(viewer->rt, &rec)) {
-    if (vt_return_record_save(viewer->remember_path, &rec)) {
-      viewer->remember_saved = true;
-    } else {
-      fprintf(stderr, "Could not save return record to %s.\n",
-              viewer->remember_path);
+    bool changed = !viewer->remember_saved ||
+                   strcmp(viewer->remember_app, rec.app_id) != 0 ||
+                   strcmp(viewer->remember_profile, rec.app_profile) != 0;
+    if (changed) {
+      if (vt_return_record_save(viewer->remember_path, &rec)) {
+        viewer->remember_saved = true;
+        snprintf(viewer->remember_app, sizeof(viewer->remember_app), "%s",
+                 rec.app_id);
+        snprintf(viewer->remember_profile, sizeof(viewer->remember_profile),
+                 "%s", rec.app_profile);
+      } else {
+        fprintf(stderr, "Could not save return record to %s.\n",
+                viewer->remember_path);
+      }
     }
     vt_return_record_cleanse(&rec);
   }

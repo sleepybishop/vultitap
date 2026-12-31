@@ -4323,12 +4323,283 @@ static void test_small_yuv420p_default_delivery(const char *cert,
   puts("Small YUV420P default-settings delivery passed.");
 }
 
+typedef struct {
+  vt_outputs out;
+  uint64_t next_ns;
+  uint64_t frames;
+  uint16_t pixels[32 * 32];
+  unsigned mic_binds;
+  uint64_t mic_lease;
+  unsigned mic_blocks_s1;
+  unsigned mic_blocks_s2;
+  char profile[VT_PROFILE_MAX];
+} single_mic_app;
+
+static int single_mic_open(const vt_config *cfg, const vt_outputs *out,
+                           vt_app **out_app) {
+  single_mic_app *a = calloc(1, sizeof(*a));
+  if (!a) {
+    return -1;
+  }
+  a->out = *out;
+  if (cfg && cfg->config_text && *cfg->config_text) {
+    snprintf(a->profile, sizeof(a->profile), "%s", cfg->config_text);
+  }
+  *out_app = (vt_app *)a;
+  return 0;
+}
+
+static int single_mic_describe(vt_app *app, vt_manifest *out) {
+  single_mic_app *a = (single_mic_app *)app;
+  memset(out, 0, sizeof(*out));
+  out->width = 32;
+  out->height = 32;
+  out->ticks_per_second = 60;
+  out->audio_rate = 48000;
+  out->microphone = true;
+  out->endpoint_count = 2;
+  out->endpoints[0] =
+      (vt_endpoint){.seat = 1, .endpoint = 1, .device = VT_DEVICE_GAMEPAD};
+  out->endpoints[1] =
+      (vt_endpoint){.seat = 2, .endpoint = 2, .device = VT_DEVICE_GAMEPAD};
+  snprintf(out->profile, sizeof(out->profile), "%s", a->profile);
+  return 0;
+}
+
+static bool single_mic_input(vt_app *app, const vt_input *input) {
+  (void)app;
+  (void)input;
+  return true;
+}
+
+static int single_mic_reset(vt_app *app, uint32_t seat) {
+  (void)app;
+  (void)seat;
+  return 0;
+}
+
+static int single_mic_bind_media(vt_app *app, vt_media_endpoint ep,
+                                 uint64_t lease) {
+  single_mic_app *a = (single_mic_app *)app;
+  if (ep == VT_MEDIA_MICROPHONE) {
+    a->mic_lease = lease;
+    if (lease) {
+      a->mic_binds++;
+    }
+  }
+  return 0;
+}
+
+static bool single_mic_media(vt_app *app, uint64_t lease,
+                             const vt_media_input *in) {
+  single_mic_app *a = (single_mic_app *)app;
+  if (!in || in->endpoint != VT_MEDIA_MICROPHONE || lease != a->mic_lease) {
+    return false;
+  }
+  if (in->data.audio.frame_count && in->data.audio.samples) {
+    int16_t s = in->data.audio.samples[0];
+    if (s > 0) {
+      a->mic_blocks_s1++;
+    } else if (s < 0) {
+      a->mic_blocks_s2++;
+    }
+  }
+  return true;
+}
+
+static int single_mic_step(vt_app *app, uint64_t now_ns, uint64_t *next_ns) {
+  single_mic_app *a = (single_mic_app *)app;
+  if (a->next_ns == 0 || now_ns >= a->next_ns) {
+    a->frames++;
+    a->pixels[0] = (uint16_t)a->mic_binds;
+    a->pixels[1] = (uint16_t)a->mic_blocks_s1;
+    a->pixels[2] = (uint16_t)a->mic_blocks_s2;
+    vt_video f = {
+        .pixels = a->pixels,
+        .width = 32,
+        .height = 32,
+        .pitch_bytes = 32 * 2,
+        .index = a->frames,
+        .pts_ns = now_ns,
+    };
+    if (a->out.video) {
+      a->out.video(a->out.context, a->out.generation, &f);
+    }
+    a->next_ns = now_ns + UINT64_C(16666667);
+  }
+  if (next_ns) {
+    *next_ns = a->next_ns;
+  }
+  return 0;
+}
+
+static void single_mic_close(vt_app *app) { free(app); }
+
+static const vt_app_ops_v1 single_mic_ops = {
+    .version = VT_APP_VERSION,
+    .open = single_mic_open,
+    .describe = single_mic_describe,
+    .input = single_mic_input,
+    .reset_seat = single_mic_reset,
+    .bind_media = single_mic_bind_media,
+    .media = single_mic_media,
+    .step = single_mic_step,
+    .close = single_mic_close,
+};
+
+static void test_single_owner_mic_and_return_profile(const char *cert,
+                                                     const char *key) {
+  const char *prev_codecs = getenv("VULTITAP_CODECS");
+  char saved_codecs[32] = {0};
+  if (prev_codecs) {
+    snprintf(saved_codecs, sizeof(saved_codecs), "%s", prev_codecs);
+  }
+  assert(setenv("VULTITAP_CODECS", "0", 1) == 0);
+
+  vt_catalog_entry catalog[2] = {
+      {.id = "dual-mic",
+       .ops = &single_mic_ops,
+       .config = {.width = 32, .height = 32, .config_text = "dual-screen-v1"}},
+      {.id = "av-mic",
+       .ops = &single_mic_ops,
+       .config = {.width = 32, .height = 32, .config_text = "av-v1"}},
+  };
+  vt_session *session = vt_session_create(catalog, 2);
+  assert(session);
+  assert(vt_session_select(session, "dual-mic") == VT_SELECT_OK);
+  uint16_t port = pick_udp_port();
+  vt_invites invites;
+  assert(vt_invites_init(&invites, "127.0.0.1", port, "127.0.0.1", cert));
+  qlinq_context_t *hctx = qlinq_context_create(NULL);
+  qlinq_endpoint_config_t hcfg = {.bind_addresses = {"127.0.0.1"},
+                                  .bind_address_count = 1,
+                                  .port = port,
+                                  .security = {.certificate_file = cert,
+                                               .private_key_file = key,
+                                               .allow_insecure_peer = true}};
+  vt_net_host *host = vt_net_host_open_invites(hctx, &hcfg, session, &invites);
+  assert(host);
+
+  if (prev_codecs) {
+    assert(setenv("VULTITAP_CODECS", saved_codecs, 1) == 0);
+  } else {
+    assert(unsetenv("VULTITAP_CODECS") == 0);
+  }
+
+  /* session-wide invite (empty app_id / profile) must export live profile */
+  char tok1[VT_INVITE_TEXT_SIZE], tok2[VT_INVITE_TEXT_SIZE], err[160];
+  vt_invite inv1, inv2;
+  assert(vt_invites_create(&invites, "", true, 1, "Alice",
+                           UINT64_C(60000000000), vt_ipc_now(), tok1, NULL));
+  assert(vt_invites_create(&invites, "", true, 2, "Bob", UINT64_C(60000000000),
+                           vt_ipc_now(), tok2, NULL));
+  assert(vt_invite_decode(tok1, &inv1));
+  assert(vt_invite_decode(tok2, &inv2));
+  assert(inv1.app_profile[0] == '\0');
+
+  pen_video_probe p1 = {0}, p2 = {0};
+  vt_client_config c1 = {
+      .follow = true,
+      .mute = true,
+      .seat = 1,
+      .callbacks = {.opaque = &p1, .on_video_frame = on_pen_video_frame},
+  };
+  vt_client_config c2 = {
+      .follow = true,
+      .mute = true,
+      .seat = 2,
+      .callbacks = {.opaque = &p2, .on_video_frame = on_pen_video_frame},
+  };
+  p1.client.rt = vt_client_create(&c1);
+  p2.client.rt = vt_client_create(&c2);
+  assert(p1.client.rt && p2.client.rt);
+  assert(vt_client_connect_invite(p1.client.rt, &inv1, err, sizeof(err)));
+  assert(vt_client_connect_invite(p2.client.rt, &inv2, err, sizeof(err)));
+  vt_client_set_focused(p1.client.rt, true);
+  vt_client_set_focused(p2.client.rt, true);
+  test_client *clients[2] = {&p1.client, &p2.client};
+
+  uint64_t end = vt_ipc_now() + UINT64_C(5000000000);
+  while (!(p1.client.rt->grant.seat == 1 && p2.client.rt->grant.seat == 2 &&
+           p1.have_frame && p2.have_frame)) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 2);
+  }
+
+  /* verify live app profile propagated in state and exported return record */
+  vt_return_record rec = {0};
+  assert(vt_client_export_return(p1.client.rt, &rec));
+  assert(strcmp(rec.app_id, "dual-mic") == 0);
+  assert(strcmp(rec.app_profile, "dual-screen-v1") == 0);
+
+  /* two active mic senders in single-owner mode must NOT ping-pong */
+  int16_t pcm1[480], pcm2[480];
+  for (size_t i = 0; i < 480; i++) {
+    pcm1[i] = 4000;
+    pcm2[i] = -4000;
+  }
+  assert(vt_client_send_microphone(p1.client.rt, pcm1, 480, 48000));
+  end = vt_ipc_now() + UINT64_C(3000000000);
+  while (p1.px[1] == 0) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 2);
+  }
+  assert(p1.px[0] == 1);
+  uint64_t both_until = vt_ipc_now() + UINT64_C(180000000);
+  uint64_t next_tx = vt_ipc_now();
+  while (vt_ipc_now() < both_until) {
+    uint64_t now = vt_ipc_now();
+    if (now >= next_tx) {
+      (void)vt_client_send_microphone(p1.client.rt, pcm1, 480, 48000);
+      (void)vt_client_send_microphone(p2.client.rt, pcm2, 480, 48000);
+      next_tx = now + UINT64_C(20000000);
+    }
+    pump_all(hctx, host, session, clients, 2);
+  }
+  assert(p1.px[0] == 1 && p1.px[1] > 1 && p1.px[2] == 0);
+
+  /* when seat 1 releases, seat 2 cleanly takes single-owner mic */
+  vt_client_release_seat(p1.client.rt);
+  end = vt_ipc_now() + UINT64_C(3000000000);
+  next_tx = vt_ipc_now();
+  while (p2.px[2] == 0) {
+    assert(vt_ipc_now() < end);
+    uint64_t now = vt_ipc_now();
+    if (now >= next_tx) {
+      (void)vt_client_send_microphone(p2.client.rt, pcm2, 480, 48000);
+      next_tx = now + UINT64_C(20000000);
+    }
+    pump_all(hctx, host, session, clients, 2);
+  }
+  assert(p2.px[0] == 2 && p2.px[2] > 0);
+
+  /* switching active app updates exported return app_id and app_profile */
+  assert(vt_session_select(session, "av-mic") == VT_SELECT_OK);
+  end = vt_ipc_now() + UINT64_C(3000000000);
+  while (strcmp(p1.client.rt->state.app_id, "av-mic") != 0) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 2);
+  }
+  assert(vt_client_export_return(p1.client.rt, &rec));
+  assert(strcmp(rec.app_id, "av-mic") == 0);
+  assert(strcmp(rec.app_profile, "av-v1") == 0);
+
+  vt_client_destroy(p1.client.rt);
+  vt_client_destroy(p2.client.rt);
+  vt_net_host_close(host);
+  qlinq_context_destroy(hctx);
+  vt_invites_clear(&invites);
+  vt_session_destroy(session);
+  puts("Single-owner mic handoff and live return profile export passed.");
+}
+
 static void test_pen_input_over_qlinq(const char *cert, const char *key,
                                       const char *self_exe) {
   run_pen_input_case(cert, key, false, self_exe);
   run_pen_input_case(cert, key, true, self_exe);
   test_multi_media_control_and_mic_negotiation(cert, key);
   test_small_yuv420p_default_delivery(cert, key);
+  test_single_owner_mic_and_return_profile(cert, key);
   puts("Pen/tilt/pressure input over QLINQ (native and UDS) passed.");
 }
 

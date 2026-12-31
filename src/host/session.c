@@ -679,6 +679,22 @@ bool vt_session_reconfigure(vt_session *session, const char *config_text) {
   return session->entry->ops->reconfigure(session->app, config_text);
 }
 
+bool vt_session_reconfigure_available(const vt_session *s) {
+  return s && s->entry && s->runner && s->router.manifest.reconfigure &&
+         s->entry->ops->reconfigure && !vt_app_runner_failed(s->runner);
+}
+
+bool vt_session_reconfigure_start(vt_session *s, const char *text) {
+  return s && text && s->runner && !s->checkpoint_path &&
+         !s->transition.entry && s->router.manifest.reconfigure &&
+         s->entry->ops->reconfigure &&
+         vt_app_runner_reconfigure_start(s->runner, text);
+}
+
+bool vt_session_reconfigure_take(vt_session *s, bool *ok) {
+  return s && s->runner && vt_app_runner_reconfigure_take(s->runner, ok);
+}
+
 static bool resolve_keyframe_binding(void *context, uint64_t generation,
                                      uint64_t binding, char *buf, size_t cap) {
   vt_stream_source *streams = context;
