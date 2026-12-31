@@ -24,7 +24,13 @@ struct vt_media_capture {
   SDL_Camera *camera;
   SDL_CameraSpec cam_spec;
   bool cam_subsys_init;
+  bool cam_sdl_paused;
+  _Atomic bool cam_paused;
   _Atomic unsigned cam_fps;
+  uint32_t cam_req_w;
+  uint32_t cam_req_h;
+  unsigned cam_req_fps;
+  char cam_req_driver[32];
   uint32_t yuv_w;
   uint32_t yuv_h;
   uint8_t *i420;
@@ -736,10 +742,14 @@ static void on_pw_process(void *userdata) {
   if (!latest) {
     return;
   }
+  if (cap->cam_paused) {
+    pw_stream_queue_buffer(cap->pw_stream, latest);
+    return;
+  }
   uint32_t out_w = 0, out_h = 0;
   bool ok = convert_pw_buffer(cap, latest->buffer, &out_w, &out_h);
   pw_stream_queue_buffer(cap->pw_stream, latest);
-  if (!ok) {
+  if (!ok || cap->cam_paused) {
     return;
   }
   uint64_t pts_ns = (uint64_t)SDL_GetTicksNS();
@@ -974,6 +984,8 @@ void vt_media_capture_close_camera(vt_media_capture *cap) {
   cap->i420_cap = 0;
   cap->yuv_w = cap->yuv_h = 0;
   cap->cam_fps = 0;
+  cap->cam_paused = false;
+  cap->cam_sdl_paused = false;
   cap->cam_spec = (SDL_CameraSpec){0};
 }
 
@@ -1168,8 +1180,13 @@ bool vt_media_capture_open_camera(vt_media_capture *cap, uint32_t max_w,
   if (!want_fps) {
     want_fps = 30;
   }
+  cap->cam_req_w = max_w;
+  cap->cam_req_h = max_h;
+  cap->cam_req_fps = want_fps;
+  cap->cam_req_driver[0] = '\0';
   const char *env_drv = getenv("SDL_CAMERA_DRIVER");
   if (env_drv && *env_drv) {
+    snprintf(cap->cam_req_driver, sizeof(cap->cam_req_driver), "%s", env_drv);
     if (!try_open_camera_driver(cap, env_drv, max_w, max_h, want_fps)) {
       fprintf(stderr, "No usable camera found (driver=%s).\n", env_drv);
       return false;
@@ -1185,6 +1202,7 @@ bool vt_media_capture_open_camera(vt_media_capture *cap, uint32_t max_w,
     return true;
   }
 #if defined(__linux__) && !defined(VT_WITH_PIPEWIRE)
+  snprintf(cap->cam_req_driver, sizeof(cap->cam_req_driver), "%s", "pipewire");
   if (try_open_camera_driver(cap, "pipewire", max_w, max_h, want_fps)) {
     return true;
   }
@@ -1199,12 +1217,77 @@ bool vt_media_capture_camera_active(const vt_media_capture *cap) {
     return true;
   }
 #endif
-  return cap && cap->camera != NULL;
+  return cap && (cap->camera != NULL || cap->cam_sdl_paused);
 }
 
 unsigned vt_media_capture_camera_fps(const vt_media_capture *cap) {
   unsigned fps = cap ? cap->cam_fps : 0u;
   return fps ? fps : 30u;
+}
+
+void vt_media_capture_clear_camera(vt_media_capture *cap) {
+  if (!cap) {
+    return;
+  }
+#if defined(__linux__) && defined(VT_WITH_PIPEWIRE)
+  if (cap->pw_active && cap->pw_lock_init) {
+    pthread_mutex_lock(&cap->pw_lock);
+    cap->pw_frame_ready = false;
+    pthread_mutex_unlock(&cap->pw_lock);
+  }
+#endif
+  if (cap->camera) {
+    for (int i = 0; i < 8; i++) {
+      Uint64 ts = 0;
+      SDL_Surface *frame = SDL_AcquireCameraFrame(cap->camera, &ts);
+      if (!frame) {
+        break;
+      }
+      SDL_ReleaseCameraFrame(cap->camera, frame);
+    }
+  }
+}
+
+void vt_media_capture_set_camera_paused(vt_media_capture *cap, bool paused) {
+  if (!cap) {
+    return;
+  }
+#if defined(__linux__) && defined(VT_WITH_PIPEWIRE)
+  if (cap->pw_active) {
+    bool was_paused = cap->cam_paused;
+    cap->cam_paused = paused;
+    if (paused != was_paused && cap->pw_loop && cap->pw_stream) {
+      pw_thread_loop_lock(cap->pw_loop);
+      (void)pw_stream_set_active(cap->pw_stream, !paused);
+      pw_thread_loop_unlock(cap->pw_loop);
+    }
+    vt_media_capture_clear_camera(cap);
+    return;
+  }
+#endif
+  if (paused) {
+    cap->cam_paused = true;
+    vt_media_capture_clear_camera(cap);
+    if (cap->camera) {
+      SDL_CloseCamera(cap->camera);
+      cap->camera = NULL;
+      if (cap->cam_subsys_init) {
+        SDL_QuitSubSystem(SDL_INIT_CAMERA);
+        cap->cam_subsys_init = false;
+      }
+      cap->cam_sdl_paused = true;
+    }
+  } else {
+    if (cap->cam_sdl_paused && !cap->camera) {
+      const char *drv = cap->cam_req_driver[0] ? cap->cam_req_driver : NULL;
+      if (try_open_camera_driver(cap, drv, cap->cam_req_w, cap->cam_req_h,
+                                 cap->cam_req_fps)) {
+        cap->cam_sdl_paused = false;
+      }
+    }
+    vt_media_capture_clear_camera(cap);
+    cap->cam_paused = false;
+  }
 }
 
 static bool convert_surface_to_i420(vt_media_capture *cap, SDL_Surface *surf) {
@@ -1255,7 +1338,7 @@ static bool convert_surface_to_i420(vt_media_capture *cap, SDL_Surface *surf) {
 }
 
 bool vt_media_capture_poll_camera(vt_media_capture *cap, vt_video *out_yuv) {
-  if (!cap || !out_yuv) {
+  if (!cap || !out_yuv || cap->cam_paused) {
     return false;
   }
 #if defined(__linux__) && defined(VT_WITH_PIPEWIRE)
@@ -1363,6 +1446,10 @@ bool vt_media_capture_open_mic(vt_media_capture *cap, uint32_t sample_rate) {
 
 bool vt_media_capture_mic_active(const vt_media_capture *cap) {
   return cap && cap->mic_stream != NULL;
+}
+
+uint32_t vt_media_capture_mic_rate(const vt_media_capture *cap) {
+  return cap ? cap->mic_rate : 0u;
 }
 
 void vt_media_capture_clear_mic(vt_media_capture *cap) {

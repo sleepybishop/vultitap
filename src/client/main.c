@@ -72,6 +72,8 @@ typedef struct {
   vt_media_capture *capture;
   bool want_camera, want_mic;
   bool cam_muted, mic_muted;
+  bool cam_paused, cam_force_key;
+  uint64_t cam_lease, cam_generation;
   uint64_t mic_lease, mic_generation;
   multi_layout layout;
   vt_sdl_audio audio;
@@ -234,6 +236,47 @@ static void apply_preferred_window_size(client *viewer) {
   }
 }
 
+static bool cam_should_capture(const client *viewer) {
+  const vt_client_runtime *rt = viewer->rt;
+  return !viewer->in_launch && !rt->observe && viewer->want_camera &&
+         !viewer->cam_muted && is_multi_media_session(viewer);
+}
+
+static void sync_camera_capture(client *viewer) {
+  if (!viewer->capture || !viewer->want_camera) {
+    return;
+  }
+  const vt_client_runtime *rt = viewer->rt;
+  bool active = cam_should_capture(viewer);
+  if (!active) {
+    if (!viewer->cam_paused) {
+      vt_media_capture_set_camera_paused(viewer->capture, true);
+      viewer->cam_paused = true;
+    }
+    if (viewer->self_tex) {
+      SDL_DestroyTexture(viewer->self_tex);
+      viewer->self_tex = NULL;
+      viewer->self_w = viewer->self_h = 0;
+    }
+    viewer->cam_lease = 0;
+    viewer->cam_generation = 0;
+    viewer->cam_force_key = false;
+    return;
+  }
+  bool changed = viewer->cam_paused || viewer->cam_lease != rt->grant.lease ||
+                 viewer->cam_generation != rt->state.generation;
+  if (changed) {
+    vt_media_capture_clear_camera(viewer->capture);
+    if (viewer->cam_paused) {
+      vt_media_capture_set_camera_paused(viewer->capture, false);
+      viewer->cam_paused = false;
+    }
+    viewer->cam_lease = rt->grant.lease;
+    viewer->cam_generation = rt->state.generation;
+    viewer->cam_force_key = true;
+  }
+}
+
 static bool mic_should_capture(const client *viewer) {
   const vt_client_runtime *rt = viewer->rt;
   return !viewer->in_launch && !rt->observe && viewer->want_mic &&
@@ -252,6 +295,18 @@ static void sync_mic_capture(client *viewer) {
     viewer->mic_lease = 0;
     viewer->mic_generation = 0;
     return;
+  }
+  uint32_t want_rate =
+      rt->state.manifest.audio_rate ? rt->state.manifest.audio_rate : 48000u;
+  if (vt_media_capture_mic_rate(viewer->capture) != want_rate) {
+    if (!vt_media_capture_open_mic(viewer->capture, want_rate)) {
+      viewer->want_mic = false;
+      viewer->mic_lease = 0;
+      viewer->mic_generation = 0;
+      return;
+    }
+    viewer->mic_lease = 0;
+    viewer->mic_generation = 0;
   }
   if (viewer->mic_lease != rt->grant.lease ||
       viewer->mic_generation != rt->state.generation) {
@@ -617,6 +672,7 @@ static void on_rt_connected(void *opaque, bool reconnected) {
 static void on_rt_reconnecting(void *opaque) {
   client *viewer = opaque;
   vt_av_sync_reset(viewer->av_sync);
+  sync_camera_capture(viewer);
   sync_mic_capture(viewer);
   vt_sdl_mixer_reset(&viewer->mixer);
   if (viewer->discover) {
@@ -654,6 +710,7 @@ static bool on_rt_playback_refresh(void *opaque, bool wants_app,
                                    bool reconnecting) {
   client *viewer = opaque;
   vt_av_sync_reset(viewer->av_sync);
+  sync_camera_capture(viewer);
   sync_mic_capture(viewer);
   vt_sdl_mixer_reset(&viewer->mixer);
   if (!is_multi_media_session(viewer) && viewer->self_tex) {
@@ -694,7 +751,9 @@ static void on_rt_state(void *opaque, const vt_net_state *state,
   client *viewer = opaque;
   if (app_changed) {
     reset_local_pen(viewer);
+    vt_media_capture_clear_camera(viewer->capture);
     vt_media_capture_clear_mic(viewer->capture);
+    sync_camera_capture(viewer);
     sync_mic_capture(viewer);
   }
   if (viewer->rt->observe) {
@@ -814,6 +873,10 @@ static bool on_rt_stream_video(void *opaque, const vt_stream_offer *offer,
     viewer->discovery_count++;
     return update_texture(viewer, frame);
   }
+  if (!viewer->discover && viewer->observe_limit &&
+      viewer->frame_count >= viewer->observe_limit) {
+    return true;
+  }
   if (viewer->sample_interval) {
     if (frame->pts_ns < viewer->next_sample) {
       return true;
@@ -822,7 +885,11 @@ static bool on_rt_stream_video(void *opaque, const vt_stream_offer *offer,
       return false;
     }
   }
-  viewer->discovery_count++;
+  if (viewer->discover) {
+    viewer->discovery_count++;
+  } else {
+    viewer->frame_count++;
+  }
   return vt_cli_frame(state->generation, offer, sequence, frame, state->app_id,
                       viewer->sample_file);
 }
@@ -841,6 +908,7 @@ static void on_rt_toast(void *opaque, vt_toast_level level, const char *text) {
 
 static void on_rt_seat_claimed(void *opaque, const vt_grant *grant) {
   client *viewer = opaque;
+  sync_camera_capture(viewer);
   sync_mic_capture(viewer);
   printf("Claimed seat %u in generation %" PRIu64 "\n", grant->seat,
          grant->generation);
@@ -1041,6 +1109,7 @@ static void toggle_overlay(client *viewer) {
 
 static void disconnect_session(client *viewer) {
   vt_client_disconnect(viewer->rt);
+  sync_camera_capture(viewer);
   sync_mic_capture(viewer);
   vt_av_sync_reset(viewer->av_sync);
   clear_texture(viewer);
@@ -1283,6 +1352,7 @@ static bool handle_av_adjust(client *viewer, int delta) {
     break;
   case VT_AV_ITEM_CAMERA:
     viewer->cam_muted = !viewer->cam_muted;
+    sync_camera_capture(viewer);
     push_toast(viewer, VT_TOAST_INFO,
                viewer->cam_muted ? "Camera off" : "Camera on");
     break;
@@ -1800,6 +1870,7 @@ static bool local_events(client *viewer, bool *quit) {
         }
         if (sc == SDL_SCANCODE_C && viewer->want_camera) {
           viewer->cam_muted = !viewer->cam_muted;
+          sync_camera_capture(viewer);
           push_toast(viewer, VT_TOAST_INFO,
                      viewer->cam_muted ? "Camera off" : "Camera on");
           viewer->dirty = true;
@@ -2821,9 +2892,9 @@ static bool run(client *viewer, uint64_t frame_limit) {
 
     if (!rt->observe) {
       sync_pad_state(viewer);
+      sync_camera_capture(viewer);
       sync_mic_capture(viewer);
-      if (viewer->capture && viewer->want_camera && !viewer->cam_muted &&
-          is_multi_media_session(viewer)) {
+      if (viewer->capture && cam_should_capture(viewer)) {
         vt_video cam_frame = {0};
         if (vt_media_capture_poll_camera(viewer->capture, &cam_frame)) {
           (void)update_self_texture(viewer, &cam_frame);
@@ -2840,18 +2911,22 @@ static bool run(client *viewer, uint64_t frame_limit) {
             } else if (kbps > 20000u) {
               kbps = 20000u;
             }
-            (void)vt_client_send_camera_frame(rt, &cam_frame, fps, kbps, false);
+            bool force_key = viewer->cam_force_key;
+            viewer->cam_force_key = false;
+            (void)vt_client_send_camera_frame(rt, &cam_frame, fps, kbps,
+                                              force_key);
           }
         }
       }
       if (viewer->capture && mic_should_capture(viewer)) {
         int16_t mic_pcm[480];
+        uint32_t mic_rate = vt_media_capture_mic_rate(viewer->capture);
         for (int burst = 0; burst < 4; burst++) {
           size_t got = vt_media_capture_poll_mic(viewer->capture, mic_pcm, 480);
           if (!got) {
             break;
           }
-          (void)vt_client_send_microphone(rt, mic_pcm, got, 48000u);
+          (void)vt_client_send_microphone(rt, mic_pcm, got, mic_rate);
         }
       }
     }
@@ -3550,6 +3625,9 @@ int main(int argc, char **argv) {
       if (want_camera &&
           !vt_media_capture_open_camera(viewer->capture, 1280, 720, 30)) {
         viewer->want_camera = false;
+      } else if (want_camera) {
+        vt_media_capture_set_camera_paused(viewer->capture, true);
+        viewer->cam_paused = true;
       }
       if (want_mic && !vt_media_capture_open_mic(viewer->capture, 48000u)) {
         viewer->want_mic = false;

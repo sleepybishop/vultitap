@@ -67,6 +67,7 @@ typedef struct {
   uint32_t member_id;
   bool can_play;
   bool invited;
+  bool host_opus;
 } vt_net_welcome;
 enum {
   VT_NET_ROSTER_MAX = VT_MEMBERSHIP_CAPACITY,

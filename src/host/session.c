@@ -955,6 +955,78 @@ bool vt_session_neutralize(vt_session *session, uint64_t owner,
          reset_input(session, grant);
 }
 
+static bool dispatch_inputs_raw(vt_session *session, const vt_input *inputs,
+                                size_t count) {
+  if (!count) {
+    return true;
+  }
+  if (session->runner) {
+    return vt_app_runner_inputs(session->runner, inputs, count);
+  }
+  for (size_t i = 0; i < count; i++) {
+    if (!session->entry->ops->input(session->app, &inputs[i])) {
+      fail_app(session);
+      return false;
+    }
+  }
+  return true;
+}
+
+bool vt_session_neutralize_inputs(vt_session *session, uint64_t owner,
+                                  const vt_grant *grant,
+                                  const uint8_t *held_keys,
+                                  size_t held_key_bytes) {
+  if (!session || !session->app ||
+      !vt_router_owns_seat(&session->router, owner, grant)) {
+    return false;
+  }
+  const vt_manifest *m = &session->router.manifest;
+  for (size_t i = 0; i < m->endpoint_count; i++) {
+    const vt_endpoint *ep = &m->endpoints[i];
+    if (ep->seat != grant->seat) {
+      continue;
+    }
+    uint64_t seq = session->router.sequences[i] ? session->router.sequences[i]
+                                                : UINT64_C(1);
+    if (ep->device == VT_DEVICE_KEYBOARD) {
+      if (!held_keys || !held_key_bytes) {
+        continue;
+      }
+      vt_input ups[256];
+      size_t count = 0;
+      size_t limit = held_key_bytes * 8u;
+      if (limit > 256u) {
+        limit = 256u;
+      }
+      for (size_t code = 0; code < limit; code++) {
+        if (held_keys[code / 8u] & (1u << (code % 8u))) {
+          ups[count++] = (vt_input){
+              .seat = ep->seat,
+              .endpoint = ep->endpoint,
+              .device = VT_DEVICE_KEYBOARD,
+              .sequence = seq,
+              .state.key = {.code = (uint8_t)code, .pressed = false},
+          };
+        }
+      }
+      if (count && !dispatch_inputs_raw(session, ups, count)) {
+        return false;
+      }
+    } else {
+      vt_input neutral = {
+          .seat = ep->seat,
+          .endpoint = ep->endpoint,
+          .device = ep->device,
+          .sequence = seq,
+      };
+      if (!dispatch_inputs_raw(session, &neutral, 1)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool vt_session_release(vt_session *session, uint64_t owner,
                         const vt_grant *grant) {
   if (!vt_router_release(&session->router, owner, grant)) {

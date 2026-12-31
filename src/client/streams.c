@@ -223,7 +223,9 @@ static bool supported(const vt_client_streams *s, const vt_client_runtime *rt,
       return true;
     }
     if (!strcmp(o->codec, "opus")) {
-      return s->explicit_discover ? true : vt_opus_available();
+      return (s->explicit_discover && !rt->callbacks.on_stream_audio)
+                 ? true
+                 : vt_opus_available();
     }
     return false;
   case QLINQ_CONTENT_DATA:
@@ -403,9 +405,22 @@ static bool resolve(vt_client_streams *s, vt_client_runtime *rt,
         user_playable = false;
       }
     }
+    if (!rt->observe && !rt->mute && rt->callbacks.on_stream_audio) {
+      for (size_t i = 0; i < c->count; i++) {
+        if (user_wanted[i] && c->tracks[i].type == QLINQ_CONTENT_AUDIO &&
+            vt_streams_audio_playable(&c->tracks[i],
+                                      rt->state.manifest.audio_rate)) {
+          multi_audio_wanted[i] = true;
+          any_multi_audio = true;
+        }
+      }
+    }
     if (s->allow_play && !rt->observe && !rt->mute && user_playable) {
       next_audio = resolve_audio_track(s, rt, eligible, current, user_wanted,
                                        wanted, &remaining);
+      if (next_audio >= 0 && multi_audio_wanted[next_audio]) {
+        next_audio = -1;
+      }
     }
   } else if (rt->state.manifest.multi_media) {
     /* subscribe to best video and audio track per remote seat */

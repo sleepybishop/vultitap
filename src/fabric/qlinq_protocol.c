@@ -720,7 +720,7 @@ bool vt_net_decode_welcome(const qlinq_record_t *record,
   const uint8_t *bytes = record->data;
   if (!bytes || record->size != VT_NET_WELCOME_SIZE ||
       vt_get16(bytes) != VERSION || vt_get16(bytes + 2) != WELCOME ||
-      bytes[16] > 3) {
+      bytes[16] > 7) {
     return false;
   }
   uint64_t participant_id = vt_get64(bytes + 4);
@@ -732,6 +732,7 @@ bool vt_net_decode_welcome(const qlinq_record_t *record,
       .member_id = vt_get32(bytes + 12),
       .can_play = (bytes[16] & 1u) != 0,
       .invited = (bytes[16] & 2u) != 0,
+      .host_opus = (bytes[16] & 4u) != 0,
   };
   return true;
 }

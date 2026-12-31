@@ -149,7 +149,7 @@ typedef struct {
   bool observe, prefer_yuv420p, raw_encoded_video, follow, mute, multicast;
   bool invited, joined, ready, reconnecting;
   bool returning, return_rejected;
-  bool can_play, have_welcome, want_any_seat;
+  bool can_play, have_welcome, want_any_seat, host_opus;
   bool have_state, have_roster, have_video, have_latency;
   bool compact_video, protected_audio;
   bool focused, paused, release;

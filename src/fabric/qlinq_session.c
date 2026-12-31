@@ -65,9 +65,10 @@ typedef struct {
 
 typedef struct {
   vt_grant grant;
-  uint64_t owner, refreshed_at, refresh_sequence;
+  uint64_t owner, refreshed_at, control_refreshed_at, refresh_sequence;
   uint64_t desktop_resume_after, desktop_floor;
-  bool neutralized, desktop_state;
+  bool neutralized, desktop_state, control_active;
+  uint8_t held_keys[VT_NET_KEY_BYTES];
 } input_lease;
 
 enum { VIDEO_RECORD_MAX = QLINQ_MAX_FEC_OBJECT_BYTES };
@@ -1330,7 +1331,7 @@ uint64_t vt_net_host_expire_inputs(vt_net_host *host, uint64_t now_ns) {
     }
 
     uint64_t revoke_at = lease->refreshed_at + revoke_after_ns;
-    uint64_t neutral_at = lease->refreshed_at + neutral_after_ns;
+    uint64_t neutral_at = lease->control_refreshed_at + neutral_after_ns;
     if (now_ns >= revoke_at) {
       if (host->mic_owner == lease->owner) {
         release_mic_grant(host);
@@ -1342,14 +1343,28 @@ uint64_t vt_net_host_expire_inputs(vt_net_host *host, uint64_t now_ns) {
     } else {
       if (!lease->neutralized && now_ns >= neutral_at) {
         if (view.manifest && view.manifest->multi_media) {
-          /* multi_media seats have no held gamepad buttons to neutralize */
+          /* neutralize held controls without tearing down active media streams
+           */
+          if (lease->control_active &&
+              !vt_session_neutralize_inputs(host->session, lease->owner,
+                                            &lease->grant, lease->held_keys,
+                                            sizeof(lease->held_keys))) {
+            vt_opus_close(&host->mic_decoders[i]);
+            *lease = (input_lease){0};
+            continue;
+          }
+          lease->control_active = false;
+          memset(lease->held_keys, 0, sizeof(lease->held_keys));
           lease->neutralized = true;
+          lease->desktop_resume_after = 0;
         } else if (!vt_session_neutralize(host->session, lease->owner,
                                           &lease->grant)) {
           vt_opus_close(&host->mic_decoders[i]);
           *lease = (input_lease){0};
           continue;
         } else {
+          lease->control_active = false;
+          memset(lease->held_keys, 0, sizeof(lease->held_keys));
           lease->neutralized = true;
           lease->desktop_resume_after = 0;
         }
@@ -1465,6 +1480,7 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
       if (sequence > lease->refresh_sequence) {
         lease->refresh_sequence = sequence;
         lease->refreshed_at = now_ns;
+        lease->control_refreshed_at = now_ns;
         if (!seat_has_pad(view, grant.seat) && lease->neutralized &&
             lease->desktop_state) {
           lease->desktop_resume_after = sequence;
@@ -1485,6 +1501,9 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
       if (!lease->neutralized && lease->desktop_resume_after &&
           sequence > lease->desktop_resume_after) {
         if (restore_desktop(host->session, &view, lease, bytes, sequence)) {
+          memcpy(lease->held_keys, bytes + REFRESH_SIZE, VT_NET_KEY_BYTES);
+          lease->control_refreshed_at = now_ns;
+          lease->control_active = true;
           lease->desktop_resume_after = 0;
           lease->desktop_floor = sequence;
         } else if (!view.manifest->multi_media) {
@@ -1520,9 +1539,21 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
   }
   bool applied =
       vt_session_input(host->session, event->peer_id, &grant, &input);
-  if (applied && state_input) {
-    lease->refreshed_at = now_ns;
-    lease->neutralized = false;
+  if (applied) {
+    lease->control_refreshed_at = now_ns;
+    lease->control_active = true;
+    if (input.device == VT_DEVICE_KEYBOARD) {
+      uint8_t bit = (uint8_t)(1u << (input.state.key.code % 8u));
+      if (input.state.key.pressed) {
+        lease->held_keys[input.state.key.code / 8u] |= bit;
+      } else {
+        lease->held_keys[input.state.key.code / 8u] &= (uint8_t)~bit;
+      }
+    }
+    if (state_input) {
+      lease->refreshed_at = now_ns;
+      lease->neutralized = false;
+    }
   }
 }
 
@@ -1543,6 +1574,10 @@ static void handle_microphone(vt_net_host *host, const qlinq_event_t *event,
       host->input_leases[index].owner != event->peer_id) {
     return;
   }
+  uint32_t sample_rate = vt_get32(bytes + 24);
+  if (!sample_rate || sample_rate != view.manifest->audio_rate) {
+    return;
+  }
   uint64_t first_sample = vt_get64(bytes + 28);
   uint16_t raw_channels = vt_get16(bytes + 36);
   uint16_t frame_count = vt_get16(bytes + 38);
@@ -1550,7 +1585,9 @@ static void handle_microphone(vt_net_host *host, const qlinq_event_t *event,
   size_t decoded_frames = 0;
   if ((raw_channels & VT_NET_MIC_CODEC_OPUS) != 0) {
     size_t opus_len = event->record.size - VT_NET_MIC_HEADER;
-    if (!vt_opus_available() || !opus_len || opus_len > VT_OPUS_PACKET_MAX) {
+    if (sample_rate != VT_OPUS_RATE || !vt_opus_available() ||
+        host->codecs_explicit_off || !opus_len ||
+        opus_len > VT_OPUS_PACKET_MAX) {
       return;
     }
     decoded_frames =
@@ -1591,7 +1628,6 @@ static void handle_microphone(vt_net_host *host, const qlinq_event_t *event,
   };
   if (view.manifest->multi_media) {
     host->input_leases[index].refreshed_at = now_ns;
-    host->input_leases[index].neutralized = false;
     (void)vt_session_media_seat(host->session, &grant, &media);
     return;
   }
@@ -1652,7 +1688,6 @@ static void handle_camera(vt_net_host *host, const qlinq_event_t *event,
           },
   };
   host->input_leases[index].refreshed_at = now_ns;
-  host->input_leases[index].neutralized = false;
   (void)vt_session_media_seat(host->session, &grant, &media);
 }
 
@@ -2169,6 +2204,7 @@ static void handle_seat_req(vt_net_host *host, const qlinq_event_t *event,
           .grant = grant,
           .owner = event->peer_id,
           .refreshed_at = now_ns,
+          .control_refreshed_at = now_ns,
       };
       host->roster_pending = true;
     }
@@ -2967,7 +3003,9 @@ static bool send_welcome(vt_net_host *host, participant *peer,
   vt_put16(bytes + 2, WELCOME);
   vt_put64(bytes + 4, peer->participant);
   vt_put32(bytes + 12, member_id);
-  bytes[16] = (uint8_t)((player ? 1u : 0u) | (host->invites ? 2u : 0u));
+  bool host_opus = vt_opus_available() && !host->codecs_explicit_off;
+  bytes[16] = (uint8_t)((player ? 1u : 0u) | (host->invites ? 2u : 0u) |
+                        (host_opus ? 4u : 0u));
   return send_to_peer(peer, &peer->state, generation, bytes, sizeof(bytes));
 }
 

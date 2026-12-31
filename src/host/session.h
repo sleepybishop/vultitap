@@ -105,6 +105,10 @@ int vt_session_step(vt_session *, uint64_t now_ns, uint64_t *next_wake_ns);
 
 bool vt_session_claim(vt_session *, uint64_t owner, uint32_t seat, vt_grant *);
 bool vt_session_neutralize(vt_session *, uint64_t owner, const vt_grant *);
+/* send neutral control states without calling reset_seat (keeps media live) */
+bool vt_session_neutralize_inputs(vt_session *, uint64_t owner,
+                                  const vt_grant *, const uint8_t *held_keys,
+                                  size_t held_key_bytes);
 bool vt_session_release(vt_session *, uint64_t owner, const vt_grant *);
 /* apply multiple changes to one endpoint at one input sequence */
 bool vt_session_inputs(vt_session *, uint64_t owner, const vt_grant *,

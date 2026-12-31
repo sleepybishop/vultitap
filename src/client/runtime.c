@@ -847,7 +847,7 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   rt->have_roster = rt->have_state = rt->have_video = false;
   rt->ready = rt->joined = rt->reconnecting = false;
   rt->returning = rt->return_rejected = false;
-  rt->have_welcome = rt->want_any_seat = false;
+  rt->have_welcome = rt->want_any_seat = rt->host_opus = false;
   rt->compact_video = rt->protected_audio = false;
   rt->codec_mode = VT_VIDEO_RAW;
 }
@@ -939,7 +939,7 @@ static bool connect_config_ex(vt_client_runtime *rt,
   rt->returning = forced_id != 0;
   rt->return_rejected = false;
   rt->can_play = !streams_only && !invited;
-  rt->have_welcome = false;
+  rt->have_welcome = rt->host_opus = false;
   rt->priv->hello_dirty = false;
   rt->priv->hello_retry_at = 0;
   rt->member_id = 0;
@@ -1458,11 +1458,13 @@ bool vt_client_send_microphone(vt_client_runtime *rt, const int16_t *mono,
   if (!rt || !rt->priv || !rt->ready || !rt->grant.lease || rt->release ||
       (!rt->state.manifest.multi_media && !vt_client_can_present(rt)) ||
       !rt->mic_stream || !rt->state.manifest.microphone || !mono ||
-      !frame_count) {
+      !frame_count || !sample_rate ||
+      (rt->state.manifest.audio_rate &&
+       sample_rate != rt->state.manifest.audio_rate)) {
     return false;
   }
   vt_client_priv *p = rt->priv;
-  if (vt_opus_available() && sample_rate == VT_OPUS_RATE) {
+  if (vt_opus_available() && rt->host_opus && sample_rate == VT_OPUS_RATE) {
     size_t offset = 0;
     int16_t stereo[VT_OPUS_SAMPLES * 2];
     while (offset < frame_count) {
@@ -3264,6 +3266,7 @@ static bool handle_control_record(vt_client_runtime *rt,
   if (vt_net_decode_welcome(rec, &welcome)) {
     if (welcome.participant == rt->id) {
       rt->have_welcome = true;
+      rt->host_opus = welcome.host_opus;
       rt->member_id = welcome.member_id;
       rt->can_play =
           (!p->explicit_discover || p->allow_play) && welcome.can_play;
@@ -3374,7 +3377,7 @@ static bool receive(vt_client_runtime *rt, const qlinq_event_t *event) {
     bool was_reconnecting = rt->reconnecting;
     rt->ready = rt->joined = true;
     rt->reconnecting = false;
-    rt->have_welcome = false;
+    rt->have_welcome = rt->host_opus = false;
     if (!vt_streams_ready(p->streams, rt, event->peer_id)) {
       return false;
     }

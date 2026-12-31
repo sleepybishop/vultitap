@@ -2396,6 +2396,38 @@ static void test_audio_contract_observation(const char *cert, const char *key) {
   puts("Unsupported audio contracts remain observable and bypass playback.");
 }
 
+typedef struct {
+  test_client client;
+  unsigned stream_audio_blocks;
+  unsigned audio_records;
+} explicit_stream_audio_probe;
+
+static bool on_explicit_stream_audio(void *opaque, const vt_stream_offer *offer,
+                                     const vt_audio *block,
+                                     uint32_t sample_rate, bool opus,
+                                     size_t wire_bytes) {
+  (void)opus;
+  (void)wire_bytes;
+  explicit_stream_audio_probe *p = opaque;
+  assert(offer && offer->type == QLINQ_CONTENT_AUDIO);
+  assert(block && block->samples && block->frame_count > 0 && sample_rate > 0);
+  p->stream_audio_blocks++;
+  return true;
+}
+
+static void on_explicit_audio_record(void *opaque, const vt_stream_offer *offer,
+                                     uint64_t sequence, uint64_t pts_ns,
+                                     const uint8_t *data, size_t size) {
+  (void)sequence;
+  (void)pts_ns;
+  (void)data;
+  (void)size;
+  explicit_stream_audio_probe *p = opaque;
+  if (offer && offer->type == QLINQ_CONTENT_AUDIO) {
+    p->audio_records++;
+  }
+}
+
 static void test_shared_audio_discovery(const char *cert, const char *key) {
   vt_session *session = vt_session_create(vt_test_catalog, 1);
   assert(session && vt_session_select(session, "dual-pad") == VT_SELECT_OK);
@@ -2416,11 +2448,14 @@ static void test_shared_audio_discovery(const char *cert, const char *key) {
       vt_net_host_open_invites(hctx, &host_cfg, session, &invites);
   assert(host);
 
-  char token[VT_INVITE_TEXT_SIZE], err[160];
-  vt_invite invite = {0};
+  char token[VT_INVITE_TEXT_SIZE], token2[VT_INVITE_TEXT_SIZE], err[160];
+  vt_invite invite = {0}, invite2 = {0};
   assert(vt_invites_create(&invites, "dual-pad", true, 1, "AudioPlayer",
                            UINT64_C(60000000000), vt_ipc_now(), token, NULL));
-  assert(vt_invite_decode(token, &invite));
+  assert(vt_invites_create(&invites, "dual-pad", false, 0, "AudioListener",
+                           UINT64_C(60000000000), vt_ipc_now(), token2, NULL));
+  assert(vt_invite_decode(token, &invite) &&
+         vt_invite_decode(token2, &invite2));
 
   /* explicit display + sound intents with allow_play=true and mute=false must
    * share the audio subscription instead of failing on duplicate subscribe */
@@ -2442,18 +2477,40 @@ static void test_shared_audio_discovery(const char *cert, const char *key) {
                     .on_stream_record = on_shared_record,
                     .on_audio_block = on_shared_audio_block},
   };
+  /* explicit audio-only discovery with on_stream_audio must decode audio
+   * directly to on_stream_audio rather than raw on_stream_record */
+  vt_stream_intent audio_only[1] = {
+      {.type = QLINQ_CONTENT_AUDIO, .purpose = "sound"},
+  };
+  explicit_stream_audio_probe listener = {0};
+  vt_client_config lcfg = {
+      .discover = true,
+      .allow_play = false,
+      .follow = true,
+      .mute = false,
+      .intents = audio_only,
+      .intent_count = 1,
+      .callbacks = {.opaque = &listener,
+                    .on_stream_audio = on_explicit_stream_audio,
+                    .on_stream_record = on_explicit_audio_record},
+  };
   probe.client.rt = vt_client_create(&cfg);
-  assert(probe.client.rt &&
-         vt_client_connect_invite(probe.client.rt, &invite, err, sizeof(err)));
+  listener.client.rt = vt_client_create(&lcfg);
+  assert(
+      probe.client.rt && listener.client.rt &&
+      vt_client_connect_invite(probe.client.rt, &invite, err, sizeof(err)) &&
+      vt_client_connect_invite(listener.client.rt, &invite2, err, sizeof(err)));
   vt_client_set_focused(probe.client.rt, true);
-  test_client *clients[1] = {&probe.client};
+  test_client *clients[2] = {&probe.client, &listener.client};
 
   uint64_t end = vt_ipc_now() + UINT64_C(5000000000);
   while (!(probe.video_frames >= 2 && probe.client.audio_blocks >= 2 &&
-           probe.audio_records >= 2 && probe.client.rt->grant.seat == 1)) {
+           probe.audio_records >= 2 && probe.client.rt->grant.seat == 1 &&
+           listener.stream_audio_blocks >= 2)) {
     assert(vt_ipc_now() < end);
-    pump_all(hctx, host, session, clients, 1);
+    pump_all(hctx, host, session, clients, 2);
   }
+  assert(listener.audio_records == 0);
 
   /* clearing intents drops playback audio cleanly without double-close */
   assert(vt_client_set_intents(probe.client.rt, NULL, 0));
@@ -2461,9 +2518,10 @@ static void test_shared_audio_discovery(const char *cert, const char *key) {
   end = vt_ipc_now() + UINT64_C(4000000000);
   while (probe.client.rt->grant.lease != 0) {
     assert(vt_ipc_now() < end);
-    pump_all(hctx, host, session, clients, 1);
+    pump_all(hctx, host, session, clients, 2);
   }
 
+  vt_client_destroy(listener.client.rt);
   vt_client_destroy(probe.client.rt);
   vt_net_host_close(host);
   qlinq_context_destroy(hctx);
@@ -3647,9 +3705,11 @@ static void test_multi_media_session(const char *cert, const char *key,
 
 typedef struct {
   vt_outputs outputs;
+  bool multi_media;
   vt_pen_state last_pen;
   uint64_t pen_events;
   uint64_t key_events;
+  uint64_t mic_blocks;
   uint8_t last_key;
   bool last_key_down;
   uint64_t resets;
@@ -3661,26 +3721,48 @@ typedef struct {
 
 static int pen_probe_open(const vt_config *c, const vt_outputs *o,
                           vt_app **out) {
-  (void)c;
   pen_probe_app *a = calloc(1, sizeof(*a));
   if (!a) {
     return -1;
   }
   a->outputs = *o;
+  a->multi_media =
+      c && c->config_text && strstr(c->config_text, "multi-media=1") != NULL;
   *out = (vt_app *)a;
   return 0;
 }
 
 static int pen_probe_describe(vt_app *opaque, vt_manifest *m) {
-  (void)opaque;
+  pen_probe_app *a = (pen_probe_app *)opaque;
   *m = (vt_manifest){
       .width = 32,
       .height = 32,
       .ticks_per_second = 60,
+      .audio_rate = a && a->multi_media ? 48000u : 0u,
       .endpoint_count = 2,
       .endpoints = {{1, 1, VT_DEVICE_KEYBOARD}, {1, 2, VT_DEVICE_PEN}},
+      .camera = a && a->multi_media,
+      .microphone = a && a->multi_media,
+      .multi_media = a && a->multi_media,
   };
   return 0;
+}
+
+static int pen_probe_bind_media(vt_app *a, vt_media_endpoint e, uint64_t l) {
+  (void)a;
+  (void)e;
+  (void)l;
+  return 0;
+}
+
+static bool pen_probe_media(vt_app *opaque, uint64_t lease,
+                            const vt_media_input *in) {
+  pen_probe_app *a = (pen_probe_app *)opaque;
+  if (a && lease && in && in->endpoint == VT_MEDIA_MICROPHONE &&
+      in->data.audio.frame_count > 0) {
+    a->mic_blocks++;
+  }
+  return true;
 }
 
 static bool pen_probe_input(vt_app *opaque, const vt_input *in) {
@@ -3735,6 +3817,8 @@ static int pen_probe_step(vt_app *opaque, uint64_t now_ns,
     a->pixels[10] = (uint16_t)a->key_events;
     a->pixels[11] =
         (uint16_t)((a->last_key_down ? 0x100u : 0u) | (uint16_t)a->last_key);
+    a->pixels[12] = (uint16_t)a->mic_blocks;
+    a->pixels[13] = (uint16_t)a->resets;
     vt_video frame = {
         .pixels = a->pixels,
         .width = 32,
@@ -3760,13 +3844,15 @@ static const vt_app_ops_v1 pen_probe_ops = {
     .describe = pen_probe_describe,
     .input = pen_probe_input,
     .reset_seat = pen_probe_reset_seat,
+    .bind_media = pen_probe_bind_media,
+    .media = pen_probe_media,
     .step = pen_probe_step,
     .close = pen_probe_close,
 };
 
 typedef struct {
   test_client client;
-  uint16_t px[12];
+  uint16_t px[14];
   bool have_frame;
 } pen_video_probe;
 
@@ -3774,7 +3860,7 @@ static bool on_pen_video_frame(void *opaque, const vt_video *frame,
                                const vt_client_video_timing *timing) {
   (void)timing;
   pen_video_probe *p = opaque;
-  if (frame && frame->pixels && frame->width >= 12) {
+  if (frame && frame->pixels && frame->width >= 14) {
     memcpy(p->px, frame->pixels, sizeof(p->px));
     p->have_frame = true;
   }
@@ -3914,10 +4000,152 @@ static void run_pen_input_case(const char *cert, const char *key, bool use_uds,
   vt_session_destroy(session);
 }
 
+static void test_multi_media_control_and_mic_negotiation(const char *cert,
+                                                         const char *key) {
+  const char *prev_codecs = getenv("VULTITAP_CODECS");
+  char saved_codecs[32] = {0};
+  if (prev_codecs) {
+    snprintf(saved_codecs, sizeof(saved_codecs), "%s", prev_codecs);
+  }
+  assert(setenv("VULTITAP_CODECS", "0", 1) == 0);
+
+  vt_catalog_entry catalog[1] = {{
+      .id = "pen-mm",
+      .ops = &pen_probe_ops,
+      .config = {.width = 32, .height = 32, .config_text = "multi-media=1"},
+  }};
+  vt_session *session = vt_session_create(catalog, 1);
+  assert(session && vt_session_select(session, "pen-mm") == VT_SELECT_OK);
+  uint16_t port = pick_udp_port();
+  vt_invites invites;
+  assert(vt_invites_init(&invites, "127.0.0.1", port, "127.0.0.1", cert));
+  qlinq_context_t *hctx = qlinq_context_create(NULL);
+  qlinq_endpoint_config_t hcfg = {.bind_addresses = {"127.0.0.1"},
+                                  .bind_address_count = 1,
+                                  .port = port,
+                                  .security = {.certificate_file = cert,
+                                               .private_key_file = key,
+                                               .allow_insecure_peer = true}};
+  vt_net_host *host = vt_net_host_open_invites(hctx, &hcfg, session, &invites);
+  assert(host);
+
+  if (prev_codecs) {
+    assert(setenv("VULTITAP_CODECS", saved_codecs, 1) == 0);
+  } else {
+    assert(unsetenv("VULTITAP_CODECS") == 0);
+  }
+
+  char tok[VT_INVITE_TEXT_SIZE], err[160];
+  vt_invite inv;
+  assert(vt_invites_create(&invites, "pen-mm", true, 1, "Caller",
+                           UINT64_C(60000000000), vt_ipc_now(), tok, NULL));
+  assert(vt_invite_decode(tok, &inv));
+
+  pen_video_probe probe = {0};
+  vt_client_config ccfg = {
+      .follow = true,
+      .mute = true,
+      .seat = 1,
+      .callbacks = {.opaque = &probe, .on_video_frame = on_pen_video_frame},
+  };
+  probe.client.rt = vt_client_create(&ccfg);
+  assert(probe.client.rt);
+  assert(vt_client_connect_invite(probe.client.rt, &inv, err, sizeof(err)));
+  vt_client_set_focused(probe.client.rt, true);
+  test_client *clients[1] = {&probe.client};
+
+  uint64_t end = vt_ipc_now() + UINT64_C(5000000000);
+  while (!(probe.client.rt->have_welcome && probe.client.rt->have_state &&
+           probe.client.rt->grant.seat == 1 && probe.have_frame)) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 1);
+  }
+  /* host with VULTITAP_CODECS=0 advertises no Opus decode; client must fall
+   * back to PCM for 48 kHz microphone audio and reject mismatched rates */
+  assert(!probe.client.rt->host_opus);
+  int16_t mic_pcm[480];
+  for (size_t i = 0; i < 480; i++) {
+    mic_pcm[i] = (int16_t)((i & 1u) ? 9000 : -9000);
+  }
+  assert(!vt_client_send_microphone(probe.client.rt, mic_pcm, 480, 16000));
+  assert(vt_client_send_microphone(probe.client.rt, mic_pcm, 480, 48000));
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  while (probe.px[12] == 0) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 1);
+  }
+
+  /* held pen stroke on multi_media seat must neutralize after 260 ms without
+   * control refreshes even while microphone frames keep arriving, and without
+   * calling reset_seat (preserving active media) */
+  vt_pen_state stroke = {
+      .x = 24000,
+      .y = 48000,
+      .pressure = 52000,
+      .tilt_x = -2550,
+      .tilt_y = 4125,
+      .flags = VT_PEN_IN_PROXIMITY | VT_PEN_DOWN,
+  };
+  vt_client_set_pen_state(probe.client.rt, &stroke);
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  while (probe.px[1] != 52000) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 1);
+  }
+  /* pause control refreshes without calling neutralize_input, keep sending mic
+   */
+  vt_client_set_paused(probe.client.rt, true);
+  uint16_t mic_at_pause = probe.px[12];
+  uint64_t mic_next = vt_ipc_now();
+  uint64_t silence_until = vt_ipc_now() + UINT64_C(280000000);
+  while (vt_ipc_now() < silence_until || probe.px[1] != 0) {
+    assert(vt_ipc_now() < silence_until + UINT64_C(2000000000));
+    uint64_t now = vt_ipc_now();
+    if (now >= mic_next) {
+      (void)vt_client_send_microphone(probe.client.rt, mic_pcm, 480, 48000);
+      mic_next = now + UINT64_C(20000000);
+    }
+    pump_all(hctx, host, session, clients, 1);
+  }
+  assert(probe.px[0] == 0 && probe.px[1] == 0);
+  assert(probe.px[12] > mic_at_pause);
+  assert(probe.px[13] == 0);
+  assert(probe.client.rt->grant.seat == 1);
+
+  /* resuming pen input after multi_media neutralization works immediately */
+  vt_client_set_paused(probe.client.rt, false);
+  stroke.pressure = 30000;
+  vt_client_set_pen_state(probe.client.rt, &stroke);
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  while (probe.px[1] != 30000) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 1);
+  }
+
+  /* raw mismatched-rate packet sent directly on mic stream must be rejected */
+  uint16_t mic_before = probe.px[12];
+  assert(vt_net_send_microphone(probe.client.rt->mic_stream,
+                                &probe.client.rt->grant, 16000, 999999, mic_pcm,
+                                480) != QLINQ_SEND_INVALID);
+  uint64_t check_end = vt_ipc_now() + UINT64_C(80000000);
+  while (vt_ipc_now() < check_end) {
+    pump_all(hctx, host, session, clients, 1);
+  }
+  assert(probe.px[12] == mic_before);
+
+  vt_client_destroy(probe.client.rt);
+  vt_net_host_close(host);
+  qlinq_context_destroy(hctx);
+  vt_invites_clear(&invites);
+  vt_session_destroy(session);
+  puts("Multi-media control neutralization and mic codec negotiation passed.");
+}
+
 static void test_pen_input_over_qlinq(const char *cert, const char *key,
                                       const char *self_exe) {
   run_pen_input_case(cert, key, false, self_exe);
   run_pen_input_case(cert, key, true, self_exe);
+  test_multi_media_control_and_mic_negotiation(cert, key);
   puts("Pen/tilt/pressure input over QLINQ (native and UDS) passed.");
 }
 
