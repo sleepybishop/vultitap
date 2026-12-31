@@ -250,12 +250,12 @@ static void test_overlay_and_errors(void) {
       .endpoint_count = 1,
       .endpoints = {{1, 1, VT_DEVICE_GAMEPAD}},
   };
-  CHECK(vt_manifest_has_gamepad(&retro) && vt_manifest_is_retro_video(&retro));
+  CHECK(vt_manifest_has_gamepad(&retro) && vt_manifest_is_pixel_video(&retro));
   vt_client_preferred_window_size(&retro, &ww, &wh);
   CHECK(ww == 768 && wh == 672);
 
   vt_manifest hd = {.width = 1920, .height = 1080};
-  CHECK(!vt_manifest_has_gamepad(&hd) && !vt_manifest_is_retro_video(&hd));
+  CHECK(!vt_manifest_has_gamepad(&hd) && !vt_manifest_is_pixel_video(&hd));
   vt_client_preferred_window_size(&hd, &ww, &wh);
   CHECK(ww == 1280 && wh == 720);
 
@@ -269,7 +269,7 @@ static void test_overlay_and_errors(void) {
       .endpoint_count = 2,
       .endpoints = {{1, 1, VT_DEVICE_GAMEPAD}, {2, 2, VT_DEVICE_GAMEPAD}},
   };
-  CHECK(!vt_manifest_has_gamepad(&mm) && !vt_manifest_is_retro_video(&mm));
+  CHECK(!vt_manifest_has_gamepad(&mm) && !vt_manifest_is_pixel_video(&mm));
   vt_client_preferred_window_size(&mm, &ww, &wh);
   CHECK(ww == 1280 && wh == 720);
 
@@ -309,7 +309,7 @@ static void test_overlay_and_errors(void) {
                                                  .has_camera = true,
                                                  .has_microphone = true,
                                                  .multi_media = true,
-                                                 .retro_video = false,
+                                                 .pixel_video = false,
                                              });
   bool has_cam = false, has_mic = false, has_layout = false;
   for (size_t i = 0; i < av_n; i++) {
@@ -326,7 +326,7 @@ static void test_overlay_and_errors(void) {
 
   av_n = vt_overlay_build_av_menu(av, (vt_av_caps){
                                           .has_audio = false,
-                                          .retro_video = false,
+                                          .pixel_video = false,
                                       });
   for (size_t i = 0; i < av_n; i++) {
     CHECK(av[i] != VT_AV_ITEM_VOLUME && av[i] != VT_AV_ITEM_MUTE &&

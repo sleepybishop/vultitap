@@ -218,7 +218,7 @@ bool vt_manifest_has_gamepad(const vt_manifest *manifest) {
   return false;
 }
 
-bool vt_manifest_is_retro_video(const vt_manifest *manifest) {
+bool vt_manifest_is_pixel_video(const vt_manifest *manifest) {
   return manifest && !manifest->multi_media && manifest->width > 0 &&
          manifest->height > 0 && manifest->width <= 640 &&
          manifest->height <= 480;
@@ -362,7 +362,7 @@ size_t vt_overlay_build_av_menu(vt_av_item items[VT_AV_MENU_MAX],
     items[count++] = VT_AV_ITEM_LAYOUT;
   }
   items[count++] = VT_AV_ITEM_FULLSCREEN;
-  if (caps.in_launch || caps.retro_video) {
+  if (caps.in_launch || caps.pixel_video) {
     items[count++] = VT_AV_ITEM_INTEGER_SCALE;
     items[count++] = VT_AV_ITEM_PIXEL_ART;
   }

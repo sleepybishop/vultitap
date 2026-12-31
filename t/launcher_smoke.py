@@ -139,11 +139,11 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
         host = start_host(host_bin, admin_bin, state_dir, port, env)
         sock = state_dir / "control.sock"
 
-        # Owner approves quad-pad (av-v1), ds-card (dual-screen-v1) and bad-app.
+        # Owner approves quad-pad (av-v1), dual-card (dual-screen-v1) and bad-app.
         (state_dir / "approved.ini").write_text(
             f"[app.quad-pad]\ntype = helper\nexecutable = {helper_bin}\n"
             "profile = av-v1\nconfig.layout = quad-pad\n\n"
-            f"[app.ds-card]\ntype = helper\nexecutable = {helper_bin}\n"
+            f"[app.dual-card]\ntype = helper\nexecutable = {helper_bin}\n"
             "profile = dual-screen-v1\nconfig.layout = dual-pad\n\n"
             f"[app.bad-app]\ntype = helper\nexecutable = {helper_bin}\n"
             "config.width = 320\nconfig.height = 224\n"
@@ -242,7 +242,7 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
         assert r1_again["generation"] == gen1
 
         declined = run_json(
-            [launcher_bin, "run-on", "living-room", "ds-card", "--json"],
+            [launcher_bin, "run-on", "living-room", "dual-card", "--json"],
             env=env,
             expect_ok=False,
         )
@@ -316,29 +316,29 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
         )
         assert "Presented 12 frames" in opened.stdout, opened.stdout
 
-        # Deploy ds-card into catalog without switching active app, then issue DS invite.
+        # Deploy dual-card into catalog without switching active app, then issue dual-screen invite.
         run_json(
-            [admin_bin, "--socket", str(sock), "deploy-app", "ds-card"], env=env
+            [admin_bin, "--socket", str(sock), "deploy-app", "dual-card"], env=env
         )
-        ds_inv = run_json(
-            [launcher_bin, "invite", "living-room", "watch", "ds-card", "--json"],
+        dual_inv = run_json(
+            [launcher_bin, "invite", "living-room", "watch", "dual-card", "--json"],
             env=env,
         )
-        # Ensure vultitap-ds is not found on PATH for this check.
-        no_ds_env = dict(env, PATH="/usr/bin:/bin")
-        missing_ds = run_cmd(
-            [launcher_bin, "open", ds_inv["token"]], env=no_ds_env, expect_ok=False
+        # Ensure no dual-screen-v1 handler is found on PATH for this check.
+        no_handler_env = dict(env, PATH="/usr/bin:/bin")
+        missing_handler = run_cmd(
+            [launcher_bin, "open", dual_inv["token"]], env=no_handler_env, expect_ok=False
         )
-        assert "dual-screen-v1" in missing_ds.stderr, missing_ds.stderr
+        assert "dual-screen-v1" in missing_handler.stderr, missing_handler.stderr
         # Single-use invite MUST still be pending (unspent)!
         pending = run_json(
             [launcher_bin, "invites", "living-room", "--json"], env=env
         )["invites"]
-        assert any(i["id"] == ds_inv["id"] for i in pending), pending
+        assert any(i["id"] == dual_inv["id"] for i in pending), pending
 
         # Register a local handler for dual-screen-v1 and reopen the SAME invite.
-        mock_ds = tmp / "mock-ds-client"
-        mock_ds.write_text(
+        mock_dual = tmp / "mock-dual-client"
+        mock_dual.write_text(
             "#!/usr/bin/env python3\n"
             "import os, sys\n"
             "assert all('VT1-' not in a for a in sys.argv), sys.argv\n"
@@ -346,24 +346,24 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
             "fd = int(sys.argv[i + 1])\n"
             "tok = os.read(fd, 8192).decode().strip()\n"
             "assert tok.startswith('VT1-'), tok\n"
-            "print('MOCK_DS_OK', len(tok))\n"
+            "print('MOCK_DUAL_OK', len(tok))\n"
         )
-        os.chmod(mock_ds, 0o755)
+        os.chmod(mock_dual, 0o755)
         (cfg_dir / "handlers.ini").write_text(
-            f"[handler.vultitap-ds]\nprofile = dual-screen-v1\nexecutable = {mock_ds}\n"
+            f"[handler.dual-screen-client]\nprofile = dual-screen-v1\nexecutable = {mock_dual}\n"
         )
-        ds_open = run_cmd([launcher_bin, "open", ds_inv["token"]], env=no_ds_env)
-        assert "MOCK_DS_OK" in ds_open.stdout, ds_open.stdout
+        dual_open = run_cmd([launcher_bin, "open", dual_inv["token"]], env=no_handler_env)
+        assert "MOCK_DUAL_OK" in dual_open.stdout, dual_open.stdout
 
-        # Revoke that unspent DS invite via launcher.
+        # Revoke that unspent dual-screen invite via launcher.
         run_json(
-            [launcher_bin, "revoke-invite", "living-room", str(ds_inv["id"]), "--json"],
+            [launcher_bin, "revoke-invite", "living-room", str(dual_inv["id"]), "--json"],
             env=env,
         )
         pending_after = run_json(
             [launcher_bin, "invites", "living-room", "--json"], env=env
         )["invites"]
-        assert not any(i["id"] == ds_inv["id"] for i in pending_after), pending_after
+        assert not any(i["id"] == dual_inv["id"] for i in pending_after), pending_after
 
         # 5. Participant management: release seat + remove offline member.
         p_inv = run_json(

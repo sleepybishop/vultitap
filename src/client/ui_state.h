@@ -105,11 +105,11 @@ typedef struct {
   bool has_camera;
   bool has_microphone;
   bool multi_media;
-  bool retro_video;
+  bool pixel_video;
 } vt_av_caps;
 
 bool vt_manifest_has_gamepad(const vt_manifest *manifest);
-bool vt_manifest_is_retro_video(const vt_manifest *manifest);
+bool vt_manifest_is_pixel_video(const vt_manifest *manifest);
 void vt_client_preferred_window_size(const vt_manifest *manifest,
                                      int *width_out, int *height_out);
 

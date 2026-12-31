@@ -1404,7 +1404,7 @@ static void test_dual_screen_touch_mic(const char *cert, const char *key) {
   } while (0)
 
   /* both screens, audio, and seat 1 claim should come online together while
-   * the general client refuses seat 1 on the non-main-video DS app */
+   * the general client refuses seat 1 on the non-main-video dual-screen app */
   WAIT_DUAL(probe.top_frames >= 2 && probe.bot_frames >= 2 &&
             probe.client.audio_blocks >= 2 &&
             probe.client.rt->grant.seat == 1 &&
@@ -1418,9 +1418,9 @@ static void test_dual_screen_touch_mic(const char *cert, const char *key) {
                  compact ? "screen/bottom/zstd" : "screen/bottom/raw"));
   assert(general.rt->grant.lease == 0);
 
-  /* host receives non-zero DS FPS quality reports (~30 FPS) and zero bogus
-   * 0-FPS reports from the incompatible general client; legacy adaptation
-   * stays idle for native-stream DS apps */
+  /* host receives non-zero dual-screen FPS quality reports (~30 FPS) and zero
+   * bogus 0-FPS reports from the incompatible general client; legacy adaptation
+   * stays idle for native-stream dual-screen apps */
   vt_net_host_set_adapt(host, true);
   vt_net_host_info info = {0};
   WAIT_DUAL(host_saw_quality(host, "DualPlayer", &info));
@@ -1446,7 +1446,8 @@ static void test_dual_screen_touch_mic(const char *cert, const char *key) {
   }
   assert(general.rt->grant.lease == 0 && general.rt->reports_sent == 0);
   assert(info.adapt_level == 0 && info.adapt_step_downs == 0);
-  /* verify VULTITAP_VIDEO_PARITY wired proactive FEC onto DS video tracks */
+  /* verify VULTITAP_VIDEO_PARITY wired proactive FEC onto dual-screen video
+   * tracks */
   assert(info.delivery.proactive_parity_bytes_sent > 0);
 
   /* gamepad + stylus touch input round-trip */

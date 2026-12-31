@@ -125,7 +125,7 @@ static void stop_client(int signal_number) {
   stop_requested = 1;
 }
 
-static bool gameplay_paused(const client *viewer) {
+static bool input_paused(const client *viewer) {
   return viewer->in_launch || viewer->overlay != OVERLAY_NONE;
 }
 
@@ -164,13 +164,13 @@ static bool session_has_gamepad(const client *viewer) {
   return vt_manifest_has_gamepad(&rt->state.manifest);
 }
 
-static bool session_is_retro_video(const client *viewer) {
+static bool session_is_pixel_video(const client *viewer) {
   const vt_client_runtime *rt = viewer->rt;
   if (viewer->discover || viewer->in_launch || !rt->have_state ||
       !vt_client_wants_app(rt)) {
     return false;
   }
-  return vt_manifest_is_retro_video(&rt->state.manifest);
+  return vt_manifest_is_pixel_video(&rt->state.manifest);
 }
 
 static void clamp_window_to_display(SDL_DisplayID disp, int *w_io, int *h_io) {
@@ -249,7 +249,7 @@ static void sync_mic_capture(client *viewer) {
 
 static bool apply_logical_presentation(client *viewer, int w, int h) {
   bool int_scale =
-      viewer->prefs.integer_scale && session_is_retro_video(viewer);
+      viewer->prefs.integer_scale && session_is_pixel_video(viewer);
   SDL_RendererLogicalPresentation mode =
       int_scale ? SDL_LOGICAL_PRESENTATION_INTEGER_SCALE
                 : SDL_LOGICAL_PRESENTATION_LETTERBOX;
@@ -410,7 +410,7 @@ static bool observe_frame(client *viewer, const vt_video *frame,
 static bool apply_texture_scale(client *viewer) {
   return vt_sdl_apply_texture_scale(viewer->texture, viewer->renderer,
                                     viewer->pixel_art &&
-                                        session_is_retro_video(viewer));
+                                        session_is_pixel_video(viewer));
 }
 
 static void clear_remote_textures(client *viewer) {
@@ -900,14 +900,14 @@ static void on_rt_dirty(void *opaque) {
 }
 
 static uint16_t poll_pad_held(const client *viewer) {
-  if (gameplay_paused(viewer)) {
+  if (input_paused(viewer)) {
     return 0;
   }
   return vt_sdl_pad_poll_held(viewer->pad, &viewer->prefs);
 }
 
 static void sync_pad_state(const client *viewer) {
-  if (gameplay_paused(viewer)) {
+  if (input_paused(viewer)) {
     vt_client_set_pad_state(viewer->rt, 0, NULL);
     return;
   }
@@ -967,7 +967,7 @@ static void toggle_overlay(client *viewer) {
   } else {
     viewer->overlay = OVERLAY_NONE;
   }
-  vt_client_set_paused(viewer->rt, gameplay_paused(viewer));
+  vt_client_set_paused(viewer->rt, input_paused(viewer));
   viewer->dirty = true;
 }
 
@@ -994,7 +994,7 @@ static void disconnect_session(client *viewer) {
   viewer->overlay = OVERLAY_NONE;
   viewer->editing_nick = false;
   viewer->rebind_slot = -1;
-  vt_client_set_paused(viewer->rt, gameplay_paused(viewer));
+  vt_client_set_paused(viewer->rt, input_paused(viewer));
 }
 
 static bool profile_supported(const char *profile) {
@@ -1169,7 +1169,7 @@ static size_t build_current_av_menu(const client *viewer,
       .has_microphone = !viewer->discover && has_manifest &&
                         rt->state.manifest.microphone && viewer->want_mic,
       .multi_media = is_multi_media_session(viewer),
-      .retro_video = session_is_retro_video(viewer),
+      .pixel_video = session_is_pixel_video(viewer),
   };
   return vt_overlay_build_av_menu(items, caps);
 }
@@ -1737,7 +1737,7 @@ static bool local_events(client *viewer, bool *quit) {
         }
       }
 #if SDL_VERSION_ATLEAST(3, 4, 0)
-      if (sc == SDL_SCANCODE_F4 && session_is_retro_video(viewer) &&
+      if (sc == SDL_SCANCODE_F4 && session_is_pixel_video(viewer) &&
           SDL_GetVersion() >= SDL_VERSIONNUM(3, 4, 0)) {
         if (event.key.down && !event.key.repeat) {
           bool previous = viewer->pixel_art;
@@ -1782,7 +1782,7 @@ static bool local_events(client *viewer, bool *quit) {
       break;
     }
     case SDL_EVENT_MOUSE_MOTION:
-      if (!gameplay_paused(viewer) &&
+      if (!input_paused(viewer) &&
           SDL_ConvertEventToRenderCoordinates(viewer->renderer, &event)) {
         if (SDL_GetWindowRelativeMouseMode(viewer->window)) {
           vt_client_queue_pointer(rt, pointer_delta(event.motion.xrel),
@@ -1800,7 +1800,7 @@ static bool local_events(client *viewer, bool *quit) {
       break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
-      if (!gameplay_paused(viewer) && event.button.button >= 1 &&
+      if (!input_paused(viewer) && event.button.button >= 1 &&
           event.button.button <= 16) {
         bool rel = SDL_GetWindowRelativeMouseMode(viewer->window);
         bool abs = !rel && viewer->abs_pointer && viewer->texture_w &&
@@ -1826,7 +1826,7 @@ static bool local_events(client *viewer, bool *quit) {
       }
       break;
     case SDL_EVENT_MOUSE_WHEEL:
-      if (!gameplay_paused(viewer) &&
+      if (!input_paused(viewer) &&
           vt_client_input_endpoint(rt, VT_DEVICE_POINTER)) {
         int16_t wx = pointer_wheel_delta(event.wheel.x);
         int16_t wy = pointer_wheel_delta(event.wheel.y);
@@ -1880,7 +1880,7 @@ static bool paint_launch(client *viewer) {
   SDL_SetRenderDrawColor(r, 236, 239, 244, 255);
   SDL_RenderDebugText(r, 156, 36, "VULTITAP");
   SDL_SetRenderDrawColor(r, 143, 188, 187, 255);
-  SDL_RenderDebugText(r, 86, 52, "Pass a controller across the internet");
+  SDL_RenderDebugText(r, 56, 52, "Share media, telemetry and control");
 
   static const char *const buttons[] = {
       "Paste invitation (Ctrl+V)",
@@ -2566,7 +2566,7 @@ static bool present(client *viewer) {
     } else if (rt->want_any_seat && rt->can_play) {
       vt_str_copy(mode, sizeof(mode), "Waiting for open seat");
     }
-    const char *scaling = (viewer->pixel_art && session_is_retro_video(viewer))
+    const char *scaling = (viewer->pixel_art && session_is_pixel_video(viewer))
                               ? " | PixelArt"
                               : "";
     if (rt->have_latency) {
@@ -2751,7 +2751,7 @@ static bool run(client *viewer, uint64_t frame_limit) {
         viewer->last_ui_tick_ns = now;
         viewer->dirty = true;
       }
-      bool relative = !viewer->abs_pointer && !gameplay_paused(viewer) &&
+      bool relative = !viewer->abs_pointer && !input_paused(viewer) &&
                       rt->focused && rt->grant.lease && !rt->release &&
                       vt_client_input_endpoint(rt, VT_DEVICE_POINTER);
       if (relative != SDL_GetWindowRelativeMouseMode(viewer->window)) {
