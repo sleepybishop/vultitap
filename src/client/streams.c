@@ -409,7 +409,7 @@ static bool resolve(vt_client_streams *s, vt_client_runtime *rt,
     }
   } else if (rt->state.manifest.multi_media) {
     /* subscribe to best video and audio track per remote seat */
-    uint32_t my_seat = rt->grant.lease ? rt->seat : 0u;
+    uint32_t my_seat = rt->grant.lease ? rt->grant.seat : 0u;
     int best_vid[VT_MAX_ENDPOINTS + 1];
     int best_vid_rank[VT_MAX_ENDPOINTS + 1];
     int best_aud[VT_MAX_ENDPOINTS + 1];

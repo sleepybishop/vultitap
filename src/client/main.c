@@ -173,6 +173,29 @@ static bool session_is_retro_video(const client *viewer) {
   return vt_manifest_is_retro_video(&rt->state.manifest);
 }
 
+static void clamp_window_to_display(SDL_DisplayID disp, int *w_io, int *h_io) {
+  SDL_Rect usable = {0};
+  if (!disp || !SDL_GetDisplayUsableBounds(disp, &usable) || usable.w <= 0 ||
+      usable.h <= 0) {
+    return;
+  }
+  int w = *w_io;
+  int h = *h_io;
+  int max_w = usable.w > 64 ? usable.w - 32 : usable.w;
+  int max_h = usable.h > 96 ? usable.h - 64 : usable.h;
+  if (w > max_w || h > max_h) {
+    if ((int64_t)w * max_h >= (int64_t)h * max_w) {
+      h = (int)(((int64_t)h * max_w + w / 2) / w);
+      w = max_w;
+    } else {
+      w = (int)(((int64_t)w * max_h + h / 2) / h);
+      h = max_h;
+    }
+  }
+  *w_io = w;
+  *h_io = h;
+}
+
 static void apply_preferred_window_size(client *viewer) {
   if (!viewer || !viewer->window || viewer->local_observer ||
       viewer->prefs.fullscreen || viewer->user_resized || viewer->in_launch ||
@@ -186,22 +209,7 @@ static void apply_preferred_window_size(client *viewer) {
   int w = VT_SDL_UI_CANVAS_W;
   int h = VT_SDL_UI_CANVAS_H;
   vt_client_preferred_window_size(&rt->state.manifest, &w, &h);
-  SDL_DisplayID disp = SDL_GetDisplayForWindow(viewer->window);
-  SDL_Rect usable = {0};
-  if (disp && SDL_GetDisplayUsableBounds(disp, &usable) && usable.w > 0 &&
-      usable.h > 0) {
-    int max_w = usable.w > 64 ? usable.w - 32 : usable.w;
-    int max_h = usable.h > 96 ? usable.h - 64 : usable.h;
-    if (w > max_w || h > max_h) {
-      if ((int64_t)w * max_h >= (int64_t)h * max_w) {
-        h = (int)(((int64_t)h * max_w + w / 2) / w);
-        w = max_w;
-      } else {
-        w = (int)(((int64_t)w * max_h + h / 2) / h);
-        h = max_h;
-      }
-    }
-  }
+  clamp_window_to_display(SDL_GetDisplayForWindow(viewer->window), &w, &h);
   int cur_w = 0, cur_h = 0;
   SDL_GetWindowSize(viewer->window, &cur_w, &cur_h);
   if (cur_w != w || cur_h != h) {
@@ -240,9 +248,11 @@ static void sync_mic_capture(client *viewer) {
 }
 
 static bool apply_logical_presentation(client *viewer, int w, int h) {
+  bool int_scale =
+      viewer->prefs.integer_scale && session_is_retro_video(viewer);
   SDL_RendererLogicalPresentation mode =
-      viewer->prefs.integer_scale ? SDL_LOGICAL_PRESENTATION_INTEGER_SCALE
-                                  : SDL_LOGICAL_PRESENTATION_LETTERBOX;
+      int_scale ? SDL_LOGICAL_PRESENTATION_INTEGER_SCALE
+                : SDL_LOGICAL_PRESENTATION_LETTERBOX;
   return SDL_SetRenderLogicalPresentation(viewer->renderer, w, h, mode);
 }
 
@@ -399,7 +409,8 @@ static bool observe_frame(client *viewer, const vt_video *frame,
 
 static bool apply_texture_scale(client *viewer) {
   return vt_sdl_apply_texture_scale(viewer->texture, viewer->renderer,
-                                    viewer->pixel_art);
+                                    viewer->pixel_art &&
+                                        session_is_retro_video(viewer));
 }
 
 static void clear_remote_textures(client *viewer) {
@@ -645,6 +656,9 @@ static bool on_rt_playback_refresh(void *opaque, bool wants_app,
     return true;
   }
   const vt_manifest *manifest = &viewer->rt->state.manifest;
+  if (wants_app) {
+    apply_preferred_window_size(viewer);
+  }
   if (!wants_app || !manifest->width || !manifest->height) {
     if (!reconnecting) {
       clear_texture(viewer);
@@ -656,7 +670,6 @@ static bool on_rt_playback_refresh(void *opaque, bool wants_app,
   }
   /* Allocate the texture when the first frame supplies its pixel format. */
   clear_texture(viewer);
-  apply_preferred_window_size(viewer);
   return apply_logical_presentation(viewer, (int)manifest->width,
                                     (int)manifest->height);
 }
@@ -1151,10 +1164,10 @@ static size_t build_current_av_menu(const client *viewer,
       .in_launch = viewer->in_launch,
       .has_audio = !viewer->discover && has_manifest &&
                    rt->state.manifest.audio_rate > 0,
-      .has_camera =
-          has_manifest && rt->state.manifest.camera && viewer->want_camera,
-      .has_microphone =
-          has_manifest && rt->state.manifest.microphone && viewer->want_mic,
+      .has_camera = !viewer->discover && is_multi_media_session(viewer) &&
+                    rt->state.manifest.camera && viewer->want_camera,
+      .has_microphone = !viewer->discover && has_manifest &&
+                        rt->state.manifest.microphone && viewer->want_mic,
       .multi_media = is_multi_media_session(viewer),
       .retro_video = session_is_retro_video(viewer),
   };
@@ -1169,7 +1182,9 @@ static bool handle_av_adjust(client *viewer, int delta) {
     return true;
   }
   if (viewer->overlay_cursor < 0 || viewer->overlay_cursor >= (int)count) {
-    viewer->overlay_cursor = 0;
+    viewer->overlay_cursor = (int)count - 1;
+    viewer->dirty = true;
+    return true;
   }
   vt_av_item item = items[viewer->overlay_cursor];
   bool changed = false;
@@ -1218,6 +1233,9 @@ static bool handle_av_adjust(client *viewer, int delta) {
   case VT_AV_ITEM_FULLSCREEN:
     viewer->prefs.fullscreen = !viewer->prefs.fullscreen;
     SDL_SetWindowFullscreen(viewer->window, viewer->prefs.fullscreen);
+    if (!viewer->prefs.fullscreen) {
+      apply_preferred_window_size(viewer);
+    }
     changed = true;
     break;
   case VT_AV_ITEM_INTEGER_SCALE:
@@ -1378,12 +1396,17 @@ static bool handle_menu_nav(client *viewer, int dir, bool confirm, bool back,
     if (back) {
       resume_from_overlay(viewer);
     } else if (dir != 0 && count) {
+      if (viewer->overlay_cursor < 0 || viewer->overlay_cursor >= (int)count) {
+        viewer->overlay_cursor = (int)count - 1;
+      }
       viewer->overlay_cursor =
           wrap_cursor(viewer->overlay_cursor, (int)count, dir);
       viewer->dirty = true;
     } else if (confirm && count) {
-      if (viewer->overlay_cursor >= (int)count) {
-        viewer->overlay_cursor = 0;
+      if (viewer->overlay_cursor < 0 || viewer->overlay_cursor >= (int)count) {
+        viewer->overlay_cursor = (int)count - 1;
+        viewer->dirty = true;
+        return true;
       }
       handle_main_menu_action(viewer, items[viewer->overlay_cursor].action,
                               quit);
@@ -1400,12 +1423,17 @@ static bool handle_menu_nav(client *viewer, int dir, bool confirm, bool back,
       }
       set_overlay(viewer, viewer->in_launch ? OVERLAY_NONE : OVERLAY_MAIN);
     } else if (dir != 0 && count) {
+      if (viewer->overlay_cursor < 0 || viewer->overlay_cursor >= (int)count) {
+        viewer->overlay_cursor = (int)count - 1;
+      }
       viewer->overlay_cursor =
           wrap_cursor(viewer->overlay_cursor, (int)count, dir);
       viewer->dirty = true;
     } else if (confirm && count) {
       if (viewer->overlay_cursor < 0 || viewer->overlay_cursor >= (int)count) {
-        viewer->overlay_cursor = 0;
+        viewer->overlay_cursor = (int)count - 1;
+        viewer->dirty = true;
+        return true;
       }
       if (items[viewer->overlay_cursor] == VT_AV_ITEM_BACK) {
         set_overlay(viewer,
@@ -1487,8 +1515,10 @@ static bool local_events(client *viewer, bool *quit) {
       viewer->dirty = true;
       break;
     case SDL_EVENT_WINDOW_RESIZED:
-      if (event.window.data1 != viewer->auto_win_w ||
-          event.window.data2 != viewer->auto_win_h) {
+      if (!viewer->prefs.fullscreen &&
+          !(SDL_GetWindowFlags(viewer->window) & SDL_WINDOW_FULLSCREEN) &&
+          (event.window.data1 != viewer->auto_win_w ||
+           event.window.data2 != viewer->auto_win_h)) {
         viewer->user_resized = true;
       }
       viewer->dirty = true;
@@ -1729,6 +1759,9 @@ static bool local_events(client *viewer, bool *quit) {
       if (sc == SDL_SCANCODE_F11 && event.key.down && !event.key.repeat) {
         viewer->prefs.fullscreen = !viewer->prefs.fullscreen;
         SDL_SetWindowFullscreen(viewer->window, viewer->prefs.fullscreen);
+        if (!viewer->prefs.fullscreen) {
+          apply_preferred_window_size(viewer);
+        }
         save_prefs(viewer);
         viewer->dirty = true;
         break;
@@ -1942,19 +1975,20 @@ static bool paint_connecting(client *viewer) {
                          255);
   SDL_RenderDebugTextFormat(r, 68, 158, "%s Connected to %.18s", s2,
                             rt->state.app_id[0] ? rt->state.app_id : "session");
+  const char *seat_word = session_has_gamepad(viewer) ? "Player" : "Seat";
   char seat_line[48];
   if (rt->grant.lease) {
-    snprintf(seat_line, sizeof(seat_line), "%s Player %u assigned", s3,
+    snprintf(seat_line, sizeof(seat_line), "%s %s %u assigned", s3, seat_word,
              rt->grant.seat);
   } else if (rt->invited && !rt->have_welcome) {
     snprintf(seat_line, sizeof(seat_line), "[..] Checking permissions");
   } else if (active && !viewer->discover && !vt_client_can_present(rt)) {
     snprintf(seat_line, sizeof(seat_line), "[--] Needs specialized client");
   } else if (rt->seat && vt_client_seat_lease(&rt->state, rt->seat)) {
-    snprintf(seat_line, sizeof(seat_line), "[..] Player %u occupied (watching)",
-             rt->seat);
+    snprintf(seat_line, sizeof(seat_line), "[..] %s %u occupied (watching)",
+             seat_word, rt->seat);
   } else if (rt->seat) {
-    snprintf(seat_line, sizeof(seat_line), "%s Claiming Player %u", s3,
+    snprintf(seat_line, sizeof(seat_line), "%s Claiming %s %u", s3, seat_word,
              rt->seat);
   } else if (rt->want_any_seat && rt->can_play) {
     if (!rt->have_state || !vt_client_wants_app(rt) ||
@@ -2061,6 +2095,10 @@ static bool paint_overlay(client *viewer) {
     vt_overlay_item items[VT_OVERLAY_MENU_MAX];
     size_t count = 0;
     build_current_menu(viewer, items, &count);
+    if (count &&
+        (viewer->overlay_cursor < 0 || viewer->overlay_cursor >= (int)count)) {
+      viewer->overlay_cursor = (int)count - 1;
+    }
     for (size_t i = 0; i < count; i++) {
       float y = 94.0f + (float)i * 20.0f;
       if ((int)i == viewer->overlay_cursor) {
@@ -2081,6 +2119,10 @@ static bool paint_overlay(client *viewer) {
                         viewer->in_launch ? "Settings" : "Audio & video");
     vt_av_item items[VT_AV_MENU_MAX];
     size_t count = build_current_av_menu(viewer, items);
+    if (count &&
+        (viewer->overlay_cursor < 0 || viewer->overlay_cursor >= (int)count)) {
+      viewer->overlay_cursor = (int)count - 1;
+    }
     float start_y = count > 8 ? 80.0f : 84.0f;
     float pitch = count > 8 ? 20.0f : 22.0f;
     for (size_t i = 0; i < count; i++) {
@@ -2320,9 +2362,12 @@ static bool paint_multi_media_view(client *viewer, uint64_t now_ns) {
   size_t remotes[VT_MULTI_MAX_REMOTE];
   size_t nremote = 0;
   for (size_t i = 0; i < VT_MULTI_MAX_REMOTE; i++) {
-    if (viewer->remote[i].tex && viewer->remote[i].last_ns &&
-        now_ns - viewer->remote[i].last_ns < stale_ns) {
-      remotes[nremote++] = i;
+    if (viewer->remote[i].tex && viewer->remote[i].last_ns) {
+      if (now_ns - viewer->remote[i].last_ns < stale_ns) {
+        remotes[nremote++] = i;
+      } else {
+        viewer->remote[i].last_ns = 0;
+      }
     }
   }
   bool have_self = viewer->self_tex && !viewer->cam_muted;
@@ -2513,14 +2558,17 @@ static bool present(client *viewer) {
                    ? viewer->selected.label
                    : stream_status(viewer->selection_status));
     } else if (rt->seat) {
-      snprintf(mode, sizeof(mode), "Player %u%s", rt->seat,
+      const char *seat_word = session_has_gamepad(viewer) ? "Player" : "Seat";
+      snprintf(mode, sizeof(mode), "%s %u%s", seat_word, rt->seat,
                rt->grant.lease                              ? ""
                : vt_client_seat_lease(&rt->state, rt->seat) ? " (occupied)"
                                                             : " (available)");
     } else if (rt->want_any_seat && rt->can_play) {
       vt_str_copy(mode, sizeof(mode), "Waiting for open seat");
     }
-    const char *scaling = viewer->pixel_art ? " | PixelArt" : "";
+    const char *scaling = (viewer->pixel_art && session_is_retro_video(viewer))
+                              ? " | PixelArt"
+                              : "";
     if (rt->have_latency) {
       snprintf(title, sizeof(title),
                "Vultitap | %s | %s%s | %.1f ms (Esc or ;: menu)", app, mode,
@@ -2596,6 +2644,7 @@ static bool run(client *viewer, uint64_t frame_limit) {
     if (viewer->return_to_launch) {
       viewer->return_to_launch = false;
       disconnect_session(viewer);
+      viewer->user_resized = false;
       viewer->in_launch = true;
       viewer->launch_settings = false;
       vt_client_set_paused(rt, true);
@@ -3292,19 +3341,29 @@ int main(int argc, char **argv) {
   if (!observe) {
     SDL_SetAppMetadata("Vultitap", NULL, "vultitap-client");
   }
-  int init_w =
-      (!launch_screen && (want_camera || want_mic)) ? 1280 : VT_SDL_UI_CANVAS_W;
-  int init_h =
-      (!launch_screen && (want_camera || want_mic)) ? 720 : VT_SDL_UI_CANVAS_H;
-  viewer->auto_win_w = init_w;
-  viewer->auto_win_h = init_h;
   bool ok = viewer->rt != NULL && sigemptyset(&action.sa_mask) == 0 &&
             sigaction(SIGINT, &action, NULL) == 0 &&
-            sigaction(SIGTERM, &action, NULL) == 0 &&
-            (observe ||
-             (SDL_Init(sdl_flags) &&
-              SDL_CreateWindowAndRenderer("Vultitap", init_w, init_h, win_flags,
-                                          &viewer->window, &viewer->renderer)));
+            sigaction(SIGTERM, &action, NULL) == 0;
+  if (ok && !observe) {
+    ok = SDL_Init(sdl_flags);
+    if (ok) {
+      int init_w = (!launch_screen && (want_camera || want_mic))
+                       ? 1280
+                       : VT_SDL_UI_CANVAS_W;
+      int init_h = (!launch_screen && (want_camera || want_mic))
+                       ? 720
+                       : VT_SDL_UI_CANVAS_H;
+      if (!local_observer) {
+        clamp_window_to_display(SDL_GetPrimaryDisplay(), &init_w, &init_h);
+      }
+      ok = SDL_CreateWindowAndRenderer("Vultitap", init_w, init_h, win_flags,
+                                       &viewer->window, &viewer->renderer);
+      if (ok) {
+        SDL_GetWindowSize(viewer->window, &viewer->auto_win_w,
+                          &viewer->auto_win_h);
+      }
+    }
+  }
   if (ok && !observe) {
     if (local_observer) {
       SDL_HideCursor();

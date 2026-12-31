@@ -1925,9 +1925,10 @@ static bool service_requests(vt_client_runtime *rt, uint64_t now) {
           vt_client_seat_lease(&rt->state, rt->seat)) {
         if (!p->occupied_notified) {
           char msg[96];
-          snprintf(msg, sizeof(msg),
-                   "Player %u is occupied - watching until available",
-                   rt->seat);
+          snprintf(
+              msg, sizeof(msg), "%s %u is occupied - watching until available",
+              vt_manifest_has_gamepad(&rt->state.manifest) ? "Player" : "Seat",
+              rt->seat);
           notify_toast(rt, VT_TOAST_WARN, msg);
           p->occupied_notified = true;
         }
@@ -2266,7 +2267,11 @@ static void apply_decision(vt_client_runtime *rt,
         (void)vt_streams_resync_audio(p->streams, rt);
       }
       char msg[64];
-      snprintf(msg, sizeof(msg), "Playing as Player %u", rt->grant.seat);
+      snprintf(msg, sizeof(msg),
+               vt_manifest_has_gamepad(&rt->state.manifest)
+                   ? "Playing as Player %u"
+                   : "Active in Seat %u",
+               rt->grant.seat);
       notify_toast(rt, VT_TOAST_INFO, msg);
     } else {
       if (rt->want_any_seat && rt->can_play &&
@@ -2342,7 +2347,10 @@ static bool apply_state(vt_client_runtime *rt, const vt_net_state *state) {
         if (host_released) {
           rt->seat = 0;
           rt->want_any_seat = false;
-          notify_toast(rt, VT_TOAST_WARN, "Your controller seat was released");
+          notify_toast(rt, VT_TOAST_WARN,
+                       vt_manifest_has_gamepad(&rt->state.manifest)
+                           ? "Your controller seat was released"
+                           : "Your seat was released");
         }
       }
       rt->state = *state;
