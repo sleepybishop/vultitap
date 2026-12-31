@@ -14,6 +14,39 @@ Imagine playing a dual-screen game with the top screen on your TV and the
 touch screen on your handheld. A friend watches both screens on a laptop.
 All three devices share one game.
 
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/dual-screen-top.png" alt="Dual-screen top display with active gamepad buttons and mic meter" width="360"><br>
+      <strong>Top screen (<code>screen/top</code>)</strong><br>
+      <sub>Main video with live gamepad and mic input</sub><br><br>
+      <img src="docs/images/badge-human-consumes.png" alt="Human consumes" width="150">
+      <img src="docs/images/badge-human-creates.png" alt="Human creates" width="150">
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/dual-screen-bottom.png" alt="Dual-screen bottom touch grid with stylus trail" width="360"><br>
+      <strong>Touch screen (<code>screen/bottom</code>)</strong><br>
+      <sub>Secondary display with live stylus tracking</sub><br><br>
+      <img src="docs/images/badge-human-consumes.png" alt="Human consumes" width="150">
+      <img src="docs/images/badge-human-creates.png" alt="Human creates" width="150">
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/dual-screen-telemetry.png" alt="Telemetry stream card showing live JSON state" width="360"><br>
+      <strong>Telemetry (<code>state/card</code>)</strong><br>
+      <sub>Structured state stream emitted by the app</sub><br><br>
+      <img src="docs/images/badge-agent-consumes.png" alt="Agent consumes" width="150">
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/dual-screen-messages.png" alt="App messages and declared assist input card" width="360"><br>
+      <strong>Messages &amp; input (<code>card.*</code> / <code>assist/pad</code>)</strong><br>
+      <sub>Commands and declared inputs sent back to the app</sub><br><br>
+      <img src="docs/images/badge-agent-creates.png" alt="Agent creates" width="150">
+    </td>
+  </tr>
+</table>
+
 ## Concepts
 
 - A **host** runs one app at a time. Its **session** keeps everyone connected across app switches.
