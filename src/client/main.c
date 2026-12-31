@@ -2450,10 +2450,17 @@ static bool run(client *viewer, uint64_t frame_limit) {
           (void)update_self_texture(viewer, &cam_frame);
           if (rt->ready && rt->grant.lease && rt->state.manifest.camera) {
             unsigned fps = vt_media_capture_camera_fps(viewer->capture);
-            unsigned kbps =
-                (size_t)cam_frame.width * cam_frame.height >= 1280u * 720u
-                    ? 1500u
-                    : 800u;
+            unsigned kbps = rt->state.manifest.camera_bitrate_kbps;
+            if (!kbps) {
+              kbps = (size_t)cam_frame.width * cam_frame.height >= 1280u * 720u
+                         ? 1500u
+                         : 800u;
+            }
+            if (kbps < 100u) {
+              kbps = 100u;
+            } else if (kbps > 20000u) {
+              kbps = 20000u;
+            }
             (void)vt_client_send_camera_frame(rt, &cam_frame, fps, kbps, false);
           }
         }

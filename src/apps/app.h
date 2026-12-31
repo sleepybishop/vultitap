@@ -76,6 +76,8 @@ typedef struct {
   bool camera;      /* packed RGB565 at the declared width and height */
   bool microphone;  /* stereo PCM16 at the declared audio rate */
   bool multi_media; /* true when app accepts per-seat camera/mic streams */
+  /* optional camera uplink bitrate hint in kbps; 0 uses client default */
+  uint32_t camera_bitrate_kbps;
   /* scheduling hint for named displays, carried by IPC v2 */
   uint32_t native_video_fps;
   bool checkpoints;       /* true when app supports snapshot/restore */

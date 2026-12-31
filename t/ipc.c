@@ -235,12 +235,14 @@ static void check_framing(void) {
       .camera = true,
       .microphone = true,
       .multi_media = true,
+      .camera_bitrate_kbps = 3000,
   };
   uint8_t mm_wire[VT_SESSION_MANIFEST_MAX];
   size_t mm_len = vt_encode_session_manifest(mm_wire, &mm_in);
   vt_manifest mm_out = {0};
   CHECK(vt_decode_session_manifest(mm_wire, mm_len, &mm_out));
-  CHECK(mm_out.multi_media && mm_out.camera && mm_out.microphone);
+  CHECK(mm_out.multi_media && mm_out.camera && mm_out.microphone &&
+        mm_out.camera_bitrate_kbps == 3000);
 
   vt_ipc_tx cam_tx = {0};
   uint8_t fake_h264[8] = {0, 0, 0, 1, 0x65, 0xaa, 0xbb, 0xcc};

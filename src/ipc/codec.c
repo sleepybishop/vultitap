@@ -115,15 +115,19 @@ bool vt_ipc_decode_input(const uint8_t *bytes, size_t len, vt_input *input) {
 }
 
 size_t vt_encode_session_manifest(uint8_t *bytes, const vt_manifest *manifest) {
+  uint32_t cam_kbps = manifest->camera_bitrate_kbps;
+  if (cam_kbps > 65535u) {
+    cam_kbps = 65535u;
+  }
   vt_put32(bytes, manifest->width);
   vt_put32(bytes + 4, manifest->height);
   vt_put32(bytes + 8, manifest->ticks_per_second);
   vt_put32(bytes + 12, manifest->audio_rate);
   vt_put32(bytes + 16, (uint32_t)manifest->endpoint_count);
-  vt_put32(bytes + 20, (uint32_t)manifest->camera |
-                           ((uint32_t)manifest->microphone << 1) |
-                           ((uint32_t)manifest->app_messages << 2) |
-                           ((uint32_t)manifest->multi_media << 3));
+  vt_put32(bytes + 20,
+           (uint32_t)manifest->camera | ((uint32_t)manifest->microphone << 1) |
+               ((uint32_t)manifest->app_messages << 2) |
+               ((uint32_t)manifest->multi_media << 3) | (cam_kbps << 16));
   for (size_t index = 0; index < manifest->endpoint_count; index++) {
     uint8_t *endpoint = bytes + 24 + index * 12;
     vt_put32(endpoint, manifest->endpoints[index].seat);
@@ -140,7 +144,8 @@ bool vt_decode_session_manifest(const uint8_t *bytes, size_t length,
   }
   uint32_t count = vt_get32(bytes + 16);
   uint32_t media = vt_get32(bytes + 20);
-  if (count > VT_MAX_ENDPOINTS || length != 24 + 12 * count || media > 15) {
+  if (count > VT_MAX_ENDPOINTS || length != 24 + 12 * count ||
+      (media & 0xfff0u) != 0) {
     return false;
   }
   vt_manifest decoded = {
@@ -153,6 +158,7 @@ bool vt_decode_session_manifest(const uint8_t *bytes, size_t length,
       .microphone = (media & 2) != 0,
       .app_messages = (media & 4) != 0,
       .multi_media = (media & 8) != 0,
+      .camera_bitrate_kbps = media >> 16,
   };
   bool has_video = decoded.width != 0 || decoded.height != 0;
   if (has_video && (!decoded.width || !decoded.height ||
