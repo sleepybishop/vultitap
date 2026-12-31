@@ -901,12 +901,27 @@ int vt_session_wait_fd(const vt_session *session) {
              : -1;
 }
 
+static void drain_input_acks(vt_session *session) {
+  if (!session || !session->runner) {
+    return;
+  }
+  uint64_t gen = 0, owner = 0, updated_ns = 0;
+  vt_binding_grant grant = {0};
+  while (vt_app_runner_take_input_ack(session->runner, &gen, &owner, &grant,
+                                      &updated_ns)) {
+    if (gen == session->router.generation) {
+      vt_router_ack_input_data(&session->router, owner, &grant, updated_ns);
+    }
+  }
+}
+
 int vt_session_step(vt_session *session, uint64_t now_ns,
                     uint64_t *next_wake_ns) {
   *next_wake_ns = UINT64_MAX;
   if (!session->entry) {
     return 0;
   }
+  drain_input_acks(session);
   bool ok = session->runner ? !vt_app_runner_failed(session->runner)
                             : session->entry->ops->step(session->app, now_ns,
                                                         next_wake_ns) == 0;
@@ -976,7 +991,7 @@ bool vt_session_neutralize_inputs(vt_session *session, uint64_t owner,
                                   const vt_grant *grant,
                                   const uint8_t *held_keys,
                                   size_t held_key_bytes) {
-  if (!session || !session->app ||
+  if (!session || (!session->runner && !session->app) ||
       !vt_router_owns_seat(&session->router, owner, grant)) {
     return false;
   }
@@ -1238,14 +1253,21 @@ bool vt_session_input_data(vt_session *session, uint64_t owner,
                                      size, &offer)) {
     return false;
   }
+  if (session->runner) {
+    if (!vt_app_runner_input_data(session->runner, owner, grant, offer.name,
+                                  sequence, data, size, now_ns)) {
+      return false;
+    }
+    /* advance sequence now; expiry timestamp updates when app callback accepts
+     */
+    vt_router_commit_input_data(&session->router, owner, grant, sequence,
+                                now_ns, false);
+    return true;
+  }
   bool accepted =
-      session->runner
-          ? vt_app_runner_input_data(session->runner, offer.name, offer.binding,
-                                     sequence, data, size)
-          : (session->entry && session->entry->ops->input_data &&
-             session->entry->ops->input_data(session->app, offer.name,
-                                             offer.binding, sequence, data,
-                                             size));
+      session->entry && session->entry->ops->input_data &&
+      session->entry->ops->input_data(session->app, offer.name, offer.binding,
+                                      sequence, data, size);
   vt_router_commit_input_data(&session->router, owner, grant, sequence, now_ns,
                               accepted);
   return accepted;
@@ -1262,6 +1284,7 @@ uint64_t vt_session_expire_input_grants(vt_session *session, uint64_t now_ns,
   if (!session) {
     return UINT64_MAX;
   }
+  drain_input_acks(session);
   input_revoke_trampoline tramp = {session, on_expired, context};
   return vt_router_expire_inputs(&session->router, now_ns,
                                  on_input_revoked_trampoline, &tramp);

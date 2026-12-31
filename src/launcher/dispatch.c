@@ -105,6 +105,11 @@ typedef struct {
   vt_handler_registry *reg;
   enum { SEC_NONE = 0, SEC_HANDLER, SEC_DEFAULTS } section;
   vt_client_handler *cur;
+  struct {
+    char profile[VT_INVITE_PROFILE_SIZE];
+    char name[VT_HANDLER_NAME_MAX];
+  } defaults[VT_MAX_HANDLERS];
+  size_t default_count;
 } handlers_ini_ctx;
 
 static bool handlers_ini_cb(void *opaque, unsigned line_no, vt_ini_event ev,
@@ -140,11 +145,21 @@ static bool handlers_ini_cb(void *opaque, unsigned line_no, vt_ini_event ev,
       (void)copy_str(c->cur->executable, sizeof(c->cur->executable), val);
     }
   } else if (c->section == SEC_DEFAULTS) {
-    for (size_t i = 0; i < c->reg->count; i++) {
-      if (!strcmp(c->reg->entries[i].profile, key) &&
-          !strcmp(c->reg->entries[i].name, val)) {
-        c->reg->entries[i].preferred = true;
+    size_t slot = c->default_count;
+    for (size_t i = 0; i < c->default_count; i++) {
+      if (!strcmp(c->defaults[i].profile, key)) {
+        slot = i;
+        break;
       }
+    }
+    if (slot < VT_MAX_HANDLERS) {
+      if (slot == c->default_count) {
+        c->default_count++;
+      }
+      (void)copy_str(c->defaults[slot].profile,
+                     sizeof(c->defaults[slot].profile), key);
+      (void)copy_str(c->defaults[slot].name, sizeof(c->defaults[slot].name),
+                     val);
     }
   }
   return true;
@@ -168,6 +183,14 @@ void vt_handlers_load(const char *store_dir, vt_handler_registry *reg) {
   }
   handlers_ini_ctx ctx = {.reg = reg};
   (void)vt_ini_parse_file(path, 65536, handlers_ini_cb, &ctx, NULL);
+  for (size_t d = 0; d < ctx.default_count; d++) {
+    for (size_t i = 0; i < reg->count; i++) {
+      if (!strcmp(reg->entries[i].profile, ctx.defaults[d].profile) &&
+          !strcmp(reg->entries[i].name, ctx.defaults[d].name)) {
+        reg->entries[i].preferred = true;
+      }
+    }
+  }
 }
 
 bool vt_handlers_select(const vt_handler_registry *reg, const char *profile,

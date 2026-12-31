@@ -4015,7 +4015,11 @@ static void test_multi_media_control_and_mic_negotiation(const char *cert,
       .config = {.width = 32, .height = 32, .config_text = "multi-media=1"},
   }};
   vt_session *session = vt_session_create(catalog, 1);
-  assert(session && vt_session_select(session, "pen-mm") == VT_SELECT_OK);
+  assert(session);
+  vt_wake app_wake;
+  assert(vt_wake_open(&app_wake));
+  vt_session_use_app_thread(session, app_wake.write_fd);
+  assert(vt_session_select(session, "pen-mm") == VT_SELECT_OK);
   uint16_t port = pick_udp_port();
   vt_invites invites;
   assert(vt_invites_init(&invites, "127.0.0.1", port, "127.0.0.1", cert));
@@ -4122,6 +4126,16 @@ static void test_multi_media_control_and_mic_negotiation(const char *cert,
     pump_all(hctx, host, session, clients, 1);
   }
 
+  /* focus loss with active media neutralizes pen on host while keeping seat */
+  vt_client_set_media_active(probe.client.rt, true);
+  vt_client_set_focused(probe.client.rt, false);
+  end = vt_ipc_now() + UINT64_C(4000000000);
+  while (probe.px[1] != 0) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 1);
+  }
+  assert(probe.client.rt->grant.seat == 1 && probe.px[13] == 0);
+
   /* raw mismatched-rate packet sent directly on mic stream must be rejected */
   uint16_t mic_before = probe.px[12];
   assert(vt_net_send_microphone(probe.client.rt->mic_stream,
@@ -4138,7 +4152,175 @@ static void test_multi_media_control_and_mic_negotiation(const char *cert,
   qlinq_context_destroy(hctx);
   vt_invites_clear(&invites);
   vt_session_destroy(session);
+  vt_wake_close(&app_wake);
   puts("Multi-media control neutralization and mic codec negotiation passed.");
+}
+
+typedef struct {
+  vt_outputs out;
+  uint64_t next_ns;
+  uint64_t frames;
+  uint8_t y[640 * 360];
+  uint8_t u[320 * 180];
+  uint8_t v[320 * 180];
+} yuv_small_app;
+
+static int yuv_small_open(const vt_config *cfg, const vt_outputs *out,
+                          vt_app **out_app) {
+  (void)cfg;
+  yuv_small_app *a = calloc(1, sizeof(*a));
+  if (!a) {
+    return -1;
+  }
+  a->out = *out;
+  memset(a->y, 200, sizeof(a->y));
+  memset(a->u, 80, sizeof(a->u));
+  memset(a->v, 220, sizeof(a->v));
+  *out_app = (vt_app *)a;
+  return 0;
+}
+
+static int yuv_small_describe(vt_app *app, vt_manifest *out) {
+  (void)app;
+  memset(out, 0, sizeof(*out));
+  out->width = 640;
+  out->height = 360;
+  out->ticks_per_second = 30;
+  return 0;
+}
+
+static bool yuv_small_input(vt_app *app, const vt_input *input) {
+  (void)app;
+  (void)input;
+  return true;
+}
+
+static int yuv_small_reset(vt_app *app, uint32_t seat) {
+  (void)app;
+  (void)seat;
+  return 0;
+}
+
+static int yuv_small_step(vt_app *app, uint64_t now_ns, uint64_t *next_ns) {
+  yuv_small_app *a = (yuv_small_app *)app;
+  if (a->next_ns == 0 || now_ns >= a->next_ns) {
+    a->frames++;
+    vt_video f = {
+        .width = 640,
+        .height = 360,
+        .index = a->frames,
+        .pts_ns = now_ns,
+        .format = VT_PIXFMT_YUV420P,
+        .planes = {a->y, a->u, a->v},
+        .plane_pitch = {640, 320, 320},
+    };
+    if (a->out.video) {
+      a->out.video(a->out.context, a->out.generation, &f);
+    }
+    a->next_ns = now_ns + UINT64_C(33333333);
+  }
+  if (next_ns) {
+    *next_ns = a->next_ns;
+  }
+  return 0;
+}
+
+static void yuv_small_close(vt_app *app) { free(app); }
+
+static const vt_app_ops_v1 yuv_small_ops = {
+    .version = VT_APP_VERSION,
+    .open = yuv_small_open,
+    .describe = yuv_small_describe,
+    .input = yuv_small_input,
+    .reset_seat = yuv_small_reset,
+    .step = yuv_small_step,
+    .close = yuv_small_close,
+};
+
+typedef struct {
+  test_client client;
+  unsigned frames;
+  uint32_t width;
+  uint32_t height;
+} yuv_small_probe;
+
+static bool on_yuv_small_frame(void *opaque, const vt_video *frame,
+                               const vt_client_video_timing *timing) {
+  (void)timing;
+  yuv_small_probe *p = opaque;
+  if (frame && frame->width == 640 && frame->height == 360) {
+    p->frames++;
+    p->width = frame->width;
+    p->height = frame->height;
+  }
+  return true;
+}
+
+static void test_small_yuv420p_default_delivery(const char *cert,
+                                                const char *key) {
+  /* verify 640x360 YUV420P frames deliver under default runtime settings */
+  const char *prev_codecs = getenv("VULTITAP_CODECS");
+  char saved_codecs[32] = {0};
+  if (prev_codecs) {
+    snprintf(saved_codecs, sizeof(saved_codecs), "%s", prev_codecs);
+  }
+  assert(unsetenv("VULTITAP_CODECS") == 0);
+
+  vt_catalog_entry catalog[1] = {{
+      .id = "yuv-small",
+      .ops = &yuv_small_ops,
+      .config = {.width = 640, .height = 360},
+  }};
+  vt_session *session = vt_session_create(catalog, 1);
+  assert(session);
+  assert(vt_session_select(session, "yuv-small") == VT_SELECT_OK);
+  uint16_t port = pick_udp_port();
+  vt_invites invites;
+  assert(vt_invites_init(&invites, "127.0.0.1", port, "127.0.0.1", cert));
+  qlinq_context_t *hctx = qlinq_context_create(NULL);
+  qlinq_endpoint_config_t hcfg = {.bind_addresses = {"127.0.0.1"},
+                                  .bind_address_count = 1,
+                                  .port = port,
+                                  .security = {.certificate_file = cert,
+                                               .private_key_file = key,
+                                               .allow_insecure_peer = true}};
+  vt_net_host *host = vt_net_host_open_invites(hctx, &hcfg, session, &invites);
+  assert(host);
+
+  if (prev_codecs) {
+    assert(setenv("VULTITAP_CODECS", saved_codecs, 1) == 0);
+  }
+
+  char tok[VT_INVITE_TEXT_SIZE], err[160];
+  vt_invite inv;
+  assert(vt_invites_create(&invites, "yuv-small", false, 0, "viewer",
+                           UINT64_C(60000000000), vt_ipc_now(), tok, NULL));
+  assert(vt_invite_decode(tok, &inv));
+
+  yuv_small_probe probe = {0};
+  vt_client_config ccfg = {
+      .follow = true,
+      .mute = true,
+      .callbacks = {.opaque = &probe, .on_video_frame = on_yuv_small_frame},
+  };
+  probe.client.rt = vt_client_create(&ccfg);
+  assert(probe.client.rt);
+  assert(vt_client_connect_invite(probe.client.rt, &inv, err, sizeof(err)));
+  test_client *clients[1] = {&probe.client};
+
+  uint64_t end = vt_ipc_now() + UINT64_C(5000000000);
+  while (probe.frames < 2) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, clients, 1);
+  }
+  assert(probe.width == 640 && probe.height == 360);
+
+  vt_client_destroy(probe.client.rt);
+  vt_net_host_close(host);
+  qlinq_context_destroy(hctx);
+  vt_invites_clear(&invites);
+  vt_session_destroy(session);
+  puts("Small YUV420P default-settings delivery passed.");
 }
 
 static void test_pen_input_over_qlinq(const char *cert, const char *key,
@@ -4146,6 +4328,7 @@ static void test_pen_input_over_qlinq(const char *cert, const char *key,
   run_pen_input_case(cert, key, false, self_exe);
   run_pen_input_case(cert, key, true, self_exe);
   test_multi_media_control_and_mic_negotiation(cert, key);
+  test_small_yuv420p_default_delivery(cert, key);
   puts("Pen/tilt/pressure input over QLINQ (native and UDS) passed.");
 }
 

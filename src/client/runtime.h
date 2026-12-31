@@ -152,7 +152,7 @@ typedef struct {
   bool can_play, have_welcome, want_any_seat, host_opus;
   bool have_state, have_roster, have_video, have_latency;
   bool compact_video, protected_audio;
-  bool focused, paused, release;
+  bool focused, media_active, paused, release;
 
   uint64_t reconnect_since_ns;
   uint64_t video_index, video_record_sequence;
@@ -203,6 +203,9 @@ bool vt_client_set_intents(vt_client_runtime *, const vt_stream_intent *,
                            size_t count);
 
 void vt_client_set_focused(vt_client_runtime *rt, bool focused);
+/* signal active local camera/mic uplink so focus loss neutralizes controls
+ * without releasing the seat */
+void vt_client_set_media_active(vt_client_runtime *rt, bool active);
 void vt_client_set_paused(vt_client_runtime *rt, bool paused);
 bool vt_client_set_mute(vt_client_runtime *rt, bool mute);
 void vt_client_set_nickname(vt_client_runtime *rt, const char *nickname);

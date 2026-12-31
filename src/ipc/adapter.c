@@ -482,7 +482,6 @@ static bool media_backlogged(const uds_app *app) {
 
 static int wait_control(uds_app *app, vt_ipc_kind kind, uint64_t deadline,
                         bool drain_media, bool allow_media_eof) {
-  struct pollfd events[] = {{app->control, POLLIN, 0}, {app->media, POLLIN, 0}};
   for (;;) {
     drain_stderr(app);
     int result = vt_ipc_read(app->control, &app->control_rx, kind, kind);
@@ -498,8 +497,16 @@ static int wait_control(uds_app *app, vt_ipc_kind kind, uint64_t deadline,
     if (timeout == 0) {
       break;
     }
-    bool poll_media = drain_media && !media_backlogged(app);
-    int ready = poll(events, poll_media ? 2 : 1, timeout);
+    struct pollfd events[3];
+    nfds_t nfds = 0;
+    events[nfds++] = (struct pollfd){app->control, POLLIN, 0};
+    if (drain_media && !media_backlogged(app)) {
+      events[nfds++] = (struct pollfd){app->media, POLLIN, 0};
+    }
+    if (app->err_fd >= 0) {
+      events[nfds++] = (struct pollfd){app->err_fd, POLLIN, 0};
+    }
+    int ready = poll(events, nfds, timeout);
     if (ready == 0 || (ready < 0 && errno != EINTR)) {
       break;
     }

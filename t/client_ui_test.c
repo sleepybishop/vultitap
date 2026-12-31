@@ -259,9 +259,11 @@ static void test_overlay_and_errors(void) {
   vt_client_preferred_window_size(&hd, &ww, &wh);
   CHECK(ww == 1280 && wh == 720);
 
-  vt_manifest mm = {
-      .width = 640,
-      .height = 360,
+  /* hybrid multi_media + gamepad preserves gamepad and dimension-based sizing
+   */
+  vt_manifest hybrid = {
+      .width = 256,
+      .height = 224,
       .audio_rate = 48000,
       .camera = true,
       .microphone = true,
@@ -269,19 +271,35 @@ static void test_overlay_and_errors(void) {
       .endpoint_count = 2,
       .endpoints = {{1, 1, VT_DEVICE_GAMEPAD}, {2, 2, VT_DEVICE_GAMEPAD}},
   };
-  CHECK(!vt_manifest_has_gamepad(&mm) && !vt_manifest_is_pixel_video(&mm));
-  vt_client_preferred_window_size(&mm, &ww, &wh);
+  CHECK(vt_manifest_has_gamepad(&hybrid) &&
+        vt_manifest_is_pixel_video(&hybrid));
+  vt_client_preferred_window_size(&hybrid, &ww, &wh);
+  CHECK(ww == 768 && wh == 672);
+
+  /* camera-only (0x0 main video) defaults to 1280x720 without gamepad */
+  vt_manifest cam_only = {
+      .width = 0,
+      .height = 0,
+      .audio_rate = 48000,
+      .camera = true,
+      .microphone = true,
+      .multi_media = true,
+      .endpoint_count = 1,
+      .endpoints = {{1, 1, VT_DEVICE_PEN}},
+  };
+  CHECK(!vt_manifest_has_gamepad(&cam_only) &&
+        !vt_manifest_is_pixel_video(&cam_only));
+  vt_client_preferred_window_size(&cam_only, &ww, &wh);
   CHECK(ww == 1280 && wh == 720);
 
-  /* non-gamepad / multi_media menu hides controller settings & uses Seat */
-  vt_overlay_caps mm_caps = {
+  /* non-gamepad menu hides controller settings and uses Seat labels */
+  vt_overlay_caps seat_caps = {
       .can_play = true,
       .has_seat = true,
       .has_gamepad = false,
-      .multi_media = true,
   };
   size_t mm_n =
-      vt_overlay_build_menu_caps(items, mm_caps, two_seats, p1_p3_occ);
+      vt_overlay_build_menu_caps(items, seat_caps, two_seats, p1_p3_occ);
   bool saw_leave_seat = false;
   for (size_t i = 0; i < mm_n; i++) {
     CHECK(items[i].action != VT_OVERLAY_CONTROLLER);
@@ -291,8 +309,8 @@ static void test_overlay_and_errors(void) {
   }
   CHECK(saw_leave_seat);
 
-  mm_caps.has_seat = false;
-  mm_n = vt_overlay_build_menu_caps(items, mm_caps, two_seats, p1_p3_occ);
+  seat_caps.has_seat = false;
+  mm_n = vt_overlay_build_menu_caps(items, seat_caps, two_seats, p1_p3_occ);
   bool saw_join_seat = false;
   for (size_t i = 0; i < mm_n; i++) {
     CHECK(items[i].action != VT_OVERLAY_CONTROLLER);
@@ -302,13 +320,13 @@ static void test_overlay_and_errors(void) {
   }
   CHECK(saw_join_seat);
 
-  /* AV submenu adapts to multi_media vs retro vs video-only */
+  /* AV submenu adapts to camera/mic/layout vs pixel-video vs video-only */
   vt_av_item av[VT_AV_MENU_MAX];
   size_t av_n = vt_overlay_build_av_menu(av, (vt_av_caps){
                                                  .has_audio = true,
                                                  .has_camera = true,
                                                  .has_microphone = true,
-                                                 .multi_media = true,
+                                                 .has_layout = true,
                                                  .pixel_video = false,
                                              });
   bool has_cam = false, has_mic = false, has_layout = false;

@@ -204,7 +204,7 @@ void vt_client_perf_note_audio(vt_client_perf *perf, uint64_t now_ns,
 }
 
 bool vt_manifest_has_gamepad(const vt_manifest *manifest) {
-  if (!manifest || manifest->multi_media) {
+  if (!manifest) {
     return false;
   }
   size_t count = manifest->endpoint_count <= VT_MAX_ENDPOINTS
@@ -219,9 +219,8 @@ bool vt_manifest_has_gamepad(const vt_manifest *manifest) {
 }
 
 bool vt_manifest_is_pixel_video(const vt_manifest *manifest) {
-  return manifest && !manifest->multi_media && manifest->width > 0 &&
-         manifest->height > 0 && manifest->width <= 640 &&
-         manifest->height <= 480;
+  return manifest && manifest->width > 0 && manifest->height > 0 &&
+         manifest->width <= 640 && manifest->height <= 480;
 }
 
 void vt_client_preferred_window_size(const vt_manifest *manifest,
@@ -229,10 +228,7 @@ void vt_client_preferred_window_size(const vt_manifest *manifest,
   int w = 768;
   int h = 672;
   if (manifest) {
-    if (manifest->multi_media) {
-      w = 1280;
-      h = 720;
-    } else if (manifest->width && manifest->height) {
+    if (manifest->width && manifest->height) {
       const uint32_t max_w = 1280u;
       const uint32_t max_h = 720u;
       uint32_t mw = manifest->width;
@@ -263,6 +259,9 @@ void vt_client_preferred_window_size(const vt_manifest *manifest,
       if (h < 240) {
         h = 240;
       }
+    } else if (manifest->camera) {
+      w = 1280;
+      h = 720;
     }
   }
   if (width_out) {
@@ -358,7 +357,7 @@ size_t vt_overlay_build_av_menu(vt_av_item items[VT_AV_MENU_MAX],
   if (!caps.in_launch && caps.has_microphone) {
     items[count++] = VT_AV_ITEM_MICROPHONE;
   }
-  if (!caps.in_launch && caps.multi_media) {
+  if (!caps.in_launch && caps.has_layout) {
     items[count++] = VT_AV_ITEM_LAYOUT;
   }
   items[count++] = VT_AV_ITEM_FULLSCREEN;

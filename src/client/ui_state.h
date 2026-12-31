@@ -96,7 +96,6 @@ typedef struct {
   bool can_play;
   bool has_seat;
   bool has_gamepad;
-  bool multi_media;
 } vt_overlay_caps;
 
 typedef struct {
@@ -104,7 +103,7 @@ typedef struct {
   bool has_audio;
   bool has_camera;
   bool has_microphone;
-  bool multi_media;
+  bool has_layout;
   bool pixel_video;
 } vt_av_caps;
 

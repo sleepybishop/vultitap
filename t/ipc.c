@@ -7,6 +7,7 @@
 #include "ipc/helper.h"
 #include "ipc/wire.h"
 #include "platform/platform.h"
+#include "platform/text.h"
 #include "test_app.h"
 #include "test_catalog.h"
 
@@ -1586,6 +1587,88 @@ static void check_declared_inputs(void) {
   vt_session_destroy(session);
   vt_stream_source_destroy(streams);
   CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+
+  /* quoted argument escaping preserves both double quotes and apostrophes */
+  char qbuf[128];
+  snprintf(qbuf, sizeof(qbuf), "message \"{\\\"label\\\": \\\"O'Brien\\\"}\"");
+  char *qargv[4] = {0};
+  CHECK(vt_split_quoted_args(qbuf, qargv, 4) == 2);
+  CHECK(!strcmp(qargv[0], "message") &&
+        !strcmp(qargv[1], "{\"label\": \"O'Brien\"}"));
+
+  /* threaded runner held-input expiry must not extend on rejected updates */
+  vt_stream_source *tstreams = vt_stream_source_create();
+  CHECK(tstreams != NULL);
+  vt_catalog_entry tapp = {
+      .id = "held-threaded",
+      .ops = &vt_uds_ops,
+      .config =
+          {
+              .width = 256,
+              .height = 224,
+              .helper_path = helper,
+              .config_text = "inputs=1\n",
+              .streams = tstreams,
+          },
+  };
+  vt_session *tsess = vt_session_create(&tapp, 1);
+  CHECK(tsess != NULL);
+  vt_wake twake;
+  CHECK(vt_wake_open(&twake));
+  vt_session_use_app_thread(tsess, twake.write_fd);
+  CHECK(vt_session_select(tsess, "held-threaded") == VT_SELECT_OK);
+  vt_stream_catalog tcat = {0};
+  vt_stream_sample_buf tbufs[VT_CATALOG_TRACKS] = {0};
+  bool tchanged = false;
+  size_t tscount = 0;
+  uint64_t twait = vt_ipc_now() + UINT64_C(2000000000);
+  while (vt_ipc_now() < twait) {
+    uint64_t tn = 0;
+    CHECK(vt_session_step(tsess, vt_ipc_now(), &tn) == 0);
+    (void)vt_stream_source_take(tstreams, 1, 0, &tchanged, &tcat, tbufs,
+                                &tscount);
+    if (tcat.input_count > 0) {
+      break;
+    }
+    struct timespec ts = {0, 2000000};
+    nanosleep(&ts, NULL);
+  }
+  CHECK(tcat.input_count == 1);
+  vt_session_sync_inputs(tsess, tcat.inputs, tcat.input_count, NULL, NULL);
+  uint64_t tbind = tcat.inputs[0].binding;
+  uint64_t tnow = UINT64_C(2000000000);
+  vt_binding_grant tgrant = {0};
+  CHECK(vt_session_claim_input(tsess, 303, tbind, tnow, &tgrant));
+  CHECK(vt_session_input_data(tsess, 303, &tgrant, 1, (const uint8_t *)"UP", 2,
+                              tnow + 10000000ULL));
+  /* wait for worker callback to finish via synchronous message barrier */
+  uint8_t treply[128];
+  size_t trlen = sizeof(treply);
+  CHECK(vt_session_message(tsess, (const uint8_t *)"input_state", 11, treply,
+                           &trlen));
+  treply[trlen] = '\0';
+  CHECK(!strcmp((const char *)treply, "UP|1|0"));
+  uint64_t tnext = 0;
+  CHECK(vt_session_step(tsess, tnow + 20000000ULL, &tnext) == 0);
+
+  /* send app-rejected update at +90ms; must NOT extend expiry beyond +130ms */
+  CHECK(vt_session_input_data(tsess, 303, &tgrant, 2, (const uint8_t *)"REJECT",
+                              6, tnow + 90000000ULL));
+  trlen = sizeof(treply);
+  CHECK(vt_session_message(tsess, (const uint8_t *)"input_state", 11, treply,
+                           &trlen));
+  expired_cb_count = 0;
+  uint64_t tw = vt_session_expire_input_grants(tsess, tnow + 95000000ULL,
+                                               on_test_input_expired, NULL);
+  CHECK(expired_cb_count == 0 && tw == tnow + 130000000ULL);
+  tw = vt_session_expire_input_grants(tsess, tnow + 130000000ULL,
+                                      on_test_input_expired, NULL);
+  CHECK(expired_cb_count == 1 && expired_cb_owner == 303 &&
+        expired_cb_binding == tbind && tw == UINT64_MAX);
+
+  vt_session_destroy(tsess);
+  vt_wake_close(&twake);
+  vt_stream_source_destroy(tstreams);
 }
 
 static void check_camera_h264_and_seat_drop(void) {

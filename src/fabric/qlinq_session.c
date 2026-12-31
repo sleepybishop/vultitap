@@ -166,6 +166,7 @@ struct vt_net_host {
   vt_predictive *predictive_encoder;
   vt_video_codec codec_mode;
   bool codecs_explicit_off;
+  uint64_t yuv_h264_gen;
   vt_opus *opus_encoder;
   atomic_bool force_key;
   /* A previous app's encoder can finish while the host sends passthrough. */
@@ -1349,8 +1350,14 @@ uint64_t vt_net_host_expire_inputs(vt_net_host *host, uint64_t now_ns) {
               !vt_session_neutralize_inputs(host->session, lease->owner,
                                             &lease->grant, lease->held_keys,
                                             sizeof(lease->held_keys))) {
+            if (host->mic_owner == lease->owner) {
+              release_mic_grant(host);
+            }
+            (void)vt_session_release(host->session, lease->owner,
+                                     &lease->grant);
             vt_opus_close(&host->mic_decoders[i]);
             *lease = (input_lease){0};
+            host->roster_pending = true;
             continue;
           }
           lease->control_active = false;
@@ -1359,8 +1366,13 @@ uint64_t vt_net_host_expire_inputs(vt_net_host *host, uint64_t now_ns) {
           lease->desktop_resume_after = 0;
         } else if (!vt_session_neutralize(host->session, lease->owner,
                                           &lease->grant)) {
+          if (host->mic_owner == lease->owner) {
+            release_mic_grant(host);
+          }
+          (void)vt_session_release(host->session, lease->owner, &lease->grant);
           vt_opus_close(&host->mic_decoders[i]);
           *lease = (input_lease){0};
+          host->roster_pending = true;
           continue;
         } else {
           lease->control_active = false;
@@ -1381,16 +1393,6 @@ uint64_t vt_net_host_expire_inputs(vt_net_host *host, uint64_t now_ns) {
     wake = input_wake;
   }
   return wake;
-}
-
-static bool seat_has_pad(vt_session_view view, uint32_t seat) {
-  for (size_t i = 0; i < view.manifest->endpoint_count; i++) {
-    const vt_endpoint *endpoint = &view.manifest->endpoints[i];
-    if (endpoint->seat == seat && endpoint->device == VT_DEVICE_GAMEPAD) {
-      return true;
-    }
-  }
-  return false;
 }
 
 static bool restore_desktop(vt_session *session, const vt_session_view *view,
@@ -1481,8 +1483,7 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
         lease->refresh_sequence = sequence;
         lease->refreshed_at = now_ns;
         lease->control_refreshed_at = now_ns;
-        if (!seat_has_pad(view, grant.seat) && lease->neutralized &&
-            lease->desktop_state) {
+        if (lease->neutralized && lease->desktop_state) {
           lease->desktop_resume_after = sequence;
         }
         lease->neutralized = false;
@@ -1492,8 +1493,7 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
   }
 
   if (kind == DESKTOP_STATE) {
-    if (event->stream == host->events && event->record.size == DESKTOP_SIZE &&
-        !seat_has_pad(view, grant.seat)) {
+    if (event->stream == host->events && event->record.size == DESKTOP_SIZE) {
       lease->desktop_state = true;
       uint64_t sequence = vt_get64(bytes + 24);
       /* reliable desktop events can arrive from before the gap; resume
@@ -1526,7 +1526,7 @@ static void handle_input(vt_net_host *host, const qlinq_event_t *event,
                      input.device == VT_DEVICE_PEN;
   bool desktop_pen_blocked =
       input.device == VT_DEVICE_PEN && event->stream == host->events &&
-      !seat_has_pad(view, grant.seat) && lease->desktop_state &&
+      lease->desktop_state &&
       (lease->neutralized || (lease->desktop_resume_after &&
                               input.sequence <= lease->desktop_resume_after));
   if ((!state_input && event->stream != host->events) ||
@@ -1640,8 +1640,10 @@ static void handle_microphone(vt_net_host *host, const qlinq_event_t *event,
     }
     host->mic_owner = event->peer_id;
   }
-  (void)vt_session_media(host->session, event->peer_id, &host->mic_grant,
-                         &media);
+  if (vt_session_media(host->session, event->peer_id, &host->mic_grant,
+                       &media)) {
+    host->input_leases[index].refreshed_at = now_ns;
+  }
 }
 
 static void handle_camera(vt_net_host *host, const qlinq_event_t *event,
@@ -3127,6 +3129,11 @@ static bool reset_catalog(vt_net_host *host, vt_session_view view) {
         added_video = true;
       }
       vt_video_codec mode = active_video_codec(host, m);
+      if (mode == VT_VIDEO_RAW && host->yuv_h264_gen == view.generation &&
+          !host->codecs_explicit_off &&
+          vt_predictive_available(VT_VIDEO_H264)) {
+        mode = VT_VIDEO_H264;
+      }
       if (mode != VT_VIDEO_RAW &&
           vt_predictive_dimensions_supported(mode, m->width, m->height)) {
         if (!host->predictive && mode == VT_VIDEO_H264) {
@@ -3429,13 +3436,41 @@ static bool encode_video(void *opaque, const void *input, void *output) {
   }
   /* pack big-endian RGB565 pixels once for raw and/or compact emission */
   uint8_t *dst_pixels = frame->raw + hdr_len;
-  size_t row_words = video->pitch_bytes / sizeof(*video->pixels);
   size_t out_pos = 0;
-  for (uint32_t y = 0; y < video->height; y++) {
-    const uint16_t *row = video->pixels + (size_t)y * row_words;
-    for (uint32_t x = 0; x < video->width; x++) {
-      vt_put16(dst_pixels + out_pos, row[x]);
-      out_pos += 2u;
+  if (video->format == VT_PIXFMT_YUV420P) {
+    for (uint32_t y = 0; y < video->height; y++) {
+      const uint8_t *yp = video->planes[0] + (size_t)y * video->plane_pitch[0];
+      const uint8_t *up =
+          video->planes[1] + (size_t)(y / 2u) * video->plane_pitch[1];
+      const uint8_t *vp =
+          video->planes[2] + (size_t)(y / 2u) * video->plane_pitch[2];
+      for (uint32_t x = 0; x < video->width; x++) {
+        int c = (int)yp[x] - 16;
+        int d = (int)up[x / 2u] - 128;
+        int e = (int)vp[x / 2u] - 128;
+        if (c < 0) {
+          c = 0;
+        }
+        int r = (298 * c + 409 * e + 128) >> 8;
+        int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+        int b = (298 * c + 516 * d + 128) >> 8;
+        r = r < 0 ? 0 : (r > 255 ? 255 : r);
+        g = g < 0 ? 0 : (g > 255 ? 255 : g);
+        b = b < 0 ? 0 : (b > 255 ? 255 : b);
+        uint16_t rgb565 =
+            (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        vt_put16(dst_pixels + out_pos, rgb565);
+        out_pos += 2u;
+      }
+    }
+  } else {
+    size_t row_words = video->pitch_bytes / sizeof(*video->pixels);
+    for (uint32_t y = 0; y < video->height; y++) {
+      const uint16_t *row = video->pixels + (size_t)y * row_words;
+      for (uint32_t x = 0; x < video->width; x++) {
+        vt_put16(dst_pixels + out_pos, row[x]);
+        out_pos += 2u;
+      }
     }
   }
   uint64_t seq = ++host->video_sequence;
@@ -3694,7 +3729,8 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
     return send_passthrough_video(host, video, generation);
   }
   bool is_yuv = video->format == VT_PIXFMT_YUV420P;
-  const vt_manifest *manifest = vt_session_status(host->session).manifest;
+  vt_session_view view = vt_session_status(host->session);
+  const vt_manifest *manifest = view.manifest;
   vt_video_codec mode = active_video_codec(host, manifest);
   if (mode == VT_VIDEO_RAW && !host->codecs_explicit_off &&
       (is_yuv || video->width > VT_VIDEO_PIXELS / video->height) &&
@@ -3702,9 +3738,13 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
       vt_predictive_dimensions_supported(VT_VIDEO_H264, video->width,
                                          video->height)) {
     mode = VT_VIDEO_H264;
-    (void)ensure_predictive_h264(host);
+    if (ensure_predictive_h264(host) && is_yuv && host->outputs &&
+        !vt_outputs_net_media_offer(host->outputs, &vt_net_h264_stream)) {
+      host->yuv_h264_gen = generation;
+      (void)reset_catalog(host, view);
+    }
   }
-  bool fits_raw = !is_yuv && video->width <= VT_VIDEO_PIXELS / video->height;
+  bool fits_raw = video->width <= VT_VIDEO_PIXELS / video->height;
   const vt_stream_offer *raw_offer =
       vt_outputs_net_media_offer(host->outputs, &vt_net_video_stream);
   const vt_stream_offer *compact_offer =

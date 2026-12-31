@@ -21,13 +21,18 @@ static inline size_t vt_split_quoted_args(char *line, char *argv[],
     }
     if (*p == '\'' || *p == '"') {
       char quote = *p++;
-      argv[argc++] = p;
+      char *dst = p;
+      argv[argc++] = dst;
       while (*p && *p != quote) {
-        p++;
+        if (quote == '"' && *p == '\\' && (p[1] == '"' || p[1] == '\\')) {
+          p++;
+        }
+        *dst++ = *p++;
       }
       if (*p == quote) {
-        *p++ = '\0';
+        p++;
       }
+      *dst = '\0';
     } else {
       argv[argc++] = p;
       while (*p && !isspace((unsigned char)*p)) {

@@ -44,8 +44,11 @@ typedef struct app_call {
   bool is_message;
   bool dispatched;
   const char *input_name;
+  uint64_t input_owner;
+  vt_binding_grant input_grant;
   uint64_t input_binding;
   uint64_t input_sequence;
+  uint64_t input_now_ns;
   const uint8_t *input_bytes;
   size_t input_size;
   bool is_input_data;
@@ -108,6 +111,13 @@ struct vt_app_runner {
   bool mic_bind_pending;
   app_notice notices[NOTICE_SLOTS];
   size_t notice_head, notice_count;
+  struct {
+    uint64_t generation;
+    uint64_t owner;
+    vt_binding_grant grant;
+    uint64_t updated_ns;
+  } input_acks[VT_CATALOG_INPUTS];
+  size_t input_ack_count;
   app_call *control;
   app_call *deferred_head, *deferred_tail;
   size_t deferred_count;
@@ -518,7 +528,7 @@ static void *run_app(void *opaque) {
     memcpy(inputs, runner->inputs, input_count * sizeof(*inputs));
     runner->input_count = 0;
     app_call *call = runner->control;
-    if (runner->deferred_head && (!call || call == &runner->message_call)) {
+    if (runner->deferred_head) {
       call = runner->deferred_head;
       runner->deferred_head = call->next;
       if (!runner->deferred_head)
@@ -584,6 +594,31 @@ static void *run_app(void *opaque) {
     pthread_mutex_lock(&runner->lock);
     if (call) {
       call->ok = control_ok;
+      if (call->is_input_data && control_ok && call->input_owner &&
+          call->input_grant.lease) {
+        size_t slot = runner->input_ack_count;
+        for (size_t i = 0; i < runner->input_ack_count; i++) {
+          if (runner->input_acks[i].owner == call->input_owner &&
+              runner->input_acks[i].grant.binding ==
+                  call->input_grant.binding &&
+              runner->input_acks[i].grant.lease == call->input_grant.lease) {
+            slot = i;
+            break;
+          }
+        }
+        if (slot < VT_CATALOG_INPUTS) {
+          if (slot == runner->input_ack_count) {
+            runner->input_ack_count++;
+            runner->input_acks[slot].updated_ns = call->input_now_ns;
+          } else if (call->input_now_ns > runner->input_acks[slot].updated_ns) {
+            runner->input_acks[slot].updated_ns = call->input_now_ns;
+          }
+          runner->input_acks[slot].generation = runner->generation;
+          runner->input_acks[slot].owner = call->input_owner;
+          runner->input_acks[slot].grant = call->input_grant;
+          notify(runner);
+        }
+      }
       if (call == &runner->message_call) {
         runner->message_done = true;
         notify(runner);
@@ -934,22 +969,51 @@ bool vt_app_runner_message_take(vt_app_runner *r, uint8_t *reply, size_t *len,
   return done;
 }
 
-bool vt_app_runner_input_data(vt_app_runner *runner, const char *name,
-                              uint64_t binding, uint64_t sequence,
-                              const uint8_t *data, size_t size) {
-  if (!runner || !name || !*name || !binding || !sequence ||
-      size > VT_INPUT_DATA_MAX || (size && !data)) {
+bool vt_app_runner_input_data(vt_app_runner *runner, uint64_t owner,
+                              const vt_binding_grant *grant, const char *name,
+                              uint64_t sequence, const uint8_t *data,
+                              size_t size, uint64_t now_ns) {
+  if (!runner || !owner || !grant || !grant->binding || !grant->lease ||
+      !name || !*name || !sequence || size > VT_INPUT_DATA_MAX ||
+      (size && !data)) {
     return false;
   }
   app_call call = {
       .input_name = name,
-      .input_binding = binding,
+      .input_owner = owner,
+      .input_grant = *grant,
+      .input_binding = grant->binding,
       .input_sequence = sequence,
+      .input_now_ns = now_ns,
       .input_bytes = data,
       .input_size = size,
       .is_input_data = true,
   };
   return defer_app(runner, call);
+}
+
+bool vt_app_runner_take_input_ack(vt_app_runner *runner, uint64_t *generation,
+                                  uint64_t *owner, vt_binding_grant *grant,
+                                  uint64_t *updated_ns) {
+  if (!runner || !generation || !owner || !grant || !updated_ns) {
+    return false;
+  }
+  pthread_mutex_lock(&runner->lock);
+  if (!runner->input_ack_count) {
+    pthread_mutex_unlock(&runner->lock);
+    return false;
+  }
+  *generation = runner->input_acks[0].generation;
+  *owner = runner->input_acks[0].owner;
+  *grant = runner->input_acks[0].grant;
+  *updated_ns = runner->input_acks[0].updated_ns;
+  runner->input_ack_count--;
+  if (runner->input_ack_count) {
+    memmove(&runner->input_acks[0], &runner->input_acks[1],
+            runner->input_ack_count * sizeof(runner->input_acks[0]));
+  }
+  pthread_mutex_unlock(&runner->lock);
+  return true;
 }
 
 bool vt_app_runner_input_reset(vt_app_runner *runner, const char *name,

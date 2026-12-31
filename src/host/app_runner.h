@@ -44,9 +44,13 @@ bool vt_app_runner_message(vt_app_runner *, const uint8_t *request,
                            size_t *reply_len);
 bool vt_app_runner_message_start(vt_app_runner *, const uint8_t *, size_t);
 bool vt_app_runner_message_take(vt_app_runner *, uint8_t *, size_t *, bool *);
-bool vt_app_runner_input_data(vt_app_runner *, const char *name,
-                              uint64_t binding, uint64_t sequence,
-                              const uint8_t *data, size_t size);
+bool vt_app_runner_input_data(vt_app_runner *, uint64_t owner,
+                              const vt_binding_grant *, const char *name,
+                              uint64_t sequence, const uint8_t *data,
+                              size_t size, uint64_t now_ns);
+bool vt_app_runner_take_input_ack(vt_app_runner *, uint64_t *generation,
+                                  uint64_t *owner, vt_binding_grant *grant,
+                                  uint64_t *updated_ns);
 bool vt_app_runner_input_reset(vt_app_runner *, const char *name,
                                uint64_t binding);
 bool vt_app_runner_take_notice(vt_app_runner *, vt_notice_level *level,

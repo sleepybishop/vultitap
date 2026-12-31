@@ -131,18 +131,56 @@ bool vt_admin_join_args(int argc, char *const argv[], int start, char *out,
     }
     bool has_dq = strchr(arg, '"') != NULL;
     bool has_sq = strchr(arg, '\'') != NULL;
-    if (has_dq && has_sq) {
-      return false;
-    }
+    bool has_bs = strchr(arg, '\\') != NULL;
     bool needs_quote = !*arg || strchr(arg, ' ') != NULL ||
-                       strchr(arg, '\t') != NULL || has_dq || has_sq;
-    const char *q = !needs_quote ? "" : (has_dq ? "'" : "\"");
-    int n = snprintf(out + pos, cap - pos, "%s%s%s%s", i > start ? " " : "", q,
-                     arg, q);
-    if (n < 0 || pos + (size_t)n >= cap) {
-      return false;
+                       strchr(arg, '\t') != NULL || has_dq || has_sq || has_bs;
+    if (i > start) {
+      if (pos + 1 >= cap) {
+        return false;
+      }
+      out[pos++] = ' ';
     }
-    pos += (size_t)n;
+    if (!needs_quote) {
+      size_t n = strlen(arg);
+      if (pos + n >= cap) {
+        return false;
+      }
+      memcpy(out + pos, arg, n);
+      pos += n;
+    } else if (has_dq && !has_sq) {
+      size_t n = strlen(arg);
+      if (pos + n + 2 >= cap) {
+        return false;
+      }
+      out[pos++] = '\'';
+      memcpy(out + pos, arg, n);
+      pos += n;
+      out[pos++] = '\'';
+    } else {
+      if (pos + 1 >= cap) {
+        return false;
+      }
+      out[pos++] = '"';
+      for (const char *p = arg; *p; p++) {
+        if (*p == '"' || *p == '\\') {
+          if (pos + 2 >= cap) {
+            return false;
+          }
+          out[pos++] = '\\';
+          out[pos++] = *p;
+        } else {
+          if (pos + 1 >= cap) {
+            return false;
+          }
+          out[pos++] = *p;
+        }
+      }
+      if (pos + 1 >= cap) {
+        return false;
+      }
+      out[pos++] = '"';
+    }
+    out[pos] = '\0';
   }
   return pos > 0;
 }

@@ -336,7 +336,14 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
         )["invites"]
         assert any(i["id"] == dual_inv["id"] for i in pending), pending
 
-        # Register a local handler for dual-screen-v1 and reopen the SAME invite.
+        # Register two handlers for dual-screen-v1 with [defaults] placed
+        # BEFORE the [handler.*] sections, selecting the second handler.
+        mock_dual_first = tmp / "mock-dual-first"
+        mock_dual_first.write_text(
+            "#!/usr/bin/env python3\n"
+            "print('MOCK_DUAL_FIRST')\n"
+        )
+        os.chmod(mock_dual_first, 0o755)
         mock_dual = tmp / "mock-dual-client"
         mock_dual.write_text(
             "#!/usr/bin/env python3\n"
@@ -350,6 +357,8 @@ def main(launcher_bin, host_bin, admin_bin, client_bin, helper_bin):
         )
         os.chmod(mock_dual, 0o755)
         (cfg_dir / "handlers.ini").write_text(
+            "[defaults]\ndual-screen-v1 = dual-screen-client\n\n"
+            f"[handler.dual-screen-first]\nprofile = dual-screen-v1\nexecutable = {mock_dual_first}\n\n"
             f"[handler.dual-screen-client]\nprofile = dual-screen-v1\nexecutable = {mock_dual}\n"
         )
         dual_open = run_cmd([launcher_bin, "open", dual_inv["token"]], env=no_handler_env)

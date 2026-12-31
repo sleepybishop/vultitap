@@ -331,6 +331,23 @@ void vt_router_commit_input_data(vt_router *router, uint64_t owner,
   }
 }
 
+void vt_router_ack_input_data(vt_router *router, uint64_t owner,
+                              const vt_binding_grant *grant,
+                              uint64_t updated_ns) {
+  if (!router || !owner || !grant || !router->generation || !grant->lease ||
+      grant->generation != router->generation) {
+    return;
+  }
+  vt_input_slot *slot = find_input_slot(router, grant->binding);
+  if (!slot || slot->owner != owner || slot->lease != grant->lease) {
+    return;
+  }
+  if (!slot->has_data || updated_ns > slot->updated_ns) {
+    slot->updated_ns = updated_ns;
+  }
+  slot->has_data = true;
+}
+
 bool vt_router_find_input(const vt_router *router, uint64_t binding,
                           vt_input_offer *offer_out) {
   if (!router || !binding || router->input_slot_count > VT_CATALOG_INPUTS) {

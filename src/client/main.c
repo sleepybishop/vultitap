@@ -166,10 +166,42 @@ static void apply_audio_gain(client *viewer) {
                           viewer->rt->mute);
 }
 
-static bool is_multi_media_session(const client *viewer) {
+static bool session_has_per_seat_camera(const client *viewer) {
   const vt_client_runtime *rt = viewer->rt;
   return !viewer->discover && !viewer->in_launch && rt->have_state &&
-         vt_client_wants_app(rt) && rt->state.manifest.multi_media;
+         vt_client_wants_app(rt) && rt->state.manifest.camera &&
+         rt->state.manifest.multi_media;
+}
+
+static bool has_remote_seat_video(const client *viewer) {
+  for (size_t i = 0; i < VT_MULTI_MAX_REMOTE; i++) {
+    if (viewer->remote[i].tex && viewer->remote[i].last_ns) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool session_uses_seat_grid(const client *viewer) {
+  const vt_client_runtime *rt = viewer->rt;
+  if (viewer->discover || viewer->in_launch || !rt->have_state ||
+      !vt_client_wants_app(rt) || viewer->texture) {
+    return false;
+  }
+  return has_remote_seat_video(viewer) || viewer->self_tex != NULL ||
+         (rt->state.manifest.multi_media && rt->state.manifest.camera);
+}
+
+static void sync_media_active(client *viewer) {
+  const vt_client_runtime *rt = viewer->rt;
+  bool active =
+      !viewer->in_launch && !rt->observe && rt->have_state &&
+      vt_client_wants_app(rt) &&
+      ((viewer->want_camera && !viewer->cam_muted &&
+        rt->state.manifest.camera && rt->state.manifest.multi_media) ||
+       (viewer->want_mic && !viewer->mic_muted &&
+        rt->state.manifest.microphone));
+  vt_client_set_media_active(viewer->rt, active);
 }
 
 static bool session_has_gamepad(const client *viewer) {
@@ -179,6 +211,18 @@ static bool session_has_gamepad(const client *viewer) {
     return false;
   }
   return vt_manifest_has_gamepad(&rt->state.manifest);
+}
+
+static bool key_bound_to_pad(const client *viewer, SDL_Scancode sc) {
+  if (!session_has_gamepad(viewer)) {
+    return false;
+  }
+  for (size_t i = 0; i < VT_PAD_BUTTON_COUNT; i++) {
+    if (viewer->prefs.pad_keys[i] == (uint16_t)sc) {
+      return true;
+    }
+  }
+  return false;
 }
 
 static bool session_is_pixel_video(const client *viewer) {
@@ -239,7 +283,7 @@ static void apply_preferred_window_size(client *viewer) {
 static bool cam_should_capture(const client *viewer) {
   const vt_client_runtime *rt = viewer->rt;
   return !viewer->in_launch && !rt->observe && viewer->want_camera &&
-         !viewer->cam_muted && is_multi_media_session(viewer);
+         !viewer->cam_muted && session_has_per_seat_camera(viewer);
 }
 
 static void sync_camera_capture(client *viewer) {
@@ -710,10 +754,11 @@ static bool on_rt_playback_refresh(void *opaque, bool wants_app,
                                    bool reconnecting) {
   client *viewer = opaque;
   vt_av_sync_reset(viewer->av_sync);
+  sync_media_active(viewer);
   sync_camera_capture(viewer);
   sync_mic_capture(viewer);
   vt_sdl_mixer_reset(&viewer->mixer);
-  if (!is_multi_media_session(viewer) && viewer->self_tex) {
+  if (!session_has_per_seat_camera(viewer) && viewer->self_tex) {
     SDL_DestroyTexture(viewer->self_tex);
     viewer->self_tex = NULL;
     viewer->self_w = viewer->self_h = 0;
@@ -1287,7 +1332,6 @@ static bool build_current_menu(const client *viewer,
       .can_play = rt->can_play && vt_client_can_present(rt),
       .has_seat = rt->grant.lease != 0,
       .has_gamepad = session_has_gamepad(viewer),
-      .multi_media = is_multi_media_session(viewer),
   };
   *count_out = vt_overlay_build_menu_caps(items, caps, exists, occupied);
   return true;
@@ -1302,11 +1346,10 @@ static size_t build_current_av_menu(const client *viewer,
       .in_launch = viewer->in_launch,
       .has_audio = !viewer->discover && has_manifest &&
                    rt->state.manifest.audio_rate > 0,
-      .has_camera = !viewer->discover && is_multi_media_session(viewer) &&
-                    rt->state.manifest.camera && viewer->want_camera,
+      .has_camera = session_has_per_seat_camera(viewer) && viewer->want_camera,
       .has_microphone = !viewer->discover && has_manifest &&
                         rt->state.manifest.microphone && viewer->want_mic,
-      .multi_media = is_multi_media_session(viewer),
+      .has_layout = session_uses_seat_grid(viewer),
       .pixel_video = session_is_pixel_video(viewer),
   };
   return vt_overlay_build_av_menu(items, caps);
@@ -1352,12 +1395,14 @@ static bool handle_av_adjust(client *viewer, int delta) {
     break;
   case VT_AV_ITEM_CAMERA:
     viewer->cam_muted = !viewer->cam_muted;
+    sync_media_active(viewer);
     sync_camera_capture(viewer);
     push_toast(viewer, VT_TOAST_INFO,
                viewer->cam_muted ? "Camera off" : "Camera on");
     break;
   case VT_AV_ITEM_MICROPHONE:
     viewer->mic_muted = !viewer->mic_muted;
+    sync_media_active(viewer);
     sync_mic_capture(viewer);
     push_toast(viewer, VT_TOAST_INFO,
                viewer->mic_muted ? "Mic muted" : "Mic live");
@@ -1380,7 +1425,7 @@ static bool handle_av_adjust(client *viewer, int delta) {
   case VT_AV_ITEM_INTEGER_SCALE:
     viewer->prefs.integer_scale = !viewer->prefs.integer_scale;
     if (viewer->texture && vt_client_wants_app(rt) &&
-        !is_multi_media_session(viewer)) {
+        !session_uses_seat_grid(viewer)) {
       apply_logical_presentation(viewer, (int)viewer->texture_w,
                                  (int)viewer->texture_h);
     }
@@ -1644,10 +1689,13 @@ static bool local_events(client *viewer, bool *quit) {
       vt_client_set_focused(rt, true);
       break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
-      vt_client_set_focused(rt, false);
-      if (!viewer->in_launch && !is_multi_media_session(viewer)) {
+      sync_media_active(viewer);
+      if (!viewer->in_launch) {
         viewer->pointer_buttons = 0;
         reset_local_pen(viewer);
+      }
+      vt_client_set_focused(rt, false);
+      if (!viewer->in_launch && !rt->media_active) {
         vt_client_suspend_seat(rt);
       }
       break;
@@ -1848,9 +1896,10 @@ static bool local_events(client *viewer, bool *quit) {
         }
         break;
       }
-      if (is_multi_media_session(viewer) && event.key.down &&
+      if (!vt_client_input_endpoint(rt, VT_DEVICE_KEYBOARD) &&
+          !key_bound_to_pad(viewer, sc) && event.key.down &&
           !event.key.repeat) {
-        if (sc == SDL_SCANCODE_V) {
+        if (sc == SDL_SCANCODE_V && session_uses_seat_grid(viewer)) {
           viewer->layout = viewer->layout == MULTI_LAYOUT_PIP
                                ? MULTI_LAYOUT_SPLIT
                                : MULTI_LAYOUT_PIP;
@@ -1860,16 +1909,20 @@ static bool local_events(client *viewer, bool *quit) {
           viewer->dirty = true;
           break;
         }
-        if (sc == SDL_SCANCODE_M && viewer->want_mic) {
+        if (sc == SDL_SCANCODE_M && viewer->want_mic &&
+            rt->state.manifest.microphone) {
           viewer->mic_muted = !viewer->mic_muted;
+          sync_media_active(viewer);
           sync_mic_capture(viewer);
           push_toast(viewer, VT_TOAST_INFO,
                      viewer->mic_muted ? "Mic muted" : "Mic live");
           viewer->dirty = true;
           break;
         }
-        if (sc == SDL_SCANCODE_C && viewer->want_camera) {
+        if (sc == SDL_SCANCODE_C && viewer->want_camera &&
+            session_has_per_seat_camera(viewer)) {
           viewer->cam_muted = !viewer->cam_muted;
+          sync_media_active(viewer);
           sync_camera_capture(viewer);
           push_toast(viewer, VT_TOAST_INFO,
                      viewer->cam_muted ? "Camera off" : "Camera on");
@@ -2078,7 +2131,7 @@ static bool begin_ui_layer(client *viewer) {
 static void end_ui_layer(client *viewer) {
   const vt_client_runtime *rt = viewer->rt;
   SDL_SetRenderScale(viewer->renderer, 1.0f, 1.0f);
-  if (is_multi_media_session(viewer)) {
+  if (session_uses_seat_grid(viewer)) {
     SDL_SetRenderLogicalPresentation(viewer->renderer, 0, 0,
                                      SDL_LOGICAL_PRESENTATION_DISABLED);
   } else if (!viewer->in_launch && vt_client_wants_app(rt) && viewer->texture) {
@@ -2715,7 +2768,7 @@ static bool present(client *viewer) {
       if (!paint_data_stream(viewer)) {
         return false;
       }
-    } else if (is_multi_media_session(viewer)) {
+    } else if (session_uses_seat_grid(viewer)) {
       if (!paint_multi_media_view(viewer, now_ns)) {
         return false;
       }
@@ -2892,6 +2945,7 @@ static bool run(client *viewer, uint64_t frame_limit) {
 
     if (!rt->observe) {
       sync_pad_state(viewer);
+      sync_media_active(viewer);
       sync_camera_capture(viewer);
       sync_mic_capture(viewer);
       if (viewer->capture && cam_should_capture(viewer)) {
@@ -2964,7 +3018,7 @@ static bool run(client *viewer, uint64_t frame_limit) {
     }
     if (!rt->observe) {
       bool multi_tick = false;
-      if (is_multi_media_session(viewer) &&
+      if (session_uses_seat_grid(viewer) &&
           now - viewer->last_ui_tick_ns >= UINT64_C(500000000)) {
         for (size_t i = 0; i < VT_MULTI_MAX_REMOTE; i++) {
           if (viewer->remote[i].tex && viewer->remote[i].last_ns) {

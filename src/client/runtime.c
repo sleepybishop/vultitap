@@ -151,6 +151,9 @@ struct vt_client_priv {
   uint64_t desktop_at;
   uint64_t hello_retry_at;
   uint64_t video_epoch;
+  bool have_main_video;
+  uint64_t main_video_index;
+  uint64_t main_video_seq;
   uint64_t last_received_sequence;
   uint64_t video_binding, video_generation;
   uint64_t video_rx_at_ns;
@@ -488,6 +491,8 @@ void vt_client_on_video_offer_changed(vt_client_runtime *rt,
     p->video_generation = rt->state.generation;
     rt->video_record_sequence = rt->video_index = 0;
     rt->have_video = false;
+    p->have_main_video = false;
+    p->main_video_index = p->main_video_seq = 0;
     p->last_received_sequence = p->assembled_seq = 0;
     p->stream_fps_last_seq = 0;
     p->assembly.sequence = p->assembly.index = 0;
@@ -517,6 +522,8 @@ void vt_client_on_video_offer_changed(vt_client_runtime *rt,
     p->video_rx_at_ns = 0;
     if (changed) {
       p->video_epoch++;
+      p->have_main_video = false;
+      p->main_video_index = p->main_video_seq = 0;
       p->assembled_seq = 0;
       clear_predictive_queue_for(rt, false, 0);
       p->assembly.size = 0;
@@ -836,6 +843,8 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   p->video_binding = 0;
   p->video_generation = 0;
   p->video_epoch++;
+  p->have_main_video = false;
+  p->main_video_index = p->main_video_seq = 0;
   rt->seat = 0;
   rt->member_id = 0;
   rt->frames = rt->blocks = 0;
@@ -1113,12 +1122,22 @@ void vt_client_set_focused(vt_client_runtime *rt, bool focused) {
   if (!rt) {
     return;
   }
+  if (rt->focused && !focused && rt->media_active) {
+    vt_client_neutralize_input(rt);
+  }
   rt->focused = focused;
   if (focused && rt->priv && rt->grant.lease && rt->release &&
       !rt->priv->pending.id &&
       (rt->seat == rt->grant.seat || rt->want_any_seat)) {
     rt->release = false;
   }
+}
+
+void vt_client_set_media_active(vt_client_runtime *rt, bool active) {
+  if (!rt) {
+    return;
+  }
+  rt->media_active = active;
 }
 
 void vt_client_set_paused(vt_client_runtime *rt, bool paused) {
@@ -1456,7 +1475,6 @@ static bool send_mic_opus_packet(void *context, uint64_t first_sample,
 bool vt_client_send_microphone(vt_client_runtime *rt, const int16_t *mono,
                                size_t frame_count, uint32_t sample_rate) {
   if (!rt || !rt->priv || !rt->ready || !rt->grant.lease || rt->release ||
-      (!rt->state.manifest.multi_media && !vt_client_can_present(rt)) ||
       !rt->mic_stream || !rt->state.manifest.microphone || !mono ||
       !frame_count || !sample_rate ||
       (rt->state.manifest.audio_rate &&
@@ -1778,16 +1796,21 @@ void vt_client_neutralize_input(vt_client_runtime *rt) {
     return;
   }
   vt_client_priv *p = rt->priv;
-  bool desktop = rt->grant.lease && !rt->release &&
-                 !vt_client_input_endpoint(rt, VT_DEVICE_GAMEPAD);
-  if (desktop) {
-    for (unsigned code = 0; code < VT_NET_KEY_BYTES * 8; code++) {
-      if (p->keys[code / 8] & (1u << (code % 8))) {
-        queue_input_raw(rt, (vt_input){.device = VT_DEVICE_KEYBOARD,
-                                       .state.key = {(uint8_t)code, false}});
+  bool active_seat = rt->grant.lease && !rt->release;
+  bool has_queued_devices =
+      active_seat && (vt_client_input_endpoint(rt, VT_DEVICE_KEYBOARD) ||
+                      vt_client_input_endpoint(rt, VT_DEVICE_POINTER) ||
+                      vt_client_input_endpoint(rt, VT_DEVICE_PEN));
+  if (has_queued_devices) {
+    if (vt_client_input_endpoint(rt, VT_DEVICE_KEYBOARD)) {
+      for (unsigned code = 0; code < VT_NET_KEY_BYTES * 8; code++) {
+        if (p->keys[code / 8] & (1u << (code % 8))) {
+          queue_input_raw(rt, (vt_input){.device = VT_DEVICE_KEYBOARD,
+                                         .state.key = {(uint8_t)code, false}});
+        }
       }
     }
-    if (p->pointer_buttons) {
+    if (p->pointer_buttons && vt_client_input_endpoint(rt, VT_DEVICE_POINTER)) {
       queue_input_raw(rt, (vt_input){.device = VT_DEVICE_POINTER,
                                      .state.pointer = {.dx = 0, .dy = 0}});
     }
@@ -1988,8 +2011,7 @@ static bool service_requests(vt_client_runtime *rt, uint64_t now) {
       begin_request(
           rt, (vt_net_request){.operation = VT_NET_RELEASE, .grant = rt->grant},
           now);
-    } else if (!rt->grant.lease &&
-               (rt->focused || rt->state.manifest.multi_media) &&
+    } else if (!rt->grant.lease && (rt->focused || rt->media_active) &&
                rt->can_play && (!rt->invited || rt->have_welcome) && playable &&
                now >= p->claim_at) {
       uint32_t target =
@@ -2060,13 +2082,14 @@ static int send_neutral_input(vt_client_runtime *rt, vt_input input) {
 
 static bool service_input(vt_client_runtime *rt, uint64_t now) {
   vt_client_priv *p = rt->priv;
-  bool active = rt->focused || rt->state.manifest.multi_media;
-  if (!rt->ready || !rt->grant.lease || rt->release || !active) {
+  if (!rt->ready || !rt->grant.lease || rt->release ||
+      (!rt->focused && !rt->media_active)) {
     return true;
   }
   const vt_endpoint *endpoint = vt_client_input_endpoint(rt, VT_DEVICE_GAMEPAD);
-  if (!vt_client_can_present(rt)) {
-    /* immediately neutralize held inputs while seat release is in flight */
+  if (!vt_client_can_present(rt) || !rt->focused) {
+    /* immediately neutralize held inputs while seat release or focus loss
+     * keeps controls inactive */
     vt_client_neutralize_input(rt);
     vt_pad_axes zero_axes = {0};
     if (endpoint &&
@@ -2159,9 +2182,8 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
   }
   const vt_endpoint *touch = vt_client_input_endpoint(rt, VT_DEVICE_TOUCH);
   const vt_endpoint *pen = vt_client_input_endpoint(rt, VT_DEVICE_PEN);
-  bool has_desktop =
-      !endpoint && (vt_client_input_endpoint(rt, VT_DEVICE_KEYBOARD) ||
-                    vt_client_input_endpoint(rt, VT_DEVICE_POINTER));
+  bool has_desktop = vt_client_input_endpoint(rt, VT_DEVICE_KEYBOARD) ||
+                     vt_client_input_endpoint(rt, VT_DEVICE_POINTER);
   bool pen_sole_device = pen && !endpoint && !touch && !has_desktop;
   /* deliver reliable state transitions and events first, in exact order */
   while (p->input_count) {
@@ -2179,7 +2201,7 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
       p->pad_mask = ev->state.pad_buttons;
       p->pad_sent_axes = ev->state.pad_axes;
       p->pad_at = now + VT_NET_INPUT_INTERVAL_NS;
-      if (!touch && !pen) {
+      if (!touch && !pen && !has_desktop) {
         p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
       }
     } else if (ev->device == VT_DEVICE_TOUCH) {
@@ -2227,7 +2249,7 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
       p->pad_mask = mask;
       p->pad_sent_axes = axes;
       p->pad_at = now + VT_NET_INPUT_INTERVAL_NS;
-      if (!touch && !pen) {
+      if (!touch && !pen && !has_desktop) {
         p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
       }
     }
@@ -2432,7 +2454,7 @@ static void apply_decision(vt_client_runtime *rt,
       if (rt->callbacks.on_seat_claimed) {
         rt->callbacks.on_seat_claimed(rt->callbacks.opaque, &rt->grant);
       }
-      if (rt->state.manifest.multi_media) {
+      if (!p->explicit_discover) {
         (void)vt_streams_resync_audio(p->streams, rt);
       }
       char msg[64];
@@ -2459,7 +2481,7 @@ static void apply_decision(vt_client_runtime *rt,
     }
   } else if (p->pending.operation == VT_NET_RELEASE) {
     clear_grant(rt);
-    if (rt->state.manifest.multi_media) {
+    if (!p->explicit_discover) {
       (void)vt_streams_resync_audio(p->streams, rt);
     }
   }
@@ -2475,7 +2497,10 @@ static bool same_manifest(const vt_net_state *a, const vt_net_state *b) {
       a->manifest.audio_rate != b->manifest.audio_rate ||
       a->manifest.endpoint_count != b->manifest.endpoint_count ||
       a->manifest.camera != b->manifest.camera ||
-      a->manifest.microphone != b->manifest.microphone) {
+      a->manifest.microphone != b->manifest.microphone ||
+      a->manifest.multi_media != b->manifest.multi_media ||
+      a->manifest.app_messages != b->manifest.app_messages ||
+      a->manifest.camera_bitrate_kbps != b->manifest.camera_bitrate_kbps) {
     return false;
   }
   for (size_t i = 0; i < a->manifest.endpoint_count; i++) {
@@ -2523,7 +2548,7 @@ static bool apply_state(vt_client_runtime *rt, const vt_net_state *state) {
         }
       }
       rt->state = *state;
-      if (seat_lost && rt->state.manifest.multi_media) {
+      if (seat_lost && !p->explicit_discover) {
         (void)vt_streams_resync_audio(p->streams, rt);
       }
       if (rt->callbacks.on_state) {
@@ -2874,10 +2899,9 @@ static bool present_decoded_video(vt_client_runtime *rt) {
       continue;
     }
     const vt_video *frame = &decoded->frame;
-    if (rt->have_video &&
-        (rt->video_record_sequence
-             ? decoded->timing.sequence <= rt->video_record_sequence
-             : frame->index <= rt->video_index)) {
+    if (p->have_main_video &&
+        (p->main_video_seq ? decoded->timing.sequence <= p->main_video_seq
+                           : frame->index <= p->main_video_index)) {
       continue;
     }
     uint64_t now = vt_ipc_now();
@@ -2911,6 +2935,9 @@ static bool present_decoded_video(vt_client_runtime *rt) {
     if (!accepted) {
       return false;
     }
+    p->have_main_video = true;
+    p->main_video_index = frame->index;
+    p->main_video_seq = decoded->timing.sequence;
     rt->video_index = frame->index;
     rt->video_record_sequence = decoded->timing.sequence;
     rt->have_video = true;
@@ -2975,9 +3002,9 @@ static bool deliver_raw_encoded_video(vt_client_runtime *rt,
                                       const uint8_t *encoded,
                                       size_t encoded_size, bool key) {
   vt_client_priv *p = rt->priv;
-  if (rt->have_video &&
-      (rt->video_record_sequence ? sequence <= rt->video_record_sequence
-                                 : meta->index <= rt->video_index)) {
+  if (p->have_main_video &&
+      (p->main_video_seq ? sequence <= p->main_video_seq
+                         : meta->index <= p->main_video_index)) {
     return true;
   }
   uint64_t now = vt_ipc_now();
@@ -3020,6 +3047,9 @@ static bool deliver_raw_encoded_video(vt_client_runtime *rt,
   if (!rt->callbacks.on_encoded_video(rt->callbacks.opaque, &frame, &timing)) {
     return false;
   }
+  p->have_main_video = true;
+  p->main_video_index = frame.index;
+  p->main_video_seq = sequence;
   rt->video_index = frame.index;
   rt->video_record_sequence = sequence;
   rt->have_video = true;
@@ -3065,9 +3095,9 @@ static bool receive_av_video(vt_client_runtime *rt,
   uint64_t last_key = keyframe_last_key(p, offer->binding);
   if (sequence <= p->last_received_sequence &&
       (!is_key || sequence <= last_key ||
-       (rt->have_video &&
-        (rt->video_record_sequence ? sequence <= rt->video_record_sequence
-                                   : probe.index <= rt->video_index)))) {
+       (p->have_main_video &&
+        (p->main_video_seq ? sequence <= p->main_video_seq
+                           : probe.index <= p->main_video_index)))) {
     return true;
   }
   /* repair can deliver a recovery key after newer unusable deltas;
@@ -3553,7 +3583,6 @@ bool vt_client_step(vt_client_runtime *rt, int service_timeout_ms) {
   now = vt_ipc_now();
   if (!rt->observe && rt->ready && !rt->reconnecting && rt->video_stream &&
       rt->have_state && vt_client_wants_app(rt) &&
-      !rt->state.manifest.multi_media &&
       !vt_streams_user_selected(p->streams, rt->video_stream) &&
       (rt->mute || !app_has_audio(rt) || (rt->audio_stream && rt->blocks)) &&
       p->video_rx_at_ns && now - p->video_rx_at_ns >= UINT64_C(3000000000) &&

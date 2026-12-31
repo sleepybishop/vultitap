@@ -161,6 +161,34 @@ static void test_audio_clock_and_yuv_and_gen_flush(void) {
     die("generation flush");
   }
   vt_av_sync_destroy(sync);
+
+  /* empty-queue forward PTS jump must re-anchor instead of stalling */
+  vt_av_sync *jump = vt_av_sync_create(100);
+  uint16_t px[4] = {1, 2, 3, 4};
+  vt_video jf = {.pixels = px,
+                 .width = 2,
+                 .height = 2,
+                 .pitch_bytes = 4,
+                 .index = 1,
+                 .pts_ns = UINT64_C(100000000)};
+  if (!vt_av_sync_push(jump, 1, &jf, NULL, UINT64_C(1000000000))) {
+    die("jump push 1");
+  }
+  if (!vt_av_sync_pop_due(jump, UINT64_C(1100000000), false, 0, NULL)) {
+    die("jump pop 1");
+  }
+  /* queue is now empty; advance PTS by 60 seconds */
+  jf.index = 2;
+  jf.pts_ns = UINT64_C(60100000000);
+  if (!vt_av_sync_push(jump, 1, &jf, NULL, UINT64_C(1200000000))) {
+    die("jump push 2");
+  }
+  uint64_t next_wake =
+      vt_av_sync_next_wake_ns(jump, UINT64_C(1200000000), false, 0);
+  if (next_wake != UINT64_C(1300000000)) {
+    die("empty-queue PTS jump did not re-anchor");
+  }
+  vt_av_sync_destroy(jump);
 }
 
 static void test_full_queue(void) {

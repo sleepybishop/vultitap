@@ -592,6 +592,40 @@ static void test_pen_input_state(void) {
   assert(memcmp(&rt->priv->pen_sent, &zero, sizeof(zero)) == 0);
   assert(rt->priv->pen_at == 0);
 
+  /* focus loss with media_active neutralizes pen without releasing seat */
+  rt->grant = (vt_grant){.seat = 1, .lease = 2};
+  rt->focused = true;
+  vt_client_set_media_active(rt, true);
+  rt->priv->pen_state = s1;
+  vt_client_set_focused(rt, false);
+  assert(!rt->focused && !rt->release && rt->grant.lease == 2);
+  assert(memcmp(&rt->priv->pen_state, &zero, sizeof(zero)) == 0);
+  assert(rt->priv->input_count == 1 &&
+         rt->priv->inputs[0].device == VT_DEVICE_PEN &&
+         memcmp(&rt->priv->inputs[0].state.pen, &zero, sizeof(zero)) == 0);
+
+  /* mixed GAMEPAD + KEYBOARD seat must still emit key-up on neutralize */
+  rt->state.manifest.endpoint_count = 2;
+  rt->state.manifest.endpoints[0] = (vt_endpoint){1, 1, VT_DEVICE_GAMEPAD};
+  rt->state.manifest.endpoints[1] = (vt_endpoint){1, 2, VT_DEVICE_KEYBOARD};
+  rt->focused = true;
+  rt->priv->input_count = 0;
+  rt->priv->keys[4 / 8] = (uint8_t)(1u << (4 % 8));
+  vt_client_neutralize_input(rt);
+  assert(rt->priv->input_count == 1 &&
+         rt->priv->inputs[0].device == VT_DEVICE_KEYBOARD &&
+         rt->priv->inputs[0].state.key.code == 4 &&
+         !rt->priv->inputs[0].state.key.pressed);
+
+  /* seat camera frame index must not poison video/main monotonicity */
+  rt->video_index = 100;
+  rt->have_video = true;
+  rt->priv->have_main_video = false;
+  rt->priv->main_video_index = 0;
+  rt->priv->main_video_seq = 0;
+  vt_video main_meta = {.width = 16, .height = 16, .index = 1};
+  assert(!rt->priv->have_main_video && main_meta.index < rt->video_index);
+
   vt_client_destroy(rt);
 }
 

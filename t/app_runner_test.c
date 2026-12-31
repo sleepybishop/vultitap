@@ -381,7 +381,9 @@ int main(void) {
   assert(vt_app_runner_message_start(runner, req, sizeof(req)));
   /* A pending control call must never make transport input or a keyframe
    * callback wait on the worker. The test's alarm catches that deadlock. */
-  assert(vt_app_runner_input_data(runner, "buttons", 1, 1, req, sizeof(req)));
+  vt_binding_grant bgrant = {.generation = 1, .binding = 1, .lease = 1};
+  assert(vt_app_runner_input_data(runner, 1, &bgrant, "buttons", 1, req,
+                                  sizeof(req), 100));
   assert(vt_app_runner_input_reset(runner, "buttons", 1));
   assert(vt_app_runner_reconfigure_defer(runner, "keyframe=1\n"));
   req[0] = 99;

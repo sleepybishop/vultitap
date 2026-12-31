@@ -14,6 +14,8 @@ struct vt_av_sync {
   uint64_t playout_delay_ns;
   uint64_t generation;
   bool anchored;
+  bool have_last_pts;
+  uint64_t last_pts_ns;
   uint64_t anchor_pts_ns;
   uint64_t anchor_now_ns;
   video_slot slots[VT_AV_SYNC_SLOTS];
@@ -57,6 +59,8 @@ void vt_av_sync_reset(vt_av_sync *sync) {
   }
   sync->count = 0;
   sync->anchored = false;
+  sync->have_last_pts = false;
+  sync->last_pts_ns = 0;
   sync->anchor_pts_ns = 0;
   sync->anchor_now_ns = 0;
   sync->stats.queue_depth = 0;
@@ -105,8 +109,8 @@ bool vt_av_sync_push(vt_av_sync *sync, uint64_t generation,
     return false;
   }
   bool reset = sync->generation != generation;
-  if (!reset && sync->count) {
-    uint64_t last = sync->queue[sync->count - 1]->picture.frame.pts_ns;
+  if (!reset && sync->have_last_pts) {
+    uint64_t last = sync->last_pts_ns;
     reset = frame->pts_ns < last ? last - frame->pts_ns > UINT64_C(250000000)
                                  : frame->pts_ns - last > UINT64_C(2000000000);
   }
@@ -127,6 +131,8 @@ bool vt_av_sync_push(vt_av_sync *sync, uint64_t generation,
     sync->stats.dropped_overflow++;
   }
   sync->count++;
+  sync->have_last_pts = true;
+  sync->last_pts_ns = frame->pts_ns;
   sync->stats.pushed++;
   sync->stats.queue_depth = sync->count;
   if (!sync->anchored) {

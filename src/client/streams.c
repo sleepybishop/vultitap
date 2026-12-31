@@ -422,8 +422,26 @@ static bool resolve(vt_client_streams *s, vt_client_runtime *rt,
         next_audio = -1;
       }
     }
-  } else if (rt->state.manifest.multi_media) {
-    /* subscribe to best video and audio track per remote seat */
+  } else {
+    /* catalog-driven auto-subscription: subscribe to video/main if advertised,
+     * plus any remote video/seatN and audio/seatN tracks */
+    vt_stream_intent video_intent = {
+        .type = QLINQ_CONTENT_VIDEO,
+        .stream = "video/main",
+        .purpose = "display",
+        .schema = "video-v1",
+        .codecs = {"hevc", "h264", "zstd", "rgb565"},
+    };
+    vt_stream_selection vsel =
+        vt_resolve_intent(c, &video_intent, eligible, current);
+    if (vsel.status == VT_DISCOVERY_READY && vsel.count == 1) {
+      size_t idx = vsel.tracks[0];
+      if (!s->subscriptions[idx].failed && remaining >= 1) {
+        remaining--;
+        wanted[idx] = true;
+        next_video = (int)idx;
+      }
+    }
     uint32_t my_seat = rt->grant.lease ? rt->grant.seat : 0u;
     int best_vid[VT_MAX_ENDPOINTS + 1];
     int best_vid_rank[VT_MAX_ENDPOINTS + 1];
@@ -471,65 +489,32 @@ static bool resolve(vt_client_streams *s, vt_client_runtime *rt,
     for (size_t seat = 1; seat <= VT_MAX_ENDPOINTS && remaining > 0; seat++) {
       if (best_vid[seat] >= 0) {
         size_t idx = (size_t)best_vid[seat];
-        wanted[idx] = true;
-        user_wanted[idx] = true;
-        remaining--;
+        if (!wanted[idx]) {
+          wanted[idx] = true;
+          user_wanted[idx] = true;
+          remaining--;
+        }
         if (next_video < 0) {
           next_video = (int)idx;
         }
       }
     }
-    if (next_video < 0) {
-      vt_stream_intent video_intent = {
-          .type = QLINQ_CONTENT_VIDEO,
-          .stream = "video/main",
-          .purpose = "display",
-          .schema = "video-v1",
-          .codecs = {"hevc", "h264", "zstd", "rgb565"},
-      };
-      vt_stream_selection vsel =
-          vt_resolve_intent(c, &video_intent, eligible, current);
-      if (vsel.status == VT_DISCOVERY_READY && vsel.count == 1) {
-        size_t idx = vsel.tracks[0];
-        if (!s->subscriptions[idx].failed && remaining >= 1) {
-          remaining--;
-          wanted[idx] = true;
-          next_video = (int)idx;
-        }
-      }
-    }
-    if (!rt->mute && remaining > 0) {
+    if (!rt->observe && !rt->mute && remaining > 0) {
       for (size_t seat = 1; seat <= VT_MAX_ENDPOINTS && remaining > 0; seat++) {
         if (best_aud[seat] >= 0) {
           size_t idx = (size_t)best_aud[seat];
-          wanted[idx] = true;
-          multi_audio_wanted[idx] = true;
-          any_multi_audio = true;
-          remaining--;
+          if (!wanted[idx]) {
+            wanted[idx] = true;
+            multi_audio_wanted[idx] = true;
+            any_multi_audio = true;
+            remaining--;
+          }
         }
       }
-    }
-  } else {
-    vt_stream_intent video_intent = {
-        .type = QLINQ_CONTENT_VIDEO,
-        .stream = "video/main",
-        .purpose = "display",
-        .schema = "video-v1",
-        .codecs = {"hevc", "h264", "zstd", "rgb565"},
-    };
-    vt_stream_selection vsel =
-        vt_resolve_intent(c, &video_intent, eligible, current);
-    if (vsel.status == VT_DISCOVERY_READY && vsel.count == 1) {
-      size_t idx = vsel.tracks[0];
-      if (!s->subscriptions[idx].failed && remaining >= 1) {
-        remaining--;
-        wanted[idx] = true;
-        next_video = (int)idx;
+      if (next_video >= 0 && !user_wanted[next_video]) {
+        next_audio = resolve_audio_track(s, rt, eligible, current, NULL, wanted,
+                                         &remaining);
       }
-    }
-    if (next_video >= 0 && !rt->observe && !rt->mute) {
-      next_audio = resolve_audio_track(s, rt, eligible, current, NULL, wanted,
-                                       &remaining);
     }
   }
 
@@ -1024,7 +1009,9 @@ bool vt_streams_present_video(vt_client_streams *s, vt_client_runtime *rt,
   }
   rt->have_video = true;
   rt->video_received++;
-  rt->video_index = frame->index;
+  if (!rt->video_stream) {
+    rt->video_index = frame->index;
+  }
   rt->frames++;
   vt_client_note_stream_video(rt, timing->sequence, timing->payload_bytes);
   return !rt->callbacks.on_stream_video ||
