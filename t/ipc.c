@@ -30,6 +30,26 @@
     }                                                                          \
   } while (0)
 
+static void check_no_children(void) {
+  /* XNU can briefly keep a failed posix_spawn child in p_children while the
+   * kernel tears it down (waitpid returns 0); an unreaped zombie returns > 0 */
+  uint64_t deadline = vt_ipc_now() + UINT64_C(200000000);
+  for (;;) {
+    errno = 0;
+    pid_t pid = waitpid(-1, NULL, WNOHANG);
+    if (pid == -1 && errno == ECHILD) {
+      return;
+    }
+    if (pid == 0 && vt_ipc_now() < deadline) {
+      poll(NULL, 0, 1);
+      continue;
+    }
+    fprintf(stderr, "unexpected child state: waitpid=%ld errno=%d\n", (long)pid,
+            errno);
+    CHECK(pid == -1 && errno == ECHILD);
+  }
+}
+
 static void check_framing(void) {
   int fd[2];
   CHECK(vt_socketpair_nonblock(fd));
@@ -1144,7 +1164,7 @@ static void check_helper_lifecycle(void) {
   CHECK(overflowed && !vt_session_status(session).app_id);
   CHECK(vt_session_select(session, entries[0].id) == VT_SELECT_OK);
   vt_session_destroy(session);
-  CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+  check_no_children();
   for (size_t index = 0; index < peer_count; index++) {
     CHECK(unlink(paths[index]) == 0);
   }
@@ -1563,7 +1583,7 @@ static void check_ape_launch(void) {
   /* non-APE ENOEXEC script must not fall back to /bin/sh */
   CHECK(vt_session_select(session, "not-ape") == VT_SELECT_FAILED);
   vt_session_destroy(session);
-  CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+  check_no_children();
 
   CHECK(unlink(mz_path) == 0);
   CHECK(unlink(jart_path) == 0);
@@ -1606,7 +1626,7 @@ static void check_app_messages(void) {
   CHECK(rlen == 4 && memcmp(reply, "pong", 4) == 0);
 
   vt_session_destroy(session);
-  CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+  check_no_children();
 }
 
 static unsigned expired_cb_count;
@@ -1724,7 +1744,7 @@ static void check_declared_inputs(void) {
 
   vt_session_destroy(session);
   vt_stream_source_destroy(streams);
-  CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+  check_no_children();
 
   /* quoted argument escaping preserves both double quotes and apostrophes */
   char qbuf[128];
