@@ -625,14 +625,6 @@ bool vt_run_here_exec(const vt_run_here_spec *spec,
   if (vt_admin_exec_local(result->control_socket, "status", 1500, &reply,
                           tmp_err, sizeof(tmp_err)) &&
       vt_admin_reply_ok(&reply)) {
-    uint64_t running_port = 0;
-    if (opts->port && (!vt_admin_reply_get_u64(&reply, "port", &running_port) ||
-                       running_port != opts->port)) {
-      set_err(err, err_cap,
-              "requested --port conflicts with the running host. Restart the "
-              "host with the requested port");
-      return false;
-    }
     result->reused_host = true;
   } else {
     char host_bin[PATH_MAX];
@@ -647,9 +639,34 @@ bool vt_run_here_exec(const vt_run_here_spec *spec,
                              err, err_cap)) {
       return false;
     }
-    result->reused_host = false;
+    uint64_t winner_pid = 0;
+    result->reused_host = !vt_admin_reply_get_u64(&reply, "pid", &winner_pid) ||
+                          winner_pid != (uint64_t)host_pid;
   }
 
+  uint64_t running_port = 0;
+  if (opts->port && (!vt_admin_reply_get_u64(&reply, "port", &running_port) ||
+                     running_port != opts->port)) {
+    set_err(err, err_cap,
+            "requested --port conflicts with the running host. Restart the "
+            "host with the requested port");
+    return false;
+  }
+  const char *requested[] = {opts->bind_address, opts->advertise_address,
+                             opts->tls_name};
+  const char *fields[] = {"bind", "advertise", "tls_name"};
+  for (size_t i = 0; i < 3; i++) {
+    char actual[512];
+    if (requested[i] && requested[i][0] &&
+        (!vt_admin_reply_get_str(&reply, fields[i], actual, sizeof(actual)) ||
+         strcmp(actual, requested[i]) != 0)) {
+      if (err && err_cap) {
+        snprintf(err, err_cap, "requested --%s conflicts with the running host",
+                 i == 2 ? "tls-name" : fields[i]);
+      }
+      return false;
+    }
+  }
   fill_status_result(&reply, result);
   bool idle = true;
   (void)vt_admin_reply_get_bool(&reply, "idle", &idle);

@@ -63,6 +63,7 @@ def main(launcher_bin, host_bin, admin_bin, helper_bin):
     tmp = Path(tempfile.mkdtemp(prefix="vt-run-here-"))
     dev1 = tmp / "device-1"
     dev2 = tmp / "device-2"
+    race_dirs = []
     pkg = tmp / "pkg"
     cwd_a = tmp / "cwd-a"
     cwd_b = tmp / "cwd-b"
@@ -158,6 +159,35 @@ def main(launcher_bin, host_bin, admin_bin, helper_bin):
         conflict = run_json(base_cmd + ["--state-dir", str(dev1), "--port", str(port)],
                             expect_ok=False)
         assert "restart" in conflict["error"].lower(), conflict
+
+        # Deterministically enter the startup-wait path: the launched wrapper
+        # starts a different host process, whose local-only status wins the race.
+        race_host = tmp / "racing-host"
+        race_host.write_text(
+            "#!" + sys.executable + "\n"
+            "import subprocess, sys\n"
+            "state = sys.argv[sys.argv.index('--state-dir') + 1]\n"
+            "raise SystemExit(subprocess.call([" + repr(host_bin) +
+            ", '--state-dir', state]))\n"
+        )
+        race_host.chmod(0o755)
+        for require_port in (True, False):
+            race_dir = tmp / ("race-port" if require_port else "race-reuse")
+            race_dirs.append(race_dir)
+            race_cmd = [launcher_bin, "run", str(shortcut), "--host-bin",
+                        str(race_host), "--state-dir", str(race_dir), "--json"]
+            if require_port:
+                race_cmd += ["--port", str(port)]
+            result = run_json(race_cmd, expect_ok=not require_port)
+            status = run_json([admin_bin, "--socket",
+                               str(race_dir / "control.sock"), "status"])
+            if require_port:
+                assert "conflict" in result["error"].lower(), result
+                assert status["idle"], status  # no deployment before validation
+            else:
+                assert result["reused_host"], result
+                assert result["app"] == "test-card", result
+            shutdown_host(admin_bin, race_dir)
 
         # 3. Displacing a different live app requires explicit confirmation.
         declined = run_json(
@@ -267,6 +297,16 @@ def main(launcher_bin, host_bin, admin_bin, helper_bin):
                                        str(port % 65535 + 1)], expect_ok=False)
         assert "restart" in conflict["error"].lower(), conflict
 
+        # Matching ports must still honor each explicit listener identity option.
+        for option, value in (("--bind", "127.0.0.2"),
+                              ("--advertise", "different.invalid"),
+                              ("--tls-name", "different.invalid")):
+            conflict = run_json(base_cmd + ["--state-dir", str(dev2), "--port",
+                                           str(port), option, value], expect_ok=False)
+            assert "conflict" in conflict["error"].lower(), conflict
+        matching = run_json(base_cmd + ["--state-dir", str(dev2), "--port", str(port)])
+        assert matching["reused_host"] and matching["reused_app"], matching
+
         print(
             "Run-here smoke passed: two clean devices with distinct identities "
             "and saves, live-app reuse without restart, displacement guard, "
@@ -275,6 +315,8 @@ def main(launcher_bin, host_bin, admin_bin, helper_bin):
     finally:
         shutdown_host(admin_bin, dev1)
         shutdown_host(admin_bin, dev2)
+        for race_dir in race_dirs:
+            shutdown_host(admin_bin, race_dir)
         if pkg.exists():
             os.chmod(pkg, 0o755)
             if (pkg / "bin").exists():

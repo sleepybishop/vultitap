@@ -1361,6 +1361,47 @@ static void check_ordered_fairness(void) {
   close(fd[1]);
 }
 
+static void check_audio_fifo_fairness(void) {
+  int fd[2];
+  CHECK(vt_socketpair_nonblock(fd));
+  vt_ipc_queue q = {0};
+  int16_t pcm[2] = {123, 456};
+  vt_audio block = {.samples = pcm, .frame_count = 1};
+  for (unsigned i = 0; i < VT_IPC_AUDIO_SLOTS; i++) {
+    block.first_sample = i;
+    CHECK(vt_ipc_encode_audio(vt_ipc_enqueue_audio(&q), 5, 0, &block));
+  }
+  CHECK(!vt_ipc_enqueue_audio(&q));
+  /* audio cannot consume declaration capacity or hold back native samples */
+  CHECK(vt_ipc_encode_notice(vt_ipc_enqueue_ordered(&q), 5, VT_NOTICE_INFO,
+                             "declaration"));
+  CHECK(vt_ipc_encode_stream_sample(vt_ipc_latest(&q, 2), 5, 0, 1, 0, false,
+                                    "x", 1));
+  CHECK(vt_ipc_flush(fd[0], &q) == 1);
+  vt_ipc_rx rx = {0};
+  unsigned audio = 0;
+  bool native = false;
+  for (unsigned i = 0; i < VT_IPC_AUDIO_SLOTS + 2; i++) {
+    CHECK(vt_ipc_read(fd[1], &rx, VT_IPC_VIDEO, VT_IPC_VIDEO_HEVC) == 1);
+    if (i == 0)
+      CHECK(rx.header.kind == VT_IPC_NOTICE);
+    if (rx.header.kind == VT_IPC_AUDIO) {
+      vt_audio decoded;
+      CHECK(vt_ipc_decode_audio(&rx, pcm, &decoded));
+      CHECK(decoded.first_sample == audio++);
+    } else if (rx.header.kind == VT_IPC_STREAM_SAMPLE) {
+      CHECK(i <= 2);
+      native = true;
+    }
+    vt_ipc_consume(&rx);
+  }
+  CHECK(native && audio == VT_IPC_AUDIO_SLOTS);
+  vt_ipc_rx_free(&rx);
+  vt_ipc_queue_free(&q);
+  close(fd[0]);
+  close(fd[1]);
+}
+
 static void check_helper_utils(void) {
   char tiny[2];
   CHECK(!vt_executable_path(tiny, sizeof(tiny)));
@@ -1825,6 +1866,7 @@ int main(int argc, char **argv) {
   check_camera_h264_and_seat_drop();
   check_ordered_queue();
   check_ordered_fairness();
+  check_audio_fifo_fairness();
   check_burst_replay(true);
   check_burst_replay(false);
   check_wake_and_descendant_cleanup();

@@ -476,27 +476,65 @@ static void late_media_offer(void) {
   base.tracks[0] = offers[1];
   base.tracks[0].binding = 1;
   assert(vt_outputs_net_reset(n, &base));
-  assert(vt_stream_source_declare(source, 1, offers, 1));
+  vt_stream_offer native[2] = {offers[0], offers[1]};
+  strcpy(native[1].name, "display/other");
+  strcpy(native[1].stream, "display/other");
+  vt_input_offer input = {.name = "assist/target",
+                          .label = "Target",
+                          .purpose = "advisory",
+                          .schema = "target-v1"};
+  vt_command_offer command = {.name = "inspect",
+                              .label = "Inspect",
+                              .req_schema = "text-v1",
+                              .resp_schema = "json-v1"};
+  assert(vt_stream_source_declare_catalog(source, 1, native, 2, &input, 1,
+                                          &command, 1));
+  /* slot 1 has a pending sample when a base track is inserted at index 1 */
+  results[0] = QLINQ_SEND_WOULD_BLOCK;
+  post(source, 1, 18, 1);
   update(n, source);
+  assert(vt_outputs_net_retry_at(n) != UINT64_MAX);
   vt_stream_catalog before = *vt_outputs_net_catalog(n);
   assert(before.tracks[1].binding > VT_CATALOG_TRACKS);
   vt_stream_offer added = offers[1];
   strcpy(added.name, "video/h264");
   strcpy(added.codec, "h264");
-  assert(vt_outputs_net_add_media(n, &added));
+  assert(vt_outputs_net_add_media(n, source, &added));
   const vt_stream_catalog *after = vt_outputs_net_catalog(n);
-  assert(after->revision > before.revision && after->count == 3);
+  assert(after->revision > before.revision && after->count == 4);
   assert(after->tracks[0].binding == before.tracks[0].binding);
-  assert(after->tracks[1].binding == 2);
+  uint64_t media = after->tracks[1].binding;
+  /* old clients apply a single high-water mark across all binding types */
+  assert(media > before.commands[0].binding);
   assert(after->tracks[2].binding == before.tracks[1].binding);
+  assert(after->tracks[3].binding == before.tracks[2].binding);
   uint64_t revision = after->revision;
+  now = vt_outputs_net_retry_at(n);
+  results[0] = QLINQ_SEND_SENT;
   update(n, source);
+  assert(sequences[0] == 18 && vt_outputs_net_retry_at(n) == UINT64_MAX);
   assert(after->revision ==
          revision); /* media revision is not source revision */
   assert(vt_stream_source_declare(source, 1, NULL, 0));
   update(n, source);
   assert(after->revision > revision && after->count == 2);
-  assert(after->tracks[1].binding == 2);
+  assert(after->tracks[1].binding == media);
+  qlinq_stream_config_t cfg = {.name = "video/h264",
+                               .content_type = QLINQ_CONTENT_VIDEO};
+  assert(vt_outputs_net_remove_media(n, &cfg));
+  assert(after->count == 1 && !vt_outputs_net_media_binding(n, &cfg));
+  /* a pending native revision must reach the client before a higher ID */
+  assert(vt_stream_source_declare(source, 1, native, 1));
+  assert(!vt_outputs_net_add_media(n, source, &added));
+  update(n, source);
+  uint64_t new_native = after->tracks[1].binding;
+  assert(new_native > media);
+  assert(vt_outputs_net_add_media(n, source, &added));
+  assert(after->tracks[1].binding > new_native);
+  assert(after->tracks[2].binding == new_native);
+  assert(vt_outputs_net_remove_media(n, &cfg));
+  assert(after->tracks[1].binding == new_native);
+  assert(vt_outputs_net_binding_publisher(n, new_native) == &streams[0]);
   vt_stream_offer invalid = added;
   invalid.name[0] = 0;
   revision = after->revision;
@@ -505,9 +543,17 @@ static void late_media_offer(void) {
   uint8_t *saved = malloc(size);
   assert(saved);
   memcpy(saved, encoded, size);
-  assert(!vt_outputs_net_add_media(n, &invalid));
+  assert(!vt_outputs_net_add_media(n, source, &invalid));
   assert(after->revision == revision && !memcmp(saved, encoded, size));
   free(saved);
+  /* media may be discovered before the first native declaration, too */
+  base.generation++;
+  assert(vt_outputs_net_reset(n, &base));
+  assert(vt_outputs_net_add_media(n, source, &added));
+  media = after->tracks[1].binding;
+  assert(vt_stream_source_declare(source, 2, native, 1));
+  assert(vt_outputs_net_update(n, source, 2));
+  assert(after->tracks[2].binding > media);
   vt_outputs_net_close(n);
   vt_stream_source_destroy(source);
 }

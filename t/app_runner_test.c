@@ -244,6 +244,7 @@ static void check_failed_message(void) {
 
 static bool mm_entered, mm_released, mm_reset_seen, mm_media_seen, mm_closing;
 static uint64_t mm_media_lease;
+static unsigned mm_camera_count;
 
 static int mm_open(const vt_config *c, const vt_outputs *o, vt_app **a) {
   (void)c;
@@ -296,9 +297,16 @@ static int mm_reset(vt_app *a, uint32_t seat) {
 
 static bool mm_media(vt_app *a, uint64_t lease, const vt_media_input *input) {
   (void)a;
-  (void)input;
   pthread_mutex_lock(&lock);
   assert(mm_reset_seen);
+  if (input->endpoint == VT_MEDIA_CAMERA) {
+    const uint64_t expected[] = {1, 2, 4, 5};
+    assert(mm_camera_count < sizeof(expected) / sizeof(*expected));
+    assert(input->data.video.index == expected[mm_camera_count++]);
+    pthread_cond_broadcast(&wake);
+    pthread_mutex_unlock(&lock);
+    return input->data.video.index != 2;
+  }
   mm_media_lease = lease;
   mm_media_seen = true;
   pthread_cond_broadcast(&wake);
@@ -333,10 +341,25 @@ static void check_multi_media_reset_order(void) {
                           .seat = 1,
                           .data.audio = {.samples = pcm, .frame_count = 1}};
   assert(vt_app_runner_media(r, 11, &input));
+  /* queue the whole chain before the app rejects frame 2. delta 3 depends
+   * on that frame and must be skipped, then keyframe 4 restarts playback */
+  uint8_t bytes[] = {0, 0, 1, 0x65};
+  vt_media_input camera = {.endpoint = VT_MEDIA_CAMERA,
+                           .seat = 1,
+                           .data.video = {.width = 16,
+                                          .height = 16,
+                                          .format = VT_PIXFMT_H264,
+                                          .encoded = bytes,
+                                          .encoded_size = sizeof(bytes)}};
+  for (unsigned i = 1; i <= 5; i++) {
+    camera.data.video.index = i;
+    camera.data.video.keyframe = i == 1 || i == 4;
+    assert(vt_app_runner_media(r, 11, &camera));
+  }
   pthread_mutex_lock(&lock);
   mm_released = true;
   pthread_cond_broadcast(&wake);
-  while (!mm_media_seen) {
+  while (!mm_media_seen || mm_camera_count < 4) {
     pthread_cond_wait(&wake, &lock);
   }
   assert(mm_reset_seen && mm_media_lease == 11);

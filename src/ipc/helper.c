@@ -370,6 +370,13 @@ static bool write_shm_video(helper_ctx *h, uint64_t generation,
   return vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) >= 0;
 }
 
+/* keep space for catalog changes even if video or notices back up */
+static vt_ipc_tx *enqueue_non_catalog(helper_ctx *h) {
+  return h->output.ordered_count < VT_IPC_ORDERED_SLOTS - 2
+             ? vt_ipc_enqueue_ordered(&h->output)
+             : NULL;
+}
+
 static void on_video(void *context, uint64_t generation,
                      const vt_video *video) {
   helper_ctx *h = context;
@@ -381,13 +388,13 @@ static void on_video(void *context, uint64_t generation,
       }
       h->h264_drop_until_key = false;
     }
-    vt_ipc_tx *tx = vt_ipc_enqueue_ordered(&h->output);
+    vt_ipc_tx *tx = enqueue_non_catalog(h);
     if (!tx) {
       if (vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output) < 0) {
         h->failed = true;
         return;
       }
-      tx = vt_ipc_enqueue_ordered(&h->output);
+      tx = enqueue_non_catalog(h);
     }
     if (!tx) {
       h->h264_drop_until_key = true;
@@ -435,12 +442,7 @@ static void on_audio(void *context, uint64_t generation,
     h->failed = true;
     return;
   }
-  /* reserve control/catalog capacity even while audio is backpressured */
-  if (h->output.ordered_count >= VT_IPC_ORDERED_SLOTS - 2) {
-    h->output.dropped[1]++;
-    return;
-  }
-  vt_ipc_tx *tx = vt_ipc_enqueue_ordered(&h->output);
+  vt_ipc_tx *tx = vt_ipc_enqueue_audio(&h->output);
   if (!tx) {
     return;
   }
@@ -453,7 +455,7 @@ static void on_audio(void *context, uint64_t generation,
 static void on_notice(void *context, uint64_t generation, vt_notice_level level,
                       const char *message) {
   helper_ctx *h = context;
-  vt_ipc_tx *tx = vt_ipc_enqueue_ordered(&h->output);
+  vt_ipc_tx *tx = enqueue_non_catalog(h);
   if (tx) {
     (void)vt_ipc_encode_notice(tx, generation, level, message);
     (void)vt_ipc_flush(VT_IPC_MEDIA_FD, &h->output);

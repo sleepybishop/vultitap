@@ -67,6 +67,8 @@ typedef struct {
   vt_grant grant;
   uint64_t owner, refreshed_at, control_refreshed_at, refresh_sequence;
   uint64_t desktop_resume_after, desktop_floor;
+  uint64_t camera_sequence;
+  bool camera_ready;
   bool neutralized, desktop_state, control_active, desktop_recovery;
   uint8_t held_keys[VT_NET_KEY_BYTES];
 } input_lease;
@@ -1718,11 +1720,23 @@ static void handle_camera(vt_net_host *host, const qlinq_event_t *event,
       payload_len > VT_VIDEO_ENCODED_MAX) {
     return;
   }
+  input_lease *lease = &host->input_leases[index];
+  uint64_t sequence = event->record.sequence;
+  /* only an admitted keyframe can establish a new prediction chain */
+  if (sequence <= lease->camera_sequence) {
+    return;
+  }
+  if (!keyframe &&
+      (!lease->camera_ready || sequence != lease->camera_sequence + 1)) {
+    lease->camera_ready = false;
+    return;
+  }
   vt_media_input media = {
       .endpoint = VT_MEDIA_CAMERA,
       .seat = grant.seat,
       .data.video =
           {
+              .index = sequence,
               .width = width,
               .height = height,
               .pts_ns = pts_ns ? pts_ns : now_ns,
@@ -1733,7 +1747,10 @@ static void handle_camera(vt_net_host *host, const qlinq_event_t *event,
           },
   };
   host->input_leases[index].refreshed_at = now_ns;
-  (void)vt_session_media_seat(host->session, &grant, &media);
+  lease->camera_ready = vt_session_media_seat(host->session, &grant, &media);
+  if (lease->camera_ready) {
+    lease->camera_sequence = sequence;
+  }
 }
 
 static unsigned default_resolution_bitrate_kbps(size_t pixels,
@@ -3831,14 +3848,28 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
       vt_predictive_dimensions_supported(VT_VIDEO_H264, video->width,
                                          video->height)) {
     mode = VT_VIDEO_H264;
-    if (ensure_predictive_h264(host) && is_yuv && host->outputs &&
-        !vt_outputs_net_media_offer(host->outputs, &vt_net_h264_stream)) {
-      vt_stream_offer addition = {0};
-      fill_media_offer(&addition, manifest, &vt_net_h264_stream, "h264");
-      if (vt_outputs_net_add_media(host->outputs, &addition)) {
-        host->yuv_h264_gen = generation;
-      }
+  }
+  if (!vt_predictive_dimensions_supported(VT_VIDEO_H264, video->width,
+                                          video->height) &&
+      vt_outputs_net_media_offer(host->outputs, &vt_net_h264_stream)) {
+    if (!vt_outputs_net_remove_media(host->outputs, &vt_net_h264_stream)) {
+      return false;
     }
+  }
+  if (mode != VT_VIDEO_RAW &&
+      vt_predictive_dimensions_supported(mode, video->width, video->height) &&
+      !vt_outputs_net_media_offer(host->outputs, &vt_net_h264_stream) &&
+      ensure_predictive_h264(host)) {
+    vt_stream_offer addition = {0};
+    fill_media_offer(&addition, manifest, &vt_net_h264_stream, "h264");
+    if (vt_outputs_net_add_media(host->outputs, view.streams, &addition))
+      host->yuv_h264_gen = generation;
+  }
+  if (video->width <= VT_VIDEO_PIXELS / video->height &&
+      !vt_outputs_net_media_offer(host->outputs, &vt_net_video_stream)) {
+    vt_stream_offer addition = {0};
+    fill_media_offer(&addition, manifest, &vt_net_video_stream, "rgb565");
+    (void)vt_outputs_net_add_media(host->outputs, view.streams, &addition);
   }
   bool fits_raw = video->width <= VT_VIDEO_PIXELS / video->height;
   const vt_stream_offer *raw_offer =
@@ -4120,7 +4151,12 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
      * sustained backpressure never spins the host loop at 100% CPU */
     uint64_t now = vt_ipc_now();
     bool fresher_ready = vt_frame_worker_output_pending(host->encoder);
-    uint64_t stale_at = frame->captured_ns + UINT64_C(33000000);
+    /* a large raw fallback can take several FEC batches to finish. replacing
+     * every partial frame at 33 ms can prevent even one frame arriving */
+    bool raw_in_progress = host->raw_send == QLINQ_SEND_WOULD_BLOCK &&
+                           frame->raw_size > QLINQ_MAX_FEC_RECORD_BYTES;
+    uint64_t stale_at =
+        raw_in_progress ? expires_ns : frame->captured_ns + UINT64_C(33000000);
     if (now + 1000 <= expires_ns &&
         (!fresher_ready || (!any_sent && now < stale_at))) {
       uint64_t retry = now + UINT64_C(4000000);

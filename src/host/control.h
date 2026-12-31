@@ -32,6 +32,9 @@ typedef struct {
   vt_host_profile *profile;
   vt_net_host *network;
   vt_invites *invites;
+  const char *bind_address;
+  const char *advertise_address;
+  const char *tls_name;
   vt_operators *operators;
   vt_display_supervisor *display;
   bool (*start_checkpoint)(void *context, const char *path, bool load);

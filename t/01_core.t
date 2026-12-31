@@ -29,4 +29,9 @@ subtest 'ipc check' => sub {
     pass('ipc-test check passed');
 };
 
+subtest 'audio scheduling under backpressure' => sub {
+    run_prog(build_bin('ipc-audio-scheduler-test'));
+    pass('audio, latest samples and catalog updates made progress');
+};
+
 done_testing;

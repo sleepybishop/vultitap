@@ -72,6 +72,10 @@ size_t vt_stream_source_take_ordered_checked(
     uint64_t binding, size_t slot, vt_stream_sample_buf *out, size_t max_count);
 bool vt_stream_source_resolve_binding(vt_stream_source *, uint64_t generation,
                                       uint64_t binding, size_t *slot);
+/* allocate a late host media ID only after all earlier declarations are live */
+uint64_t vt_stream_source_reserve_binding(vt_stream_source *,
+                                          uint64_t generation,
+                                          uint64_t revision);
 bool vt_stream_source_retire(vt_stream_source *, uint64_t generation,
                              uint64_t revision);
 #endif

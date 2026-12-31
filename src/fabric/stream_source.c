@@ -20,7 +20,7 @@ struct vt_stream_source {
   pthread_mutex_t lock;
   vt_stream_sink sink;
   vt_stream_catalog declared;
-  uint64_t last_binding;
+  uint64_t binding_generation, last_binding;
   /* recent display presentation keys survive host drains; PTS is only an
    * equality key within this producer declaration, never a host clock */
   struct {
@@ -105,6 +105,31 @@ static bool legacy_track(const vt_stream_offer *offer) {
   return false;
 }
 
+/* an older client rejects any new binding below the largest ID it has seen.
+ * don't overtake a declaration waiting to be published by the host */
+uint64_t vt_stream_source_reserve_binding(vt_stream_source *s,
+                                          uint64_t generation,
+                                          uint64_t revision) {
+  if (!s || !generation) {
+    return 0;
+  }
+  pthread_mutex_lock(&s->lock);
+  uint64_t id = 0;
+  uint64_t current =
+      s->declared.generation == generation ? s->declared.revision : 1;
+  if (generation >= s->binding_generation && current == revision) {
+    if (generation != s->binding_generation) {
+      s->binding_generation = generation;
+      s->last_binding = VT_CATALOG_TRACKS;
+    }
+    if (s->last_binding != UINT64_MAX) {
+      id = ++s->last_binding;
+    }
+  }
+  pthread_mutex_unlock(&s->lock);
+  return id;
+}
+
 bool vt_stream_source_declare_catalog(
     vt_stream_source *s, uint64_t generation, const vt_stream_offer *offers,
     size_t count, const vt_input_offer *inputs, size_t input_count,
@@ -148,11 +173,12 @@ bool vt_stream_source_declare_catalog(
   pthread_mutex_lock(&s->lock);
   const vt_stream_catalog *old = &s->declared;
   bool same = old->generation == generation;
-  if (generation < old->generation) {
+  if (generation < s->binding_generation) {
     goto fail;
   }
-  /* low IDs belong to the fixed v1 media publishers */
-  uint64_t id = same ? s->last_binding : VT_CATALOG_TRACKS;
+  /* fixed startup media own low IDs; late media share the native counter */
+  uint64_t id =
+      s->binding_generation == generation ? s->last_binding : VT_CATALOG_TRACKS;
   next->revision = same ? old->revision + 1 : 2;
   uint64_t next_seq[VT_CATALOG_TRACKS] = {0};
   ordered_ring *next_ordered[VT_CATALOG_TRACKS] = {0};
@@ -223,6 +249,7 @@ bool vt_stream_source_declare_catalog(
   memset(s->anchors, 0, sizeof(s->anchors));
   s->next_anchor = 0;
   s->declared = *next;
+  s->binding_generation = generation;
   s->last_binding = id;
   pthread_mutex_unlock(&s->lock);
   free(encoded);

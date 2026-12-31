@@ -148,7 +148,7 @@ struct vt_client_priv {
   uint64_t sequence;
   uint64_t retry_at;
   uint64_t claim_at;
-  uint64_t pad_at;
+  uint64_t heartbeat_at;
   uint64_t desktop_at;
   uint64_t hello_retry_at;
   uint64_t video_epoch;
@@ -216,6 +216,7 @@ struct vt_client_priv {
   uint16_t pad_held;
   uint16_t pad_mask;
   vt_pad_axes pad_axes;
+  bool pad_sent;
   vt_pad_axes pad_sent_axes;
   vt_pen_state pen_state;
   vt_pen_state pen_sent;
@@ -445,7 +446,8 @@ static void clear_grant(vt_client_runtime *rt) {
   rt->release = false;
   p->input_count = 0;
   p->pointer_buttons = 0;
-  p->pad_at = p->desktop_at = 0;
+  p->pad_sent = false;
+  p->heartbeat_at = p->desktop_at = 0;
   memset(p->keys, 0, sizeof(p->keys));
   p->pad_mask = 0;
   p->pad_sent_axes = (vt_pad_axes){0};
@@ -1850,7 +1852,8 @@ void vt_client_neutralize_input(vt_client_runtime *rt) {
   memset(p->keys, 0, sizeof(p->keys));
   p->pad_held = 0;
   p->pad_axes = (vt_pad_axes){0};
-  p->pad_at = 0;
+  p->pad_sent = false;
+  p->heartbeat_at = 0;
   p->desktop_at = 0;
   p->touch_pressed = false;
   p->touch_at = 0;
@@ -2224,7 +2227,7 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
     if (ev->device == VT_DEVICE_GAMEPAD) {
       p->pad_mask = ev->state.pad_buttons;
       p->pad_sent_axes = ev->state.pad_axes;
-      p->pad_at = now + VT_NET_INPUT_INTERVAL_NS;
+      p->pad_sent = true;
       if (!touch && !pen && !has_desktop) {
         p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
       }
@@ -2248,7 +2251,7 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
   }
   uint16_t mask = endpoint && !rt->paused ? p->pad_held : 0;
   vt_pad_axes axes = endpoint && !rt->paused ? p->pad_axes : (vt_pad_axes){0};
-  bool changed = endpoint && (!p->pad_at || mask != p->pad_mask ||
+  bool changed = endpoint && (!p->pad_sent || mask != p->pad_mask ||
                               !pad_axes_equal(&axes, &p->pad_sent_axes));
   if (!p->input_count && changed) {
     uint64_t sequence = ++p->sequence;
@@ -2272,7 +2275,7 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
       p->samples[slot].changed = true;
       p->pad_mask = mask;
       p->pad_sent_axes = axes;
-      p->pad_at = now + VT_NET_INPUT_INTERVAL_NS;
+      p->pad_sent = true;
       if (!touch && !pen && !has_desktop) {
         p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
       }
@@ -2366,7 +2369,7 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
         }
         p->pad_mask = mask;
         p->pad_sent_axes = axes;
-        p->pad_at = now + VT_NET_INPUT_INTERVAL_NS;
+        p->pad_sent = true;
       }
     }
     if (touch && resync_ok) {
@@ -2433,8 +2436,8 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
       p->desktop_at = now + 4 * VT_NET_INPUT_INTERVAL_NS;
     }
   }
-  /* keep the lease alive on the datagram channel without mutating app state */
-  if (!p->input_count && now >= p->pad_at) {
+  /* desktop recovery requires a heartbeat even during continuous pad motion */
+  if (!p->input_count && now >= p->heartbeat_at) {
     qlinq_send_result_t result =
         vt_net_send_refresh(rt->pad_stream, &rt->grant, ++p->sequence);
     if (result == QLINQ_SEND_FAILED || result == QLINQ_SEND_INVALID) {
@@ -2442,7 +2445,7 @@ static bool service_input(vt_client_runtime *rt, uint64_t now) {
     }
     if (result != QLINQ_SEND_WOULD_BLOCK &&
         result != QLINQ_SEND_NO_SUBSCRIBERS) {
-      p->pad_at = now + VT_NET_INPUT_INTERVAL_NS;
+      p->heartbeat_at = now + VT_NET_INPUT_INTERVAL_NS;
     }
   }
   return true;
@@ -2471,7 +2474,8 @@ static void apply_decision(vt_client_runtime *rt,
       if (rt->seat != rt->grant.seat || !vt_client_wants_app(rt)) {
         rt->release = true;
       }
-      p->pad_at = 0;
+      p->pad_sent = false;
+      p->heartbeat_at = 0;
       p->touch_at = 0;
       p->pen_at = 0;
       p->desktop_at = 0;

@@ -16,7 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { SESSION_NOTICE_SLOTS = 8 };
+enum { SESSION_NOTICE_SLOTS = 8, SESSION_AUDIO_SLOTS = 4 };
 
 typedef struct {
   vt_notice_level level;
@@ -78,10 +78,12 @@ struct vt_session {
   size_t notice_head, notice_count;
 
   bool video_pending;
-  bool audio_pending;
+  size_t audio_head, audio_count;
   vt_picture video;
-  vt_audio audio;
-  int16_t samples[VT_AUDIO_FRAMES * 2];
+  struct {
+    vt_audio block;
+    int16_t samples[VT_AUDIO_FRAMES * 2];
+  } audio[SESSION_AUDIO_SLOTS], borrowed_audio;
 };
 
 static bool valid_dimensions(uint32_t width, uint32_t height) {
@@ -136,11 +138,16 @@ static void queue_audio(void *context, uint64_t generation,
       block->frame_count == 0 || block->frame_count > VT_AUDIO_FRAMES) {
     return;
   }
-  memcpy(session->samples, block->samples,
+  if (session->audio_count == SESSION_AUDIO_SLOTS) {
+    session->audio_head = (session->audio_head + 1) % SESSION_AUDIO_SLOTS;
+    session->audio_count--;
+  }
+  size_t idx =
+      (session->audio_head + session->audio_count++) % SESSION_AUDIO_SLOTS;
+  memcpy(session->audio[idx].samples, block->samples,
          block->frame_count * 2 * sizeof(*block->samples));
-  session->audio = *block;
-  session->audio.samples = session->samples;
-  session->audio_pending = true;
+  session->audio[idx].block = *block;
+  session->audio[idx].block.samples = session->audio[idx].samples;
 }
 
 static void append_notice(vt_session *session, const char *app_id,
@@ -215,7 +222,7 @@ static void clear_app(vt_session *session, uint64_t generation) {
   session->revision++;
   session->app_failed = false;
   session->video_pending = false;
-  session->audio_pending = false;
+  session->audio_head = session->audio_count = 0;
 }
 
 static void retire_app(vt_session *session, uint64_t generation) {
@@ -336,7 +343,7 @@ vt_app_thread_stats vt_session_app_stats(const vt_session *session) {
 
 bool vt_session_audio_pending(const vt_session *session) {
   return session->runner ? vt_app_runner_audio_pending(session->runner)
-                         : session->audio_pending;
+                         : session->audio_count != 0;
 }
 
 vt_session_view vt_session_status(const vt_session *session) {
@@ -854,7 +861,7 @@ static vt_checkpoint_result checkpoint_result(vt_session *session, bool load,
                                               bool ok) {
   if (ok && load) {
     session->video_pending = false;
-    session->audio_pending = false;
+    session->audio_head = session->audio_count = 0;
   }
   return ok ? VT_CHECKPOINT_OK : VT_CHECKPOINT_FAILED;
 }
@@ -1358,10 +1365,13 @@ const vt_audio *vt_session_take_audio(vt_session *session,
     *generation = session->router.generation;
     return vt_app_runner_take_audio(session->runner);
   }
-  if (!session->audio_pending) {
+  if (!session->audio_count) {
     return NULL;
   }
-  session->audio_pending = false;
+  session->borrowed_audio = session->audio[session->audio_head];
+  session->borrowed_audio.block.samples = session->borrowed_audio.samples;
+  session->audio_head = (session->audio_head + 1) % SESSION_AUDIO_SLOTS;
+  session->audio_count--;
   *generation = session->router.generation;
-  return &session->audio;
+  return &session->borrowed_audio.block;
 }

@@ -59,7 +59,7 @@ typedef struct app_call {
   uint32_t cam_seat;
   uint32_t cam_width;
   uint32_t cam_height;
-  uint64_t cam_pts_ns;
+  uint64_t cam_index, cam_pts_ns;
   bool cam_keyframe;
   bool ok;
 } app_call;
@@ -106,6 +106,7 @@ struct vt_app_runner {
   size_t control_reset_count;
   uint8_t seat_held_keys[VT_MAX_ENDPOINTS][32];
   uint64_t seat_leases[VT_MAX_ENDPOINTS];
+  uint64_t camera_ready_lease[VT_MAX_ENDPOINTS]; /* app thread only */
   struct {
     uint64_t lease;
     vt_media_input input;
@@ -267,7 +268,7 @@ static bool only_seat(const vt_app_runner *runner, uint32_t seat) {
   return true;
 }
 
-static size_t seat_slot_locked(const vt_app_runner *runner, uint32_t seat) {
+static size_t seat_slot(const vt_app_runner *runner, uint32_t seat) {
   for (size_t i = 0;
        i < runner->manifest.endpoint_count && i < VT_MAX_ENDPOINTS; i++) {
     if (runner->manifest.endpoints[i].seat == seat) {
@@ -278,7 +279,7 @@ static size_t seat_slot_locked(const vt_app_runner *runner, uint32_t seat) {
 }
 
 static uint64_t seat_lease_locked(const vt_app_runner *runner, uint32_t seat) {
-  size_t slot = seat_slot_locked(runner, seat);
+  size_t slot = seat_slot(runner, seat);
   return slot < VT_MAX_ENDPOINTS ? runner->seat_leases[slot] : 0;
 }
 
@@ -415,11 +416,21 @@ static bool run_control(vt_app_runner *runner, app_call *call) {
     return true;
   }
   if (call->is_camera_h264) {
+    /* admission to the deferred queue can succeed before the app or IPC
+     * adapter rejects a reference frame. wait for the next keyframe then */
+    size_t slot =
+        runner->manifest.multi_media ? seat_slot(runner, call->cam_seat) : 0;
+    if (slot >= VT_MAX_ENDPOINTS ||
+        (!call->cam_keyframe &&
+         runner->camera_ready_lease[slot] != call->lease)) {
+      return false;
+    }
     vt_media_input media = {
         .endpoint = VT_MEDIA_CAMERA,
         .seat = call->cam_seat,
         .data.video =
             {
+                .index = call->cam_index,
                 .width = call->cam_width,
                 .height = call->cam_height,
                 .pts_ns = call->cam_pts_ns,
@@ -429,7 +440,9 @@ static bool run_control(vt_app_runner *runner, app_call *call) {
                 .keyframe = call->cam_keyframe,
             },
     };
-    return ops->media && ops->media(runner->app, call->lease, &media);
+    bool accepted = ops->media && ops->media(runner->app, call->lease, &media);
+    runner->camera_ready_lease[slot] = accepted ? call->lease : 0;
+    return accepted;
   }
   if (call->is_message) {
     call->dispatched = true;
@@ -469,7 +482,7 @@ static bool flush_resets_locked(vt_app_runner *runner, bool *did_reset) {
     memcpy(resets, runner->resets, reset_count * sizeof(*resets));
     runner->reset_count = 0;
     for (size_t i = 0; i < reset_count; i++) {
-      size_t slot = seat_slot_locked(runner, resets[i]);
+      size_t slot = seat_slot(runner, resets[i]);
       if (slot < VT_MAX_ENDPOINTS) {
         memset(runner->seat_held_keys[slot], 0,
                sizeof(runner->seat_held_keys[slot]));
@@ -496,7 +509,7 @@ static bool flush_control_resets_locked(vt_app_runner *runner,
     memcpy(seats, runner->control_resets, count * sizeof(*seats));
     runner->control_reset_count = 0;
     for (size_t i = 0; i < count; i++) {
-      size_t slot = seat_slot_locked(runner, seats[i]);
+      size_t slot = seat_slot(runner, seats[i]);
       if (slot < VT_MAX_ENDPOINTS) {
         memcpy(held[i], runner->seat_held_keys[slot], sizeof(held[i]));
         memset(runner->seat_held_keys[slot], 0, sizeof(held[i]));
@@ -649,7 +662,7 @@ static void *run_app(void *opaque) {
     for (size_t i = 0; ok && i < input_count; i++) {
       ok = ops->input(runner->app, &inputs[i]);
       if (ok && inputs[i].device == VT_DEVICE_KEYBOARD) {
-        size_t slot = seat_slot_locked(runner, inputs[i].seat);
+        size_t slot = seat_slot(runner, inputs[i].seat);
         if (slot < VT_MAX_ENDPOINTS) {
           uint8_t code = inputs[i].state.key.code;
           if (inputs[i].state.key.pressed) {
@@ -935,7 +948,7 @@ void vt_app_runner_set_seat_lease(vt_app_runner *runner, uint32_t seat,
     return;
   }
   pthread_mutex_lock(&runner->lock);
-  size_t slot = seat_slot_locked(runner, seat);
+  size_t slot = seat_slot(runner, seat);
   if (slot < VT_MAX_ENDPOINTS) {
     runner->seat_leases[slot] = lease;
   }
@@ -1260,6 +1273,7 @@ bool vt_app_runner_media(vt_app_runner *runner, uint64_t lease,
                                  .input_size = v->encoded_size,
                                  .is_camera_h264 = true,
                                  .cam_seat = input->seat,
+                                 .cam_index = v->index,
                                  .cam_width = v->width,
                                  .cam_height = v->height,
                                  .cam_pts_ns = v->pts_ns,

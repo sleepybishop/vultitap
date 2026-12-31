@@ -2195,6 +2195,7 @@ struct vt_opus {
   SwrContext *resample;
   uint64_t next_input, next_output;
   uint64_t base_output, base_pts_ns;
+  uint64_t input_origin;
   bool has_pts;
   unsigned rate;
   size_t pending;
@@ -2248,6 +2249,7 @@ static vt_opus *open_opus_encoder(unsigned rate, uint64_t first_sample,
     return NULL;
   }
   codec->rate = rate;
+  codec->input_origin = first_sample;
   codec->next_output = (first_sample / rate) * VT_OPUS_RATE +
                        (first_sample % rate) * VT_OPUS_RATE / rate;
   codec->base_output = codec->next_output;
@@ -2265,6 +2267,19 @@ bool vt_opus_encode(vt_opus **slot, unsigned rate, const vt_audio *audio,
   if (*slot && (!(*slot)->encoder || (*slot)->rate != rate ||
                 (*slot)->next_input != audio->first_sample)) {
     vt_opus_close(slot);
+  }
+  if (*slot && (audio->pts_ns != 0 || audio->first_sample == 0)) {
+    vt_opus *previous = *slot;
+    uint64_t elapsed = audio->first_sample - previous->input_origin;
+    uint64_t predicted = previous->base_pts_ns +
+                         (elapsed / rate) * UINT64_C(1000000000) +
+                         (elapsed % rate) * UINT64_C(1000000000) / rate;
+    uint64_t delta = audio->pts_ns > predicted ? audio->pts_ns - predicted
+                                               : predicted - audio->pts_ns;
+    if (!previous->has_pts || delta > UINT64_C(100000000)) {
+      /* partial packets and resampler delay belong to the old timeline */
+      vt_opus_close(slot);
+    }
   }
   if (!*slot) {
     *slot = open_opus_encoder(rate, audio->first_sample, audio->pts_ns);

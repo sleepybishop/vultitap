@@ -4157,10 +4157,16 @@ static void test_multi_media_control_and_mic_negotiation(const char *cert,
 }
 
 typedef struct {
+  atomic_bool start;
+  atomic_uint rgb_width;
+} yuv_small_control;
+
+typedef struct {
   vt_outputs out;
   uint64_t next_ns;
   uint64_t frames;
-  const bool *start_video;
+  const yuv_small_control *control;
+  uint16_t rgb[642 * 360];
   uint8_t y[640 * 360];
   uint8_t u[320 * 180];
   uint8_t v[320 * 180];
@@ -4173,7 +4179,7 @@ static int yuv_small_open(const vt_config *cfg, const vt_outputs *out,
     return -1;
   }
   a->out = *out;
-  a->start_video = cfg->options;
+  a->control = cfg->options;
   memset(a->y, 200, sizeof(a->y));
   memset(a->u, 80, sizeof(a->u));
   memset(a->v, 220, sizeof(a->v));
@@ -4216,7 +4222,14 @@ static int yuv_small_step(vt_app *app, uint64_t now_ns, uint64_t *next_ns) {
         .planes = {a->y, a->u, a->v},
         .plane_pitch = {640, 320, 320},
     };
-    if (*a->start_video && a->out.video) {
+    unsigned rgb_width = atomic_load(&a->control->rgb_width);
+    if (rgb_width) {
+      f.width = rgb_width;
+      f.format = VT_PIXFMT_RGB565;
+      f.pixels = a->rgb;
+      f.pitch_bytes = f.width * sizeof(*a->rgb);
+    }
+    if (atomic_load(&a->control->start) && a->out.video) {
       a->out.video(a->out.context, a->out.generation, &f);
     }
     int16_t samples[1600 * 2] = {0};
@@ -4256,7 +4269,7 @@ static bool on_yuv_small_frame(void *opaque, const vt_video *frame,
                                const vt_client_video_timing *timing) {
   (void)timing;
   yuv_small_probe *p = opaque;
-  if (frame && frame->width == 640 && frame->height == 360) {
+  if (frame && frame->height == 360) {
     p->frames++;
     p->width = frame->width;
     p->height = frame->height;
@@ -4274,16 +4287,14 @@ static void test_small_yuv420p_default_delivery(const char *cert,
   }
   assert(unsetenv("VULTITAP_CODECS") == 0);
 
-  bool start_video = false;
+  yuv_small_control control = {0};
   vt_stream_source *source = vt_stream_source_create();
   assert(source);
   vt_catalog_entry catalog[1] = {{
       .id = "yuv-small",
       .ops = &yuv_small_ops,
-      .config = {.width = 640,
-                 .height = 360,
-                 .options = &start_video,
-                 .streams = source},
+      .config =
+          {.width = 640, .height = 360, .options = &control, .streams = source},
   }};
   vt_session *session = vt_session_create(catalog, 1);
   assert(session);
@@ -4338,12 +4349,24 @@ static void test_small_yuv420p_default_delivery(const char *cert,
     pump_all(hctx, host, session, clients, 1);
   }
   assert(vt_stream_source_declare(source, 1, NULL, 0));
-  start_video = true;
+  atomic_store(&control.start, true);
   while (probe.frames < 2) {
     assert(vt_ipc_now() < end);
     pump_all(hctx, host, session, clients, 1);
   }
   assert(probe.width == 640 && probe.height == 360);
+  const unsigned widths[] = {641, 642, 641, 640};
+  for (size_t i = 0; i < sizeof(widths) / sizeof(*widths); i++) {
+    atomic_store(&control.rgb_width, widths[i]);
+    unsigned before = probe.frames;
+    uint64_t deadline = vt_ipc_deadline_ms(3000);
+    while (probe.width != widths[i] || probe.frames < before + 3) {
+      assert(vt_ipc_now() < deadline);
+      pump_all(hctx, host, session, clients, 1);
+    }
+  }
+  end = vt_ipc_deadline_ms(3000);
+
   /* late H.264 offer must not rebind or interrupt existing PCM audio */
   uint64_t target = probe.client.audio_blocks + 3;
   while (probe.client.audio_blocks < target) {

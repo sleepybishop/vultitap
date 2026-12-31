@@ -340,6 +340,20 @@ int main(void) {
   CHECK(video->echoes[0].sequence == 1);
   const vt_audio *audio = vt_session_take_audio(session, &generation);
   CHECK(audio && generation == 1 && audio->first_sample == 0);
+  /* two callbacks within one inline tick retain their sample order */
+  int16_t paired_pcm[2] = {123, 456};
+  vt_audio paired = {
+      .samples = paired_pcm, .frame_count = 1, .first_sample = 100};
+  old_outputs.audio(old_outputs.context, old_outputs.generation, &paired);
+  paired.first_sample++;
+  paired_pcm[0] = 789;
+  old_outputs.audio(old_outputs.context, old_outputs.generation, &paired);
+  CHECK(vt_session_audio_pending(session));
+  audio = vt_session_take_audio(session, &generation);
+  CHECK(audio && audio->first_sample == 100 && audio->samples[0] == 123);
+  audio = vt_session_take_audio(session, &generation);
+  CHECK(audio && audio->first_sample == 101 && audio->samples[0] == 789);
+  CHECK(!vt_session_audio_pending(session));
 
   CHECK(vt_session_select(session, "missing") == VT_SELECT_UNKNOWN);
   CHECK(vt_session_select(session, "invalid") == VT_SELECT_INVALID);

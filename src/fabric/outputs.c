@@ -54,7 +54,7 @@ struct vt_outputs_net {
   uint64_t blocked_until[VT_CATALOG_TRACKS];
   uint64_t tx_bytes, tx_frames, last_video_sequence;
   size_t base_count;
-  uint64_t source_revision;
+  uint64_t source_revision, last_media_binding;
   bool suspended;
   bool reported[VT_CATALOG_TRACKS];
   qlinq_repair_policy_t video_repair_policy;
@@ -465,29 +465,17 @@ bool vt_outputs_net_reset(vt_outputs_net *n, const vt_stream_catalog *base) {
   memset(n->stats, 0, sizeof(n->stats));
   n->base_count = base->count;
   n->source_revision = 1;
+  n->last_media_binding = VT_CATALOG_TRACKS;
   n->suspended = false;
   n->catalog = *base;
   n->size = size;
   return true;
 }
 
-/* preserve publisher handles and native queues while adding a reserved media
- * ID */
-bool vt_outputs_net_add_media(vt_outputs_net *n, const vt_stream_offer *offer) {
-  if (!n || !offer || n->catalog.count >= VT_CATALOG_TRACKS ||
-      n->catalog.revision == UINT64_MAX) {
-    return false;
-  }
-  uint64_t binding = 1;
-  for (size_t i = 0; i < n->base_count; i++) {
-    if (!strcmp(n->catalog.tracks[i].name, offer->name)) {
-      return true;
-    }
-    if (n->catalog.tracks[i].binding >= binding) {
-      binding = n->catalog.tracks[i].binding + 1;
-    }
-  }
-  if (binding > VT_CATALOG_TRACKS) {
+/* insert or withdraw a base offer without replacing native publishers */
+static bool change_media(vt_outputs_net *n, size_t at,
+                         const vt_stream_offer *offer, uint64_t binding) {
+  if (n->catalog.revision == UINT64_MAX) {
     return false;
   }
   vt_stream_catalog *next = malloc(sizeof(*next));
@@ -498,12 +486,18 @@ bool vt_outputs_net_add_media(vt_outputs_net *n, const vt_stream_offer *offer) {
     return false;
   }
   *next = n->catalog;
-  size_t at = n->base_count, count = next->count - at;
-  memmove(next->tracks + at + 1, next->tracks + at,
+  size_t from = offer ? at : at + 1;
+  size_t to = offer ? at + 1 : at;
+  size_t count = next->count - from;
+  memmove(next->tracks + to, next->tracks + from,
           count * sizeof(*next->tracks));
-  next->tracks[at] = *offer;
-  next->tracks[at].binding = binding;
-  next->count++;
+  if (offer) {
+    next->tracks[at] = *offer;
+    next->tracks[at].binding = binding;
+    next->count++;
+  } else {
+    next->tracks[--next->count] = (vt_stream_offer){0};
+  }
   next->revision++;
   size_t size = vt_catalog_encode(next, encoded, sizeof(n->encoded));
   if (!size) {
@@ -511,23 +505,54 @@ bool vt_outputs_net_add_media(vt_outputs_net *n, const vt_stream_offer *offer) {
     free(encoded);
     return false;
   }
+  /* pending and blocked_until use native slots, not catalog indices */
+  size_t vacant = offer ? at : next->count;
 #define SHIFT_MEDIA_FIELD(field)                                               \
-  memmove(n->field + at + 1, n->field + at, count * sizeof(*n->field));        \
-  memset(n->field + at, 0, sizeof(*n->field))
+  memmove(n->field + to, n->field + from, count * sizeof(*n->field));          \
+  memset(n->field + vacant, 0, sizeof(*n->field))
   SHIFT_MEDIA_FIELD(publishers);
   SHIFT_MEDIA_FIELD(stats);
   SHIFT_MEDIA_FIELD(ordered);
-  SHIFT_MEDIA_FIELD(pending);
-  SHIFT_MEDIA_FIELD(blocked_until);
   SHIFT_MEDIA_FIELD(reported);
 #undef SHIFT_MEDIA_FIELD
-  n->base_count++;
+  n->base_count = offer ? n->base_count + 1 : n->base_count - 1;
   n->catalog = *next;
   memcpy(n->encoded, encoded, size);
   n->size = size;
   free(next);
   free(encoded);
   return true;
+}
+
+bool vt_outputs_net_add_media(vt_outputs_net *n, vt_stream_source *source,
+                              const vt_stream_offer *offer) {
+  if (!n || !offer || !n->catalog.revision) {
+    return false;
+  }
+  for (size_t i = 0; i < n->base_count; i++) {
+    if (!strcmp(n->catalog.tracks[i].name, offer->name)) {
+      return true;
+    }
+  }
+  if (n->catalog.count >= VT_CATALOG_TRACKS ||
+      n->last_media_binding == UINT64_MAX) {
+    return false;
+  }
+  uint64_t binding =
+      source ? vt_stream_source_reserve_binding(source, n->catalog.generation,
+                                                n->source_revision)
+             : n->last_media_binding + 1;
+  if (!binding || !change_media(n, n->base_count, offer, binding)) {
+    return false;
+  }
+  n->last_media_binding = binding;
+  return true;
+}
+
+bool vt_outputs_net_remove_media(vt_outputs_net *n,
+                                 const qlinq_stream_config_t *config) {
+  const vt_stream_offer *offer = vt_outputs_net_media_offer(n, config);
+  return offer && change_media(n, (size_t)(offer - n->catalog.tracks), NULL, 0);
 }
 
 const vt_stream_catalog *vt_outputs_net_catalog(const vt_outputs_net *n) {

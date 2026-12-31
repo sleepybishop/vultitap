@@ -106,8 +106,7 @@ typedef struct {
   const char *remember_path;
   const char *return_file;
   bool remember_saved;
-  char remember_app[VT_NET_APP_ID_MAX + 1];
-  char remember_profile[VT_PROFILE_MAX];
+  vt_return_record remembered_return;
   uint64_t sample_interval, next_sample, played_generation;
   bool discover, discovery_failed;
   bool local_observer, data_dashboard, ready_signaled;
@@ -708,9 +707,10 @@ static bool update_texture(client *viewer, const vt_video *frame) {
 }
 
 static void on_rt_connected(void *opaque, bool reconnected) {
-  (void)reconnected;
   client *viewer = opaque;
-  viewer->remember_saved = false;
+  if (!reconnected) {
+    viewer->remember_saved = false;
+  }
   puts(viewer->rt->observe ? "{\"v\":1,\"event\":\"connected\"}"
                            : "QLINQ connected");
   viewer->dirty = true;
@@ -2871,16 +2871,24 @@ static void maybe_save_return(client *viewer, bool allow_without_state) {
   }
   vt_return_record rec;
   if (vt_client_export_return(viewer->rt, &rec)) {
-    bool changed = !viewer->remember_saved ||
-                   strcmp(viewer->remember_app, rec.app_id) != 0 ||
-                   strcmp(viewer->remember_profile, rec.app_profile) != 0;
+    bool changed =
+        !viewer->remember_saved || viewer->remembered_return.port != rec.port ||
+        viewer->remembered_return.participant != rec.participant ||
+        viewer->remembered_return.player != rec.player ||
+        strcmp(viewer->remembered_return.address, rec.address) != 0 ||
+        strcmp(viewer->remembered_return.tls_name, rec.tls_name) != 0 ||
+        viewer->remembered_return.trust_size != rec.trust_size ||
+        memcmp(viewer->remembered_return.trust, rec.trust, rec.trust_size) !=
+            0 ||
+        strcmp(viewer->remembered_return.app_id, rec.app_id) != 0 ||
+        strcmp(viewer->remembered_return.app_profile, rec.app_profile) != 0 ||
+        strcmp(viewer->remembered_return.view, rec.view) != 0;
     if (changed) {
       if (vt_return_record_save(viewer->remember_path, &rec)) {
         viewer->remember_saved = true;
-        snprintf(viewer->remember_app, sizeof(viewer->remember_app), "%s",
-                 rec.app_id);
-        snprintf(viewer->remember_profile, sizeof(viewer->remember_profile),
-                 "%s", rec.app_profile);
+        viewer->remembered_return = rec;
+        memset(viewer->remembered_return.credential, 0,
+               sizeof(viewer->remembered_return.credential));
       } else {
         fprintf(stderr, "Could not save return record to %s.\n",
                 viewer->remember_path);

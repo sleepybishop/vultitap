@@ -371,6 +371,11 @@ static void handle_status(vt_control_env *env, bool owner, char *reply,
                 env->profile ? env->profile->device_id : "");
   add_host_target(r.root);
   vt_mp_add_u64(r.root, "port", env->invites ? env->invites->profile.port : 0);
+  vt_mp_add_u64(r.root, "pid", (uint64_t)getpid());
+  vt_mp_add_str(r.root, "bind", env->bind_address ? env->bind_address : "");
+  vt_mp_add_str(r.root, "advertise",
+                env->advertise_address ? env->advertise_address : "");
+  vt_mp_add_str(r.root, "tls_name", env->tls_name ? env->tls_name : "");
   vt_mp_add_bool(r.root, "idle", !view.app_id);
   vt_mp_add_bool(r.root, "switching", view.switching);
   vt_mp_add_str(r.root, "app", view.app_id ? view.app_id : "");
