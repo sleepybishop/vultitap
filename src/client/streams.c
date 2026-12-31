@@ -408,23 +408,60 @@ static bool resolve(vt_client_streams *s, vt_client_runtime *rt,
                                        wanted, &remaining);
     }
   } else if (rt->state.manifest.multi_media) {
-    /* subscribe to all remote participant video tracks and remote audio */
+    /* subscribe to best video and audio track per remote seat */
     uint32_t my_seat = rt->grant.lease ? rt->seat : 0u;
-    for (size_t i = 0; i < c->count && remaining > 0; i++) {
-      if (!eligible[i] || s->subscriptions[i].failed ||
-          c->tracks[i].type != QLINQ_CONTENT_VIDEO) {
+    int best_vid[VT_MAX_ENDPOINTS + 1];
+    int best_vid_rank[VT_MAX_ENDPOINTS + 1];
+    int best_aud[VT_MAX_ENDPOINTS + 1];
+    int best_aud_rank[VT_MAX_ENDPOINTS + 1];
+    for (size_t s_i = 0; s_i <= VT_MAX_ENDPOINTS; s_i++) {
+      best_vid[s_i] = best_aud[s_i] = -1;
+      best_vid_rank[s_i] = best_aud_rank[s_i] = -1;
+    }
+    for (size_t i = 0; i < c->count; i++) {
+      if (!eligible[i] || s->subscriptions[i].failed) {
         continue;
       }
-      uint32_t track_seat =
-          parse_seat_stream(c->tracks[i].stream, "video/seat");
-      if (!track_seat || track_seat == my_seat) {
-        continue;
+      if (c->tracks[i].type == QLINQ_CONTENT_VIDEO) {
+        uint32_t track_seat =
+            parse_seat_stream(c->tracks[i].stream, "video/seat");
+        if (!track_seat || track_seat > VT_MAX_ENDPOINTS ||
+            track_seat == my_seat) {
+          continue;
+        }
+        int rank = !strcmp(c->tracks[i].codec, "hevc")   ? 4
+                   : !strcmp(c->tracks[i].codec, "h264") ? 3
+                   : !strcmp(c->tracks[i].codec, "zstd") ? 2
+                                                         : 1;
+        if (rank > best_vid_rank[track_seat]) {
+          best_vid_rank[track_seat] = rank;
+          best_vid[track_seat] = (int)i;
+        }
+      } else if (c->tracks[i].type == QLINQ_CONTENT_AUDIO &&
+                 vt_streams_audio_playable(&c->tracks[i],
+                                           rt->state.manifest.audio_rate)) {
+        uint32_t track_seat =
+            parse_seat_stream(c->tracks[i].stream, "audio/seat");
+        if (!track_seat || track_seat > VT_MAX_ENDPOINTS ||
+            track_seat == my_seat) {
+          continue;
+        }
+        int rank = !strcmp(c->tracks[i].codec, "opus") ? 2 : 1;
+        if (rank > best_aud_rank[track_seat]) {
+          best_aud_rank[track_seat] = rank;
+          best_aud[track_seat] = (int)i;
+        }
       }
-      wanted[i] = true;
-      user_wanted[i] = true;
-      remaining--;
-      if (next_video < 0) {
-        next_video = (int)i;
+    }
+    for (size_t seat = 1; seat <= VT_MAX_ENDPOINTS && remaining > 0; seat++) {
+      if (best_vid[seat] >= 0) {
+        size_t idx = (size_t)best_vid[seat];
+        wanted[idx] = true;
+        user_wanted[idx] = true;
+        remaining--;
+        if (next_video < 0) {
+          next_video = (int)idx;
+        }
       }
     }
     if (next_video < 0) {
@@ -447,22 +484,14 @@ static bool resolve(vt_client_streams *s, vt_client_runtime *rt,
       }
     }
     if (!rt->mute && remaining > 0) {
-      for (size_t i = 0; i < c->count && remaining > 0; i++) {
-        if (!eligible[i] || s->subscriptions[i].failed ||
-            c->tracks[i].type != QLINQ_CONTENT_AUDIO ||
-            !vt_streams_audio_playable(&c->tracks[i],
-                                       rt->state.manifest.audio_rate)) {
-          continue;
+      for (size_t seat = 1; seat <= VT_MAX_ENDPOINTS && remaining > 0; seat++) {
+        if (best_aud[seat] >= 0) {
+          size_t idx = (size_t)best_aud[seat];
+          wanted[idx] = true;
+          multi_audio_wanted[idx] = true;
+          any_multi_audio = true;
+          remaining--;
         }
-        uint32_t track_seat =
-            parse_seat_stream(c->tracks[i].stream, "audio/seat");
-        if (!track_seat || track_seat == my_seat) {
-          continue;
-        }
-        wanted[i] = true;
-        multi_audio_wanted[i] = true;
-        any_multi_audio = true;
-        remaining--;
       }
     }
   } else {

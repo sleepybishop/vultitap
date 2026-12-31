@@ -488,6 +488,7 @@ void vt_client_on_video_offer_changed(vt_client_runtime *rt,
     rt->compact_video = !strcmp(offer->codec, "zstd");
     if (changed) {
       p->video_epoch++;
+      p->assembled_seq = 0;
       clear_predictive_queue_for(rt, false, 0);
       p->assembly.size = 0;
       p->assembly.dropping = p->assembly.need_key = p->assembly.completed =
@@ -504,6 +505,7 @@ void vt_client_on_video_offer_changed(vt_client_runtime *rt,
     p->video_rx_at_ns = 0;
     if (changed) {
       p->video_epoch++;
+      p->assembled_seq = 0;
       clear_predictive_queue_for(rt, false, 0);
       p->assembly.size = 0;
       p->assembly.dropping = p->assembly.need_key = p->assembly.completed =
@@ -563,6 +565,7 @@ static bool refresh_playback(vt_client_runtime *rt) {
     rt->have_video = false;
   }
   p->video_epoch++;
+  p->assembled_seq = 0;
   clear_predictive_queue(rt);
   p->assembly.size = 0;
   p->assembly.dropping = p->assembly.need_key = p->assembly.completed = false;
@@ -1393,29 +1396,32 @@ bool vt_client_send_microphone(vt_client_runtime *rt, const int16_t *mono,
     return false;
   }
   vt_client_priv *p = rt->priv;
-  if (vt_opus_available() && sample_rate == VT_OPUS_RATE &&
-      frame_count % VT_OPUS_SAMPLES == 0) {
+  if (vt_opus_available() && sample_rate == VT_OPUS_RATE) {
     size_t offset = 0;
     int16_t stereo[VT_OPUS_SAMPLES * 2];
     while (offset < frame_count) {
-      for (size_t i = 0; i < VT_OPUS_SAMPLES; i++) {
+      size_t chunk = frame_count - offset;
+      if (chunk > VT_OPUS_SAMPLES) {
+        chunk = VT_OPUS_SAMPLES;
+      }
+      for (size_t i = 0; i < chunk; i++) {
         int16_t s = mono[offset + i];
         stereo[i * 2] = s;
         stereo[i * 2 + 1] = s;
       }
       vt_audio audio = {.samples = stereo,
-                        .frame_count = VT_OPUS_SAMPLES,
+                        .frame_count = chunk,
                         .first_sample = p->mic_sample};
       mic_opus_tx tx = {.rt = rt, .result = QLINQ_SEND_FAILED};
       if (!vt_opus_encode(&p->mic_encoder, VT_OPUS_RATE, &audio,
                           send_mic_opus_packet, &tx)) {
         return false;
       }
-      p->mic_sample += VT_OPUS_SAMPLES;
+      p->mic_sample += chunk;
+      offset += chunk;
       if (tx.blocked) {
         break;
       }
-      offset += VT_OPUS_SAMPLES;
     }
     return offset > 0;
   }
@@ -1568,6 +1574,7 @@ bool vt_client_send_camera_frame(vt_client_runtime *rt, const vt_video *frame,
   if (need > job->pixels_cap) {
     uint8_t *grown = realloc(job->pixels, need);
     if (!grown) {
+      vt_frame_worker_cancel(p->cam_worker);
       return false;
     }
     job->pixels = grown;
@@ -2256,7 +2263,7 @@ static void apply_decision(vt_client_runtime *rt,
         rt->callbacks.on_seat_claimed(rt->callbacks.opaque, &rt->grant);
       }
       if (rt->state.manifest.multi_media) {
-        (void)vt_streams_sync(p->streams, rt);
+        (void)vt_streams_resync_audio(p->streams, rt);
       }
       char msg[64];
       snprintf(msg, sizeof(msg), "Playing as Player %u", rt->grant.seat);
@@ -2278,6 +2285,9 @@ static void apply_decision(vt_client_runtime *rt,
     }
   } else if (p->pending.operation == VT_NET_RELEASE) {
     clear_grant(rt);
+    if (rt->state.manifest.multi_media) {
+      (void)vt_streams_resync_audio(p->streams, rt);
+    }
   }
   p->pending.id = 0;
   notify_dirty(rt);
@@ -2320,10 +2330,12 @@ static bool apply_state(vt_client_runtime *rt, const vt_net_state *state) {
         p->claim_at = 0;
         p->occupied_notified = false;
       }
+      bool seat_lost = false;
       if (rt->grant.lease &&
           rt->grant.lease != vt_client_seat_lease(state, rt->grant.seat)) {
         bool host_released = !rt->release && !p->pending.id;
         clear_grant(rt);
+        seat_lost = true;
         if (p->pending.operation == VT_NET_RELEASE) {
           p->pending.id = 0;
         }
@@ -2334,6 +2346,9 @@ static bool apply_state(vt_client_runtime *rt, const vt_net_state *state) {
         }
       }
       rt->state = *state;
+      if (seat_lost && rt->state.manifest.multi_media) {
+        (void)vt_streams_resync_audio(p->streams, rt);
+      }
       if (rt->callbacks.on_state) {
         rt->callbacks.on_state(rt->callbacks.opaque, state, false);
       }
@@ -2903,8 +2918,7 @@ static bool receive_av_video(vt_client_runtime *rt,
     uint64_t au_arrival = arrival;
     bool frame_gap = seq_gap;
     bool need_initial_key =
-        !rt->raw_encoded_video && !rt->have_video && !p->predictive_count &&
-        !(p->decoder && vt_frame_worker_input_pending(p->decoder));
+        !rt->raw_encoded_video && !rt->have_video && !p->assembled_seq;
     if (!vt_video_assemble_sample(
             &p->assembly, event->record.group_id, event->record.priority,
             codec_mode, seq_gap, need_initial_key, &sample, arrival,
@@ -3215,10 +3229,8 @@ static bool receive(vt_client_runtime *rt, const qlinq_event_t *event) {
       }
       clear_deferred_ctrl(rt);
       clear_predictive_queue(rt);
-      if (p->cam_worker) {
-        vt_frame_worker_cancel(p->cam_worker);
-      }
       p->cam_submitted = false;
+      p->assembled_seq = 0;
       p->assembly.size = 0;
       p->assembly.dropping = p->assembly.need_key = p->assembly.completed =
           false;
@@ -3363,6 +3375,8 @@ bool vt_client_step(vt_client_runtime *rt, int service_timeout_ms) {
   now = vt_ipc_now();
   if (!rt->observe && rt->ready && !rt->reconnecting && rt->video_stream &&
       rt->have_state && vt_client_wants_app(rt) &&
+      !rt->state.manifest.multi_media &&
+      !vt_streams_user_selected(p->streams, rt->video_stream) &&
       (rt->mute || !app_has_audio(rt) || (rt->audio_stream && rt->blocks)) &&
       p->video_rx_at_ns && now - p->video_rx_at_ns >= UINT64_C(3000000000) &&
       now >= p->video_recover_at_ns) {

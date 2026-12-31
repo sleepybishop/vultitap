@@ -24,7 +24,7 @@ struct vt_media_capture {
   SDL_Camera *camera;
   SDL_CameraSpec cam_spec;
   bool cam_subsys_init;
-  unsigned cam_fps;
+  _Atomic unsigned cam_fps;
   uint32_t yuv_w;
   uint32_t yuv_h;
   uint8_t *i420;
@@ -148,10 +148,19 @@ static bool ensure_mjpeg_decoder(vt_media_capture *cap) {
   cap->mjpeg_frame = av_frame_alloc();
   cap->mjpeg_pkt = av_packet_alloc();
   if (!cap->mjpeg_ctx || !cap->mjpeg_frame || !cap->mjpeg_pkt) {
+    av_packet_free(&cap->mjpeg_pkt);
+    av_frame_free(&cap->mjpeg_frame);
+    avcodec_free_context(&cap->mjpeg_ctx);
     return false;
   }
   cap->mjpeg_ctx->thread_count = 2;
-  return avcodec_open2(cap->mjpeg_ctx, codec, NULL) == 0;
+  if (avcodec_open2(cap->mjpeg_ctx, codec, NULL) != 0) {
+    av_packet_free(&cap->mjpeg_pkt);
+    av_frame_free(&cap->mjpeg_frame);
+    avcodec_free_context(&cap->mjpeg_ctx);
+    return false;
+  }
+  return true;
 }
 #endif
 
@@ -1194,7 +1203,8 @@ bool vt_media_capture_camera_active(const vt_media_capture *cap) {
 }
 
 unsigned vt_media_capture_camera_fps(const vt_media_capture *cap) {
-  return cap && cap->cam_fps ? cap->cam_fps : 30u;
+  unsigned fps = cap ? cap->cam_fps : 0u;
+  return fps ? fps : 30u;
 }
 
 static bool convert_surface_to_i420(vt_media_capture *cap, SDL_Surface *surf) {

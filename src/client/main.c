@@ -2156,8 +2156,8 @@ static bool paint_multi_media_view(client *viewer, uint64_t now_ns) {
   if (viewer->layout == MULTI_LAYOUT_SPLIT &&
       (nremote + (have_self ? 1u : 0u)) >= 2u) {
     size_t total = nremote + (have_self ? 1u : 0u);
-    int cols = total <= 2u ? 2 : 2;
-    int rows = total <= 2u ? 1 : 2;
+    int cols = total > 4u ? 3 : 2;
+    int rows = (int)((total + (size_t)cols - 1u) / (size_t)cols);
     float gap = 8.0f;
     float cell_w = ((float)out_w - gap * (float)(cols + 1)) / (float)cols;
     float cell_h = ((float)out_h - gap * (float)(rows + 1)) / (float)rows;
@@ -2182,10 +2182,28 @@ static bool paint_multi_media_view(client *viewer, uint64_t now_ns) {
       SDL_SetRenderDrawColor(r, 67, 76, 94, 255);
       SDL_RenderRect(r, &box);
     }
-  } else if (nremote == 1u) {
-    remote_video_slot *rv = &viewer->remote[remotes[0]];
-    render_fit_tex(r, rv->tex, rv->w, rv->h,
-                   (SDL_FRect){0, 0, (float)out_w, (float)out_h}, false);
+  } else if (nremote >= 1u) {
+    if (nremote == 1u) {
+      remote_video_slot *rv = &viewer->remote[remotes[0]];
+      render_fit_tex(r, rv->tex, rv->w, rv->h,
+                     (SDL_FRect){0, 0, (float)out_w, (float)out_h}, false);
+    } else {
+      int cols = 2;
+      int rows = nremote <= 2u ? 1 : 2;
+      float gap = 8.0f;
+      float cell_w = ((float)out_w - gap * (float)(cols + 1)) / (float)cols;
+      float cell_h = ((float)out_h - gap * (float)(rows + 1)) / (float)rows;
+      for (size_t idx = 0; idx < nremote; idx++) {
+        SDL_FRect box = {
+            .x = gap + (float)(idx % 2u) * (cell_w + gap),
+            .y = gap + (float)(idx / 2u) * (cell_h + gap),
+            .w = cell_w,
+            .h = cell_h,
+        };
+        remote_video_slot *rv = &viewer->remote[remotes[idx]];
+        render_fit_tex(r, rv->tex, rv->w, rv->h, box, false);
+      }
+    }
     if (have_self && viewer->self_w && viewer->self_h) {
       float pip_w = (float)out_w * 0.24f;
       if (pip_w < 160.0f) {
@@ -2205,22 +2223,6 @@ static bool paint_multi_media_view(client *viewer, uint64_t now_ns) {
       SDL_RenderFillRect(r, &border);
       render_fit_tex(r, viewer->self_tex, viewer->self_w, viewer->self_h, pip,
                      true);
-    }
-  } else if (nremote > 1u) {
-    int cols = 2;
-    int rows = nremote <= 2u ? 1 : 2;
-    float gap = 8.0f;
-    float cell_w = ((float)out_w - gap * (float)(cols + 1)) / (float)cols;
-    float cell_h = ((float)out_h - gap * (float)(rows + 1)) / (float)rows;
-    for (size_t idx = 0; idx < nremote; idx++) {
-      SDL_FRect box = {
-          .x = gap + (float)(idx % 2u) * (cell_w + gap),
-          .y = gap + (float)(idx / 2u) * (cell_h + gap),
-          .w = cell_w,
-          .h = cell_h,
-      };
-      remote_video_slot *rv = &viewer->remote[remotes[idx]];
-      render_fit_tex(r, rv->tex, rv->w, rv->h, box, false);
     }
   } else if (have_self) {
     render_fit_tex(r, viewer->self_tex, viewer->self_w, viewer->self_h,
@@ -2509,8 +2511,18 @@ static bool run(client *viewer, uint64_t frame_limit) {
       }
     }
     if (!rt->observe) {
+      bool multi_tick = false;
+      if (is_multi_media_session(viewer) &&
+          now - viewer->last_ui_tick_ns >= UINT64_C(500000000)) {
+        for (size_t i = 0; i < VT_MULTI_MAX_REMOTE; i++) {
+          if (viewer->remote[i].tex && viewer->remote[i].last_ns) {
+            multi_tick = true;
+            break;
+          }
+        }
+      }
       if (viewer->toasts.count || rt->reconnecting ||
-          viewer->overlay == OVERLAY_STATS ||
+          viewer->overlay == OVERLAY_STATS || multi_tick ||
           (!rt->have_video &&
            now - viewer->last_ui_tick_ns >= UINT64_C(100000000))) {
         viewer->last_ui_tick_ns = now;
