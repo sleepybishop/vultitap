@@ -3966,23 +3966,53 @@ static void run_pen_input_case(const char *cert, const char *key, bool use_uds,
     pump_all(hctx, host, session, clients, 1);
   }
 
-  /* wait long enough for DESKTOP_STATE to mark desktop_state on host, then
-   * neutralize and pause > 200 ms so host neutralizes the seat */
-  uint64_t wait_desktop = vt_ipc_now() + UINT64_C(150000000);
-  while (vt_ipc_now() < wait_desktop) {
-    pump_all(hctx, host, session, clients, 1);
+  /* A player with no seat preference opens their menu while waiting.
+   * They must not claim the keyboard when the current holder pauses. */
+  test_client waiting;
+  assert(vt_invites_create(&invites, "pen-probe", true, 0, "Waiting",
+                           UINT64_C(60000000000), vt_ipc_now(), tok, NULL));
+  assert(vt_invite_decode(tok, &inv));
+  assert(init_client(&waiting, "Waiting", false, true, &inv));
+  test_client *both[] = {&probe.client, &waiting};
+  end = vt_ipc_deadline_ms(4000);
+  while (!waiting.rt->can_play || !waiting.video_frames ||
+         !vt_client_seat_lease(&waiting.rt->state, 1)) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, both, 2);
   }
+  assert(!waiting.rt->seat && waiting.rt->want_any_seat);
+  vt_client_set_paused(waiting.rt, true);
   vt_client_neutralize_input(probe.client.rt);
   vt_client_set_paused(probe.client.rt, true);
   uint64_t pause_until = vt_ipc_now() + UINT64_C(250000000);
-  while (vt_ipc_now() < pause_until ||
+  while (vt_ipc_now() < pause_until || probe.client.rt->grant.lease ||
+         vt_client_seat_lease(&waiting.rt->state, 1) ||
          !(probe.px[0] == 0 && probe.px[1] == 0 && probe.px[2] == 0 &&
            probe.px[3] == 0 && probe.px[6] == 0 && probe.px[7] == 0 &&
            probe.px[11] == 0)) {
     assert(vt_ipc_now() < pause_until + UINT64_C(4000000000));
-    pump_all(hctx, host, session, clients, 1);
+    pump_all(hctx, host, session, both, 2);
+    assert(!waiting.rt->grant.lease && waiting.rt->want_any_seat);
   }
 
+  vt_client_set_paused(waiting.rt, false);
+  end = vt_ipc_deadline_ms(4000);
+  while (!waiting.rt->grant.lease) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, both, 2);
+  }
+  assert(waiting.rt->grant.seat == 1 && !probe.client.rt->grant.lease &&
+         probe.client.rt->seat_suspended);
+  /* simulate transient reconnect state resync while paused on the same seat */
+  probe.client.rt->have_state = false;
+  vt_client_release_seat(waiting.rt);
+  end = vt_ipc_deadline_ms(4000);
+  while (waiting.rt->grant.lease || !probe.client.rt->have_state) {
+    assert(vt_ipc_now() < end);
+    pump_all(hctx, host, session, both, 2);
+  }
+  vt_client_destroy(waiting.rt);
+  assert(probe.client.rt->seat == 1 && probe.client.rt->seat_suspended);
   /* unpause and stream continuous pen motion: DESKTOP_STATE must not starve,
    * so keyboard input resumes cleanly alongside live pen motion */
   vt_client_set_paused(probe.client.rt, false);

@@ -1,12 +1,20 @@
 /* exercise viewer callbacks without opening SDL or a network */
 #define main viewer_program_main
 #define vt_client_export_return stub_vt_client_export_return
+#define vt_client_can_present stub_vt_client_can_present
 #include "../src/client/main.c"
 #undef main
 #undef vt_client_export_return
+#undef vt_client_can_present
 #include <assert.h>
 
 static vt_return_record exported;
+static bool stub_present;
+
+bool stub_vt_client_can_present(const vt_client_runtime *rt) {
+  (void)rt;
+  return stub_present;
+}
 
 bool stub_vt_client_export_return(const vt_client_runtime *rt,
                                   vt_return_record *rec) {
@@ -201,6 +209,143 @@ int main(void) {
   assert(viewer.discovery_count == 0);
   vt_av_sync_destroy(viewer.av_sync);
   viewer.av_sync = NULL;
+
+  /* suspended held desktop seat while menu is open must still offer leave seat,
+   * whereas waiting for an occupied seat must still list free seats */
+  vt_client_runtime *rt2 = vt_client_create(NULL);
+  assert(rt2);
+  rt2->have_state = true;
+  rt2->can_play = true;
+  snprintf(rt2->state.app_id, sizeof(rt2->state.app_id), "desktop");
+  rt2->state.manifest.width = 640;
+  rt2->state.manifest.height = 360;
+  rt2->state.manifest.endpoint_count = 4;
+  rt2->state.manifest.endpoints[0] = (vt_endpoint){1, 1, VT_DEVICE_KEYBOARD};
+  rt2->state.manifest.endpoints[1] = (vt_endpoint){1, 2, VT_DEVICE_POINTER};
+  rt2->state.manifest.endpoints[2] = (vt_endpoint){2, 3, VT_DEVICE_KEYBOARD};
+  rt2->state.manifest.endpoints[3] = (vt_endpoint){2, 4, VT_DEVICE_POINTER};
+  rt2->state.leases[0] = 42;
+  rt2->state.leases[1] = 42;
+  rt2->seat = 1;
+  rt2->grant = (vt_grant){.seat = 1, .lease = 42};
+  vt_client_set_paused(rt2, true);
+  assert(rt2->seat_suspended);
+  rt2->grant.lease = 0; /* host acknowledged the pause release */
+  client menu_viewer = {.rt = rt2};
+  stub_present = true;
+  vt_overlay_item items[VT_OVERLAY_MENU_MAX];
+  size_t item_count = 0;
+  assert(build_current_menu(&menu_viewer, items, &item_count));
+  bool found_leave_seat = false;
+  for (size_t i = 0; i < item_count; i++) {
+    if (items[i].action == VT_OVERLAY_RELEASE_SEAT) {
+      found_leave_seat = true;
+      assert(!strcmp(items[i].label, "Leave seat"));
+    }
+  }
+  assert(found_leave_seat);
+
+  /* waiting for occupied seat 1 while seat 2 is free must keep seat 2 visible
+   */
+  vt_client_set_paused(rt2, false);
+  assert(!rt2->seat_suspended);
+  rt2->grant = (vt_grant){0};
+  rt2->seat = 1;
+  rt2->state.leases[0] = 99;
+  rt2->state.leases[1] = 99;
+  rt2->state.leases[2] = 0;
+  rt2->state.leases[3] = 0;
+  vt_client_set_paused(rt2, true);
+  assert(!rt2->seat_suspended);
+  item_count = 0;
+  assert(build_current_menu(&menu_viewer, items, &item_count));
+  found_leave_seat = false;
+  bool found_join_seat_2 = false;
+  for (size_t i = 0; i < item_count; i++) {
+    if (items[i].action == VT_OVERLAY_RELEASE_SEAT) {
+      found_leave_seat = true;
+    }
+    if (items[i].action == VT_OVERLAY_CLAIM_SEAT_2) {
+      found_join_seat_2 = true;
+      assert(!strcmp(items[i].label, "Join Seat 2"));
+    }
+  }
+  assert(!found_leave_seat && found_join_seat_2);
+
+  /* opening the menu while switching from held seat 1 to seat 2 must not mark
+   * seat 2 as suspended */
+  vt_client_set_paused(rt2, false);
+  rt2->seat = 1;
+  rt2->grant = (vt_grant){.seat = 1, .lease = 42};
+  rt2->state.leases[0] = 42;
+  rt2->state.leases[1] = 42;
+  rt2->state.leases[2] = 0;
+  rt2->state.leases[3] = 0;
+  vt_client_request_seat(rt2, 2);
+  assert(rt2->seat == 2 && rt2->grant.seat == 1 && rt2->grant.lease == 42);
+  vt_client_set_paused(rt2, true);
+  assert(!rt2->seat_suspended);
+  rt2->grant = (vt_grant){0};
+  item_count = 0;
+  assert(build_current_menu(&menu_viewer, items, &item_count));
+  found_leave_seat = false;
+  found_join_seat_2 = false;
+  for (size_t i = 0; i < item_count; i++) {
+    if (items[i].action == VT_OVERLAY_RELEASE_SEAT) {
+      found_leave_seat = true;
+    }
+    if (items[i].action == VT_OVERLAY_CLAIM_SEAT_2) {
+      found_join_seat_2 = true;
+    }
+  }
+  assert(!found_leave_seat && found_join_seat_2);
+
+  /* keyboard grab overrides an inherited env hint and restores on disconnect */
+  assert(setenv(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED, "1", 1) == 0);
+  SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+  assert(SDL_Init(SDL_INIT_VIDEO));
+  SDL_Window *win = SDL_CreateWindow("grab-test", 64, 64, 0);
+  assert(win != NULL);
+  menu_viewer.window = win;
+  const char *h = SDL_GetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED);
+  assert(h && !strcmp(h, "1"));
+  set_keyboard_grab(&menu_viewer, true);
+  assert(menu_viewer.keyboard_grabbed);
+  h = SDL_GetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED);
+  assert(h && !strcmp(h, "0"));
+  disconnect_session(&menu_viewer);
+  assert(!menu_viewer.keyboard_grabbed);
+  assert(!SDL_GetWindowKeyboardGrab(win));
+  h = SDL_GetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED);
+  assert(h && !strcmp(h, "1"));
+  SDL_DestroyWindow(win);
+  SDL_Quit();
+
+  /* programmatic normal-priority hint and unset hint without inherited env */
+  assert(unsetenv(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED) == 0);
+  SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+  assert(SDL_Init(SDL_INIT_VIDEO));
+  win = SDL_CreateWindow("grab-test", 64, 64, 0);
+  assert(win != NULL);
+  menu_viewer.window = win;
+  SDL_SetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED, "1");
+  set_keyboard_grab(&menu_viewer, true);
+  h = SDL_GetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED);
+  assert(h && !strcmp(h, "0"));
+  set_keyboard_grab(&menu_viewer, false);
+  h = SDL_GetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED);
+  assert(h && !strcmp(h, "1"));
+
+  /* also verify hint is cleared when it was originally unset */
+  SDL_ResetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED);
+  set_keyboard_grab(&menu_viewer, true);
+  h = SDL_GetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED);
+  assert(h && !strcmp(h, "0"));
+  set_keyboard_grab(&menu_viewer, false);
+  assert(SDL_GetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED) == NULL);
+  SDL_DestroyWindow(win);
+  SDL_Quit();
+  vt_client_destroy(rt2);
 
   assert(vt_return_record_remove(path));
   assert(rmdir(dir) == 0);

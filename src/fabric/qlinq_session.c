@@ -42,7 +42,9 @@ typedef struct {
 typedef struct {
   uint8_t *bytes;
   size_t size, capacity;
-  uint64_t generation, binding, sequence, captured_ns, expires_ns, retry_at;
+  uint64_t generation, binding, sequence, picture_sequence, captured_ns,
+      expires_ns, retry_at;
+  bool keyframe;
 } pending_raw_video;
 
 typedef struct {
@@ -216,6 +218,8 @@ struct vt_net_host {
   vt_frame_worker *encoder;
   const encoded_video *video_sending;
   pending_raw_video raw_pending[2], raw_next[2];
+  pending_raw_video predictive_pending, predictive_next;
+  bool predictive_chain_broken;
   qlinq_send_result_t raw_send, compact_send, predictive_send;
   vt_compact_encoder *compressor;
   uint64_t video_generation, video_interval, video_due, capped_frames;
@@ -635,6 +639,8 @@ void vt_net_host_close(vt_net_host *host) {
     free(host->raw_pending[1].bytes);
     free(host->raw_next[0].bytes);
     free(host->raw_next[1].bytes);
+    free(host->predictive_pending.bytes);
+    free(host->predictive_next.bytes);
     vt_frame_worker_close(host->encoder);
     vt_compact_close(host->compressor);
     vt_predictive_close(&host->predictive_encoder);
@@ -2968,6 +2974,10 @@ uint64_t vt_net_host_retry_at(const vt_net_host *host) {
     else if (!host->raw_pending[i].size && host->raw_next[i].size)
       next = 1;
   }
+  if (host->predictive_pending.size && host->predictive_pending.retry_at < next)
+    next = host->predictive_pending.retry_at;
+  else if (!host->predictive_pending.size && host->predictive_next.size)
+    next = 1;
   if (host->video_retry_at && host->video_retry_at < next)
     next = host->video_retry_at;
   if (host->switch_heartbeat && host->switch_heartbeat < next)
@@ -3494,15 +3504,16 @@ static bool encode_predictive(vt_net_host *host, const video_job *job,
                 frame->encode_start_ns - host->last_predictive_key >=
                     keyframe_interval_ns) &&
                atomic_exchange(&host->force_key, false);
-  size_t length = vt_predictive_encode(
+  bool skipped = false;
+  size_t length = vt_predictive_encode_ex(
       &host->predictive_encoder, job->codec_mode, video, job->fps,
       job->bitrate_kbps, force, frame->predictive + hdr_len,
-      sizeof(frame->predictive) - hdr_len, &key);
+      sizeof(frame->predictive) - hdr_len, &key, &skipped);
   if (!length) {
     if (force) {
       atomic_store(&host->force_key, true);
     }
-    return false;
+    return skipped;
   }
   if (force && !key) {
     /* hardware may defer a force request (notably during venus startup);
@@ -3887,6 +3898,9 @@ static bool queue_video(vt_net_host *host, const vt_video *video,
     if (!vt_outputs_net_remove_media(host->outputs, &vt_net_h264_stream)) {
       return false;
     }
+    host->predictive_pending.size = 0;
+    host->predictive_next.size = 0;
+    host->predictive_chain_broken = false;
   }
   if (mode != VT_VIDEO_RAW &&
       vt_predictive_dimensions_supported(mode, video->width, video->height) &&
@@ -4108,9 +4122,10 @@ static void note_abandoned_video(vt_track_send_stats *stats,
   }
 }
 
-static void trace_raw_retry(const vt_net_host *host, uint64_t generation,
-                            size_t track_idx, uint64_t sequence, size_t bytes,
-                            qlinq_send_result_t result, uint64_t now) {
+static void trace_video_retry(const vt_net_host *host, uint64_t generation,
+                              const char *track, uint64_t sequence,
+                              size_t bytes, qlinq_send_result_t result,
+                              uint64_t now) {
   if (!host->trace) {
     return;
   }
@@ -4118,8 +4133,7 @@ static void trace_raw_retry(const vt_net_host *host, uint64_t generation,
           "{\"event\":\"video_retry_tx\",\"generation\":%" PRIu64
           ",\"track\":\"%s\",\"sequence\":%" PRIu64
           ",\"bytes\":%zu,\"send\":%d,\"publish_ns\":%" PRIu64 "}\n",
-          generation, track_idx ? "compact" : "raw", sequence, bytes,
-          (int)result, now);
+          generation, track, sequence, bytes, (int)result, now);
 }
 
 static bool raw_binding_current(const vt_net_host *host, size_t track_idx,
@@ -4130,6 +4144,16 @@ static bool raw_binding_current(const vt_net_host *host, size_t track_idx,
   const vt_stream_offer *offer = vt_outputs_net_media_offer(
       host->outputs,
       track_idx ? &vt_net_compact_video_stream : &vt_net_video_stream);
+  return offer && offer->binding == binding;
+}
+
+static bool predictive_binding_current(const vt_net_host *host,
+                                       uint64_t binding) {
+  if (!binding) {
+    return true;
+  }
+  const vt_stream_offer *offer =
+      vt_outputs_net_media_offer(host->outputs, &vt_net_h264_stream);
   return offer && offer->binding == binding;
 }
 
@@ -4204,9 +4228,10 @@ static void flush_raw_video(vt_net_host *host, uint64_t generation) {
       }
       if (result == QLINQ_SEND_SENT || result == QLINQ_SEND_BUFFERED ||
           result == QLINQ_SEND_PARTIAL) {
-        note_video_tx(host, p->size, p->sequence, now);
+        note_video_tx(host, p->size, p->picture_sequence, now);
       }
-      trace_raw_retry(host, generation, i, p->sequence, p->size, result, now);
+      trace_video_retry(host, generation, i ? "compact" : "raw", p->sequence,
+                        p->size, result, now);
       p->size = 0;
     }
   }
@@ -4227,6 +4252,7 @@ static bool retain_raw_video(pending_raw_video *p, const encoded_video *frame,
   p->generation = frame->generation;
   p->binding = binding;
   p->sequence = frame->video_sequence;
+  p->picture_sequence = frame->video_sequence;
   p->captured_ns = frame->captured_ns;
   p->expires_ns = expires_ns;
   uint64_t retry = vt_ipc_now() + UINT64_C(4000000);
@@ -4234,8 +4260,112 @@ static bool retain_raw_video(pending_raw_video *p, const encoded_video *frame,
   return true;
 }
 
+static void promote_predictive_next(vt_net_host *host, uint64_t generation,
+                                    uint64_t now) {
+  pending_raw_video *p = &host->predictive_pending;
+  pending_raw_video *n = &host->predictive_next;
+  if (p->size || !n->size) {
+    return;
+  }
+  if (n->generation != generation || n->captured_ns < host->capture_floor ||
+      !predictive_binding_current(host, n->binding) ||
+      !has_subscribers(host->predictive)) {
+    n->size = 0;
+    return;
+  }
+  if (now + 1000 > n->expires_ns) {
+    vt_track_send_stats *stats =
+        vt_outputs_net_media_stats(host->outputs, &vt_net_h264_stream);
+    host->video_deadline_skips++;
+    note_abandoned_video(stats, QLINQ_SEND_WOULD_BLOCK, true);
+    atomic_store(&host->force_key, true);
+    n->size = 0;
+    return;
+  }
+  pending_raw_video tmp = *p;
+  *p = *n;
+  *n = tmp;
+  n->size = 0;
+  p->retry_at = now;
+}
+
+static void flush_predictive_video(vt_net_host *host, uint64_t generation) {
+  uint64_t now = vt_ipc_now();
+  pending_raw_video *p = &host->predictive_pending;
+  for (unsigned step = 0; step < 2; step++) {
+    if (!p->size) {
+      promote_predictive_next(host, generation, now);
+    }
+    if (!p->size) {
+      break;
+    }
+    if (p->generation != generation || p->captured_ns < host->capture_floor ||
+        !predictive_binding_current(host, p->binding) ||
+        !has_subscribers(host->predictive)) {
+      p->size = 0;
+      if (!host->predictive_next.keyframe) {
+        host->predictive_next.size = 0;
+      }
+      continue;
+    }
+    vt_track_send_stats *stats =
+        vt_outputs_net_media_stats(host->outputs, &vt_net_h264_stream);
+    if (now + 1000 > p->expires_ns) {
+      host->video_deadline_skips++;
+      note_abandoned_video(stats, QLINQ_SEND_WOULD_BLOCK, true);
+      atomic_store(&host->force_key, true);
+      p->size = 0;
+      if (host->predictive_next.size && !host->predictive_next.keyframe) {
+        note_abandoned_video(stats, QLINQ_SEND_WOULD_BLOCK, false);
+        host->predictive_next.size = 0;
+      }
+      continue;
+    }
+    if (now < p->retry_at) {
+      break;
+    }
+    qlinq_record_t record = {
+        .sequence = p->sequence,
+        .group_id = VT_NET_VIDEO_FRAMED | generation,
+        .data = p->bytes,
+        .size = p->size,
+        .keyframe = p->keyframe,
+        .priority = (p->keyframe ? VT_NET_PRIO_HIGH : VT_NET_PRIO_DELTA) |
+                    VT_NET_VIDEO_FIRST,
+    };
+    qlinq_send_result_t result =
+        send_video(host->predictive, record, p->expires_ns, stats);
+    if (result == QLINQ_SEND_WOULD_BLOCK) {
+      uint64_t retry = now + UINT64_C(4000000);
+      p->retry_at = retry < p->expires_ns ? retry : p->expires_ns;
+      break;
+    }
+    bool parent_broken = !media_send_valid(result) ||
+                         result == QLINQ_SEND_PARTIAL ||
+                         result == QLINQ_SEND_NO_SUBSCRIBERS;
+    if (parent_broken) {
+      atomic_store(&host->force_key, true);
+      if (host->predictive_next.size && !host->predictive_next.keyframe) {
+        note_abandoned_video(stats, QLINQ_SEND_WOULD_BLOCK, false);
+        host->predictive_next.size = 0;
+      }
+    }
+    if (result == QLINQ_SEND_SENT || result == QLINQ_SEND_BUFFERED ||
+        result == QLINQ_SEND_PARTIAL) {
+      note_video_tx(host, p->size, p->picture_sequence, now);
+    }
+    trace_video_retry(host, generation, "predictive", p->sequence, p->size,
+                      result, now);
+    p->size = 0;
+  }
+  if (!p->size && !host->predictive_next.size) {
+    host->predictive_chain_broken = false;
+  }
+}
+
 static bool publish_video(vt_net_host *host, uint64_t generation) {
   flush_raw_video(host, generation);
+  flush_predictive_video(host, generation);
   const encoded_video *frame = host->video_sending;
   if (frame && frame->generation == generation &&
       frame->captured_ns >= host->capture_floor && host->video_retry_at &&
@@ -4269,20 +4399,18 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
     bool compact_valid = frame->compressed_size &&
                          has_subscribers(host->compact_video) &&
                          raw_binding_current(host, 1, frame->compact_binding);
-    const vt_stream_offer *pred_offer =
-        vt_outputs_net_media_offer(host->outputs, &vt_net_h264_stream);
     bool pred_valid =
         frame->predictive_size && has_subscribers(host->predictive) &&
-        (!frame->predictive_binding ||
-         (pred_offer && pred_offer->binding == frame->predictive_binding));
+        predictive_binding_current(host, frame->predictive_binding);
     host->raw_send = !host->raw_pending[0].size && raw_valid
                          ? QLINQ_SEND_WOULD_BLOCK
                          : QLINQ_SEND_NO_SUBSCRIBERS;
     host->compact_send = !host->raw_pending[1].size && compact_valid
                              ? QLINQ_SEND_WOULD_BLOCK
                              : QLINQ_SEND_NO_SUBSCRIBERS;
-    host->predictive_send =
-        pred_valid ? QLINQ_SEND_WOULD_BLOCK : QLINQ_SEND_NO_SUBSCRIBERS;
+    host->predictive_send = !host->predictive_pending.size && pred_valid
+                                ? QLINQ_SEND_WOULD_BLOCK
+                                : QLINQ_SEND_NO_SUBSCRIBERS;
     if (host->predictive_send == QLINQ_SEND_WOULD_BLOCK) {
       vt_frame_worker_stats worker = vt_frame_worker_get_stats(host->encoder);
       if (worker.output_replaced != host->predictive_output_replaced) {
@@ -4339,6 +4467,40 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
   }
   qlinq_send_result_t trace_raw = host->raw_send;
   qlinq_send_result_t trace_compact = host->compact_send;
+  qlinq_send_result_t trace_predictive = host->predictive_send;
+  if (fresh_frame && host->predictive_pending.size && frame->predictive_size &&
+      has_subscribers(host->predictive) &&
+      predictive_binding_current(host, frame->predictive_binding)) {
+    vt_track_send_stats *pstats =
+        vt_outputs_net_media_stats(host->outputs, &vt_net_h264_stream);
+    bool contiguous =
+        !host->predictive_next.size && !host->predictive_chain_broken &&
+        frame->predictive_sequence == host->predictive_pending.sequence + 1;
+    if (frame->keyframe || contiguous) {
+      if (host->predictive_next.size) {
+        note_abandoned_video(pstats, QLINQ_SEND_WOULD_BLOCK, false);
+      }
+      if (!retain_raw_video(&host->predictive_next, frame,
+                            frame->predictive_binding, frame->predictive,
+                            frame->predictive_size, expires_ns)) {
+        return false;
+      }
+      host->predictive_next.sequence = frame->predictive_sequence;
+      host->predictive_next.keyframe = frame->keyframe;
+      if (frame->keyframe) {
+        host->predictive_chain_broken = false;
+      }
+      trace_predictive = QLINQ_SEND_WOULD_BLOCK;
+    } else {
+      if (host->predictive_next.size && !host->predictive_next.keyframe) {
+        note_abandoned_video(pstats, QLINQ_SEND_WOULD_BLOCK, false);
+        host->predictive_next.size = 0;
+      }
+      host->predictive_chain_broken = true;
+      note_abandoned_video(pstats, QLINQ_SEND_WOULD_BLOCK, false);
+      atomic_store(&host->force_key, true);
+    }
+  }
   if (host->raw_send == QLINQ_SEND_WOULD_BLOCK) {
     if (!retain_raw_video(&host->raw_pending[0], frame, frame->raw_binding,
                           frame->raw, frame->raw_size, expires_ns))
@@ -4391,23 +4553,33 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
                          host->predictive_send == QLINQ_SEND_PARTIAL;
   bool any_sent = raw_sent || compact_sent || predictive_sent;
   if (host->predictive_send == QLINQ_SEND_WOULD_BLOCK) {
-    /* let a newer picture through when blocked; back off retries so
-     * sustained backpressure never spins the host loop at 100% CPU */
     uint64_t now = vt_ipc_now();
     bool fresher_ready = vt_frame_worker_output_pending(host->encoder);
     uint64_t stale_at = frame->captured_ns + UINT64_C(33000000);
-    if (now + 1000 <= expires_ns &&
-        (!fresher_ready || (!any_sent && now < stale_at))) {
+    if (frame->keyframe && now + 1000 <= expires_ns) {
+      /* detach a blocked recovery keyframe so raw and compact tracks keep
+       * advancing while the keyframe retries up to its full deadline */
+      if (!retain_raw_video(&host->predictive_pending, frame,
+                            frame->predictive_binding, frame->predictive,
+                            frame->predictive_size, expires_ns)) {
+        return false;
+      }
+      host->predictive_pending.sequence = frame->predictive_sequence;
+      host->predictive_pending.keyframe = true;
+      host->predictive_chain_broken = false;
+    } else if (now + 1000 <= expires_ns &&
+               (!fresher_ready || (!any_sent && now < stale_at))) {
       uint64_t retry = now + UINT64_C(4000000);
       host->video_retry_at = retry < expires_ns ? retry : expires_ns;
       return true;
+    } else {
+      bool expired = now + 1000 > expires_ns;
+      note_abandoned_video(predictive, host->predictive_send, expired);
+      if (expired) {
+        host->video_deadline_skips++;
+      }
+      atomic_store(&host->force_key, true);
     }
-    bool expired = now + 1000 > expires_ns;
-    note_abandoned_video(predictive, host->predictive_send, expired);
-    if (expired) {
-      host->video_deadline_skips++;
-    }
-    atomic_store(&host->force_key, true);
   }
   if (host->predictive_send == QLINQ_SEND_PARTIAL) {
     atomic_store(&host->force_key, true);
@@ -4427,7 +4599,7 @@ static bool publish_video(vt_net_host *host, uint64_t generation) {
     note_video_tx(host, sent_bytes, sequence, vt_ipc_now());
   }
   trace_video(host, frame, sequence, trace_raw, trace_compact,
-              host->predictive_send);
+              trace_predictive);
   host->video_sending = NULL;
   return true;
 }

@@ -25,6 +25,13 @@ size_t vt_predictive_encode(vt_predictive **codec, vt_video_codec mode,
                             const vt_video *frame, unsigned fps,
                             unsigned bitrate_kbps, bool force_key,
                             uint8_t *bytes, size_t capacity, bool *key);
+/* On zero output, accepted_without_packet signals an OpenH264 skip.
+ * A pending forced key request still needs retrying. */
+size_t vt_predictive_encode_ex(vt_predictive **codec, vt_video_codec mode,
+                               const vt_video *frame, unsigned fps,
+                               unsigned bitrate_kbps, bool force_key,
+                               uint8_t *bytes, size_t capacity, bool *key,
+                               bool *accepted_without_packet);
 typedef enum {
   VT_DECODE_ERROR = 0,
   VT_DECODE_OK = 1,

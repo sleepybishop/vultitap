@@ -2,29 +2,43 @@
 #define vt_ipc_now retry_now
 #define vt_outputs_net_media_stats retry_stats
 #define qlinq_stream_send retry_send
-#define qlinq_stream_subscriber_count retry_sub_count
+#define qlinq_stream_get_stats retry_stream_stats
 #define vt_frame_worker_output_pending retry_pending
+#define vt_frame_worker_take retry_take
 #include "fabric/qlinq_session.c"
 #undef vt_ipc_now
 #undef vt_outputs_net_media_stats
 #undef qlinq_stream_send
-#undef qlinq_stream_subscriber_count
+#undef qlinq_stream_get_stats
 #undef vt_frame_worker_output_pending
+#undef vt_frame_worker_take
 #include <assert.h>
 static uint64_t test_now = 1000000;
 static unsigned sends;
-static bool force_block;
+static bool force_block, block_predictive, newer_ready;
+static const encoded_video *staged_take;
 static uint64_t last_seq;
 static uint8_t last_payload[4];
 static vt_track_send_stats counters;
 uint64_t retry_now(void) { return test_now; }
-size_t retry_sub_count(const qlinq_stream_t *s) {
+bool retry_stream_stats(qlinq_stream_t *s, qlinq_stream_stats_t *st) {
   (void)s;
-  return 1;
+  memset(st, 0, sizeof(*st));
+  st->subscribers = 1;
+  return true;
 }
 bool retry_pending(vt_frame_worker *w) {
   (void)w;
-  return false;
+  return newer_ready;
+}
+const void *retry_take(vt_frame_worker *w, bool *ok) {
+  (void)w;
+  if (ok) {
+    *ok = true;
+  }
+  const encoded_video *out = staged_take;
+  staged_take = NULL;
+  return out;
 }
 vt_track_send_stats *retry_stats(vt_outputs_net *o,
                                  const qlinq_stream_config_t *c) {
@@ -33,9 +47,8 @@ vt_track_send_stats *retry_stats(vt_outputs_net *o,
   return &counters;
 }
 qlinq_send_result_t retry_send(qlinq_stream_t *s, const qlinq_record_t *r) {
-  (void)s;
   assert((r->group_id & ~VT_NET_VIDEO_FRAMED) == 3 && r->size == 4);
-  if (force_block) {
+  if (force_block || (block_predictive && s == (qlinq_stream_t *)2)) {
     return QLINQ_SEND_WOULD_BLOCK;
   }
   last_seq = r->sequence;
@@ -125,12 +138,192 @@ int main(void) {
   test_now += 4000000;
   assert(publish_video(&host, 3));
   assert(host.raw_next[0].size == 0);
+  /* a blocked recovery keyframe detaches into predictive_pending so raw/Zstd
+   * subscribers keep receiving new frames while the keyframe retries for its
+   * full deadline */
+  newer_ready = true;
+  force_block = false;
+  block_predictive = true;
+  host.raw_pending[0].size = 0;
+  host.raw_next[0].size = 0;
+  host.predictive_pending.size = 0;
+  host.video_sending = frame;
+  host.video_retry_at = 0;
+  host.raw_send = QLINQ_SEND_WOULD_BLOCK;
+  host.compact_send = QLINQ_SEND_NO_SUBSCRIBERS;
+  host.predictive_send = QLINQ_SEND_WOULD_BLOCK;
+  frame->keyframe = true;
+  frame->video_sequence = 20;
+  frame->predictive_sequence = 20;
+  frame->captured_ns = test_now;
+  memcpy(frame->raw, "raw1", 4);
+  memcpy(frame->predictive, "key1", 4);
+  assert(publish_video(&host, 3));
+  assert(!host.video_sending);
+  assert(host.predictive_pending.size == 4 &&
+         host.predictive_pending.sequence == 20 &&
+         host.predictive_pending.keyframe);
+  assert(last_seq == 20 && !memcmp(last_payload, "raw1", 4));
+
+  /* while keyframe 20 is still blocked, frame 21 delivers on raw immediately */
+  encoded_video *frame2 = calloc(1, sizeof(*frame2));
+  assert(frame2);
+  frame2->generation = 3;
+  frame2->video_sequence = 21;
+  frame2->predictive_sequence = 21;
+  frame2->captured_ns = test_now + 16000000;
+  frame2->raw_size = 4;
+  frame2->predictive_size = 4;
+  frame2->keyframe = false;
+  memcpy(frame2->raw, "raw2", 4);
+  memcpy(frame2->predictive, "dlt2", 4);
+  staged_take = frame2;
+  test_now = frame->captured_ns + 40000000;
+  assert(publish_video(&host, 3));
+  assert(!host.video_sending);
+  assert(last_seq == 21 && !memcmp(last_payload, "raw2", 4));
+  assert(host.predictive_pending.size == 4 &&
+         host.predictive_pending.retry_at > test_now);
+  assert(host.predictive_next.size == 4 &&
+         host.predictive_next.sequence == 21 && !host.predictive_next.keyframe);
+  test_now = frame->captured_ns + 99000000;
+  assert(publish_video(&host, 3));
+  assert(host.predictive_pending.size == 4);
+  atomic_store(&host.force_key, false);
+  test_now = frame->captured_ns + 100000000;
+  assert(publish_video(&host, 3));
+  /* parent keyframe expiry also discards dependent delta in predictive_next */
+  assert(!host.predictive_pending.size && !host.predictive_next.size &&
+         atomic_load(&host.force_key));
+
+  /* divergent picture vs predictive wire sequences: a blocked keyframe plus
+   * its immediate delta successor both deliver when backpressure clears, and
+   * FPS accounting deduplicates by picture sequence rather than H.264 seq */
+  atomic_store(&host.force_key, false);
+  host.rate_frames = 0;
+  host.rate_bytes = 0;
+  host.rate_window_start_ns = test_now;
+  host.rate_last_video_sequence = 0;
+  block_predictive = true;
+  host.video_sending = frame;
+  host.video_retry_at = 0;
+  host.raw_send = QLINQ_SEND_WOULD_BLOCK;
+  host.compact_send = QLINQ_SEND_NO_SUBSCRIBERS;
+  host.predictive_send = QLINQ_SEND_WOULD_BLOCK;
+  frame->keyframe = true;
+  frame->video_sequence = 30;
+  frame->predictive_sequence = 120;
+  frame->captured_ns = test_now;
+  memcpy(frame->raw, "rawA", 4);
+  memcpy(frame->predictive, "keyA", 4);
+  assert(publish_video(&host, 3));
+  assert(!host.video_sending && host.predictive_pending.size == 4);
+  assert(host.rate_frames == 1 && host.rate_last_video_sequence == 30);
+
+  frame2->video_sequence = 31;
+  frame2->predictive_sequence = 121;
+  frame2->captured_ns = test_now + 8000000;
+  frame2->raw_size = 4;
+  frame2->predictive_size = 4;
+  frame2->keyframe = false;
+  memcpy(frame2->raw, "rawB", 4);
+  memcpy(frame2->predictive, "dltB", 4);
+  staged_take = frame2;
+  test_now = frame->captured_ns + 10000000;
+  assert(publish_video(&host, 3));
+  assert(!host.video_sending && host.predictive_next.size == 4 &&
+         host.predictive_next.sequence == 121);
+  assert(host.rate_frames == 2 && host.rate_last_video_sequence == 31);
+  assert(!atomic_load(&host.force_key));
+
+  /* capture goes idle and predictive unblocks: keyframe 120 and final delta
+   * 121 both deliver without inflating rate_frames or rate_last_video_sequence
+   */
+  block_predictive = false;
+  test_now = frame->captured_ns + 14000000;
+  assert(publish_video(&host, 3));
+  assert(!host.predictive_pending.size && !host.predictive_next.size);
+  assert(!atomic_load(&host.force_key));
+  assert(last_seq == 121 && !memcmp(last_payload, "dltB", 4));
+  assert(host.rate_frames == 2 && host.rate_last_video_sequence == 31);
+
+  /* next raw picture at seq 32 still counts cleanly */
+  frame->keyframe = false;
+  frame->video_sequence = 32;
+  frame->predictive_sequence = 0;
+  frame->raw_size = 4;
+  frame->predictive_size = 0;
+  frame->captured_ns = test_now;
+  memcpy(frame->raw, "rawC", 4);
+  staged_take = frame;
+  assert(publish_video(&host, 3));
+  assert(host.rate_frames == 3 && host.rate_last_video_sequence == 32);
+
+  /* multi-delta burst while keyframe retries breaks the delta chain and
+   * requests a fresh keyframe, then clears once the retrying keyframe drains */
+  block_predictive = true;
+  host.video_sending = frame;
+  host.video_retry_at = 0;
+  host.raw_send = QLINQ_SEND_NO_SUBSCRIBERS;
+  host.compact_send = QLINQ_SEND_NO_SUBSCRIBERS;
+  host.predictive_send = QLINQ_SEND_WOULD_BLOCK;
+  frame->keyframe = true;
+  frame->video_sequence = 40;
+  frame->predictive_sequence = 130;
+  frame->predictive_size = 4;
+  frame->captured_ns = test_now;
+  memcpy(frame->predictive, "key3", 4);
+  assert(publish_video(&host, 3));
+  assert(host.predictive_pending.size == 4);
+
+  /* delta 131 queues in predictive_next */
+  frame2->video_sequence = 41;
+  frame2->predictive_sequence = 131;
+  frame2->captured_ns = test_now + 8000000;
+  frame2->raw_size = 0;
+  frame2->predictive_size = 4;
+  frame2->keyframe = false;
+  memcpy(frame2->predictive, "d131", 4);
+  staged_take = frame2;
+  assert(publish_video(&host, 3));
+  assert(host.predictive_next.size == 4);
+
+  /* delta 132 breaks the chain and latches force_key */
+  frame2->video_sequence = 42;
+  frame2->predictive_sequence = 132;
+  frame2->captured_ns = test_now + 16000000;
+  memcpy(frame2->predictive, "d132", 4);
+  staged_take = frame2;
+  assert(publish_video(&host, 3));
+  assert(!host.predictive_next.size && host.predictive_chain_broken &&
+         atomic_load(&host.force_key));
+
+  /* once keyframe 130 finishes, chain_broken clears cleanly */
+  block_predictive = false;
+  test_now = frame->captured_ns + 4000000;
+  assert(publish_video(&host, 3));
+  assert(!host.predictive_pending.size && !host.predictive_chain_broken);
+  free(frame2);
+
+  /* deltas still yield promptly to newer images */
+  force_block = true;
+  block_predictive = false;
+  host.video_sending = frame;
+  host.video_retry_at = 0;
+  host.raw_send = QLINQ_SEND_NO_SUBSCRIBERS;
+  host.predictive_send = QLINQ_SEND_WOULD_BLOCK;
+  frame->keyframe = false;
+  frame->captured_ns = test_now - 40000000;
+  assert(publish_video(&host, 3));
+  assert(!host.video_sending);
   force_block = false;
   host.video = host.predictive = NULL;
   host.video_sending = NULL;
 
   free(host.raw_pending[0].bytes);
   free(host.raw_next[0].bytes);
+  free(host.predictive_pending.bytes);
+  free(host.predictive_next.bytes);
   free(frame);
   puts("Raw independent retry, next promotion, dedup, restore and expiry "
        "passed.");

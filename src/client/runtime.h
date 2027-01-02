@@ -153,7 +153,7 @@ typedef struct {
   bool can_play, have_welcome, want_any_seat, host_opus;
   bool have_state, have_roster, have_video, have_latency;
   bool compact_video, protected_audio;
-  bool focused, media_active, paused, release;
+  bool focused, media_active, paused, seat_suspended, release;
 
   uint64_t reconnect_since_ns;
   uint64_t video_index, video_record_sequence, video_delivery_sequence;

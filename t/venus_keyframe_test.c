@@ -10,7 +10,11 @@ int main(void) {
 #define ioctl fixture_ioctl
 #define poll fixture_poll
 #include "fabric/qlinq_session.c"
+#define avcodec_send_frame fixture_send_frame
+#define avcodec_receive_packet fixture_receive_packet
 #include "media/codecs.c"
+#undef avcodec_send_frame
+#undef avcodec_receive_packet
 #undef ioctl
 #undef poll
 #include <assert.h>
@@ -21,6 +25,17 @@ static vt_v4l2_enc venc;
 static encoded_video *frame;
 static bool pending;
 static int32_t gop, i_period;
+static int send_result, receive_result;
+int fixture_send_frame(AVCodecContext *c, const AVFrame *f) {
+  (void)c;
+  (void)f;
+  return send_result;
+}
+int fixture_receive_packet(AVCodecContext *c, AVPacket *p) {
+  (void)c;
+  (void)p;
+  return receive_result;
+}
 int fixture_ioctl(int fd, unsigned long req, ...) {
   va_list ap;
   va_start(ap, req);
@@ -137,6 +152,46 @@ int main(void) {
     assert(atomic_load(&host.force_key) == !emit_idr);
   }
   assert(nkey == 1);
+  /* Accepted OpenH264 skips do not break the prediction chain or consume a
+   * pending IDR request. Send errors and other encoders remain failures. */
+  static const AVCodec openh264 = {.name = "libopenh264"};
+  static const AVCodec other = {.name = "other"};
+  pred.v4l2 = NULL;
+  pred.context = avcodec_alloc_context3(NULL);
+  assert(pred.context);
+  pred.context->codec = &openh264;
+  pred.context->width = pred.context->height = 16;
+  pred.context->framerate.num = 60;
+  pred.context->bit_rate = 1000000;
+  pred.frame = av_frame_alloc();
+  pred.packet = av_packet_alloc();
+  assert(pred.frame && pred.packet);
+  pred.frame->format = AV_PIX_FMT_YUV420P;
+  pred.frame->width = pred.frame->height = 16;
+  assert(av_frame_get_buffer(pred.frame, 32) == 0);
+  host.video_budget_ns = UINT64_MAX / 2;
+  job.predictive = true;
+  host.last_predictive_key = 0;
+  receive_result = AVERROR(EAGAIN);
+  atomic_store(&host.force_key, false);
+  assert(encode_video(&host, &job, frame));
+  assert(!frame->predictive_size && !atomic_load(&host.force_key));
+  atomic_store(&host.force_key, true);
+  assert(encode_video(&host, &job, frame));
+  assert(!frame->predictive_size && atomic_load(&host.force_key));
+  atomic_store(&host.force_key, false);
+  send_result = AVERROR(EAGAIN);
+  assert(encode_video(&host, &job, frame));
+  assert(atomic_load(&host.force_key));
+  send_result = 0;
+  atomic_store(&host.force_key, false);
+  pred.context->codec = &other;
+  assert(encode_video(&host, &job, frame));
+  assert(atomic_load(&host.force_key));
+  pred.context->codec = NULL;
+  avcodec_free_context(&pred.context);
+  av_frame_free(&pred.frame);
+  av_packet_free(&pred.packet);
   free(frame);
 }
 #endif

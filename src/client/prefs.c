@@ -120,6 +120,10 @@ static bool prefs_ini_cb(void *ctx, unsigned line_no, vt_ini_event ev,
     prefs->mute = num != 0;
   } else if (!strcmp(key, "fullscreen") && parse_long(val, 0, 1, &num)) {
     prefs->fullscreen = num != 0;
+  } else if (!strcmp(key, "abs_pointer") && parse_long(val, 0, 1, &num)) {
+    prefs->abs_pointer = num != 0;
+  } else if (!strcmp(key, "capture_keyboard") && parse_long(val, 0, 1, &num)) {
+    prefs->capture_keyboard = num != 0;
   } else if (!strcmp(key, "integer_scale") && parse_long(val, 0, 1, &num)) {
     prefs->integer_scale = num != 0;
   } else if (!strcmp(key, "pixel_art") && parse_long(val, 0, 1, &num)) {
@@ -197,6 +201,16 @@ bool vt_client_prefs_save(const vt_client_prefs *prefs,
                  "pad_key_%zu=%u\npad_btn_%zu=%d\n", i,
                  (unsigned)prefs->pad_keys[i], i, (int)prefs->pad_buttons[i]);
     if (n < 0 || pos + (size_t)n >= sizeof(buf)) {
+      return false;
+    }
+    pos += (size_t)n;
+  }
+  /* input capture is scoped to explicitly selected preference files */
+  if (path_override) {
+    n = snprintf(buf + pos, sizeof(buf) - pos,
+                 "abs_pointer=%d\ncapture_keyboard=%d\n",
+                 prefs->abs_pointer ? 1 : 0, prefs->capture_keyboard ? 1 : 0);
+    if (n < 0 || (size_t)n >= sizeof(buf) - pos) {
       return false;
     }
     pos += (size_t)n;

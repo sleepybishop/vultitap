@@ -223,6 +223,7 @@ struct vt_client_priv {
   vt_pen_state pen_sent;
   uint64_t pen_at;
   uint16_t pointer_buttons;
+  uint64_t pointer_transition_sequence;
 
   vt_audio_receiver audio_rx;
   vt_opus *mic_encoder;
@@ -868,6 +869,7 @@ void vt_client_disconnect(vt_client_runtime *rt) {
   p->have_main_video = false;
   p->main_video_index = p->main_video_seq = 0;
   rt->seat = 0;
+  rt->seat_suspended = false;
   rt->member_id = 0;
   rt->frames = rt->blocks = 0;
   rt->video_received = rt->video_missing = 0;
@@ -975,6 +977,7 @@ static bool connect_config_ex(vt_client_runtime *rt,
   rt->priv->hello_retry_at = 0;
   rt->member_id = 0;
   rt->seat = streams_only ? 0 : seat;
+  rt->seat_suspended = false;
   rt->want_any_seat = !streams_only && want_any_seat;
   rt->priv->occupied_notified = false;
   if (config->remote_addresses[0]) {
@@ -1162,9 +1165,42 @@ void vt_client_set_media_active(vt_client_runtime *rt, bool active) {
   rt->media_active = active;
 }
 
+/* A desktop-only seat can be handed off while the menu is open. Media
+ * programs may need the grant to keep a microphone or camera streaming. */
+static bool suspend_desktop_on_pause(const vt_client_runtime *rt,
+                                     uint32_t seat) {
+  const vt_manifest *m = &rt->state.manifest;
+  if (rt->media_active || m->multi_media || m->microphone || m->camera)
+    return false;
+  bool desktop = false;
+  for (size_t i = 0; i < m->endpoint_count; ++i) {
+    const vt_endpoint *e = &m->endpoints[i];
+    if (e->seat != seat)
+      continue;
+    if (e->device == VT_DEVICE_GAMEPAD)
+      return false;
+    desktop |=
+        e->device == VT_DEVICE_KEYBOARD || e->device == VT_DEVICE_POINTER;
+  }
+  return desktop;
+}
+
 void vt_client_set_paused(vt_client_runtime *rt, bool paused) {
-  if (!rt) {
+  if (!rt || !rt->priv) {
     return;
+  }
+  const vt_net_request *pending = &rt->priv->pending;
+  uint32_t seat = rt->grant.lease ? rt->grant.seat : pending->grant.seat;
+  if (paused && !rt->paused && (rt->grant.lease || pending->id) &&
+      suspend_desktop_on_pause(rt, seat)) {
+    /* desktop pauses stop input heartbeats. release deliberately so timeout
+     * is not mistaken for an operator revocation, which clears seat intent. */
+    if (rt->grant.lease && rt->grant.seat == rt->seat) {
+      rt->seat_suspended = true;
+    }
+    vt_client_suspend_seat(rt);
+  } else if (!paused) {
+    rt->seat_suspended = false;
   }
   rt->paused = paused;
 }
@@ -1208,6 +1244,7 @@ void vt_client_request_seat(vt_client_runtime *rt, uint32_t seat) {
     rt->release = rt->grant.lease != 0 || rt->priv->pending.id != 0;
     rt->priv->input_count = 0;
     rt->seat = seat;
+    rt->seat_suspended = false;
   }
   rt->want_any_seat = false;
   rt->priv->claim_at = 0;
@@ -1220,6 +1257,7 @@ void vt_client_release_seat(vt_client_runtime *rt) {
     return;
   }
   rt->seat = 0;
+  rt->seat_suspended = false;
   rt->want_any_seat = false;
   rt->release = rt->grant.lease != 0;
   notify_dirty(rt);
@@ -1243,6 +1281,7 @@ static void queue_input_raw(vt_client_runtime *rt, vt_input input) {
     size_t last = (p->input_head + p->input_count - 1) % VT_CLIENT_INPUT_QUEUE;
     vt_input *tail = &p->inputs[last];
     if (tail->device == VT_DEVICE_POINTER &&
+        tail->sequence != p->pointer_transition_sequence &&
         tail->state.pointer.buttons == input.state.pointer.buttons &&
         tail->state.pointer.absolute == input.state.pointer.absolute) {
       if (input.state.pointer.absolute) {
@@ -1309,6 +1348,13 @@ static void queue_input_raw(vt_client_runtime *rt, vt_input input) {
   input.seat = endpoint->seat;
   input.sequence = ++p->sequence;
   size_t slot = (p->input_head + p->input_count++) % VT_CLIENT_INPUT_QUEUE;
+  /* Keep the position of a button press or release even when the following
+   * motion arrives in the same event batch. Only the queue tail can merge. */
+  if (input.device == VT_DEVICE_POINTER &&
+      input.state.pointer.buttons != p->pointer_buttons) {
+    p->pointer_transition_sequence = input.sequence;
+    p->pointer_buttons = input.state.pointer.buttons;
+  }
   p->inputs[slot] = input;
   slot = input.sequence % VT_CLIENT_INPUT_QUEUE;
   p->samples[slot].sequence = input.sequence;
@@ -1373,9 +1419,6 @@ void vt_client_queue_key(vt_client_runtime *rt, uint8_t scancode, bool down) {
 static void queue_pointer_input(vt_client_runtime *rt, vt_input in) {
   if (!rt || !rt->priv) {
     return;
-  }
-  if (vt_client_can_present(rt)) {
-    rt->priv->pointer_buttons = in.state.pointer.buttons;
   }
   in.device = VT_DEVICE_POINTER;
   queue_input(rt, in);
@@ -2051,7 +2094,13 @@ static bool service_requests(vt_client_runtime *rt, uint64_t now) {
     return true;
   }
   if (!p->pending.id) {
-    if ((rt->release || !playable) && rt->grant.lease) {
+    if (rt->grant.lease &&
+        (rt->release || !playable ||
+         (rt->paused && suspend_desktop_on_pause(rt, rt->grant.seat)))) {
+      if (playable && rt->seat == rt->grant.seat && rt->paused &&
+          suspend_desktop_on_pause(rt, rt->grant.seat)) {
+        rt->seat_suspended = true;
+      }
       begin_request(
           rt, (vt_net_request){.operation = VT_NET_RELEASE, .grant = rt->grant},
           now);
@@ -2079,7 +2128,8 @@ static bool service_requests(vt_client_runtime *rt, uint64_t now) {
                        "All seats are occupied - watching until one opens");
           p->occupied_notified = true;
         }
-      } else if (target) {
+      } else if (target &&
+                 !(rt->paused && suspend_desktop_on_pause(rt, target))) {
         rt->release = false;
         begin_request(
             rt,
@@ -2488,7 +2538,12 @@ static void apply_decision(vt_client_runtime *rt,
       }
       rt->can_play = true;
       p->occupied_notified = false;
-      if (rt->seat != rt->grant.seat || !vt_client_wants_app(rt)) {
+      if (rt->seat != rt->grant.seat || !vt_client_wants_app(rt) ||
+          (rt->paused && suspend_desktop_on_pause(rt, rt->grant.seat))) {
+        if (rt->seat == rt->grant.seat && vt_client_wants_app(rt) &&
+            rt->paused && suspend_desktop_on_pause(rt, rt->grant.seat)) {
+          rt->seat_suspended = true;
+        }
         rt->release = true;
       }
       p->pad_sent = false;
@@ -2496,7 +2551,7 @@ static void apply_decision(vt_client_runtime *rt,
       p->touch_at = 0;
       p->pen_at = 0;
       p->desktop_at = 0;
-      if (rt->callbacks.on_seat_claimed) {
+      if (!rt->release && rt->callbacks.on_seat_claimed) {
         rt->callbacks.on_seat_claimed(rt->callbacks.opaque, &rt->grant);
       }
       if (!p->explicit_discover) {
@@ -2508,7 +2563,8 @@ static void apply_decision(vt_client_runtime *rt,
                    ? "Playing as Player %u"
                    : "Active in Seat %u",
                rt->grant.seat);
-      notify_toast(rt, VT_TOAST_INFO, msg);
+      if (!rt->release)
+        notify_toast(rt, VT_TOAST_INFO, msg);
     } else {
       if (rt->want_any_seat && rt->can_play &&
           vt_client_seat_lease(&rt->state, p->pending.grant.seat)) {
@@ -2518,6 +2574,7 @@ static void apply_decision(vt_client_runtime *rt,
                  !vt_client_seat_lease(&rt->state, p->pending.grant.seat)) {
         rt->can_play = false;
         rt->seat = 0;
+        rt->seat_suspended = false;
         rt->want_any_seat = false;
         notify_toast(rt, VT_TOAST_WARN, "Spectator invitation - watching only");
       } else {
@@ -2585,6 +2642,7 @@ static bool apply_state(vt_client_runtime *rt, const vt_net_state *state) {
         }
         if (host_released) {
           rt->seat = 0;
+          rt->seat_suspended = false;
           rt->want_any_seat = false;
           notify_toast(rt, VT_TOAST_WARN,
                        vt_manifest_has_gamepad(&rt->state.manifest)
@@ -2619,6 +2677,11 @@ static bool apply_state(vt_client_runtime *rt, const vt_net_state *state) {
     rt->callbacks.on_state(rt->callbacks.opaque, state, app_changed);
   }
   rt->have_state = true;
+  if (!rt->paused || app_changed || !rt->seat ||
+      !vt_client_seat_exists(&rt->state, rt->seat) ||
+      !suspend_desktop_on_pause(rt, rt->seat)) {
+    rt->seat_suspended = false;
+  }
   clear_grant(rt);
   p->pending.id = 0;
   p->claim_at = 0;
@@ -3356,6 +3419,7 @@ static bool handle_control_record(vt_client_runtime *rt,
       }
       if (!rt->can_play) {
         rt->seat = 0;
+        rt->seat_suspended = false;
         rt->want_any_seat = false;
         p->occupied_notified = false;
       }

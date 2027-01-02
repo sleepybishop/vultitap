@@ -43,7 +43,94 @@ qlinq_send_result_t stub_vt_net_send_desktop_state(
   n_dt++;
   return QLINQ_SEND_SENT;
 }
+static unsigned claimed;
+static void on_claimed(void *opaque, const vt_grant *grant) {
+  (void)opaque;
+  (void)grant;
+  ++claimed;
+}
+static void test_desktop_pause_and_pointer(void) {
+  vt_client_priv priv = {0};
+  vt_client_runtime rt = {
+      .priv = &priv, .ready = true, .focused = true, .want_any_seat = true};
+  strcpy(rt.state.app_id, "desktop");
+  rt.state.manifest.endpoint_count = 3;
+  rt.state.manifest.endpoints[0] = (vt_endpoint){1, 1, VT_DEVICE_KEYBOARD};
+  rt.state.manifest.endpoints[1] = (vt_endpoint){1, 2, VT_DEVICE_POINTER};
+  rt.state.manifest.endpoints[2] = (vt_endpoint){2, 3, VT_DEVICE_GAMEPAD};
+  assert(suspend_desktop_on_pause(&rt, 1));
+  assert(!suspend_desktop_on_pause(&rt, 2));
+  rt.media_active = true;
+  assert(!suspend_desktop_on_pause(&rt, 1));
+  rt.media_active = false;
+  rt.state.manifest.microphone = true;
+  assert(!suspend_desktop_on_pause(&rt, 1));
+  rt.state.manifest.microphone = false;
+  rt.state.manifest.camera = true;
+  assert(!suspend_desktop_on_pause(&rt, 1));
+  rt.state.manifest.camera = false;
+  rt.state.manifest.multi_media = true;
+  assert(!suspend_desktop_on_pause(&rt, 1));
+  rt.state.manifest.multi_media = false;
+  priv.pending = (vt_net_request){
+      .id = 1, .operation = VT_NET_CLAIM, .grant = {.seat = 1}};
+  vt_client_set_paused(&rt, true);
+  assert(rt.release); /* claim in flight must still be handed back */
+  rt.state.generation = 3;
+  rt.state.leases[0] = 7;
+  priv.explicit_discover = true;
+  rt.callbacks.on_seat_claimed = on_claimed;
+  vt_net_decision decision = {
+      .id = 1,
+      .accepted = true,
+      .grant = {.generation = 3, .seat = 1, .lease = 7}};
+  apply_decision(&rt, &decision);
+  assert(rt.grant.lease == 7 && rt.release && claimed == 0);
+  assert(rt.seat == 1); /* resume retains seat intent */
+  rt.paused = rt.release = false;
+  rt.seat = 1;
+  rt.grant = (vt_grant){.seat = 1, .lease = 1};
+  for (unsigned absolute = 0; absolute < 2; ++absolute) {
+    priv.input_count = priv.input_head = 0;
+    priv.pointer_buttons = 0;
+    if (absolute) {
+      vt_client_queue_pointer_abs(&rt, 100, 200, 1);
+      vt_client_queue_pointer_abs(&rt, 300, 400, 1);
+      vt_client_queue_pointer_abs(&rt, 500, 600, 1);
+    } else {
+      vt_client_queue_pointer(&rt, 10, 20, 1);
+      vt_client_queue_pointer(&rt, 30, 40, 1);
+      vt_client_queue_pointer(&rt, 50, 60, 1);
+    }
+    assert(priv.input_count == 2);
+    const vt_input *press_input = &priv.inputs[0];
+    const vt_input *move_input = &priv.inputs[1];
+    if (absolute) {
+      assert(press_input->state.pointer.x == 100 &&
+             press_input->state.pointer.y == 200);
+      assert(move_input->state.pointer.x == 500 &&
+             move_input->state.pointer.y == 600);
+    } else {
+      assert(press_input->state.pointer.dx == 10 &&
+             press_input->state.pointer.dy == 20);
+      assert(move_input->state.pointer.dx == 80 &&
+             move_input->state.pointer.dy == 100);
+    }
+    vt_client_queue_pointer(&rt, 0, 0, 0);
+    vt_client_queue_pointer(&rt, 5, 6, 0);
+    assert(priv.input_count == 4); /* preserve release position too */
+    rt.paused = true;
+    vt_client_queue_pointer(&rt, 0, 0, 1);
+    assert(priv.input_count == 4 && priv.pointer_buttons == 0);
+    rt.paused = false;
+    rt.focused = false;
+    vt_client_queue_pointer(&rt, 0, 0, 1);
+    assert(priv.input_count == 4 && priv.pointer_buttons == 0);
+    rt.focused = true;
+  }
+}
 int main(void) {
+  test_desktop_pause_and_pointer();
   vt_client_runtime rt = {.priv = calloc(1, sizeof(vt_client_priv)),
                           .ready = true,
                           .seat = 1,

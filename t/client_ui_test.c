@@ -28,11 +28,14 @@ static void test_prefs(void) {
   vt_client_prefs saved;
   vt_client_prefs_defaults(&saved);
   CHECK(saved.volume == 100 && !saved.mute && !saved.fullscreen &&
-        !saved.integer_scale && !saved.pixel_art && !saved.perf_hud);
+        !saved.integer_scale && !saved.pixel_art && !saved.perf_hud &&
+        !saved.abs_pointer && !saved.capture_keyboard);
   snprintf(saved.nickname, sizeof(saved.nickname), "  Joe  ");
   saved.volume = 65;
   saved.mute = true;
   saved.fullscreen = true;
+  saved.abs_pointer = true;
+  saved.capture_keyboard = true;
   saved.integer_scale = true;
   saved.pixel_art = true;
   saved.perf_hud = true;
@@ -45,9 +48,18 @@ static void test_prefs(void) {
   CHECK(!strcmp(loaded.nickname, "Joe"));
   CHECK(loaded.volume == 65 && loaded.mute && loaded.fullscreen &&
         loaded.integer_scale && loaded.pixel_art && loaded.perf_hud);
+  CHECK(loaded.abs_pointer && loaded.capture_keyboard);
   CHECK(loaded.pad_keys[0] == 44 && loaded.pad_buttons[0] == 3);
   CHECK(vt_pad_button_label(0)[0] != '\0');
   CHECK(vt_pad_button_label(VT_PAD_BUTTON_COUNT)[0] == '\0');
+
+  FILE *file = fopen(path, "w");
+  CHECK(file != NULL);
+  CHECK(fputs("fullscreen=1\nabs_pointer=2\ncapture_keyboard=-1\n", file) >= 0);
+  CHECK(fclose(file) == 0);
+  CHECK(vt_client_prefs_load(&loaded, path));
+  CHECK(loaded.fullscreen && !loaded.abs_pointer && !loaded.capture_keyboard);
+  CHECK(!vt_client_prefs_save(&saved, ""));
 
   /* reject directories and fifos without blocking */
   CHECK(!vt_client_prefs_load(&loaded, dir));

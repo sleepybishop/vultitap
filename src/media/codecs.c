@@ -11,6 +11,7 @@ bool vt_predictive_dimensions_supported(vt_video_codec mode, uint32_t width,
 
 #ifdef VT_WITH_CODECS
 #include <libavcodec/avcodec.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
@@ -78,6 +79,7 @@ typedef struct {
 typedef enum {
   VT_HW_PREF_AUTO = 0,
   VT_HW_PREF_V4L2,
+  VT_HW_PREF_VAAPI,
   VT_HW_PREF_SOFTWARE,
 } vt_hw_pref;
 
@@ -96,7 +98,10 @@ static vt_hw_pref parse_hw_pref(const char *env) {
 }
 
 static vt_hw_pref video_encoder_pref(void) {
-  return parse_hw_pref(getenv("VULTITAP_VIDEO_ENCODER"));
+  const char *env = getenv("VULTITAP_VIDEO_ENCODER");
+  if (env && !strcmp(env, "vaapi"))
+    return VT_HW_PREF_VAAPI;
+  return parse_hw_pref(env);
 }
 
 static vt_hw_pref video_decoder_pref(void) {
@@ -755,6 +760,55 @@ static void v4l2_reclaim_output(vt_v4l2_enc *enc) {
   }
 }
 
+static bool copy_nv12(const vt_video *frame, struct SwsContext **scale,
+                      uint8_t *dst_y, uint32_t y_stride, uint8_t *dst_uv,
+                      uint32_t uv_stride) {
+  if (frame->format == VT_PIXFMT_YUV420P) {
+    uint32_t cw = frame->width / 2u;
+    uint32_t ch = frame->height / 2u;
+    for (uint32_t y = 0; y < frame->height; y++) {
+      memcpy(dst_y + (size_t)y * y_stride,
+             frame->planes[0] + (size_t)y * frame->plane_pitch[0],
+             frame->width);
+    }
+    uint8_t uv_row[VT_VIDEO_MAX_WIDTH];
+    for (uint32_t y = 0; y < ch; y++) {
+      uint8_t *duv = dst_uv + (size_t)y * uv_stride;
+      const uint8_t *su = frame->planes[1] + (size_t)y * frame->plane_pitch[1];
+      const uint8_t *sv = frame->planes[2] + (size_t)y * frame->plane_pitch[2];
+      for (uint32_t x = 0; x < cw; x++) {
+        uv_row[2u * x] = su[x];
+        uv_row[2u * x + 1u] = sv[x];
+      }
+      memcpy(duv, uv_row, frame->width);
+    }
+  } else {
+    int sws_flags = SWS_BILINEAR | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND;
+    struct SwsContext *prev = *scale;
+    *scale = sws_getCachedContext(*scale, (int)frame->width, (int)frame->height,
+                                  AV_PIX_FMT_RGB565, (int)frame->width,
+                                  (int)frame->height, AV_PIX_FMT_NV12,
+                                  sws_flags, NULL, NULL, NULL);
+    if (*scale && *scale != prev) {
+      int cs = (size_t)frame->width * frame->height >= 1280u * 720u
+                   ? SWS_CS_ITU709
+                   : SWS_CS_ITU601;
+      const int *coeffs = sws_getCoefficients(cs);
+      (void)sws_setColorspaceDetails(*scale, coeffs, 1, coeffs, 0, 0, 1 << 16,
+                                     1 << 16);
+    }
+    const uint8_t *source[4] = {(const uint8_t *)frame->pixels};
+    int src_stride[4] = {(int)frame->pitch_bytes};
+    uint8_t *target[4] = {dst_y, dst_uv, NULL, NULL};
+    int dst_stride[4] = {(int)y_stride, (int)uv_stride, 0, 0};
+    if (!*scale || sws_scale(*scale, source, src_stride, 0, (int)frame->height,
+                             target, dst_stride) != (int)frame->height) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
                                   int64_t *pts, const vt_video *frame,
                                   unsigned bitrate_kbps, bool force_key,
@@ -782,49 +836,8 @@ static size_t v4l2_encoder_encode(vt_v4l2_enc *enc, struct SwsContext **scale,
   uint8_t *dst_uv = enc->out_num_planes == 2
                         ? (uint8_t *)enc->out_bufs[out_idx].ptr[1]
                         : dst_y + enc->uv_offset;
-  if (frame->format == VT_PIXFMT_YUV420P) {
-    uint32_t cw = frame->width / 2u;
-    uint32_t ch = frame->height / 2u;
-    for (uint32_t y = 0; y < frame->height; y++) {
-      memcpy(dst_y + (size_t)y * enc->y_stride,
-             frame->planes[0] + (size_t)y * frame->plane_pitch[0],
-             frame->width);
-    }
-    uint8_t uv_row[VT_VIDEO_MAX_WIDTH];
-    for (uint32_t y = 0; y < ch; y++) {
-      uint8_t *duv = dst_uv + (size_t)y * enc->uv_stride;
-      const uint8_t *su = frame->planes[1] + (size_t)y * frame->plane_pitch[1];
-      const uint8_t *sv = frame->planes[2] + (size_t)y * frame->plane_pitch[2];
-      for (uint32_t x = 0; x < cw; x++) {
-        uv_row[2u * x] = su[x];
-        uv_row[2u * x + 1u] = sv[x];
-      }
-      memcpy(duv, uv_row, frame->width);
-    }
-  } else {
-    int sws_flags = SWS_BILINEAR | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND;
-    struct SwsContext *prev = *scale;
-    *scale = sws_getCachedContext(*scale, (int)frame->width, (int)frame->height,
-                                  AV_PIX_FMT_RGB565, (int)frame->width,
-                                  (int)frame->height, AV_PIX_FMT_NV12,
-                                  sws_flags, NULL, NULL, NULL);
-    if (*scale && *scale != prev) {
-      int cs = (size_t)frame->width * frame->height >= 1280u * 720u
-                   ? SWS_CS_ITU709
-                   : SWS_CS_ITU601;
-      const int *coeffs = sws_getCoefficients(cs);
-      (void)sws_setColorspaceDetails(*scale, coeffs, 1, coeffs, 0, 0, 1 << 16,
-                                     1 << 16);
-    }
-    const uint8_t *source[4] = {(const uint8_t *)frame->pixels};
-    int src_stride[4] = {(int)frame->pitch_bytes};
-    uint8_t *target[4] = {dst_y, dst_uv, NULL, NULL};
-    int dst_stride[4] = {(int)enc->y_stride, (int)enc->uv_stride, 0, 0};
-    if (!*scale || sws_scale(*scale, source, src_stride, 0, (int)frame->height,
-                             target, dst_stride) != (int)frame->height) {
-      return 0;
-    }
-  }
+  if (!copy_nv12(frame, scale, dst_y, enc->y_stride, dst_uv, enc->uv_stride))
+    return 0;
 
   /* qcom-venus 4.2.x firmware can reset the SoC on mid-stream sync-frame
    * requests; rely on its 1-second GOP cadence instead */
@@ -1712,6 +1725,7 @@ struct vt_predictive {
   int64_t pts;
   vt_video_codec mode;
 #if defined(__linux__)
+  AVFrame *va_surface;
   vt_v4l2_enc *v4l2;
   vt_v4l2_dec *v4l2_dec;
 #endif
@@ -1747,11 +1761,17 @@ static const AVCodec *video_encoder(vt_video_codec mode) {
   return x264 ? x264 : avcodec_find_encoder_by_name("libopenh264");
 }
 
+#if defined(__linux__)
+static bool vaapi_h264_available(void);
+#endif
+
 bool vt_predictive_available(vt_video_codec mode) {
   if (!vt_predictive_can_decode(mode)) {
     return false;
   }
 #if defined(__linux__)
+  if (video_encoder_pref() == VT_HW_PREF_VAAPI)
+    return mode == VT_VIDEO_H264 && vaapi_h264_available();
   if (video_encoder_pref() == VT_HW_PREF_V4L2) {
     return mode == VT_VIDEO_H264 && v4l2_h264_encoder_available();
   }
@@ -1792,6 +1812,7 @@ void vt_predictive_close(vt_predictive **slot) {
   vt_predictive *codec = *slot;
   if (codec) {
 #if defined(__linux__)
+    av_frame_free(&codec->va_surface);
     v4l2_encoder_close(&codec->v4l2);
     v4l2_decoder_close(&codec->v4l2_dec);
 #endif
@@ -1803,6 +1824,45 @@ void vt_predictive_close(vt_predictive **slot) {
     *slot = NULL;
   }
 }
+
+#if defined(__linux__)
+static const char *vaapi_device(void) {
+  const char *path = getenv("VULTITAP_VAAPI_DEVICE");
+  return path && *path ? path : "/dev/dri/renderD128";
+}
+
+static bool vaapi_init(vt_predictive *codec) {
+  AVCodecContext *ctx = codec->context;
+  AVBufferRef *device = NULL;
+  if (av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VAAPI, vaapi_device(),
+                             NULL, 0) < 0)
+    return false;
+  ctx->hw_frames_ctx = av_hwframe_ctx_alloc(device);
+  av_buffer_unref(&device);
+  if (!ctx->hw_frames_ctx)
+    return false;
+  AVHWFramesContext *frames = (AVHWFramesContext *)ctx->hw_frames_ctx->data;
+  frames->format = AV_PIX_FMT_VAAPI;
+  frames->sw_format = AV_PIX_FMT_NV12;
+  frames->width = ctx->width;
+  frames->height = ctx->height;
+  frames->initial_pool_size = 4;
+  ctx->pix_fmt = frames->format;
+  /* Keep recovery frames within a short rate-control window, allowing
+   * at least two nominal frames at low refresh rates. */
+  int64_t two_frames = 2 * ctx->bit_rate / ctx->framerate.num;
+  ctx->rc_buffer_size =
+      (int)(two_frames > ctx->bit_rate / 10 ? two_frames : ctx->bit_rate / 10);
+  codec->va_surface = av_frame_alloc();
+  /* Keep a single in-flight frame and use the same low-delay H.264 profile
+   * as our software encoders so OpenH264 clients can join on any IDR. */
+  return codec->va_surface && av_hwframe_ctx_init(ctx->hw_frames_ctx) >= 0 &&
+         av_opt_set(ctx->priv_data, "profile", "constrained_baseline", 0) >=
+             0 &&
+         av_opt_set(ctx->priv_data, "coder", "cavlc", 0) >= 0 &&
+         av_opt_set_int(ctx->priv_data, "async_depth", 1, 0) >= 0;
+}
+#endif
 
 static vt_predictive *open_video_codec(const AVCodec *implementation,
                                        vt_video_codec mode, unsigned width,
@@ -1873,6 +1933,11 @@ static vt_predictive *open_video_codec(const AVCodec *implementation,
           av_opt_set_int(ctx->priv_data, "forced-idr", 1, 0) < 0) {
         goto fail;
       }
+#if defined(__linux__)
+    } else if (strcmp(implementation->name, "h264_vaapi") == 0) {
+      if (!vaapi_init(codec))
+        goto fail;
+#endif
     } else {
       if (av_opt_set(ctx->priv_data, "profile", "constrained_baseline", 0) <
               0 ||
@@ -1881,7 +1946,7 @@ static vt_predictive *open_video_codec(const AVCodec *implementation,
         goto fail;
       }
     }
-    codec->frame->format = ctx->pix_fmt;
+    codec->frame->format = ctx->hw_frames_ctx ? AV_PIX_FMT_NV12 : ctx->pix_fmt;
     codec->frame->width = ctx->width;
     codec->frame->height = ctx->height;
     if (av_frame_get_buffer(codec->frame, 0) < 0) {
@@ -1898,11 +1963,43 @@ fail:
   return NULL;
 }
 
+#if defined(__linux__)
+/* A registered FFmpeg encoder alone does not guarantee a usable driver.
+ * Probe once, since stream negotiation may check availability every frame. */
+static bool vaapi_h264_available(void) {
+  static _Atomic int cached = -1;
+  int available = atomic_load_explicit(&cached, memory_order_relaxed);
+  if (available < 0) {
+    vt_predictive *probe =
+        open_video_codec(avcodec_find_encoder_by_name("h264_vaapi"),
+                         VT_VIDEO_H264, 640, 360, 30, 1500);
+    available = probe != NULL;
+    vt_predictive_close(&probe);
+    if (!available)
+      fprintf(stderr, "VA-API H.264 encoding unavailable on %s\n",
+              vaapi_device());
+    atomic_store_explicit(&cached, available, memory_order_relaxed);
+  }
+  return available != 0;
+}
+#endif
+
 static vt_predictive *open_video_encoder(vt_video_codec mode, unsigned width,
                                          unsigned height, unsigned fps,
                                          unsigned bitrate_kbps) {
 #if defined(__linux__)
   vt_hw_pref pref = video_encoder_pref();
+  if (pref == VT_HW_PREF_VAAPI) {
+    if (mode != VT_VIDEO_H264 || !vaapi_h264_available())
+      return NULL;
+    vt_predictive *codec =
+        open_video_codec(avcodec_find_encoder_by_name("h264_vaapi"), mode,
+                         width, height, fps, bitrate_kbps);
+    if (codec)
+      fprintf(stderr, "H.264 encoder h264_vaapi on %s (%ux%u at %u fps)\n",
+              vaapi_device(), width, height, fps);
+    return codec;
+  }
   if (mode == VT_VIDEO_H264 && pref != VT_HW_PREF_SOFTWARE) {
     vt_v4l2_enc *v4l2 = v4l2_encoder_open(width, height, fps, bitrate_kbps);
     if (v4l2) {
@@ -1924,10 +2021,72 @@ static vt_predictive *open_video_encoder(vt_video_codec mode, unsigned width,
                           bitrate_kbps);
 }
 
-size_t vt_predictive_encode(vt_predictive **slot, vt_video_codec mode,
-                            const vt_video *frame, unsigned fps,
-                            unsigned bitrate_kbps, bool force_key,
-                            uint8_t *bytes, size_t capacity, bool *key) {
+static AVFrame *prepare_encode_frame(vt_predictive *codec,
+                                     const vt_video *frame) {
+  if (av_frame_make_writable(codec->frame) < 0) {
+    return NULL;
+  }
+  AVFrame *picture = codec->frame;
+#if defined(__linux__)
+  if (codec->va_surface) {
+    AVFrame *surface = codec->va_surface;
+    av_frame_unref(surface);
+    if (!copy_nv12(frame, &codec->scale, picture->data[0], picture->linesize[0],
+                   picture->data[1], picture->linesize[1]) ||
+        av_hwframe_get_buffer(codec->context->hw_frames_ctx, surface, 0) < 0 ||
+        av_hwframe_transfer_data(surface, picture, 0) < 0)
+      return NULL;
+    return surface;
+  }
+#endif
+  if (frame->format == VT_PIXFMT_YUV420P) {
+    /* direct planar YUV420P handoff without CPU color conversion */
+    uint32_t cw = frame->width / 2;
+    uint32_t ch = frame->height / 2;
+    for (uint32_t y = 0; y < frame->height; y++) {
+      memcpy(picture->data[0] + (ptrdiff_t)y * picture->linesize[0],
+             frame->planes[0] + (size_t)y * frame->plane_pitch[0],
+             frame->width);
+    }
+    for (uint32_t y = 0; y < ch; y++) {
+      memcpy(picture->data[1] + (ptrdiff_t)y * picture->linesize[1],
+             frame->planes[1] + (size_t)y * frame->plane_pitch[1], cw);
+      memcpy(picture->data[2] + (ptrdiff_t)y * picture->linesize[2],
+             frame->planes[2] + (size_t)y * frame->plane_pitch[2], cw);
+    }
+  } else {
+    int sws_flags = SWS_BILINEAR | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND;
+    struct SwsContext *prev = codec->scale;
+    codec->scale = sws_getCachedContext(
+        codec->scale, (int)frame->width, (int)frame->height, AV_PIX_FMT_RGB565,
+        (int)frame->width, (int)frame->height, codec->context->pix_fmt,
+        sws_flags, NULL, NULL, NULL);
+    if (codec->scale && codec->scale != prev) {
+      int cs = (size_t)frame->width * frame->height >= 1280u * 720u
+                   ? SWS_CS_ITU709
+                   : SWS_CS_ITU601;
+      const int *coeffs = sws_getCoefficients(cs);
+      (void)sws_setColorspaceDetails(codec->scale, coeffs, 1, coeffs, 0, 0,
+                                     1 << 16, 1 << 16);
+    }
+    const uint8_t *source[4] = {(const uint8_t *)frame->pixels};
+    int stride[4] = {(int)frame->pitch_bytes};
+    if (!codec->scale ||
+        sws_scale(codec->scale, source, stride, 0, (int)frame->height,
+                  picture->data, picture->linesize) != (int)frame->height) {
+      return NULL;
+    }
+  }
+  return picture;
+}
+
+size_t vt_predictive_encode_ex(vt_predictive **slot, vt_video_codec mode,
+                               const vt_video *frame, unsigned fps,
+                               unsigned bitrate_kbps, bool force_key,
+                               uint8_t *bytes, size_t capacity, bool *key,
+                               bool *accepted_without_packet) {
+  if (accepted_without_packet)
+    *accepted_without_packet = false;
   if (!slot || !frame || !bytes || !key || !fps ||
       fps > (unsigned)INT_MAX - 3 ||
       !vt_predictive_dimensions_supported(mode, frame->width, frame->height) ||
@@ -1994,52 +2153,30 @@ size_t vt_predictive_encode(vt_predictive **slot, vt_video_codec mode,
     return got;
   }
 #endif
-  if (av_frame_make_writable(codec->frame) < 0) {
+  AVFrame *picture = prepare_encode_frame(codec, frame);
+  if (!picture)
     return 0;
-  }
-  AVFrame *picture = codec->frame;
-  if (is_yuv) {
-    /* direct planar YUV420P handoff without CPU color conversion */
-    uint32_t cw = frame->width / 2;
-    uint32_t ch = frame->height / 2;
-    for (uint32_t y = 0; y < frame->height; y++) {
-      memcpy(picture->data[0] + (ptrdiff_t)y * picture->linesize[0],
-             frame->planes[0] + (size_t)y * frame->plane_pitch[0],
-             frame->width);
-    }
-    for (uint32_t y = 0; y < ch; y++) {
-      memcpy(picture->data[1] + (ptrdiff_t)y * picture->linesize[1],
-             frame->planes[1] + (size_t)y * frame->plane_pitch[1], cw);
-      memcpy(picture->data[2] + (ptrdiff_t)y * picture->linesize[2],
-             frame->planes[2] + (size_t)y * frame->plane_pitch[2], cw);
-    }
-  } else {
-    int sws_flags = SWS_BILINEAR | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND;
-    struct SwsContext *prev = codec->scale;
-    codec->scale = sws_getCachedContext(
-        codec->scale, (int)frame->width, (int)frame->height, AV_PIX_FMT_RGB565,
-        (int)frame->width, (int)frame->height, codec->context->pix_fmt,
-        sws_flags, NULL, NULL, NULL);
-    if (codec->scale && codec->scale != prev) {
-      int cs = (size_t)frame->width * frame->height >= 1280u * 720u
-                   ? SWS_CS_ITU709
-                   : SWS_CS_ITU601;
-      const int *coeffs = sws_getCoefficients(cs);
-      (void)sws_setColorspaceDetails(codec->scale, coeffs, 1, coeffs, 0, 0,
-                                     1 << 16, 1 << 16);
-    }
-    const uint8_t *source[4] = {(const uint8_t *)frame->pixels};
-    int stride[4] = {(int)frame->pitch_bytes};
-    if (!codec->scale ||
-        sws_scale(codec->scale, source, stride, 0, (int)frame->height,
-                  picture->data, picture->linesize) != (int)frame->height) {
-      return 0;
-    }
-  }
   picture->pts = codec->pts++;
   picture->pict_type = force_key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
-  if (avcodec_send_frame(codec->context, picture) < 0 ||
-      avcodec_receive_packet(codec->context, codec->packet) < 0) {
+  if (avcodec_send_frame(codec->context, picture) < 0) {
+    if (codec->context->hw_frames_ctx)
+      vt_predictive_close(slot);
+    return 0;
+  }
+  int received = avcodec_receive_packet(codec->context, codec->packet);
+#if defined(__linux__)
+  if (codec->va_surface &&
+      (received < 0 || codec->packet->pts != picture->pts)) {
+    /* Dropping delayed output avoids labeling it with the next input's ID. */
+    vt_predictive_close(slot);
+    return 0;
+  }
+#endif
+  if (received < 0) {
+    if (accepted_without_packet && received == AVERROR(EAGAIN) &&
+        codec->context->codec &&
+        strcmp(codec->context->codec->name, "libopenh264") == 0)
+      *accepted_without_packet = true;
     return 0;
   }
   size_t size = codec->packet->size > 0 ? (size_t)codec->packet->size : 0;
@@ -2459,10 +2596,13 @@ bool vt_opus_available(void) { return false; }
 
 void vt_predictive_close(vt_predictive **codec) { (void)codec; }
 
-size_t vt_predictive_encode(vt_predictive **codec, vt_video_codec mode,
-                            const vt_video *frame, unsigned fps,
-                            unsigned bitrate_kbps, bool force_key,
-                            uint8_t *bytes, size_t capacity, bool *key) {
+size_t vt_predictive_encode_ex(vt_predictive **codec, vt_video_codec mode,
+                               const vt_video *frame, unsigned fps,
+                               unsigned bitrate_kbps, bool force_key,
+                               uint8_t *bytes, size_t capacity, bool *key,
+                               bool *accepted_without_packet) {
+  if (accepted_without_packet)
+    *accepted_without_packet = false;
   (void)codec;
   (void)frame;
   (void)fps;
@@ -2532,3 +2672,11 @@ size_t vt_opus_decode(vt_opus **codec, const uint8_t *bytes, size_t length,
   return 0;
 }
 #endif
+
+size_t vt_predictive_encode(vt_predictive **codec, vt_video_codec mode,
+                            const vt_video *frame, unsigned fps,
+                            unsigned bitrate_kbps, bool force_key,
+                            uint8_t *bytes, size_t capacity, bool *key) {
+  return vt_predictive_encode_ex(codec, mode, frame, fps, bitrate_kbps,
+                                 force_key, bytes, capacity, key, NULL);
+}

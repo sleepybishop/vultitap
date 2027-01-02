@@ -388,6 +388,14 @@ $(BUILD_DIR)/camera-recovery-test: $(call to_objs,t/camera_recovery_test.c $(fil
 $(BUILD_DIR)/net-video-retry-test: $(call to_objs,t/net_video_retry.c $(filter-out src/fabric/qlinq_session.c,$(QLINQ_HOST_SOURCES)) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 
+.PHONY: check-vaapi
+check-vaapi: $(BUILD_DIR)/vaapi-encode-test
+	VULTITAP_VIDEO_ENCODER=vaapi VULTITAP_VIDEO_DECODER=software VULTITAP_VAAPI_DEVICE=/dev/null $< --bad-device
+	VULTITAP_VIDEO_ENCODER=vaapi VULTITAP_VIDEO_DECODER=software $<
+
+$(BUILD_DIR)/vaapi-encode-test: $(call to_objs,t/vaapi_encode_test.c src/media/codecs.c) | $(BUILD_DIR)
+	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(CODEC_LDLIBS) $(LDLIBS)
+
 $(BUILD_DIR)/venus-keyframe-test: $(call to_objs,t/venus_keyframe_test.c $(filter-out src/fabric/qlinq_session.c src/media/codecs.c,$(QLINQ_HOST_SOURCES)) $(SESSION_SOURCES)) $(QLINQ_LIB) | $(BUILD_DIR)
 	$(CC) -pthread $(LDFLAGS) -o $@ $^ $(QLINQ_LDLIBS) $(COMPACT_LIBS) $(VTAP_HOST_LDLIBS) $(CODEC_LDLIBS) $(LDLIBS)
 

@@ -87,7 +87,9 @@ typedef struct {
   FILE *trace;
   uint64_t connect_deadline, frame_deadline, last_ui_tick_ns;
   bool new_frame, dirty;
-  bool pixel_art, abs_pointer;
+  bool pixel_art, abs_pointer, capture_keyboard;
+  bool keyboard_grabbed, had_alt_tab_hint;
+  char saved_alt_tab_hint[16];
   int auto_win_w, auto_win_h;
   bool user_resized;
   bool from_launch, in_launch, launch_settings, return_to_launch;
@@ -100,6 +102,8 @@ typedef struct {
   bool editing_nick;
 
   vt_client_prefs prefs;
+  const char *prefs_file;
+  bool saved_fullscreen;
   vt_toast_queue toasts;
 
   const char *sample_file;
@@ -139,6 +143,61 @@ static bool input_paused(const client *viewer) {
   return viewer->in_launch || viewer->overlay != OVERLAY_NONE;
 }
 
+/* Capture only a granted desktop keyboard, never the launcher or overlay. */
+static bool capture_keyboard_active(const client *viewer) {
+  const vt_client_runtime *rt = viewer->rt;
+  return viewer->capture_keyboard && !input_paused(viewer) &&
+         !viewer->local_observer && rt->focused && rt->grant.lease &&
+         !rt->release && vt_client_can_present(rt) &&
+         vt_client_input_endpoint(rt, VT_DEVICE_KEYBOARD);
+}
+
+static void set_keyboard_grab(client *viewer, bool capture) {
+  if (!viewer->window) {
+    capture = false;
+  }
+  if (capture == viewer->keyboard_grabbed) {
+    return;
+  }
+  if (capture) {
+    const char *prev = SDL_GetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED);
+    viewer->had_alt_tab_hint = prev != NULL;
+    if (prev) {
+      snprintf(viewer->saved_alt_tab_hint, sizeof(viewer->saved_alt_tab_hint),
+               "%s", prev);
+    } else {
+      viewer->saved_alt_tab_hint[0] = '\0';
+    }
+    SDL_SetHintWithPriority(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED, "0",
+                            SDL_HINT_OVERRIDE);
+    SDL_SetWindowKeyboardGrab(viewer->window, true);
+    viewer->keyboard_grabbed = true;
+  } else {
+    if (viewer->window) {
+      SDL_SetWindowKeyboardGrab(viewer->window, false);
+    }
+    SDL_ResetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED);
+    if (viewer->had_alt_tab_hint) {
+      const char *restored = SDL_GetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED);
+      if (!restored || strcmp(restored, viewer->saved_alt_tab_hint) != 0) {
+        if (!SDL_SetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED,
+                         viewer->saved_alt_tab_hint)) {
+          SDL_SetHintWithPriority(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED,
+                                  viewer->saved_alt_tab_hint,
+                                  SDL_HINT_OVERRIDE);
+        }
+      }
+    }
+    viewer->had_alt_tab_hint = false;
+    viewer->saved_alt_tab_hint[0] = '\0';
+    viewer->keyboard_grabbed = false;
+  }
+}
+
+static void sync_keyboard_grab(client *viewer) {
+  set_keyboard_grab(viewer, capture_keyboard_active(viewer));
+}
+
 static void reset_local_pen(client *viewer) {
   viewer->pen_id = 0;
   viewer->pen = (vt_pen_state){0};
@@ -159,10 +218,21 @@ static void push_toast(client *viewer, vt_toast_level level, const char *text) {
   }
 }
 
-static void save_prefs(const client *viewer) {
-  if (!viewer->rt->observe) {
-    vt_client_prefs_save(&viewer->prefs, NULL);
+static void save_prefs(client *viewer) {
+  if (viewer->rt->observe)
+    return;
+  vt_client_prefs next = viewer->prefs;
+  vt_client_prefs disk;
+  /* external tools can update next-launch settings while a viewer is open;
+   * preserve those edits when saving an unrelated volume or key change */
+  if (viewer->prefs_file && vt_client_prefs_load(&disk, viewer->prefs_file)) {
+    next.abs_pointer = disk.abs_pointer;
+    next.capture_keyboard = disk.capture_keyboard;
+    if (next.fullscreen == viewer->saved_fullscreen)
+      next.fullscreen = disk.fullscreen;
   }
+  if (vt_client_prefs_save(&next, viewer->prefs_file))
+    viewer->saved_fullscreen = viewer->prefs.fullscreen;
 }
 
 static void apply_audio_gain(client *viewer) {
@@ -1184,6 +1254,7 @@ static void toggle_overlay(client *viewer) {
     viewer->overlay = OVERLAY_NONE;
   }
   vt_client_set_paused(viewer->rt, input_paused(viewer));
+  sync_keyboard_grab(viewer);
   viewer->dirty = true;
 }
 
@@ -1204,6 +1275,7 @@ static void disconnect_session(client *viewer) {
     SDL_StopTextInput(viewer->window);
     SDL_SetWindowRelativeMouseMode(viewer->window, false);
   }
+  set_keyboard_grab(viewer, false);
   viewer->audio.clears = 0;
   viewer->played_generation = 0;
   viewer->frame_count = 0;
@@ -1365,7 +1437,7 @@ static bool build_current_menu(const client *viewer,
   }
   vt_overlay_caps caps = {
       .can_play = rt->can_play && vt_client_can_present(rt),
-      .has_seat = rt->grant.lease != 0,
+      .has_seat = rt->grant.lease != 0 || rt->seat_suspended,
       .has_gamepad = session_has_gamepad(viewer),
   };
   *count_out = vt_overlay_build_menu_caps(items, caps, exists, occupied);
@@ -1722,8 +1794,11 @@ static bool local_events(client *viewer, bool *quit) {
       break;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
       vt_client_set_focused(rt, true);
+      sync_keyboard_grab(viewer);
       break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
+      vt_client_neutralize_input(rt);
+      set_keyboard_grab(viewer, false);
       sync_media_active(viewer);
       if (!viewer->in_launch) {
         viewer->pointer_buttons = 0;
@@ -1858,6 +1933,20 @@ static bool local_events(client *viewer, bool *quit) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {
       SDL_Scancode sc = event.key.scancode;
+      if (capture_keyboard_active(viewer)) {
+        if (sc == SDL_SCANCODE_ESCAPE && event.key.down &&
+            (event.key.mod & SDL_KMOD_CTRL) && (event.key.mod & SDL_KMOD_ALT) &&
+            (event.key.mod & SDL_KMOD_SHIFT)) {
+          if (!event.key.repeat) {
+            toggle_overlay(viewer);
+          }
+          break;
+        }
+        if (!event.key.repeat && (unsigned)sc <= UINT8_MAX) {
+          vt_client_queue_key(rt, (uint8_t)sc, event.key.down);
+        }
+        break;
+      }
       if (viewer->rebind_slot >= 0) {
         if (event.key.down && !event.key.repeat) {
           if (sc == SDL_SCANCODE_ESCAPE) {
@@ -3091,6 +3180,7 @@ static bool run(client *viewer, uint64_t frame_limit) {
         viewer->last_ui_tick_ns = now;
         viewer->dirty = true;
       }
+      sync_keyboard_grab(viewer);
       bool relative = !use_abs_pointer(viewer) && !input_paused(viewer) &&
                       rt->focused && rt->grant.lease && !rt->release &&
                       vt_client_input_endpoint(rt, VT_DEVICE_POINTER);
@@ -3349,7 +3439,8 @@ int main(int argc, char **argv) {
   uint32_t seat = 0;
   bool cli_seat = false;
   bool mute = false, observe = false, follow = false, pixel_art = false;
-  bool abs_pointer = false;
+  bool abs_pointer = false, capture_keyboard = false;
+  const char *prefs_file = NULL;
   bool local_observer = getenv("VULTITAP_LOCAL_OBSERVER") != NULL;
   bool cli_mute = false, cli_pixel = false;
   const char *multicast_env = getenv("VULTITAP_MULTICAST");
@@ -3430,6 +3521,13 @@ int main(int argc, char **argv) {
       multicast_iface = argv[++i];
     } else if (!strcmp(argv[i], "--pixel-art")) {
       pixel_art = cli_pixel = true;
+    } else if (!strcmp(argv[i], "--prefs-file") && i + 1 < argc) {
+      prefs_file = argv[++i];
+      if (!*prefs_file || prefs_file[0] == '-') {
+        goto usage;
+      }
+    } else if (!strcmp(argv[i], "--capture-keyboard")) {
+      capture_keyboard = true;
     } else if (!strcmp(argv[i], "--abs-pointer")) {
       abs_pointer = true;
     } else if (!strcmp(argv[i], "--playout-ms") && i + 1 < argc) {
@@ -3561,8 +3659,14 @@ int main(int argc, char **argv) {
     return EXIT_FAILURE;
   }
   vt_client_prefs_defaults(&viewer->prefs);
-  if (!observe && !frame_limit) {
-    vt_client_prefs_load(&viewer->prefs, NULL);
+  viewer->prefs_file = prefs_file;
+  if (!observe && (!frame_limit || prefs_file)) {
+    vt_client_prefs_load(&viewer->prefs, prefs_file);
+  }
+  if (!observe && prefs_file) {
+    viewer->saved_fullscreen = viewer->prefs.fullscreen;
+    abs_pointer = abs_pointer || viewer->prefs.abs_pointer;
+    capture_keyboard = capture_keyboard || viewer->prefs.capture_keyboard;
   }
   if (cli_name) {
     snprintf(viewer->prefs.nickname, sizeof(viewer->prefs.nickname), "%s",
@@ -3663,6 +3767,7 @@ int main(int argc, char **argv) {
   }
   viewer->pixel_art = pixel_art;
   viewer->abs_pointer = abs_pointer;
+  viewer->capture_keyboard = capture_keyboard;
   viewer->want_camera = want_camera;
   viewer->want_mic = want_mic;
   viewer->layout = layout;
@@ -3844,7 +3949,12 @@ usage:
       "[--name "
       "<nick>] [--seat 1..4] [--mute] [--follow] [--multicast] "
       "[--multicast-interface <ip>] [--pixel-art] [--playout-ms N] "
-      "[--frames N]\n"
+      "[--prefs-file PATH] [--abs-pointer] [--capture-keyboard] [--frames N]\n"
+      "  --prefs-file uses a custom client preference file.\n"
+      "  --abs-pointer sends absolute desktop pointer coordinates.\n"
+      "  --capture-keyboard forwards shortcuts while a keyboard seat is "
+      "active;\n"
+      "  Ctrl+Alt+Shift+Esc opens the local session menu.\n"
       "watch a single video with --intent "
       "type=video,purpose=camera,facing=aft\n"
       "observer: use a watch invite with --observe [--multicast] "

@@ -14,6 +14,8 @@ typedef struct {
   int volume; /* 0..100 */
   bool mute;
   bool fullscreen;
+  bool abs_pointer;
+  bool capture_keyboard;
   bool integer_scale;
   bool pixel_art;
   bool perf_hud;
