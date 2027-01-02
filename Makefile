@@ -159,7 +159,7 @@ TRANSFER_SOURCES = src/fabric/transfer.c
 # manage membership and accept transfers.
 QLINQ_COMMON_SOURCES = $(COMPACT_SOURCE) src/fabric/qlinq_protocol.c src/fabric/invite.c src/fabric/frame_worker.c src/media/codecs.c
 QLINQ_HOST_SOURCES = $(QLINQ_COMMON_SOURCES) $(TRANSFER_SOURCES) src/fabric/outputs.c src/fabric/qlinq_session.c src/fabric/invite_host.c src/fabric/join_requests.c src/host/provision.c
-QLINQ_HEADERS = $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/repair_policy.h $(QLINQ_DIR)/src/common/qlinq_scheduler.h
+QLINQ_HEADERS = $(QLINQ_DIR)/src/common/qlinq.h $(QLINQ_DIR)/src/common/group_policy.h $(QLINQ_DIR)/src/common/repair_policy.h $(QLINQ_DIR)/src/common/qlinq_scheduler.h
 HOST_PROVISION_SOURCES = src/host/display.c src/host/control.c src/host/app_upload.c $(CMSGPACK_SOURCE)
 
 CODEC_SENSITIVE = src/fabric/qlinq_session.c src/media/codecs.c src/client/runtime.c t/client_recovery.c t/passthrough_pacing_test.c t/input_heartbeat_test.c t/camera_recovery_test.c t/net_video_retry.c t/venus_keyframe_test.c
